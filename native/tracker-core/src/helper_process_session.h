@@ -696,6 +696,51 @@ void setNextResultWaitStall(ResultWaitStallMode mode, int stallMs);
 // True while a stall armed above has not fired yet.
 bool resultWaitStallArmedForTest();
 
+#ifdef _WIN32
+// Windows-only fault injection for the session-owned, optional high-resolution
+// idle-wait timer (never a global synchronization API hook). Stays armed until
+// reset to None. Injected wait outcomes return immediately, without waiting.
+enum class IdleTimerFault {
+  None = 0,
+  CreateFailure = 1,
+  UnsupportedHighResolution = 2,
+  ArmFailure = 3,
+  WaitFailure = 4,
+  WaitTimeout = 5,
+  UnexpectedWaitOutcome = 6,
+};
+void setIdleTimerFault(IdleTimerFault fault);
+// Process-wide monotonic counters (tests compare deltas).
+struct IdleTimerCounters {
+  long long created = 0;
+  long long createFailures = 0;
+  long long closed = 0;
+  long long disables = 0;
+  long long timerWaits = 0;
+  long long timerTimeouts = 0;
+  // Session pumps that entered the idle branch; each ends in exactly one of
+  // a served timer wait, a fallback Sleep, or a return without any wait.
+  long long idleWaitEntries = 0;
+  long long fallbackSleeps = 0;
+  long long returnsWithoutWait = 0;
+};
+IdleTimerCounters idleTimerCountersForTest();
+// Drives one standalone idle timer (outside any session): creates it under the
+// currently armed fault, performs `calls` waits of `remainingMs` with
+// waitFaults[i] armed for call i, resets the fault to None, then releases it
+// twice plus its destructor -- exercising the per-outcome decisions and the
+// exactly-once release deterministically.
+struct IdleTimerWaitProbe {
+  bool created = false;
+  int waited = 0;
+  int fallbackSleeps = 0;
+  int returnedWithoutWait = 0;
+  bool availableAfter = false;
+};
+IdleTimerWaitProbe exerciseIdleTimerWaitForTest(
+    int remainingMs, const IdleTimerFault* waitFaults, int calls);
+#endif
+
 }  // namespace test_seam
 #endif
 
