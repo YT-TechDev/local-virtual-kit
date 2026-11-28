@@ -700,6 +700,9 @@ bool resultWaitStallArmedForTest();
 // Windows-only fault injection for the session-owned, optional high-resolution
 // idle-wait timer (never a global synchronization API hook). Stays armed until
 // reset to None. Injected wait outcomes return immediately, without waiting.
+// None leaves the real Win32 timer wait in place (scheduling-dependent: a real
+// wait may legitimately time out), so deterministic decision tests use
+// InjectedWaitSignalled for successful waits instead.
 enum class IdleTimerFault {
   None = 0,
   CreateFailure = 1,
@@ -708,6 +711,9 @@ enum class IdleTimerFault {
   WaitFailure = 4,
   WaitTimeout = 5,
   UnexpectedWaitOutcome = 6,
+  // Not a fault: a deterministic WAIT_OBJECT_0 (signalled) outcome without a
+  // real wait. Arming still goes through the real SetWaitableTimer.
+  InjectedWaitSignalled = 7,
 };
 void setIdleTimerFault(IdleTimerFault fault);
 // Process-wide monotonic counters (tests compare deltas).

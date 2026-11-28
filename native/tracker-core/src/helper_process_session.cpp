@@ -437,6 +437,8 @@ class IdleWaitTimer {
       status = WAIT_TIMEOUT;
     } else if (fault == 6) {  // UnexpectedWaitOutcome
       status = WAIT_ABANDONED;
+    } else if (fault == 7) {  // InjectedWaitSignalled (deterministic success)
+      status = WAIT_OBJECT_0;
     } else {
       status = WaitForSingleObject(handle_, boundMs);
     }
