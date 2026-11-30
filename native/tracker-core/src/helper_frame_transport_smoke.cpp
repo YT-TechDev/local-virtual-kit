@@ -484,6 +484,519 @@ void testWindowsWriterTeardownSafety(const std::string& helperPath) {
   }
   session.stop();
 }
+
+// ---------------------------------------------------------------------------
+// Windows high-resolution idle-wait timer (optional performance mechanism with
+// compatibility-preserving fallback to the existing bounded Sleep). These
+// assertions use only the session-owned timer's test seam and exact counters.
+//
+// A real Win32 timer wait may legitimately time out under scheduling
+// variability, and a few timeouts in a row change the timer's decisions. So:
+//  - Every assertion about timer decisions (disable / no disable, fallback
+//    counts, exact wait counts) runs with injected outcomes only: faults,
+//    or InjectedWaitSignalled for successful waits. Sessions whose fault
+//    behavior is asserted reach READY under InjectedWaitSignalled, so no real
+//    timeout can carry into the consecutive-timeout count.
+//  - testIdleTimerRealWin32Integration is the only test that relies on real
+//    timer waits, and it asserts only properties that hold whatever each real
+//    wait returns (creation, use, structure, release).
+// Wall-clock bounds below are generous ceilings that detect hangs or hot
+// loops, not latency gates.
+// ---------------------------------------------------------------------------
+using IdleCounters = test_seam::IdleTimerCounters;
+using test_seam::IdleTimerFault;
+
+IdleCounters idleCounters() { return test_seam::idleTimerCountersForTest(); }
+
+long long liveIdleTimers() {
+  const IdleCounters counters = idleCounters();
+  return counters.created - counters.closed;
+}
+
+// No pump ever performs two idle waits: each idle entry reaches exactly one
+// timer wait OR one fallback Sleep (a failed timer wait returns to the
+// deadline loop instead of sleeping again).
+bool noDoubleIdleWait(const IdleCounters& before, const IdleCounters& after) {
+  return after.idleWaitEntries - before.idleWaitEntries ==
+      (after.timerWaits - before.timerWaits) +
+      (after.fallbackSleeps - before.fallbackSleeps);
+}
+
+HelperSessionConfig idleConfig(
+    const std::string& helperPath, std::vector<std::string> extraArgs) {
+  HelperSessionConfig config;
+  config.executablePath = helperPath;
+  config.extraArgs = std::move(extraArgs);
+  config.readyTimeoutMs = 2000;
+  config.resultTimeoutMs = 2000;
+  config.stopTimeoutMs = 500;
+  return config;
+}
+
+// Bounded exit wait used only for sessions whose child never exits on its own
+// (--session-hang-result / --session-skip-ready) and whose assertions do not
+// depend on that wait: cleanup still exercises the same force-terminate path,
+// while the smoke stays within its checker's wall-clock budget.
+constexpr int kNeverExitingChildStopTimeoutMs = 100;
+
+long long steadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// Real Win32 timer integration (no injected outcome). Whatever each real wait
+// returns: exactly one timer per session, no per-frame creation, the
+// session's first idle wait is a real timer wait (it can only be disabled
+// after waiting), no pump waits twice, and stop() + destructor close it
+// exactly once. Whether real waits ever time out (and so whether the timer
+// stays enabled) is deliberately NOT asserted here.
+void testIdleTimerRealWin32Integration(const std::string& helperPath) {
+  const IdleCounters c0 = idleCounters();
+  {
+    HelperProcessSession session(
+        idleConfig(helperPath, {"--session-result-delay-ms", "20"}));
+    expect(session.start(), "idle timer real: session starts");
+    const IdleCounters c1 = idleCounters();
+    expect(c1.created - c0.created == 1 && c1.createFailures == c0.createFailures,
+           "idle timer real: exactly one real timer created, before READY");
+    bool allOk = true;
+    for (int i = 0; i < 10; ++i) {
+      allOk = session.track(30000 + i).ok && allOk;
+    }
+    expect(allOk, "idle timer real: 10 exchanges succeed");
+    const IdleCounters c2 = idleCounters();
+    expect(c2.created - c0.created == 1,
+           "idle timer real: no per-frame timer creation");
+    expect(c2.timerWaits > c0.timerWaits,
+           "idle timer real: idle waits reach the real Win32 timer");
+    expect(c2.returnsWithoutWait == c0.returnsWithoutWait,
+           "idle timer real: no real wait failed");
+    expect(noDoubleIdleWait(c0, c2), "idle timer real: no double waiting");
+    session.stop();
+    expect(liveIdleTimers() == 0, "idle timer real: stop() releases it");
+    expect(session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+           "idle timer real: clean shutdown");
+    session.stop();  // repeated stop: inert
+  }
+  expect(idleCounters().closed - c0.closed == 1,
+         "idle timer real: exactly one close across stop x2 + destructor");
+}
+
+// Deterministic normal session: every timer wait is an injected success, so
+// the timer must stay enabled with no fallback and no disable.
+void testIdleTimerNormalSession(const std::string& helperPath) {
+  const IdleCounters c0 = idleCounters();
+  test_seam::setIdleTimerFault(IdleTimerFault::InjectedWaitSignalled);
+  {
+    HelperProcessSession session(
+        idleConfig(helperPath, {"--session-result-delay-ms", "3"}));
+    expect(session.start(), "idle timer normal: session starts");
+    const IdleCounters c1 = idleCounters();
+    expect(c1.created - c0.created == 1 && liveIdleTimers() == 1,
+           "idle timer normal: exactly one timer created, before READY");
+    bool allOk = true;
+    for (int i = 0; i < 10; ++i) {
+      allOk = session.track(30100 + i).ok && allOk;
+    }
+    expect(allOk, "idle timer normal: 10 exchanges succeed");
+    const IdleCounters c2 = idleCounters();
+    expect(c2.created - c0.created == 1 && liveIdleTimers() == 1,
+           "idle timer normal: no per-frame creation, still enabled");
+    expect(c2.timerWaits > c1.timerWaits &&
+               c2.idleWaitEntries - c0.idleWaitEntries ==
+                   c2.timerWaits - c0.timerWaits,
+           "idle timer normal: every idle wait is served by the timer");
+    expect(c2.fallbackSleeps == c0.fallbackSleeps &&
+               c2.returnsWithoutWait == c0.returnsWithoutWait &&
+               c2.timerTimeouts == c0.timerTimeouts &&
+               c2.disables == c0.disables,
+           "idle timer normal: no fallback, no timeout, no disable");
+    session.stop();
+    expect(liveIdleTimers() == 0, "idle timer normal: stop() releases it");
+    expect(session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+           "idle timer normal: clean shutdown");
+  }
+  test_seam::setIdleTimerFault(IdleTimerFault::None);
+  expect(idleCounters().closed - c0.closed == 1,
+         "idle timer normal: exactly one close across stop + destructor");
+}
+
+// Creation failure / unsupported high-resolution flag: startup proceeds and
+// every idle wait uses the existing bounded Sleep (Policy B).
+void testIdleTimerCreationFailureFallsBack(
+    const std::string& helperPath, IdleTimerFault fault, const char* name) {
+  const std::string tag = std::string("idle timer ") + name + ": ";
+  const IdleCounters c0 = idleCounters();
+  test_seam::setIdleTimerFault(fault);
+  {
+    HelperProcessSession session(
+        idleConfig(helperPath, {"--session-result-delay-ms", "3"}));
+    expect(session.start(), tag + "startup is not blocked");
+    const IdleCounters c1 = idleCounters();
+    expect(c1.createFailures - c0.createFailures == 1 &&
+               c1.created == c0.created && liveIdleTimers() == 0,
+           tag + "creation failure recorded, no HANDLE held");
+    bool allOk = true;
+    for (int i = 0; i < 5; ++i) {
+      allOk = session.track(31000 + i).ok && allOk;
+    }
+    const IdleCounters c2 = idleCounters();
+    expect(allOk, tag + "exchanges succeed through the bounded Sleep");
+    expect(c2.timerWaits == c0.timerWaits &&
+               c2.fallbackSleeps > c0.fallbackSleeps &&
+               c2.createFailures == c1.createFailures,
+           tag + "only fallback Sleeps; creation is never retried");
+    expect(noDoubleIdleWait(c0, c2), tag + "no double waiting");
+    session.stop();
+    expect(session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+           tag + "clean shutdown");
+  }
+  test_seam::setIdleTimerFault(IdleTimerFault::None);
+  expect(liveIdleTimers() == 0 &&
+             test_seam::durableChildProcessHandleCountForTest() == 0,
+         tag + "no timer and no child left behind");
+}
+
+// Arm / wait failure, wait timeout, unexpected outcome while tracking: the
+// session disables the timer exactly once, releases it immediately, never
+// repeats a failing timer operation, and keeps working via the bounded Sleep.
+void testIdleTimerRuntimeFaultDisablesForSession(
+    const std::string& helperPath, IdleTimerFault fault, const char* name) {
+  const std::string tag = std::string("idle timer ") + name + ": ";
+  {
+    HelperProcessSession session(
+        idleConfig(helperPath, {"--session-result-delay-ms", "5"}));
+    // Injected successes up to READY: the timer is deterministically still
+    // enabled, and its consecutive-timeout count is 0, when the fault starts.
+    test_seam::setIdleTimerFault(IdleTimerFault::InjectedWaitSignalled);
+    expect(session.start(), tag + "session starts with the timer");
+    expect(liveIdleTimers() == 1, tag + "timer live before the fault");
+    test_seam::setIdleTimerFault(fault);
+    const IdleCounters c0 = idleCounters();
+    bool allOk = true;
+    for (int i = 0; i < 10; ++i) {
+      allOk = session.track(32000 + i).ok && allOk;
+    }
+    const IdleCounters c1 = idleCounters();
+    expect(allOk, tag + "exchanges succeed after the fault");
+    expect(c1.disables - c0.disables == 1,
+           tag + "timer disabled exactly once for the session");
+    expect(liveIdleTimers() == 0, tag + "disabled timer released at once");
+    const long long waits = c1.timerWaits - c0.timerWaits;
+    const long long noWait = c1.returnsWithoutWait - c0.returnsWithoutWait;
+    if (fault == IdleTimerFault::ArmFailure) {
+      expect(waits == 0 && noWait == 0,
+             tag + "no wait attempted; that pump used the bounded Sleep");
+    } else if (fault == IdleTimerFault::WaitTimeout) {
+      expect(waits == 3 && c1.timerTimeouts - c0.timerTimeouts == 3 &&
+                 noWait == 0,
+             tag + "three consecutive timeouts, then no further timer wait");
+    } else {
+      expect(waits == 1 && noWait == 1,
+             tag + "one failed wait returned to the deadline loop without "
+                   "a Sleep, then no further timer wait");
+    }
+    expect(c1.fallbackSleeps > c0.fallbackSleeps,
+           tag + "later idle waits use the bounded Sleep");
+    expect(noDoubleIdleWait(c0, c1), tag + "no double waiting");
+    session.stop();
+    expect(session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+           tag + "clean shutdown");
+  }
+  test_seam::setIdleTimerFault(IdleTimerFault::None);
+  expect(liveIdleTimers() == 0, tag + "no live timer after destruction");
+}
+
+// Deadline expiry while the timer fault is active: ResultTimeout (and
+// ReadyTimeout) classification, Failed state, and the bounded wait are
+// unchanged; the loop never spins.
+void testIdleTimerDeadlineDuringFault(
+    const std::string& helperPath, IdleTimerFault fault, const char* name) {
+  const std::string tag = std::string("idle timer deadline ") + name + ": ";
+  {
+    HelperSessionConfig config =
+        idleConfig(helperPath, {"--session-hang-result"});
+    config.resultTimeoutMs = 200;
+    config.stopTimeoutMs = kNeverExitingChildStopTimeoutMs;
+    HelperProcessSession session(config);
+    test_seam::setIdleTimerFault(IdleTimerFault::InjectedWaitSignalled);
+    expect(session.start(), tag + "session starts");
+    expect(liveIdleTimers() == 1, tag + "timer live before the fault");
+    test_seam::setIdleTimerFault(fault);
+    const IdleCounters c0 = idleCounters();
+    const long long t0 = steadyNowMs();
+    const HelperTrackOutcome outcome = session.track(33000);
+    const long long elapsedMs = steadyNowMs() - t0;
+    const IdleCounters c1 = idleCounters();
+    test_seam::setIdleTimerFault(IdleTimerFault::None);
+    expect(!outcome.ok &&
+               session.lastDiagnostic() ==
+                   HelperDiagnosticCategory::ResultTimeout &&
+               session.state() == HelperSessionState::Failed,
+           tag + "ResultTimeout + Failed preserved");
+    expect(elapsedMs >= 199 && elapsedMs < 5000,
+           tag + "the existing deadline is honored, never unbounded");
+    expect(c1.idleWaitEntries - c0.idleWaitEntries <= 2000,
+           tag + "no hot loop (bounded idle entries for a 200 ms wait)");
+    const long long expectedWaits =
+        fault == IdleTimerFault::ArmFailure
+            ? 0
+            : (fault == IdleTimerFault::WaitTimeout ? 3 : 1);
+    expect(c1.timerWaits - c0.timerWaits == expectedWaits &&
+               c1.disables - c0.disables == 1,
+           tag + "the failing timer operation is not repeated");
+    expect(noDoubleIdleWait(c0, c1), tag + "no double waiting");
+    session.resolveChildCleanup();
+    expect(liveIdleTimers() == 0, tag + "cleanup releases everything");
+  }
+  {
+    HelperSessionConfig config =
+        idleConfig(helperPath, {"--session-skip-ready"});
+    config.readyTimeoutMs = 200;
+    config.stopTimeoutMs = kNeverExitingChildStopTimeoutMs;
+    test_seam::setIdleTimerFault(fault);
+    const IdleCounters c0 = idleCounters();
+    HelperProcessSession session(config);
+    expect(!session.start() &&
+               session.lastDiagnostic() ==
+                   HelperDiagnosticCategory::ReadyTimeout,
+           tag + "READY failure keeps ReadyTimeout");
+    test_seam::setIdleTimerFault(IdleTimerFault::None);
+    expect(idleCounters().disables - c0.disables == 1,
+           tag + "READY wait disabled the faulty timer once");
+    session.stop();
+    expect(liveIdleTimers() == 0, tag + "READY failure releases the timer");
+  }
+}
+
+// Decision logic of one standalone timer, independent of any session and of
+// OS scheduling: every wait outcome is injected (S = deterministic success,
+// never a real wait that could time out).
+void testIdleTimerWaitDecisions() {
+  constexpr IdleTimerFault N = IdleTimerFault::None;  // creation only
+  constexpr IdleTimerFault S = IdleTimerFault::InjectedWaitSignalled;
+  constexpr IdleTimerFault T = IdleTimerFault::WaitTimeout;
+  struct Case {
+    const char* name;
+    IdleTimerFault createFault;
+    int remainingMs;
+    std::vector<IdleTimerFault> waitFaults;
+    bool created;
+    int waited;
+    int fallbackSleeps;
+    int returnedWithoutWait;
+    bool availableAfter;
+    long long disables;
+    long long timerWaits;
+  };
+  const Case cases[] = {
+      {"healthy", N, 50, {S, S, S}, true, 3, 0, 0, true, 0, 3},
+      {"create failure", IdleTimerFault::CreateFailure, 50, {S, S, S}, false,
+       0, 3, 0, false, 0, 0},
+      {"unsupported", IdleTimerFault::UnsupportedHighResolution, 50,
+       {S, S, S}, false, 0, 3, 0, false, 0, 0},
+      // Arm failure: disabled at once; that call and later ones fall back.
+      {"arm failure", N, 50, {IdleTimerFault::ArmFailure, S, S}, true, 0, 3,
+       0, false, 1, 0},
+      // Wait failure / unexpected outcome: disabled at once; that call
+      // returns to the deadline loop without a Sleep, later ones fall back.
+      {"wait failure", N, 50, {IdleTimerFault::WaitFailure, S, S}, true, 0, 2,
+       1, false, 1, 1},
+      {"unexpected outcome", N, 50,
+       {IdleTimerFault::UnexpectedWaitOutcome, S, S}, true, 0, 2, 1, false, 1,
+       1},
+      // An isolated timeout does not disable the timer; the timed-out call
+      // returns without a second wait.
+      {"isolated timeout", N, 50, {T, S, S}, true, 3, 0, 0, true, 0, 3},
+      // Sporadic timeouts (fewer than 3 in a row) never disable the timer,
+      // at the full 5 ms bound or in a deadline tail.
+      {"sporadic timeouts", N, 50, {T, T, S, T, T, S}, true, 6, 0, 0, true, 0,
+       6},
+      {"tail timeouts", N, 2, {T, S, T, T}, true, 4, 0, 0, true, 0, 4},
+      // A success resets the consecutive count: T,T,S,T,T stays enabled (5
+      // timer waits); only the sixth call (the third timeout after the reset)
+      // disables, and nothing waits on the timer afterwards.
+      {"success resets count", N, 50, {T, T, S, T, T, T, S}, true, 6, 1, 0,
+       false, 1, 6},
+      // Three consecutive timeouts: treated as a non-functional timer.
+      {"persistent timeouts", N, 50, {T, T, T, S, S}, true, 3, 2, 0, false, 1,
+       3},
+      {"persistent tail timeouts", N, 2, {T, T, T, S}, true, 3, 1, 0, false, 1,
+       3},
+  };
+  for (const Case& c : cases) {
+    const std::string tag = std::string("idle timer decision ") + c.name + ": ";
+    const IdleCounters c0 = idleCounters();
+    test_seam::setIdleTimerFault(c.createFault);
+    const test_seam::IdleTimerWaitProbe probe =
+        test_seam::exerciseIdleTimerWaitForTest(
+            c.remainingMs, c.waitFaults.data(),
+            static_cast<int>(c.waitFaults.size()));
+    test_seam::setIdleTimerFault(IdleTimerFault::None);
+    const IdleCounters c1 = idleCounters();
+    expect(probe.created == c.created && probe.waited == c.waited &&
+               probe.fallbackSleeps == c.fallbackSleeps &&
+               probe.returnedWithoutWait == c.returnedWithoutWait &&
+               probe.availableAfter == c.availableAfter,
+           tag + "expected per-call outcomes");
+    expect(c1.disables - c0.disables == c.disables &&
+               c1.timerWaits - c0.timerWaits == c.timerWaits,
+           tag + "disable count and no repeated failing timer operation");
+    expect(c1.created - c0.created == (c.created ? 1 : 0) &&
+               c1.closed - c0.closed == (c.created ? 1 : 0),
+           tag + "created once, closed exactly once (release x2 + dtor)");
+  }
+}
+
+void testIdleTimerLaunchAndArgumentFailures(const std::string& helperPath) {
+  {
+    const IdleCounters c0 = idleCounters();
+    HelperSessionConfig config = idleConfig(helperPath, {});
+    config.stderrPolicy = static_cast<HelperStderrPolicy>(
+        static_cast<int>(HelperStderrPolicy::BoundedOpaqueDiscard) + 1);
+    HelperProcessSession session(config);
+    expect(!session.start() &&
+               session.lastDiagnostic() ==
+                   HelperDiagnosticCategory::MalformedMessage,
+           "idle timer invalid arguments: rejected before launch");
+    const IdleCounters c1 = idleCounters();
+    expect(c1.created == c0.created && c1.createFailures == c0.createFailures,
+           "idle timer invalid arguments: no timer is created");
+  }
+  {
+    const IdleCounters c0 = idleCounters();
+    {
+      HelperSessionConfig config;
+      config.executablePath =
+          helperPath + ".lvk-idle-timer-missing-executable.exe";
+      HelperProcessSession session(config);
+      expect(!session.start() &&
+                 session.lastDiagnostic() ==
+                     HelperDiagnosticCategory::LaunchFailure,
+             "idle timer launch failure: LaunchFailure preserved");
+      expect(idleCounters().created - c0.created == 1 &&
+                 liveIdleTimers() == 1,
+             "idle timer launch failure: timer was created before launch");
+    }
+    expect(liveIdleTimers() == 0 && idleCounters().closed - c0.closed == 1,
+           "idle timer launch failure: destructor releases it exactly once");
+  }
+}
+
+void testIdleTimerEmergencyPaths(const std::string& helperPath) {
+  const IdleCounters c0 = idleCounters();
+  {
+    HelperProcessSession session(idleConfig(helperPath, {}));
+    expect(session.start() && session.track(34000).ok,
+           "idle timer emergency: session tracks");
+    test_seam::setForceNextGracefulStopThrow(true);
+    const auto disposition = session.resolveChildCleanup();
+    expect(disposition == lvk::tracker::HelperChildCleanupDisposition::Unknown &&
+               !session.testOnlyDirectlyOwnsChild(),
+           "idle timer emergency: graceful-stop throw resolves the child");
+    expect(liveIdleTimers() == 0,
+           "idle timer emergency: emergency path released the timer");
+  }
+  {
+    HelperSessionConfig config =
+        idleConfig(helperPath, {"--session-hang-result"});
+    config.resultTimeoutMs = 100;
+    config.stopTimeoutMs = kNeverExitingChildStopTimeoutMs;
+    HelperProcessSession session(config);
+    expect(session.start() && !session.track(34001).ok,
+           "idle timer emergency: failed-state session");
+    test_seam::setForceNextCleanupResolveThrow(true);
+    session.resolveChildCleanup();
+    expect(!session.testOnlyDirectlyOwnsChild() && liveIdleTimers() == 0,
+           "idle timer emergency: failed-state cleanup throw resolves both");
+  }
+  {
+    HelperProcessSession session(idleConfig(helperPath, {}));
+    expect(session.start(), "idle timer emergency: direct session starts");
+    session.testOnlyRunEmergencyResolveChildOwnership();
+    session.testOnlyRunEmergencyResolveChildOwnership();
+    session.stop();
+    expect(liveIdleTimers() == 0,
+           "idle timer emergency: repeated emergency/stop is idempotent");
+  }
+  const IdleCounters c1 = idleCounters();
+  expect(c1.created - c0.created == 3 && c1.closed - c0.closed == 3,
+         "idle timer emergency: three created, three closed (exactly once)");
+}
+
+void testIdleTimerRegistryTransferKeepsTimerLocal(
+    const std::string& helperPath) {
+  expect(pumpUntilEmptyOrDeadline(2000) == 0,
+         "idle timer transfer: registry drained before test");
+  const IdleCounters c0 = idleCounters();
+  {
+    HelperSessionConfig config =
+        idleConfig(helperPath, {"--session-ignore-stop"});
+    config.stopTimeoutMs = 300;
+    HelperProcessSession session(config);
+    expect(session.start() && session.track(35000).ok,
+           "idle timer transfer: session tracks");
+    test_seam::setForceNextChildCleanupTimeout(true);
+    const auto disposition = session.resolveChildCleanup();
+    expect(disposition ==
+                   lvk::tracker::HelperChildCleanupDisposition::
+                       DeferredRegistryTransfer &&
+               registryCount() == 1 &&
+               test_seam::durableChildProcessHandleCountForTest() == 1,
+           "idle timer transfer: child committed to the durable registry");
+    expect(liveIdleTimers() == 0 && idleCounters().closed - c0.closed == 1,
+           "idle timer transfer: timer released by the session, never "
+           "transferred");
+  }
+  expect(idleCounters().closed - c0.closed == 1,
+         "idle timer transfer: destructor does not close it again");
+  expect(pumpUntilEmptyOrDeadline(3000) == 0 &&
+             test_seam::durableChildProcessHandleCountForTest() == 0,
+         "idle timer transfer: registry later resolves the child");
+}
+
+void testIdleTimerRecoveryGenerations(const std::string& helperPath) {
+  const IdleCounters c0 = idleCounters();
+  bool ok = true;
+  for (int generation = 0; generation < 5; ++generation) {
+    {
+      HelperSessionConfig config =
+          idleConfig(helperPath, {"--session-hang-result"});
+      config.resultTimeoutMs = 100;
+      config.stopTimeoutMs = kNeverExitingChildStopTimeoutMs;
+      HelperProcessSession timedOut(config);
+      ok = timedOut.start() && ok;
+      ok = !timedOut.track(36000).ok &&
+          timedOut.lastDiagnostic() == HelperDiagnosticCategory::ResultTimeout &&
+          ok;
+      timedOut.resolveChildCleanup();
+      ok = liveIdleTimers() == 0 && ok;
+    }
+    {
+      // Injected successes: the replacement's timer deterministically stays
+      // enabled, so "exactly one live timer" is not scheduling-dependent.
+      test_seam::setIdleTimerFault(IdleTimerFault::InjectedWaitSignalled);
+      HelperProcessSession replacement(idleConfig(helperPath, {}));
+      ok = replacement.start() && replacement.track(36001).ok &&
+          liveIdleTimers() == 1 && ok;
+      test_seam::setIdleTimerFault(IdleTimerFault::None);
+    }
+    ok = liveIdleTimers() == 0 && ok;
+  }
+  const IdleCounters c1 = idleCounters();
+  expect(ok,
+         "idle timer generations: ResultTimeout + replacement semantics "
+         "preserved, at most one live timer");
+  expect(c1.created - c0.created == 10 && c1.closed - c0.closed == 10,
+         "idle timer generations: 10 created, 10 closed");
+}
+
+void testIdleTimerGlobalExactOnce() {
+  const IdleCounters counters = idleCounters();
+  expect(counters.created == counters.closed,
+         "idle timer global: every created timer closed exactly once");
+}
 #else   // POSIX
 // Exec-status classification is bounded: an ambiguous exec status (injected
 // deterministically for timeout / partial / hard-error) fails start() closed
@@ -2012,6 +2525,31 @@ int main(int argc, char** argv) {
   testWindowsWriterTransferBoundReleaseAndDestruction(helperPath);
   testWindowsWriterTeardownSafety(helperPath);
   testWindowsFrameWriterSetupFailureRollback(helperPath);
+  testIdleTimerRealWin32Integration(helperPath);
+  testIdleTimerNormalSession(helperPath);
+  testIdleTimerCreationFailureFallsBack(
+      helperPath, IdleTimerFault::CreateFailure, "create failure");
+  testIdleTimerCreationFailureFallsBack(
+      helperPath, IdleTimerFault::UnsupportedHighResolution, "unsupported");
+  testIdleTimerRuntimeFaultDisablesForSession(
+      helperPath, IdleTimerFault::ArmFailure, "arm failure");
+  testIdleTimerRuntimeFaultDisablesForSession(
+      helperPath, IdleTimerFault::WaitFailure, "wait failure");
+  testIdleTimerRuntimeFaultDisablesForSession(
+      helperPath, IdleTimerFault::WaitTimeout, "wait timeout");
+  testIdleTimerRuntimeFaultDisablesForSession(
+      helperPath, IdleTimerFault::UnexpectedWaitOutcome, "unexpected outcome");
+  testIdleTimerDeadlineDuringFault(
+      helperPath, IdleTimerFault::ArmFailure, "arm failure");
+  testIdleTimerDeadlineDuringFault(
+      helperPath, IdleTimerFault::WaitFailure, "wait failure");
+  testIdleTimerDeadlineDuringFault(
+      helperPath, IdleTimerFault::WaitTimeout, "wait timeout");
+  testIdleTimerWaitDecisions();
+  testIdleTimerLaunchAndArgumentFailures(helperPath);
+  testIdleTimerEmergencyPaths(helperPath);
+  testIdleTimerRegistryTransferKeepsTimerLocal(helperPath);
+  testIdleTimerRecoveryGenerations(helperPath);
 #else
   testPosixExecStatusInjectionFailsClosed(helperPath);
   testPosixChildReportedFailureImmediateReap(helperPath);
@@ -2064,6 +2602,10 @@ int main(int argc, char** argv) {
   // No lifecycle test may leak a durable cleanup entry.
   expect(pumpUntilEmptyOrDeadline(5000) == 0,
          "teardown: durable cleanup registry returns to empty");
+#ifdef _WIN32
+  // Covers every session created by every test above.
+  testIdleTimerGlobalExactOnce();
+#endif
 
   if (gFailures != 0) {
     std::cerr << "[helper-frame-transport-smoke] " << gFailures

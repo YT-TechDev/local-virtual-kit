@@ -227,6 +227,22 @@ std::atomic<bool> g_forceNextCleanupResolveThrow{false};
 // compiled out of production builds.
 std::atomic<int> g_nextResultWaitStallMode{0};
 std::atomic<int> g_nextResultWaitStallMs{0};
+#ifdef _WIN32
+// Windows-only idle-wait timer fault injection (mirrors
+// test_seam::IdleTimerFault; stays armed until reset to None) and exact
+// accounting. Consulted only by the session-owned IdleWaitTimer -- never a
+// global synchronization API hook. Counters never expose a HANDLE value.
+std::atomic<int> g_idleTimerFault{0};
+std::atomic<long long> g_idleTimerCreated{0};
+std::atomic<long long> g_idleTimerCreateFailures{0};
+std::atomic<long long> g_idleTimerClosed{0};
+std::atomic<long long> g_idleTimerDisables{0};
+std::atomic<long long> g_idleTimerWaits{0};
+std::atomic<long long> g_idleTimerTimeouts{0};
+std::atomic<long long> g_idleWaitEntries{0};
+std::atomic<long long> g_idleWaitFallbackSleeps{0};
+std::atomic<long long> g_idleWaitReturnsWithoutWait{0};
+#endif
 }  // namespace
 }  // namespace lvk::tracker
 #endif
@@ -274,6 +290,222 @@ void closeHandleOnce(HANDLE& handle) {
   }
   handle = nullptr;
 }
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// Requested idle-wait timer delay, and the bounded wait's upper limit (the
+// pre-existing Sleep(<= 5 ms) idle bound, unchanged). Both are additionally
+// constrained by the caller's remaining deadline.
+constexpr LONGLONG kIdleTimerDueMs = 1;
+constexpr DWORD kIdleWaitBoundMs = 5;
+// Consecutive timed-out timer waits (no signal in between) after which the
+// timer is treated as non-functional and disabled for the session.
+constexpr int kMaxConsecutiveIdleTimerTimeouts = 3;
+
+// What platformPump() must do after IdleWaitTimer::wait() returns. A single
+// pump performs at most ONE idle wait: a timer wait or the existing bounded
+// Sleep, never both.
+enum class IdleWaitResult {
+  // The bounded timer wait completed (timer signalled, or the bounded wait
+  // timed out): return to the caller's deadline loop with no further wait.
+  Waited,
+  // No wait was performed (timer unavailable, already disabled, or arming
+  // failed just now): use the existing bounded Sleep for this pump.
+  UseFallbackSleep,
+  // The wait failed or returned an unexpected outcome (the timer is now
+  // disabled): return to the caller's deadline loop WITHOUT a Sleep, since
+  // how long the failed wait took is unknown and the remaining time the
+  // caller passed in may be stale. The next pump recomputes the remaining
+  // deadline and uses the bounded Sleep.
+  ReturnWithoutWait,
+};
+
+// Windows-only, OPTIONAL performance mechanism for platformPump()'s idle wait.
+//
+// The existing idle delay, Sleep(min(remaining, 5 ms)), is quantized by the
+// system timer resolution (commonly 15.625 ms), so a helper reply was only
+// observed up to ~15 ms after it arrived. This one session-owned, unnamed,
+// non-inheritable, high-resolution, synchronization (auto-reset) waitable
+// timer bounds that idle delay to ~1 ms instead -- without any global timer
+// resolution request (no timeBeginPeriod / NtSetTimerResolution), APC
+// callback, periodic arming, extra thread, busy polling, or infinite wait.
+// The OS may still wake the thread later than requested: no real-time or
+// before-deadline wake-up guarantee is implied.
+//
+// Compatibility-preserving fallback (owner-approved Policy B): the timer is
+// never a correctness, security, or startup dependency. If it cannot be
+// created (e.g. an OS without CREATE_WAITABLE_TIMER_HIGH_RESOLUTION), or if
+// arming it fails, a wait on it fails or returns an unexpected outcome, or
+// kMaxConsecutiveIdleTimerTimeouts waits in a row time out, the session keeps
+// working with the existing bounded Sleep for the rest of its lifetime. The fallback changes
+// ONLY how the idle delay is served: protocol validation, frame integrity
+// checks, request/result correlation, frame acknowledgement validation,
+// timeout enforcement, lifecycle cleanup, and recovery policy are untouched,
+// because every deadline check stays in the caller's loop. Limitation: no
+// runtime diagnostic reports that the fallback is active (no new diagnostic
+// contract is introduced); a fallen-back session simply observes helper
+// output with the previous, coarser idle latency.
+//
+// Ownership: owns no child-process, pipe, or writer-thread HANDLE and is
+// never transferred to the durable cleanup registry; its lifetime is bounded
+// by the session's HelperSessionHandles. Created at most once per session,
+// before launch (never per frame). Released exactly once: by disable(), by
+// stop() / the emergency ownership path (release(), idempotent), or by the
+// destructor as a backstop. All members are noexcept and allocation-free.
+// Used only from the session's single calling thread.
+class IdleWaitTimer {
+ public:
+  IdleWaitTimer() = default;
+  IdleWaitTimer(const IdleWaitTimer&) = delete;
+  IdleWaitTimer& operator=(const IdleWaitTimer&) = delete;
+  ~IdleWaitTimer() { release(); }
+
+  // One-shot: only the first call may create the timer, so a disabled timer
+  // is never re-created. Returns false (no HANDLE held) on any failure;
+  // callers treat that as "use the existing bounded Sleep".
+  bool create() noexcept {
+    if (createAttempted_) {
+      return handle_ != nullptr;
+    }
+    createAttempted_ = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    const int fault = g_idleTimerFault.load();
+    if (fault == 1 || fault == 2) {  // CreateFailure / UnsupportedHighResolution
+      g_idleTimerCreateFailures.fetch_add(1);
+      return false;
+    }
+#endif
+    // Null security attributes: the HANDLE is not inheritable (child
+    // inheritance is additionally restricted to an explicit handle list in
+    // platformLaunch). Unnamed. Minimum access: arm/cancel + wait.
+    HANDLE created = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (created == nullptr) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_idleTimerCreateFailures.fetch_add(1);
+#endif
+      return false;
+    }
+    handle_ = created;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_idleTimerCreated.fetch_add(1);
+#endif
+    return true;
+  }
+
+  // One bounded idle wait: arms a relative, non-periodic kIdleTimerDueMs
+  // timer and waits on it for at most min(remainingMs, kIdleWaitBoundMs).
+  // Requires remainingMs > 0 (the caller's remaining deadline; >= 1 ms, so
+  // the 1 ms due time never exceeds it).
+  IdleWaitResult wait(int remainingMs) noexcept {
+    if (handle_ == nullptr || remainingMs <= 0) {
+      return IdleWaitResult::UseFallbackSleep;
+    }
+    LARGE_INTEGER dueTime;
+    dueTime.QuadPart = -kIdleTimerDueMs * 10000;  // relative, 100 ns units
+    bool armed = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (g_idleTimerFault.load() == 3) {  // ArmFailure
+      armed = false;
+    }
+#endif
+    if (armed &&
+        !SetWaitableTimer(handle_, &dueTime, 0, nullptr, nullptr, FALSE)) {
+      armed = false;
+    }
+    if (!armed) {
+      // No wait was performed, so the caller's remaining time is still
+      // current: the existing bounded Sleep serves this pump.
+      disable();
+      return IdleWaitResult::UseFallbackSleep;
+    }
+    const DWORD boundMs = static_cast<DWORD>(remainingMs) < kIdleWaitBoundMs
+        ? static_cast<DWORD>(remainingMs)
+        : kIdleWaitBoundMs;
+    DWORD status = WAIT_FAILED;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_idleTimerWaits.fetch_add(1);
+    // Injected outcomes return immediately (no wait is performed), which is
+    // the worst case for hot-loop protection.
+    const int fault = g_idleTimerFault.load();
+    if (fault == 4) {         // WaitFailure
+      status = WAIT_FAILED;
+    } else if (fault == 5) {  // WaitTimeout
+      status = WAIT_TIMEOUT;
+    } else if (fault == 6) {  // UnexpectedWaitOutcome
+      status = WAIT_ABANDONED;
+    } else if (fault == 7) {  // InjectedWaitSignalled (deterministic success)
+      status = WAIT_OBJECT_0;
+    } else {
+      status = WaitForSingleObject(handle_, boundMs);
+    }
+#else
+    status = WaitForSingleObject(handle_, boundMs);
+#endif
+    if (status == WAIT_OBJECT_0) {
+      consecutiveTimeouts_ = 0;
+      return IdleWaitResult::Waited;  // auto-reset: the signal was consumed
+    }
+    if (status == WAIT_TIMEOUT) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_idleTimerTimeouts.fetch_add(1);
+#endif
+      // An isolated timeout is not a malfunction: the bounded wait can
+      // legitimately expire first (always plausible when the remaining
+      // deadline makes the bound ~1-2 ms, and observed sporadically even
+      // with the full 5 ms bound, e.g. during child startup). Disabling on a
+      // single timeout would silently forfeit the optimization for a long
+      // session, so only kMaxConsecutiveIdleTimerTimeouts timeouts in a row
+      // (what a timer that never fires produces) disable it. Otherwise the
+      // timer is disarmed and any signal that raced the timeout is consumed
+      // (zero-timeout, non-blocking), so no stale signal can end a later
+      // wait early; if either call fails, the timer is disabled instead.
+      if (++consecutiveTimeouts_ >= kMaxConsecutiveIdleTimerTimeouts ||
+          !CancelWaitableTimer(handle_) ||
+          WaitForSingleObject(handle_, 0) == WAIT_FAILED) {
+        disable();
+      }
+      // Time was consumed by the bounded wait: never Sleep again in this
+      // pump; the caller's deadline loop re-checks first.
+      return IdleWaitResult::Waited;
+    }
+    // WAIT_FAILED, or any outcome a timer wait should never produce.
+    disable();
+    return IdleWaitResult::ReturnWithoutWait;
+  }
+
+  // Idempotent: closes the HANDLE at most once. Closing the only HANDLE
+  // destroys the timer object, cancelling any pending expiry, so no stale
+  // signal can survive it. CloseHandle's result is not actionable here: the
+  // HANDLE is dropped either way and can never be closed twice.
+  void release() noexcept {
+    if (handle_ != nullptr) {
+      (void)CloseHandle(handle_);
+      handle_ = nullptr;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_idleTimerClosed.fetch_add(1);
+#endif
+    }
+  }
+
+ private:
+  // Session-level disable after a timer failure: releases the timer, so all
+  // later pumps of this session use the existing bounded Sleep and no failing
+  // timer operation can repeat.
+  void disable() noexcept {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_idleTimerDisables.fetch_add(1);
+#endif
+    release();
+  }
+
+  HANDLE handle_ = nullptr;
+  bool createAttempted_ = false;
+  int consecutiveTimeouts_ = 0;
+};
 
 // Durable registry entry that owns a Windows child process whose bounded
 // TerminateProcess + exit-wait timed out during shutdown. It retains a phase:
@@ -380,6 +612,9 @@ struct HelperSessionHandles {
   // clean release (platformReleaseChildProcess resets it) or an unresolved
   // commit (transferChildProcessToRegistry moves it into the registry).
   std::unique_ptr<ProcessHandleCleanup> childFallback;
+  // Session-owned optional idle-wait timer (see IdleWaitTimer). Independent
+  // of child-process, pipe, writer-thread, and registry ownership.
+  IdleWaitTimer idleTimer;
 };
 
 namespace {
@@ -789,8 +1024,40 @@ void platformPump(
   tryRead(handles.childStderrRead, stderrBuffer, stderrEof);
 
   if (!readAny && timeoutMs > 0) {
-    Sleep(timeoutMs < 5 ? static_cast<DWORD>(timeoutMs) : 5u);
+    // At most one bounded idle wait per pump (see IdleWaitTimer): the ~1 ms
+    // high-resolution timer wait when available, otherwise the existing
+    // bounded Sleep, unchanged.
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_idleWaitEntries.fetch_add(1);
+#endif
+    switch (handles.idleTimer.wait(timeoutMs)) {
+      case IdleWaitResult::Waited:
+        break;
+      case IdleWaitResult::ReturnWithoutWait:
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+        g_idleWaitReturnsWithoutWait.fetch_add(1);
+#endif
+        break;
+      case IdleWaitResult::UseFallbackSleep:
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+        g_idleWaitFallbackSleeps.fetch_add(1);
+#endif
+        Sleep(timeoutMs < 5 ? static_cast<DWORD>(timeoutMs) : 5u);
+        break;
+    }
   }
+}
+
+// Once per session, before any child exists. Failure is not an error: the
+// session then uses the existing bounded Sleep (see IdleWaitTimer).
+void platformPrepareIdleWait(HelperSessionHandles& handles) noexcept {
+  (void)handles.idleTimer.create();
+}
+
+// Idempotent early release (the HelperSessionHandles destructor is the
+// backstop).
+void platformReleaseIdleWait(HelperSessionHandles& handles) noexcept {
+  handles.idleTimer.release();
 }
 
 bool platformWaitExit(HelperSessionHandles& handles, int timeoutMs) {
@@ -2546,6 +2813,49 @@ bool resultWaitStallArmedForTest() {
   return g_nextResultWaitStallMode.load() !=
       static_cast<int>(ResultWaitStallMode::None);
 }
+#ifdef _WIN32
+void setIdleTimerFault(IdleTimerFault fault) {
+  g_idleTimerFault.store(static_cast<int>(fault));
+}
+IdleTimerCounters idleTimerCountersForTest() {
+  IdleTimerCounters counters;
+  counters.created = g_idleTimerCreated.load();
+  counters.createFailures = g_idleTimerCreateFailures.load();
+  counters.closed = g_idleTimerClosed.load();
+  counters.disables = g_idleTimerDisables.load();
+  counters.timerWaits = g_idleTimerWaits.load();
+  counters.timerTimeouts = g_idleTimerTimeouts.load();
+  counters.idleWaitEntries = g_idleWaitEntries.load();
+  counters.fallbackSleeps = g_idleWaitFallbackSleeps.load();
+  counters.returnsWithoutWait = g_idleWaitReturnsWithoutWait.load();
+  return counters;
+}
+IdleTimerWaitProbe exerciseIdleTimerWaitForTest(
+    int remainingMs, const IdleTimerFault* waitFaults, int calls) {
+  IdleTimerWaitProbe probe;
+  IdleWaitTimer timer;
+  probe.created = timer.create();  // under the currently armed fault
+  for (int i = 0; i < calls; ++i) {
+    setIdleTimerFault(waitFaults[i]);
+    switch (timer.wait(remainingMs)) {
+      case IdleWaitResult::Waited:
+        ++probe.waited;
+        break;
+      case IdleWaitResult::UseFallbackSleep:
+        ++probe.fallbackSleeps;
+        break;
+      case IdleWaitResult::ReturnWithoutWait:
+        ++probe.returnedWithoutWait;
+        break;
+    }
+  }
+  setIdleTimerFault(IdleTimerFault::None);
+  probe.availableAfter = timer.create();  // one-shot: reports, never re-creates
+  timer.release();
+  timer.release();
+  return probe;
+}  // destructor: a further release attempt
+#endif
 }  // namespace test_seam
 #endif
 
@@ -2623,6 +2933,13 @@ void HelperProcessSession::emergencyResolveChildOwnership() noexcept {
     platformReleaseChildProcess(*handles_);
     handles_->launched = false;
   }
+#ifdef _WIN32
+  // Independent of child ownership (also covers a launch failure after the
+  // timer was created). noexcept, allocation-free, idempotent.
+  if (handles_) {
+    platformReleaseIdleWait(*handles_);
+  }
+#endif
   // 6. Mark local cleanup complete so a later stop()/destructor is inert.
   cleaned_ = true;
   if (state_ != HelperSessionState::Failed) {
@@ -2959,6 +3276,13 @@ bool HelperProcessSession::start() {
   // session-retained "ambiguous" outcome left to adopt. The public
   // diagnostic stays generic regardless of which internal failure occurred;
   // the state becomes terminal and non-reusable either way.
+#ifdef _WIN32
+  // Create the optional session-owned idle-wait timer once, after argument
+  // validation and before any child exists. Its unavailability never blocks
+  // startup (compatibility-preserving fallback to the existing bounded
+  // Sleep; see IdleWaitTimer).
+  platformPrepareIdleWait(*handles_);
+#endif
   const LaunchResult launchResult = platformLaunch(
       *handles_, config_.executablePath, arguments,
       config_.enableFrameTransport, config_.launchTimeoutMs);
@@ -3253,6 +3577,13 @@ void HelperProcessSession::stop() {
   shutdownDiagnostic_ =
       enteredStopping ? shutdownCategory : HelperDiagnosticCategory::None;
 
+#ifdef _WIN32
+  // After the last pump (drainUntilStopped) of this session. Idempotent; the
+  // HelperSessionHandles destructor is the backstop.
+  if (handles_) {
+    platformReleaseIdleWait(*handles_);
+  }
+#endif
   cleaned_ = true;
   if (state_ != HelperSessionState::Failed) {
     state_ = HelperSessionState::Stopped;
