@@ -4,7 +4,7 @@ This document describes the intended implementation sequence. It is not a fixed 
 
 Before choosing the next task, inspect the current repository state and open PRs.
 
-For current release-prep work, v0.14.0 is the verified Desktop Real Tracking Workflow baseline. Keep changes small, preserve local-first camera/privacy boundaries, and do not change the `MotionFrame` schema unless explicitly planned. The MediaPipe Face Landmarker route remains opt-in, development-only, locally configured, and non-packaged; Native Core retains camera, helper, tracking, and MotionFrame ownership. Issues #586 and #589 remain open and v0.14.0 does not prove the long-running reliability defect fixed.
+v0.14.0 is the latest published release. v0.15.0 is the current development release candidate. Keep changes small, preserve local-first camera/privacy boundaries, and do not change the `MotionFrame` schema unless explicitly planned. The MediaPipe Face Landmarker route remains opt-in, development-only, locally configured, and non-packaged; Native Core retains camera, helper, tracking, and MotionFrame ownership. Issues #586 and #589 remain open and v0.14.0 does not prove the long-running reliability defect fixed.
 
 ---
 
@@ -176,6 +176,15 @@ Goal:
 
 ---
 
+## v0.15.0 — Native Tracking Performance & Reliability Improvements
+
+- Native FNV-1a32 accelerates the two mandatory helper checksum stages. The locally configured MediaPipe development route requires the executable-adjacent library and fails closed when loading or compatibility validation fails.
+- Windows helper IPC uses session-owned high-resolution idle waits with bounded Sleep fallback.
+- Electron preserves bounded helper-session diagnostics, including per-generation terminal ResultTimeout timing evidence from Native Core.
+- The OBS-profile avatar workspace has a documented setup and deterministic shared-storage coverage.
+
+The [v0.15.0 release-readiness notes](releases/v0.15.0.md) record synthetic benchmarks, bounded owner-reported Windows evidence, failed gates, and the owner-approved integration exception for PR #621.
+
 ## v0.14.0 - Desktop Real Tracking Workflow
 
 Implementation outcome for v0.14.0:
@@ -254,16 +263,9 @@ v0.8.0 followed up with the first user-facing Web Preview renderer calibration w
 
 v0.9.0 followed up with OBS Browser Source workflow polish: Electron OBS dummy URL exposure, Desktop OBS setup Copy/Open actions for dummy and native routes, focused Web Preview OBS route-contract checker coverage, and renderer calibration compatibility with OBS rendering. v0.9.0 keeps architecture and privacy boundaries unchanged: no MotionFrame or Motion Protocol changes, no Native Core behavior changes, no dependencies, no telemetry, no cloud upload, no remote inference, no runtime downloads, and no new network behavior.
 
-After the v0.14.0 documentation PR merges, Issue #599 can close, parent Issue
-#594 can close after every child is confirmed complete, and Milestone #15 can
-close after final verification. The current open Issue state supports completing
-the existing #589 -> #586 -> #532 long-running reliability evidence and
-closeout path before selecting another visible product milestone. Do not infer a
-v0.15.0 scope, performance approval, packaged distribution plan, another
-tracking backend, or another avatar-format direction from this document.
-
 ## Release Entry Points
 
+- [v0.15.0 development release-readiness notes](releases/v0.15.0.md).
 - v0.14.0 release-readiness notes: `docs/releases/v0.14.0.md`.
 - v0.10.0 release-readiness notes: `docs/releases/v0.10.0.md`.
 - v0.9.0 release-readiness notes: `docs/releases/v0.9.0.md`.
@@ -288,12 +290,12 @@ OBS, webcam/OpenCV, Electron GUI, OS camera permission, and native hardware vali
 
 ---
 
-## Next Task Selection Rule
+## v0.x Development Direction
 
-When asked for the next task:
+- Prioritize tracking capabilities and pipeline performance during v0.x.
+- Evaluate upper-body, hand, and full-body tracking through separately approved designs.
+- Maintain the OBS workflow documentation and automated compatibility coverage. Real OBS integration remains unqualified.
+- Defer comprehensive real OBS qualification to v1.0.0 stable-release acceptance. Require earlier targeted OBS runtime validation when a change materially affects OBS compatibility.
+- Keep reliability and performance investigations open, including #586, #589, #616, #622, #623, and #624.
 
-1. read `docs/AGENTS.md`
-2. inspect the current source tree and open PRs
-3. identify the earliest incomplete phase
-4. propose one small PR-sized task
-5. avoid repeating completed setup work
+When selecting the next task, inspect the current implementation and open PRs, then choose a focused change that advances these priorities or gathers evidence for an unresolved investigation.
