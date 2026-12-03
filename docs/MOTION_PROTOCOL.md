@@ -429,4 +429,49 @@ This is **not** a process memory limit. It excludes Node.js runtime overhead, tr
 - Clients and handshakes are capped, and slow clients are disconnected.
 - On SIGINT, open connections are destroyed instead of ended.
 
-**Not in this unit.** Host and Origin allowlists (P2-O) are not implemented, so any local process or browser page can still subscribe. Electron bridge changes (P3), Web Preview acceptance (P4), and stateful body freshness rules are also out of scope. Revert this unit only while no v2 producer is enabled.
+**Not in this unit.** Electron bridge changes (P3), Web Preview acceptance (P4), and stateful body freshness rules are out of scope. The Host and Origin policy is added by P2-O (§10.12). Revert this unit only while no v2 producer is enabled.
+
+### 10.12 Standalone bridge Host and Origin policy (P2-O)
+
+**Status:** implemented in `tools/motion-ws-bridge.mjs` only. The Electron in-process bridge does not enforce this policy yet (P3-O). The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only.
+
+The policy is checked during the handshake, before any upgrade. A rejected connection gets no `101`, no cached v1 frame, and no live v1 or v2 frame. It takes no Open-client charge and changes no producer-session state (version lock, timestamp, or cache). The policy applies to v1 and v2 alike, and the version lock is never consulted. This changes existing v1 behavior (owner decision OD-D7).
+
+**Allowlists.** Values are compared exactly, after trimming only HTTP optional whitespace (ASCII SP and HTAB). There is no case folding, URL normalization, or prefix, suffix, substring, or wildcard matching.
+
+| Header | Allowed values                                   | Missing                      | Present but not allowed (including empty) |
+| ------ | ------------------------------------------------ | ---------------------------- | ----------------------------------------- |
+| Host   | `127.0.0.1:45731`, `localhost:45731`             | `400`                        | `400`                                     |
+| Origin | `http://localhost:5173`, `http://127.0.0.1:5173` | allowed (non-browser client) | `403`                                     |
+
+Header names are compared case-insensitively.
+
+- **Duplicates.** A second `Host` or `Origin` line gets `400`, even when the values are identical or the names differ only in case. Duplicates are detected before a value is stored, so a later line never overwrites an earlier one.
+- **Malformed header lines.** Any of the following gets `400`, and the line is never skipped: a line without a colon, a header name that is not an HTTP token (including whitespace before the colon, an empty name, or non-ASCII characters), obsolete line folding (a line starting with SP or HTAB), or a bare CR or LF.
+- **Present Origin.** A present but invalid Origin, including an empty value and `null`, is never treated as absent.
+
+**Rejection precedence.** The first matching rule wins:
+
+1. A request over 4096 B, without a header terminator, or with a malformed header line: `400`.
+2. A duplicate `Host` or `Origin`: `400`.
+3. A method other than `GET`, or a path other than `/motion`: `404`.
+4. Not a WebSocket upgrade: `426`.
+5. `Host` missing, empty, or not allowlisted: `400`.
+6. `Origin` present and not allowlisted: `403`.
+7. Open-client capacity reached: `503`.
+
+Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSocket requests. Those requests are rejected either way, so the order cannot authorize a connection. The `403` response is a fixed 116-byte constant. Every rejection response stays at most 160 B and reflects no request value.
+
+**Resource rules unchanged.** Policy rejections use the existing `Rejecting` lifecycle: a fixed response, 1000 ms linger, then `destroy()`. The record keeps its total capacity until `'close'`. All §10.11 bounds, the connection-record rules, the D-N03 Open-charge retention, and the 106 240 B retained-payload budget are unchanged.
+
+**Compatibility.** Node.js checkers and native tools that send `Host: 127.0.0.1:45731` and no `Origin` still connect. A Web Preview page loaded from `http://localhost:5173` (the OBS guide's URLs, such as `http://localhost:5173/?mode=obs&source=native`) or `http://127.0.0.1:5173` is expected to send an allowlisted `Origin`. This is **unverified**: no browser or OBS Browser Source run has exercised it. That manual check (AG-Priv-M) remains open. Pages on other ports, including `vite preview` on 4173, are rejected.
+
+**Trust limits.** This policy is not authentication.
+
+- It constrains only browser-originated subscriptions, because browsers set `Origin` themselves.
+- Any local process can omit `Origin` or send an allowed value, and is trusted with MotionFrame content.
+- Another local web application serving on `localhost:5173` or `127.0.0.1:5173` (for example, while the LVK dev server is not running) cannot be told apart from the Web Preview.
+- Browser private-network or local-network restrictions are not relied on.
+- No credentials, cookies, tokens, or negotiation are used.
+
+**Gates.** AG-Priv also needs the Electron bridge policy (P3-O), so it is not satisfied by this unit alone. AG-Priv-M (manual OBS and browser Origin check) is not qualified.

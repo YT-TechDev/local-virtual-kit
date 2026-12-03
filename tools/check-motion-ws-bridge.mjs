@@ -2580,3 +2580,7 @@ if (results.some((result) => result.status === "fail")) {
 }
 
 console.log("MotionFrame WebSocket bridge bounded transport checks passed.");
+
+// P2-O Host/Origin policy checks run in the same `pnpm test:motion-ws-bridge`
+// path. That module reports its own results and exits non-zero on failure.
+await import("./check-motion-ws-origin-policy.mjs");
