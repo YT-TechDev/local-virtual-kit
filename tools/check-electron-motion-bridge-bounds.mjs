@@ -733,27 +733,33 @@ const createFakeEnv = () => {
   return env;
 };
 
-const deterministic = (group, name, fn) =>
-  runTest("deterministic", group, name, async () => {
-    const env = createFakeEnv();
-    let failure = null;
+const deterministic = (group, name, fn, timeoutMs) =>
+  runTest(
+    "deterministic",
+    group,
+    name,
+    async () => {
+      const env = createFakeEnv();
+      let failure = null;
 
-    try {
-      await fn(env);
-    } catch (error) {
-      failure = error;
-    }
+      try {
+        await fn(env);
+      } catch (error) {
+        failure = error;
+      }
 
-    try {
-      env.dispose();
-    } catch (error) {
-      failure ??= error;
-    }
+      try {
+        env.dispose();
+      } catch (error) {
+        failure ??= error;
+      }
 
-    if (failure !== null) {
-      throw failure;
-    }
-  });
+      if (failure !== null) {
+        throw failure;
+      }
+    },
+    timeoutMs,
+  );
 
 // ---- real loopback platform -------------------------------------------------
 
@@ -2082,58 +2088,454 @@ await deterministic(
   },
 );
 
+// Phase D-R2 qualification test #55: connection churn while earlier sockets
+// are closing. Every socket that holds a record gets an injected close latency
+// (0 to 120 cycles, deterministic PRNG). The test-side capacity model counts a
+// record from acceptance until its 'close', and predicts every admission and
+// upgrade from it, so any reuse before 'close' or any missing recovery after
+// 'close' fails the run. Bookkeeping is bounded: only sockets that still hold
+// a record and the last four retired servers are kept.
+const CHURN_CYCLES = 10_000;
+const CHURN_MAX_CLOSE_LATENCY = 120;
+const CHURN_RETIRED_SERVERS_KEPT = 4;
+
 await deterministic(
   "D",
-  "rapid start/stop churn with delayed closes never exceeds 24 records or 8 Open charges",
+  `rapid start/stop churn with delayed closes (test #55, ${CHURN_CYCLES} cycles) never exceeds 24 records, 8 Open, or 8 Handshaking charges; capacity returns only on 'close'`,
   async (env) => {
-    let maxRecords = 0;
-    let maxOpen = 0;
-    const delayed = [];
+    let seed = 0x5eed0055;
+    const random = () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      seed >>>= 0;
+      return seed / 0x100000000;
+    };
+    const randomInt = (count) => Math.floor(random() * count);
 
-    for (let cycle = 0; cycle < 600; cycle += 1) {
-      const server = env.startListening();
-      const created = [
-        env.open(server),
-        env.open(server),
-        env.connect(server),
-        env.reject404(server),
-      ];
-      maxRecords = Math.max(maxRecords, env.liveRecords());
-      maxOpen = Math.max(maxOpen, env.liveOpenCharges());
-      env.publish(v1Frame(cycle + 1));
-      env.stop();
-      assertEqual(env.publish(v1Frame(cycle + 2)), false, "stopped");
+    const v1Text = canonicalText(v1Frame(1000));
+    const v2Text = canonicalText(v2Frame(1000));
+    const startedAt = performance.now();
+    const stats = {
+      cycles: 0,
+      maxRecords: 0,
+      maxOpen: 0,
+      maxHandshaking: 0,
+      admitted: 0,
+      refusedAtRecordLimit: 0,
+      refusedAtHandshakeLimit: 0,
+      admittedAfterRefusal: 0,
+      upgraded: 0,
+      refused503: 0,
+      delayedCloses: 0,
+      immediateCloses: 0,
+      peerClosesInSession: 0,
+      maxCloseLatency: 0,
+      maxTrackedSockets: 0,
+      lateServerEvents: 0,
+      lateSocketEvents: 0,
+      checkedFrames: 0,
+      retiredServers: 0,
+    };
+    let handlerCalls = 0;
+    let refusedSinceAdmission = false;
+    let cycle = 0;
+    const closeBuckets = new Map();
+    const retired = [];
 
-      if (cycle % 3 === 0) {
-        delayed.push(...created);
-      } else {
-        for (const socket of created) {
-          if (socket.hasRecord()) {
-            socket.completeClose();
+    // A record exists from acceptance until 'close'. The Open charge is held
+    // from the 101 until 'close' (D-N03). A Handshaking charge is held only
+    // while the record is undecided and not destroyed.
+    const capacity = () => {
+      let records = 0;
+      let open = 0;
+      let handshaking = 0;
+
+      for (const socket of env.sockets) {
+        if (!socket.hasRecord() || socket.closeEmitted) {
+          continue;
+        }
+
+        records += 1;
+
+        if (socket.status === "101") {
+          open += 1;
+        } else if (!socket.destroyed && socket.status === null) {
+          handshaking += 1;
+        }
+      }
+
+      stats.maxRecords = Math.max(stats.maxRecords, records);
+      stats.maxOpen = Math.max(stats.maxOpen, open);
+      stats.maxHandshaking = Math.max(stats.maxHandshaking, handshaking);
+      assert(
+        records <= MAX_CONNECTION_RECORDS,
+        `cycle ${cycle}: ${records} records`,
+      );
+      assert(open <= MAX_OPEN_CLIENTS, `cycle ${cycle}: ${open} Open charges`);
+      assert(
+        handshaking <= MAX_PENDING_HANDSHAKES,
+        `cycle ${cycle}: ${handshaking} Handshaking charges`,
+      );
+      return { records, open, handshaking };
+    };
+
+    const attempt = (server, kind) => {
+      const before = capacity();
+      const admit =
+        before.records < MAX_CONNECTION_RECORDS &&
+        before.handshaking < MAX_PENDING_HANDSHAKES;
+      const socket = server.accept();
+      socket.churnGeneration = cycle;
+      assertEqual(
+        socket.hasRecord(),
+        admit,
+        `cycle ${cycle}: admission at ${before.records} records, ${before.handshaking} handshakes`,
+      );
+
+      if (!admit) {
+        assert(
+          socket.destroyed &&
+            socket.texts.length === 0 &&
+            socket.endPayload === null,
+          `cycle ${cycle}: refused socket destroyed with no write`,
+        );
+
+        if (before.records >= MAX_CONNECTION_RECORDS) {
+          stats.refusedAtRecordLimit += 1;
+        } else {
+          stats.refusedAtHandshakeLimit += 1;
+        }
+
+        refusedSinceAdmission = true;
+        return null;
+      }
+
+      stats.admitted += 1;
+
+      if (refusedSinceAdmission) {
+        stats.admittedAfterRefusal += 1;
+        refusedSinceAdmission = false;
+      }
+
+      if (kind === "open") {
+        const expected = before.open < MAX_OPEN_CLIENTS ? "101" : "503";
+        socket.send(upgradeRequest());
+        assertEqual(socket.status, expected, `cycle ${cycle}: upgrade result`);
+        stats[expected === "101" ? "upgraded" : "refused503"] += 1;
+      } else if (kind === "reject") {
+        socket.send(notFoundRequest());
+        assertEqual(socket.status, "404", `cycle ${cycle}: 404`);
+      }
+
+      capacity();
+      return socket;
+    };
+
+    // An old-generation socket never receives anything after its stop.
+    // Late input and errors change nothing; only 'close' releases, once.
+    const closeRetired = (socket, late) => {
+      assert(socket.destroyed, "retired socket destroyed before its close");
+      assertEqual(
+        socket.frames.length,
+        socket.framesAtRetire,
+        `cycle ${cycle}: no frame reached generation ${socket.churnGeneration} after its stop`,
+      );
+      assertEqual(socket.writesAfterDestroy, 0, "no write after destroy");
+      const before = capacity();
+
+      if (late) {
+        socket.send("late input");
+        socket.emit(
+          "error",
+          Object.assign(new Error("late"), { code: "ECONNRESET" }),
+        );
+        stats.lateSocketEvents += 1;
+        assertEqual(
+          JSON.stringify(capacity()),
+          JSON.stringify(before),
+          `cycle ${cycle}: late socket events release nothing`,
+        );
+      }
+
+      socket.completeClose();
+      const after = capacity();
+      assertEqual(after.records, before.records - 1, "released once on close");
+      assertEqual(
+        after.open,
+        before.open - (socket.status === "101" ? 1 : 0),
+        "Open charge released on close",
+      );
+    };
+
+    for (cycle = 0; cycle < CHURN_CYCLES; cycle += 1) {
+      const server = env.startListening(() => {
+        handlerCalls += 1;
+      });
+
+      // Late events on recently retired servers.
+      if (retired.length > 0 && random() < 0.25) {
+        const old = retired[randomInt(retired.length)];
+        const event = randomInt(3);
+        stats.lateServerEvents += 1;
+
+        if (event === 0) {
+          old.fail("EADDRINUSE");
+        } else if (event === 1) {
+          const closeCalls = old.closeCalls;
+          old.completeListen();
+          assertEqual(
+            old.closeCalls,
+            closeCalls + 1,
+            "late 'listening' closed again",
+          );
+        } else {
+          const before = capacity();
+          const late = old.accept();
+          assert(
+            !late.hasRecord() && late.destroyed && late.texts.length === 0,
+            `cycle ${cycle}: late connection on a retired server gets no record`,
+          );
+          assertEqual(
+            JSON.stringify(capacity()),
+            JSON.stringify(before),
+            "late connection takes no capacity",
+          );
+        }
+      }
+
+      // Closes due this cycle, interleaved with new connection attempts.
+      const actions = (closeBuckets.get(cycle) ?? []).map((socket) => ({
+        close: socket,
+      }));
+      closeBuckets.delete(cycle);
+      const burst = cycle % 13 === 0;
+      const plan = {
+        open: randomInt(4),
+        handshake: burst ? 10 : randomInt(3),
+        reject: randomInt(3),
+      };
+
+      for (const [kind, count] of Object.entries(plan)) {
+        for (let index = 0; index < count; index += 1) {
+          actions.push({ kind });
+        }
+      }
+
+      for (let index = actions.length - 1; index > 0; index -= 1) {
+        const other = randomInt(index + 1);
+        [actions[index], actions[other]] = [actions[other], actions[index]];
+      }
+
+      const current = [];
+
+      for (const action of actions) {
+        if (action.close !== undefined) {
+          closeRetired(action.close, random() < 0.3);
+          stats.delayedCloses += 1;
+        } else {
+          const socket = attempt(server, action.kind);
+
+          if (socket !== null) {
+            current.push(socket);
           }
         }
       }
 
-      if (cycle % 50 === 49) {
-        for (const socket of delayed.splice(0)) {
-          if (socket.hasRecord() && !socket.closeEmitted) {
-            socket.completeClose();
+      // Timers move records to Closing but never release capacity.
+      if (random() < 0.2) {
+        const before = capacity();
+        env.timers.advance(
+          random() < 0.5 ? REJECT_LINGER_MS : HANDSHAKE_TIMEOUT_MS,
+        );
+        assertEqual(
+          capacity().records,
+          before.records,
+          `cycle ${cycle}: timers release no capacity`,
+        );
+      }
+
+      // In-session peer behavior: TB-6 input on an Open client keeps its Open
+      // charge (D-N03); a peer close releases capacity at once.
+      const openNow = current.filter(
+        (socket) => socket.status === "101" && !socket.destroyed,
+      );
+
+      if (openNow.length > 0 && random() < 0.1) {
+        const before = capacity();
+        openNow[randomInt(openNow.length)].send("client data");
+        assertEqual(
+          JSON.stringify(capacity()),
+          JSON.stringify(before),
+          "TB-6 close keeps the Open charge until 'close'",
+        );
+      }
+
+      const stillLive = current.filter((socket) => !socket.closeEmitted);
+
+      if (stillLive.length > 0 && random() < 0.1) {
+        const socket = stillLive[randomInt(stillLive.length)];
+        const before = capacity();
+        socket.completeClose();
+        assertEqual(capacity().records, before.records - 1, "peer close");
+        stats.peerClosesInSession += 1;
+      }
+
+      // A fresh session: same timestamp every cycle, alternating versions.
+      const version = cycle % 4 === 3 ? 2 : 1;
+      const text = version === 1 ? v1Text : v2Text;
+      assertEqual(
+        env.publish(version === 1 ? v1Frame(1000) : v2Frame(1000)),
+        true,
+        `cycle ${cycle}: new timestamp domain and version`,
+      );
+
+      for (const socket of current) {
+        const expectedFrames =
+          socket.status === "101" && !socket.destroyed && !socket.closeEmitted
+            ? 1
+            : 0;
+        assertEqual(
+          socket.frames.length,
+          expectedFrames,
+          `cycle ${cycle}: current-generation delivery`,
+        );
+
+        if (expectedFrames === 1) {
+          assertEqual(decodeTextFrame(socket.frames[0]).text, text, "frame");
+          stats.checkedFrames += 1;
+        }
+      }
+
+      // A late joiner gets the v1 replay only.
+      if (random() < 0.3) {
+        const joiner = attempt(server, "open");
+
+        if (joiner !== null) {
+          current.push(joiner);
+
+          if (joiner.status === "101") {
+            assertEqual(
+              joiner.frames.length,
+              version === 1 ? 1 : 0,
+              `cycle ${cycle}: v1 replay only`,
+            );
           }
         }
+      }
+
+      env.stop();
+      assertEqual(env.publish(v1Frame(cycle + 2)), false, "stopped");
+      assertEqual(env.timers.count, 0, `cycle ${cycle}: no timer after stop`);
+      assert(server.closeCalls >= 1, "retired listener closed");
+      stats.retiredServers += 1;
+
+      for (const socket of env.sockets) {
+        if (socket.hasRecord() && !socket.closeEmitted) {
+          assert(
+            socket.destroyed,
+            `cycle ${cycle}: stop destroyed every record`,
+          );
+        }
+      }
+
+      for (const socket of current) {
+        if (socket.closeEmitted) {
+          continue;
+        }
+
+        socket.framesAtRetire = socket.frames.length;
+        const roll = random();
+        const latency =
+          roll < 0.6
+            ? 0
+            : roll < 0.97
+              ? 1 + randomInt(8)
+              : 9 + randomInt(CHURN_MAX_CLOSE_LATENCY - 8);
+        stats.maxCloseLatency = Math.max(stats.maxCloseLatency, latency);
+
+        if (latency === 0) {
+          closeRetired(socket, false);
+          stats.immediateCloses += 1;
+        } else {
+          const due = cycle + latency;
+          const bucket = closeBuckets.get(due) ?? [];
+          bucket.push(socket);
+          closeBuckets.set(due, bucket);
+        }
+      }
+
+      // Bounded test-side bookkeeping.
+      retired.push(server);
+
+      if (retired.length > CHURN_RETIRED_SERVERS_KEPT) {
+        retired.shift();
+      }
+
+      env.servers.length = 0;
+      env.sockets = env.sockets.filter(
+        (socket) => socket.hasRecord() && !socket.closeEmitted,
+      );
+      stats.maxTrackedSockets = Math.max(
+        stats.maxTrackedSockets,
+        env.sockets.length,
+      );
+      stats.cycles += 1;
+
+      if (cycle % 1000 === 999) {
+        await delay(0);
       }
     }
 
-    assert(
-      maxRecords <= MAX_CONNECTION_RECORDS,
-      `records peaked ${maxRecords}`,
+    // Every remaining delayed close arrives; capacity drains completely.
+    for (const due of [...closeBuckets.keys()].sort((a, b) => a - b)) {
+      for (const socket of closeBuckets.get(due)) {
+        closeRetired(socket, random() < 0.3);
+        stats.delayedCloses += 1;
+      }
+    }
+
+    closeBuckets.clear();
+    const drained = capacity();
+    assertEqual(
+      JSON.stringify(drained),
+      JSON.stringify({ records: 0, open: 0, handshaking: 0 }),
+      "complete release after every close",
     );
-    assert(maxOpen <= MAX_OPEN_CLIENTS, `Open charges peaked ${maxOpen}`);
+    assertEqual(stats.cycles, CHURN_CYCLES, "cycles executed");
+    assertEqual(stats.retiredServers, CHURN_CYCLES, "retired listeners closed");
+    assertEqual(handlerCalls, 0, "no retired-server error reached a handler");
+    assert(
+      stats.maxRecords <= MAX_CONNECTION_RECORDS,
+      `records peaked ${stats.maxRecords}`,
+    );
+    assert(
+      stats.maxOpen <= MAX_OPEN_CLIENTS,
+      `Open charges peaked ${stats.maxOpen}`,
+    );
+    assert(
+      stats.maxHandshaking <= MAX_PENDING_HANDSHAKES,
+      `Handshaking charges peaked ${stats.maxHandshaking}`,
+    );
+    // Each limit was actually reached, refused at, and recovered from.
+    assertEqual(stats.maxRecords, MAX_CONNECTION_RECORDS, "record limit hit");
+    assertEqual(stats.maxOpen, MAX_OPEN_CLIENTS, "Open limit hit");
+    assertEqual(
+      stats.maxHandshaking,
+      MAX_PENDING_HANDSHAKES,
+      "Handshaking limit hit",
+    );
+    assert(
+      stats.refusedAtRecordLimit > 0 &&
+        stats.refusedAtHandshakeLimit > 0 &&
+        stats.refused503 > 0 &&
+        stats.admittedAfterRefusal > 0,
+      "refusals at every limit, then recovery",
+    );
+    assert(stats.maxCloseLatency > 100, "long close latencies injected");
+
     env.closeAll();
     assertEqual(env.timers.count, 0, "no timers after churn");
-    assert(
-      env.servers.every((server) => server.closeCalls >= 1),
-      "every retired listener closed",
-    );
     const server = env.startListening();
     const clients = Array.from({ length: MAX_OPEN_CLIENTS }, () =>
       env.open(server),
@@ -2143,7 +2545,32 @@ await deterministic(
       "full Open capacity returns",
     );
     assertEqual(env.open(server).status, "503", "and stays bounded");
+    // Full total capacity returns too: 8 Open + one 503 + 15 Rejecting = 24.
+    const rejecting = Array.from({ length: 15 }, () => env.reject404(server));
+    assert(
+      rejecting.every((socket) => socket.status === "404"),
+      "rejecting records admitted",
+    );
+    assertEqual(env.liveRecords(), MAX_CONNECTION_RECORDS, "24 records");
+    assert(!env.connect(server).hasRecord(), "25th refused");
+    rejecting[0].completeClose();
+    assert(env.connect(server).hasRecord(), "admitted after one 'close'");
+
+    info(
+      "deterministic",
+      "D",
+      `test #55 churn: ${stats.cycles} cycles in ${Math.round(performance.now() - startedAt)} ms; ` +
+        `max records ${stats.maxRecords}/24, Open ${stats.maxOpen}/8, Handshaking ${stats.maxHandshaking}/8; ` +
+        `admitted ${stats.admitted}, refused at record limit ${stats.refusedAtRecordLimit}, ` +
+        `at handshake limit ${stats.refusedAtHandshakeLimit}, 503 ${stats.refused503}, ` +
+        `admitted after refusal ${stats.admittedAfterRefusal}; delayed closes ${stats.delayedCloses} ` +
+        `(max latency ${stats.maxCloseLatency} cycles), immediate ${stats.immediateCloses}, ` +
+        `peer closes ${stats.peerClosesInSession}; late server events ${stats.lateServerEvents}, ` +
+        `late socket events ${stats.lateSocketEvents}; frames checked ${stats.checkedFrames}; ` +
+        `max tracked sockets ${stats.maxTrackedSockets}`,
+    );
   },
+  180000,
 );
 
 await deterministic(
