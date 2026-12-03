@@ -1,26 +1,104 @@
 #!/usr/bin/env node
 import crypto from "node:crypto";
+import fs from "node:fs";
 import net from "node:net";
-import readline from "node:readline";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 // Import the source JS validator so this development bridge can run directly with
 // `node tools/motion-ws-bridge.mjs` before @lvk/motion-protocol/dist exists.
-import { parseNativeMotionFrameJson } from "../packages/motion-protocol/src/motion-frame-validation.js";
+import {
+  PUBLIC_MOTION_FRAME_MAX_BYTES,
+  parsePublicMotionFrameText,
+} from "../packages/motion-protocol/src/motion-frame-validation.js";
 
 const HOST = "127.0.0.1";
 const PORT = 45731;
 const PATH = "/motion";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-const clients = new Set();
-let latestFrameText = null;
-let latestTimestampMs = -Infinity;
+// Fixed transport bounds (Phase D-R1 TB-1..TB-7, Phase D-R2 CR-1..CR-9).
+// These are constants, not configuration.
+export const MAX_LINE_BYTES = PUBLIC_MOTION_FRAME_MAX_BYTES; // 2048, trailing CR counted
+export const MAX_PROJECTED_PAYLOAD_BYTES = 1229;
+export const MAX_ENCODED_FRAME_BYTES = MAX_PROJECTED_PAYLOAD_BYTES + 4; // 1233
+export const MAX_CONNECTION_RECORDS = 24;
+export const MAX_OPEN_CLIENTS = 8;
+export const MAX_PENDING_HANDSHAKES = 8;
+export const MAX_HANDSHAKE_BYTES = 4096;
+export const HANDSHAKE_TIMEOUT_MS = 2000;
+export const MAX_CLIENT_PENDING_BYTES = 8192;
+export const MAX_REJECTION_RESPONSE_BYTES = 160;
+export const REJECT_LINGER_MS = 1000;
 
-const parseMotionFrameLine = (line) => {
-  if (line.trim() === "") {
-    return null;
+const LF = 0x0a;
+const CR = 0x0d;
+
+export const ConnectionState = Object.freeze({
+  Handshaking: "Handshaking",
+  Rejecting: "Rejecting",
+  Open: "Open",
+  Closing: "Closing",
+});
+
+const buildRejectionResponse = (status, body) =>
+  Buffer.from(
+    `HTTP/1.1 ${status}\r\n` +
+      "Connection: close\r\n" +
+      "Content-Type: text/plain; charset=utf-8\r\n" +
+      `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+      "\r\n" +
+      body,
+    "latin1",
+  );
+
+// Preformatted, fixed, non-sensitive responses. Request values are never reflected.
+export const REJECTION_RESPONSES = Object.freeze({
+  badRequest: buildRejectionResponse("400 Bad Request", "Bad Request\n"),
+  notFound: buildRejectionResponse("404 Not Found", "Not Found\n"),
+  upgradeRequired: buildRejectionResponse(
+    "426 Upgrade Required",
+    "Upgrade Required\n",
+  ),
+  serviceUnavailable: buildRejectionResponse(
+    "503 Service Unavailable",
+    "Service Unavailable\n",
+  ),
+});
+
+const COUNTER_NAMES = /** @type {const} */ ([
+  "linesAccepted",
+  "linesIgnoredBlank",
+  "lineOverflows",
+  "linesInvalidUtf8",
+  "linesPartialAtEof",
+  "framesRejectedTooLarge",
+  "framesRejectedInvalidJson",
+  "framesRejectedUnsupportedVersion",
+  "framesRejectedInvalidFrame",
+  "framesRejectedNonNativeSource",
+  "framesRejectedVersionMismatch",
+  "framesRejectedTimestampOrder",
+  "framesRejectedProjectionBound",
+  "connectionOverflowDestroys",
+  "handshakeTimeouts",
+  "handshakeRejections",
+  "capacityRejections",
+  "rejectLingerExpirations",
+  "clientInputDisconnects",
+  "clientOverflowDisconnects",
+  "clientWriteErrors",
+  "socketErrors",
+  "closeWithRetainedOutput",
+]);
+
+const createCounters = () =>
+  Object.fromEntries(COUNTER_NAMES.map((name) => [name, 0]));
+
+/** Saturating increment: counters stay bounded numbers. */
+const increment = (counters, name) => {
+  if (counters[name] < Number.MAX_SAFE_INTEGER) {
+    counters[name] += 1;
   }
-
-  return parseNativeMotionFrameJson(line);
 };
 
 const createWebSocketAccept = (key) => {
@@ -55,96 +133,291 @@ const parseHttpRequest = (data) => {
   return { method, path, headers };
 };
 
-const writeHttpResponse = (socket, status, body) => {
-  socket.end(
-    `HTTP/1.1 ${status}\r\n` +
-      "Connection: close\r\n" +
-      "Content-Type: text/plain; charset=utf-8\r\n" +
-      `Content-Length: ${Buffer.byteLength(body)}\r\n` +
-      "\r\n" +
-      body,
-  );
-};
+/**
+ * Encodes one unmasked, unfragmented server-to-client WebSocket text frame
+ * into a single exactly-sized allocation (no pooled slice, no concat).
+ * Callers guarantee `payloadBytes <= MAX_PROJECTED_PAYLOAD_BYTES`.
+ */
+const encodeTextFrame = (text, payloadBytes) => {
+  const headerBytes = payloadBytes < 126 ? 2 : 4;
+  const frame = Buffer.allocUnsafeSlow(headerBytes + payloadBytes);
+  frame[0] = 0x81;
 
-const encodeTextFrame = (message) => {
-  const payload = Buffer.from(message, "utf8");
-  const length = payload.length;
-
-  if (length < 126) {
-    return Buffer.concat([Buffer.from([0x81, length]), payload]);
+  if (headerBytes === 2) {
+    frame[1] = payloadBytes;
+  } else {
+    frame[1] = 126;
+    frame.writeUInt16BE(payloadBytes, 2);
   }
 
-  if (length <= 0xffff) {
-    const header = Buffer.allocUnsafe(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(length, 2);
-    return Buffer.concat([header, payload]);
-  }
-
-  const header = Buffer.allocUnsafe(10);
-  header[0] = 0x81;
-  header[1] = 127;
-  header.writeBigUInt64BE(BigInt(length), 2);
-  return Buffer.concat([header, payload]);
+  frame.write(text, headerBytes, "utf8");
+  return frame;
 };
 
-const closeClient = (socket) => {
-  clients.delete(socket);
-  socket.destroy();
-};
+/**
+ * Byte-level LF framer (TB-1). Retained carry never exceeds MAX_LINE_BYTES and
+ * is a fixed-size owned allocation, so no input chunk is ever retained.
+ * `onLine(buffer)` receives a view that is valid only during the call.
+ *
+ * @param {{ onLine: (line: Buffer) => void, onDrop: (reason: "overflow" | "partial_at_eof") => void }} handlers
+ */
+export const createLineFramer = ({ onLine, onDrop }) => {
+  const carry = Buffer.allocUnsafeSlow(MAX_LINE_BYTES);
+  let carryLength = 0;
+  let discarding = false;
+  let ended = false;
 
-const sendToClient = (socket, message) => {
-  if (socket.destroyed) {
-    clients.delete(socket);
-    return;
-  }
-
-  socket.write(encodeTextFrame(message), (error) => {
-    if (error) {
-      closeClient(socket);
+  const push = (chunk) => {
+    if (ended) {
+      return;
     }
-  });
+
+    let position = 0;
+
+    while (position < chunk.length) {
+      const lfIndex = chunk.indexOf(LF, position);
+      const segmentEnd = lfIndex === -1 ? chunk.length : lfIndex;
+
+      if (discarding) {
+        if (lfIndex === -1) {
+          return;
+        }
+
+        discarding = false;
+        position = lfIndex + 1;
+        continue;
+      }
+
+      const segmentLength = segmentEnd - position;
+
+      if (carryLength + segmentLength > MAX_LINE_BYTES) {
+        // One overflow per oversized line; drop the carry and resynchronize
+        // after the next LF.
+        onDrop("overflow");
+        carryLength = 0;
+
+        if (lfIndex === -1) {
+          discarding = true;
+          return;
+        }
+
+        position = lfIndex + 1;
+        continue;
+      }
+
+      if (lfIndex === -1) {
+        chunk.copy(carry, carryLength, position, segmentEnd);
+        carryLength += segmentLength;
+        return;
+      }
+
+      let line;
+
+      if (carryLength === 0) {
+        line = chunk.subarray(position, segmentEnd);
+      } else {
+        chunk.copy(carry, carryLength, position, segmentEnd);
+        line = carry.subarray(0, carryLength + segmentLength);
+        carryLength = 0;
+      }
+
+      position = lfIndex + 1;
+
+      // The size check above already counted a trailing CR; strip it now.
+      if (line.length > 0 && line[line.length - 1] === CR) {
+        line = line.subarray(0, line.length - 1);
+      }
+
+      onLine(line);
+    }
+  };
+
+  const end = () => {
+    if (ended) {
+      return;
+    }
+
+    ended = true;
+
+    if (carryLength > 0) {
+      onDrop("partial_at_eof");
+    }
+
+    carryLength = 0;
+    discarding = false;
+  };
+
+  return {
+    push,
+    end,
+    get carryLength() {
+      return carryLength;
+    },
+    get discarding() {
+      return discarding;
+    },
+  };
 };
 
-const broadcast = (message) => {
-  for (const client of clients) {
-    sendToClient(client, message);
-  }
-};
+/**
+ * One standalone bridge = one producer session. Owns the producer-session
+ * state (version lock, timestamp high-water mark, v1 cache), the input framer,
+ * and the connection-record table (CR-1). Network listening is wired by
+ * `main()`; this factory never opens a listener itself.
+ *
+ * @param {{ log?: (message: string) => void }} [options]
+ */
+export const createMotionBridge = ({ log = () => {} } = {}) => {
+  const counters = createCounters();
+  const records = new Set();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let handshakingCount = 0;
+  // Open sub-capacity charges. A record keeps its charge from Open through
+  // Closing until its 'close' event, because its queued output is only
+  // released by then (D-N03).
+  let openChargeCount = 0;
+  let versionLock = null;
+  let latestTimestampMs = -Infinity;
+  let cachedV1Frame = null;
+  let shuttingDown = false;
+  let shutdownCallback = null;
+  let shutdownComplete = false;
 
-const acceptClient = (socket, key) => {
-  socket.write(
-    "HTTP/1.1 101 Switching Protocols\r\n" +
-      "Upgrade: websocket\r\n" +
-      "Connection: Upgrade\r\n" +
-      `Sec-WebSocket-Accept: ${createWebSocketAccept(key)}\r\n` +
-      "\r\n",
-  );
+  // ---- connection records -------------------------------------------------
 
-  clients.add(socket);
-  console.error(`[motion-ws-bridge] client connected (${clients.size})`);
+  const clearRecordTimer = (record) => {
+    if (record.timer !== null) {
+      clearTimeout(record.timer);
+      record.timer = null;
+    }
+  };
 
-  socket.on("data", () => {
-    closeClient(socket);
-  });
-  socket.on("close", () => {
-    clients.delete(socket);
-    console.error(`[motion-ws-bridge] client disconnected (${clients.size})`);
-  });
-  socket.on("error", () => closeClient(socket));
+  const releaseHandshakeCharge = (record) => {
+    if (record.holdsHandshake) {
+      record.holdsHandshake = false;
+      handshakingCount -= 1;
+    }
+  };
 
-  if (latestFrameText !== null) {
-    sendToClient(socket, latestFrameText);
-  }
-};
+  const releaseOpenCharge = (record) => {
+    if (record.holdsOpen) {
+      record.holdsOpen = false;
+      openChargeCount -= 1;
+    }
+  };
 
-const server = net.createServer((socket) => {
-  socket.once("data", (data) => {
+  // CR-6: request termination, then wait for 'close'. Idempotent (CR-9).
+  const closeRecord = (record) => {
+    if (record.state === ConnectionState.Closing || record.released) {
+      return;
+    }
+
+    clearRecordTimer(record);
+    releaseHandshakeCharge(record);
+    record.state = ConnectionState.Closing;
+    record.socket.destroy();
+  };
+
+  const completeShutdownIfReleased = () => {
+    if (
+      shuttingDown &&
+      !shutdownComplete &&
+      records.size === 0 &&
+      shutdownCallback !== null
+    ) {
+      shutdownComplete = true;
+      const callback = shutdownCallback;
+      shutdownCallback = null;
+      callback();
+    }
+  };
+
+  // The only place total record capacity is released (CR-2).
+  const releaseRecord = (record) => {
+    if (record.released) {
+      return;
+    }
+
+    if (record.socket.writableLength > 0) {
+      increment(counters, "closeWithRetainedOutput");
+    }
+
+    const wasOpenClient = record.wasOpen;
+    record.released = true;
+    clearRecordTimer(record);
+    releaseHandshakeCharge(record);
+    releaseOpenCharge(record);
+    record.state = ConnectionState.Closing;
+    records.delete(record);
+
+    if (wasOpenClient) {
+      log(`client disconnected (${openChargeCount})`);
+    }
+
+    completeShutdownIfReleased();
+  };
+
+  // TB-3: account for queued output before every MotionFrame write.
+  const sendFrame = (record, encodedFrame) => {
+    if (record.state !== ConnectionState.Open) {
+      return;
+    }
+
+    if (
+      record.socket.writableLength + encodedFrame.length >
+      MAX_CLIENT_PENDING_BYTES
+    ) {
+      increment(counters, "clientOverflowDisconnects");
+      closeRecord(record);
+      return;
+    }
+
+    record.socket.write(encodedFrame, record.onWriteDone);
+  };
+
+  const reject = (record, response) => {
+    releaseHandshakeCharge(record);
+    record.state = ConnectionState.Rejecting;
+    record.socket.end(response);
+    record.timer = setTimeout(record.onRejectLinger, REJECT_LINGER_MS);
+  };
+
+  const acceptOpen = (record, websocketKey) => {
+    releaseHandshakeCharge(record);
+    record.state = ConnectionState.Open;
+    record.holdsOpen = true;
+    record.wasOpen = true;
+    openChargeCount += 1;
+    record.socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${createWebSocketAccept(websocketKey)}\r\n` +
+        "\r\n",
+    );
+    log(`client connected (${openChargeCount})`);
+
+    // TB-7: only a cached projected v1 frame is ever replayed.
+    if (cachedV1Frame !== null) {
+      sendFrame(record, cachedV1Frame);
+    }
+  };
+
+  // TB-5 / CR-4: the first data chunk must carry the complete request.
+  const processHandshake = (record, data) => {
+    clearRecordTimer(record);
+
+    if (data.length > MAX_HANDSHAKE_BYTES) {
+      increment(counters, "handshakeRejections");
+      reject(record, REJECTION_RESPONSES.badRequest);
+      return;
+    }
+
     const request = parseHttpRequest(data);
 
     if (request === null) {
-      writeHttpResponse(socket, "400 Bad Request", "Bad Request\n");
+      increment(counters, "handshakeRejections");
+      reject(record, REJECTION_RESPONSES.badRequest);
       return;
     }
 
@@ -154,7 +427,8 @@ const server = net.createServer((socket) => {
     const websocketKey = request.headers.get("sec-websocket-key");
 
     if (request.method !== "GET" || request.path !== PATH) {
-      writeHttpResponse(socket, "404 Not Found", "Not Found\n");
+      increment(counters, "handshakeRejections");
+      reject(record, REJECTION_RESPONSES.notFound);
       return;
     }
 
@@ -163,53 +437,315 @@ const server = net.createServer((socket) => {
       !connectionHeader.includes("upgrade") ||
       !websocketKey
     ) {
-      writeHttpResponse(socket, "426 Upgrade Required", "Upgrade Required\n");
+      increment(counters, "handshakeRejections");
+      reject(record, REJECTION_RESPONSES.upgradeRequired);
       return;
     }
 
-    acceptClient(socket, websocketKey);
+    if (openChargeCount >= MAX_OPEN_CLIENTS) {
+      increment(counters, "capacityRejections");
+      reject(record, REJECTION_RESPONSES.serviceUnavailable);
+      return;
+    }
+
+    acceptOpen(record, websocketKey);
+  };
+
+  const handleConnection = (socket) => {
+    // CR-3: no record, write, or timer for overflow sockets.
+    if (
+      shuttingDown ||
+      records.size >= MAX_CONNECTION_RECORDS ||
+      handshakingCount >= MAX_PENDING_HANDSHAKES
+    ) {
+      socket.on("error", () => {});
+      socket.destroy();
+      increment(counters, "connectionOverflowDestroys");
+      return;
+    }
+
+    const record = {
+      socket,
+      state: ConnectionState.Handshaking,
+      timer: null,
+      holdsHandshake: true,
+      holdsOpen: false,
+      wasOpen: false,
+      released: false,
+    };
+
+    record.onWriteDone = (error) => {
+      if (
+        error &&
+        !record.released &&
+        record.state !== ConnectionState.Closing
+      ) {
+        increment(counters, "clientWriteErrors");
+        closeRecord(record);
+      }
+    };
+    record.onHandshakeTimeout = () => {
+      record.timer = null;
+
+      if (record.state === ConnectionState.Handshaking) {
+        increment(counters, "handshakeTimeouts");
+        closeRecord(record);
+      }
+    };
+    record.onRejectLinger = () => {
+      record.timer = null;
+
+      if (record.state === ConnectionState.Rejecting) {
+        increment(counters, "rejectLingerExpirations");
+        closeRecord(record);
+      }
+    };
+
+    // CR-1: record and listeners exist before any asynchronous processing.
+    records.add(record);
+    handshakingCount += 1;
+
+    socket.on("error", () => {
+      if (!record.released && record.state !== ConnectionState.Closing) {
+        increment(counters, "socketErrors");
+      }
+
+      closeRecord(record);
+    });
+    socket.on("close", () => releaseRecord(record));
+    socket.on("data", (chunk) => {
+      switch (record.state) {
+        case ConnectionState.Handshaking:
+          processHandshake(record, chunk);
+          return;
+        case ConnectionState.Open:
+          // TB-6: any client data after the upgrade closes the client.
+          increment(counters, "clientInputDisconnects");
+          closeRecord(record);
+          return;
+        default:
+          // Rejecting: input is not processed and is not retained.
+          // Closing: late data is ignored (CR-9).
+          return;
+      }
+    });
+
+    record.timer = setTimeout(record.onHandshakeTimeout, HANDSHAKE_TIMEOUT_MS);
+  };
+
+  // ---- producer session ---------------------------------------------------
+
+  const REJECTION_COUNTERS = {
+    too_large: "framesRejectedTooLarge",
+    invalid_json: "framesRejectedInvalidJson",
+    unsupported_version: "framesRejectedUnsupportedVersion",
+    invalid_frame: "framesRejectedInvalidFrame",
+    not_string: "framesRejectedInvalidFrame",
+  };
+
+  const acceptLine = (lineBytes) => {
+    let text;
+
+    try {
+      text = decoder.decode(lineBytes);
+    } catch {
+      increment(counters, "linesInvalidUtf8");
+      return;
+    }
+
+    if (text.trim() === "") {
+      increment(counters, "linesIgnoredBlank");
+      return;
+    }
+
+    const result = parsePublicMotionFrameText(text);
+
+    if (!result.ok) {
+      increment(
+        counters,
+        REJECTION_COUNTERS[result.reason] ?? "framesRejectedInvalidFrame",
+      );
+      return;
+    }
+
+    const { frame, version } = result;
+
+    if (frame.source !== "native") {
+      increment(counters, "framesRejectedNonNativeSource");
+      return;
+    }
+
+    if (versionLock !== null && version !== versionLock) {
+      increment(counters, "framesRejectedVersionMismatch");
+      return;
+    }
+
+    if (!(frame.timestampMs > latestTimestampMs)) {
+      increment(counters, "framesRejectedTimestampOrder");
+      return;
+    }
+
+    // Serialize only the canonical projection.
+    const projectedText = JSON.stringify(frame);
+    const payloadBytes = Buffer.byteLength(projectedText);
+
+    if (payloadBytes > MAX_PROJECTED_PAYLOAD_BYTES) {
+      increment(counters, "framesRejectedProjectionBound");
+      return;
+    }
+
+    const encodedFrame = encodeTextFrame(projectedText, payloadBytes);
+
+    versionLock = version;
+    latestTimestampMs = frame.timestampMs;
+    // TB-7: v1 keeps latest-frame replay; v2 is never cached.
+    cachedV1Frame = version === 1 ? encodedFrame : null;
+    increment(counters, "linesAccepted");
+
+    // CR-7: one encoded Buffer shared by reference across all writes.
+    for (const record of records) {
+      sendFrame(record, encodedFrame);
+    }
+  };
+
+  const framer = createLineFramer({
+    onLine: acceptLine,
+    onDrop: (reason) =>
+      increment(
+        counters,
+        reason === "overflow" ? "lineOverflows" : "linesPartialAtEof",
+      ),
   });
-});
 
-server.on("error", (error) => {
-  console.error(`[motion-ws-bridge] server error: ${error.message}`);
-  process.exitCode = 1;
-});
+  const pushInput = (chunk) => {
+    if (!shuttingDown) {
+      framer.push(chunk);
+    }
+  };
 
-server.listen(PORT, HOST, () => {
-  console.error(
-    `[motion-ws-bridge] development server listening on ws://${HOST}:${PORT}${PATH}`,
-  );
-});
+  const endInput = () => {
+    framer.end();
+  };
 
-const input = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-  terminal: false,
-});
+  // CR-8: destroy every owned connection; complete only when records = 0.
+  const shutdown = (onComplete) => {
+    if (shuttingDown) {
+      return;
+    }
 
-input.on("line", (line) => {
-  const frame = parseMotionFrameLine(line);
+    shuttingDown = true;
+    shutdownCallback = onComplete ?? (() => {});
+    framer.end();
 
-  if (frame === null || frame.timestampMs <= latestTimestampMs) {
-    return;
+    for (const record of [...records]) {
+      clearRecordTimer(record);
+      closeRecord(record);
+    }
+
+    if (records.size === 0) {
+      process.nextTick(completeShutdownIfReleased);
+    }
+  };
+
+  const snapshot = () => {
+    const states = {
+      Handshaking: 0,
+      Rejecting: 0,
+      Open: 0,
+      Closing: 0,
+    };
+    let timers = 0;
+
+    for (const record of records) {
+      states[record.state] += 1;
+
+      if (record.timer !== null) {
+        timers += 1;
+      }
+    }
+
+    return {
+      records: records.size,
+      handshakingCharges: handshakingCount,
+      openCharges: openChargeCount,
+      states,
+      timers,
+      carryBytes: framer.carryLength,
+      discardingInput: framer.discarding,
+      versionLock,
+      latestTimestampMs,
+      cachedFrameBytes: cachedV1Frame === null ? 0 : cachedV1Frame.length,
+      shuttingDown,
+      shutdownComplete,
+      counters: { ...counters },
+    };
+  };
+
+  return {
+    handleConnection,
+    pushInput,
+    endInput,
+    shutdown,
+    snapshot,
+  };
+};
+
+const isMainModule = () => {
+  if (process.argv[1] === undefined) {
+    return false;
   }
 
-  latestTimestampMs = frame.timestampMs;
-  latestFrameText = JSON.stringify(frame);
-  broadcast(latestFrameText);
-});
-
-input.on("close", () => {
-  console.error(
-    "[motion-ws-bridge] stdin ended; keeping server alive with the latest valid frame",
-  );
-});
-
-process.on("SIGINT", () => {
-  console.error("[motion-ws-bridge] shutting down");
-  for (const client of clients) {
-    client.end();
+  try {
+    const entry = fs.realpathSync(path.resolve(process.argv[1]));
+    return import.meta.url === pathToFileURL(entry).href;
+  } catch {
+    return false;
   }
-  server.close(() => process.exit(0));
-});
+};
+
+const main = () => {
+  const log = (message) => console.error(`[motion-ws-bridge] ${message}`);
+  const bridge = createMotionBridge({ log });
+  const server = net.createServer(bridge.handleConnection);
+
+  server.on("error", (error) => {
+    console.error(`[motion-ws-bridge] server error: ${error.message}`);
+    process.exitCode = 1;
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.error(
+      `[motion-ws-bridge] development server listening on ws://${HOST}:${PORT}${PATH}`,
+    );
+  });
+
+  process.stdin.on("data", bridge.pushInput);
+  process.stdin.on("end", () => {
+    bridge.endInput();
+    const { versionLock, counters } = bridge.snapshot();
+    const replay =
+      versionLock === 2
+        ? "no frame is replayed in a v2 session"
+        : "keeping server alive with the latest valid frame";
+    console.error(
+      `[motion-ws-bridge] stdin ended; ${replay} (accepted ${counters.linesAccepted})`,
+    );
+  });
+
+  let shutdownRequested = false;
+  process.on("SIGINT", () => {
+    if (shutdownRequested) {
+      return;
+    }
+
+    shutdownRequested = true;
+    console.error("[motion-ws-bridge] shutting down");
+    server.close();
+    process.stdin.pause();
+    bridge.shutdown(() => process.exit(0));
+  });
+};
+
+if (isMainModule()) {
+  main();
+}

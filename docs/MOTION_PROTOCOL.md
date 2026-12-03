@@ -205,7 +205,7 @@ MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exce
 
 ## 10. MotionFrame v2 (dormant)
 
-**Status:** the v2 types, validator, parser, projection, and synthetic v2 dummy generator exist in `@lvk/motion-protocol`. No other part of the repository uses them. Native Core does not emit v2. Neither bridge accepts v2. The Web Preview neither accepts nor renders v2. No runtime flag selects v2. Multi-region tracking is not enabled.
+**Status:** the v2 types, validator, parser, projection, and synthetic v2 dummy generator exist in `@lvk/motion-protocol`. The standalone development bridge (`tools/motion-ws-bridge.mjs`) uses the hardened parser and can relay synthetic v2 input (§10.11). Native Core does not emit v2. The Electron bridge does not accept v2. The Web Preview neither accepts nor renders v2. No runtime flag selects v2. Multi-region tracking is not enabled.
 
 ### 10.1 v1 compatibility
 
@@ -351,7 +351,7 @@ Failure reasons are fixed strings. They never contain input text. The parser doe
 - The serialized projection of any accepted input is at most **1229 bytes**. That is a construction bound: every unconstrained number at the 25-character JSON maximum, `observationId` at 2^53−1, and `ageMs` at 400.
 - Raw landmarks, matrices, blendshapes, model indices, pixels, helper identifiers, request ids, paths, and diagnostics must never appear in a public frame. The projection guarantees that unapproved fields cannot survive re-serialization.
 
-**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Native transport callers (bridges, and the Web Preview native acceptance path) must additionally require `frame.source === "native"` after a successful parse. In this release no caller uses the new parser yet.
+**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Native transport callers (bridges, and the Web Preview native acceptance path) must additionally require `frame.source === "native"` after a successful parse. The standalone development bridge is the only caller so far (§10.11). The Electron bridge and the Web Preview do not use it yet.
 
 ### 10.8 Synthetic v2 dummy frames
 
@@ -375,3 +375,58 @@ Consumer-first sequence (OD-D2): this shared protocol unit first, then the stand
 ### 10.10 Activation restrictions
 
 The v2 contract is dormant. It does not by itself enable multi-region tracking, Pose inference, camera use, v2 emission, or body rendering. Each activation level (native multi-region execution, public v2 emission, renderer-visible body, release) has separate gates owned by the project owner. All of them remain blocked. Nothing in this package selects or enables v2 at runtime.
+
+### 10.11 Standalone bridge transport (P2)
+
+`tools/motion-ws-bridge.mjs` keeps its endpoint (`ws://127.0.0.1:45731/motion`), its unmasked single-frame server-to-client text framing, and its single-chunk handshake. It imports `parsePublicMotionFrameText` from the source module, so it still runs before `@lvk/motion-protocol/dist` exists. It relays v1, and v2 for synthetic input. No producer emits v2.
+
+**Input (stdin).** Input is framed at the byte level on LF. A line may be at most 2048 bytes, and a trailing CR counts toward the limit; the CR is stripped only after the size check. An oversized line is dropped and counted once, and parsing resumes after the next LF. Retained carry never exceeds 2048 bytes. Each complete line is decoded with a fatal UTF-8 decoder, so invalid UTF-8 is dropped rather than replaced. An unterminated final line at EOF is dropped. Empty and whitespace-only lines are ignored.
+
+**Per line.** The bridge parses with the shared parser, requires `source === "native"`, and then applies the session checks. It serializes and encodes only the canonical projection, once per line. It never forwards raw input. A rejected line changes no state and is never logged.
+
+**Producer session.** One bridge process is one producer session.
+
+- The first accepted frame fixes the schema version. Frames of the other version are rejected.
+- `timestampMs` must strictly increase across accepted frames.
+- Client connects and disconnects, rejected input, and stdin EOF never reset this state. Only a new bridge process does.
+
+**Replay.** For v1, the latest accepted projected frame is replayed to each new client, including after stdin EOF. v2 frames are never cached or replayed: a new or reconnecting client receives only later live frames.
+
+**Connection bounds.** Each accepted socket gets a connection record in one of four states: `Handshaking`, `Rejecting`, `Open`, or `Closing`. A record holds at most one timer.
+
+| Bound                                                     | Value   |
+| --------------------------------------------------------- | ------- |
+| Connection records                                        | 24      |
+| Open clients                                              | 8       |
+| Pending handshakes                                        | 8       |
+| Handshake request (first chunk)                           | 4096 B  |
+| Handshake timeout                                         | 2000 ms |
+| Pending output per client (`writableLength` + next frame) | 8192 B  |
+| Fixed rejection response                                  | ≤ 160 B |
+| Rejection linger before destroy                           | 1000 ms |
+
+- If 24 records or 8 pending handshakes already exist, a new socket is destroyed at once. It gets no record, response, or timer.
+- A valid upgrade beyond 8 Open clients gets a fixed `503`. Other handshake failures keep their existing `400`, `404`, or `426`, now as fixed responses. Request values are never reflected.
+- A client is disconnected, without waiting for `drain`, if the next frame would push its pending output above 8192 B. Other clients keep receiving. There is no per-client retry queue.
+- Any client data after the upgrade closes that client.
+- `destroy()` is only a termination request. A record releases its total capacity only on the socket's `'close'` event. An `Open` record that moves to `Closing` also keeps its Open-client charge until `'close'`. This is because Node.js keeps queued output and write callbacks alive until then (verified on Node.js v24 on Windows).
+- **SIGINT:** the bridge stops listening, input, and broadcasting, then destroys every record in any state. It exits once all records have closed, and does not wait for peers to cooperate. No exit deadline is guaranteed beyond that.
+
+**Retained payload budget.** The bridge enforces a budget of 106 240 B for retained payload:
+
+- Open client queues: 8 × 8192 B.
+- Handshake input: 8 × 4096 B.
+- Rejection output: 24 × 160 B.
+- Line carry: 2048 B.
+- Cached v1 frame: 1233 B or less, budgeted as 2048 B.
+
+This is **not** a process memory limit. It excludes Node.js runtime overhead, transient per-event allocations, and the bounded number of records, timers, and listeners. It also excludes OS socket and pipe buffers and browser receive queues. Sockets destroyed at acceptance are not counted as records. Event-loop delay and stdout pipe backpressure are not eliminated.
+
+**Approved v1 behavior changes (OD-D5, OD-D12).**
+
+- Unknown v1 properties are no longer relayed.
+- Lines over 2048 bytes, invalid UTF-8, and an unterminated final line are dropped.
+- Clients and handshakes are capped, and slow clients are disconnected.
+- On SIGINT, open connections are destroyed instead of ended.
+
+**Not in this unit.** Host and Origin allowlists (P2-O) are not implemented, so any local process or browser page can still subscribe. Electron bridge changes (P3), Web Preview acceptance (P4), and stateful body freshness rules are also out of scope. Revert this unit only while no v2 producer is enabled.
