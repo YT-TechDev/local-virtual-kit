@@ -357,9 +357,12 @@ Failure reasons are fixed strings. They never contain input text. The parser doe
 
 `createDummyMotionFrameV2(timestampMs?, observation?)` is a separate, explicitly selected development generator. `createDummyMotionFrame` remains the default and still emits v1.
 
-- `source` is `"dummy"`. Face fields equal `createDummyMotionFrame(timestampMs)`.
+- `source` is `"dummy"`. Face fields equal `createDummyMotionFrame(timestampMs)` and keep animating with the timestamp.
+- A non-finite `timestampMs` (`NaN`, `Infinity`, `-Infinity`) throws `RangeError`. The v1 generators are unchanged.
 - Without `observation`, `upperBody` is `{ state: "unobserved" }`. The generator never invents observation identity or timing.
-- With `observation: { observationId, ageMs }` (validated; out-of-range values throw `RangeError`), `upperBody` is `observed` with five deterministic synthetic directions that satisfy V-DIR, V-HEMI, and V-DEP.
+- With `observation: { observationId, ageMs }` (validated; out-of-range values throw `RangeError`), `upperBody` is `observed` with five synthetic directions that satisfy V-DIR, V-HEMI, and V-DEP.
+- The directions are derived statelessly from `observationId` alone, never from `timestampMs` or `ageMs`. Frames with the same `observationId` therefore carry the same state and byte-identical parts. A new `observationId` may carry a different pose.
+- The generator keeps no state. The caller is responsible for observation-id ordering and for non-decreasing `ageMs` across a synthetic sequence.
 - It never accesses a camera, backend, model, or network. No application selects it automatically.
 
 ### 10.9 Migration and rollback boundaries

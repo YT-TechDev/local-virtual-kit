@@ -267,6 +267,254 @@ describe("createDummyMotionFrameV2", () => {
   });
 });
 
+describe("createDummyMotionFrameV2: observation identity (P1-F01)", () => {
+  const partsOf = (frame: MotionFrameV2): Required<UpperBodyParts> => {
+    if (frame.upperBody.state !== "observed") {
+      throw new Error("expected observed");
+    }
+
+    return frame.upperBody.parts;
+  };
+
+  const partsText = (frame: MotionFrameV2): string =>
+    JSON.stringify(partsOf(frame));
+
+  const BOUNDARY_IDS = [
+    1,
+    2,
+    0xffff_ffff,
+    0x1_0000_0000,
+    0x1_0000_0001,
+    Number.MAX_SAFE_INTEGER - 1,
+    Number.MAX_SAFE_INTEGER,
+  ];
+
+  const sampledIds = (): number[] => {
+    const ids = [...BOUNDARY_IDS];
+    let seed = 0x2545f491;
+
+    for (let index = 0; index < 500; index += 1) {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      ids.push(1 + Math.floor((seed / 2147483648) * Number.MAX_SAFE_INTEGER));
+      ids.push(1 + index);
+    }
+
+    return ids;
+  };
+
+  it("keeps parts byte-identical for the reported counterexample", () => {
+    const first = createDummyMotionFrameV2(1000, {
+      observationId: 7,
+      ageMs: 0,
+    });
+    const retained = createDummyMotionFrameV2(1033, {
+      observationId: 7,
+      ageMs: 33,
+    });
+
+    expect(retained.upperBody.state).toBe(first.upperBody.state);
+    expect(partsText(retained)).toBe(partsText(first));
+    expect(retained.upperBody).toMatchObject({ observationId: 7, ageMs: 33 });
+    expect(first.upperBody).toMatchObject({ observationId: 7, ageMs: 0 });
+  });
+
+  it("keeps state and parts unchanged across increasing timestamps and ages", () => {
+    const sequence = [
+      [-5000, 0],
+      [0, 1],
+      [33, 34],
+      [1000, 120],
+      [1033, 153],
+      [1066, 186],
+      [60_000, 399],
+      [1e12, 400],
+    ] as const;
+
+    for (const observationId of BOUNDARY_IDS) {
+      const reference = createDummyMotionFrameV2(sequence[0][0], {
+        observationId,
+        ageMs: sequence[0][1],
+      });
+
+      for (const [timestampMs, ageMs] of sequence) {
+        const frame = createDummyMotionFrameV2(timestampMs, {
+          observationId,
+          ageMs,
+        });
+
+        expect(frame.upperBody.state).toBe("observed");
+        expect(partsText(frame)).toBe(partsText(reference));
+        expect(frame.upperBody).toMatchObject({ observationId, ageMs });
+      }
+    }
+  });
+
+  it("keeps Face fields following createDummyMotionFrame(timestampMs)", () => {
+    for (const timestampMs of [0, 1000, 1033, 2500, 60_000, -12.5]) {
+      const v1 = createDummyMotionFrame(timestampMs);
+      const v2 = createDummyMotionFrameV2(timestampMs, {
+        observationId: 7,
+        ageMs: 0,
+      });
+
+      expect(v2.timestampMs).toBe(v1.timestampMs);
+      expect(v2.tracking).toEqual(v1.tracking);
+      expect(v2.face).toEqual(v1.face);
+      expect(v2.eyes).toEqual(v1.eyes);
+      expect(v2.mouth).toEqual(v1.mouth);
+    }
+
+    const early = createDummyMotionFrameV2(1000, {
+      observationId: 7,
+      ageMs: 0,
+    });
+    const later = createDummyMotionFrameV2(1033, {
+      observationId: 7,
+      ageMs: 33,
+    });
+    expect(later.face).not.toEqual(early.face);
+  });
+
+  it("lets a new observationId produce a different valid pose", () => {
+    const seven = createDummyMotionFrameV2(1000, {
+      observationId: 7,
+      ageMs: 0,
+    });
+    const eight = createDummyMotionFrameV2(1000, {
+      observationId: 8,
+      ageMs: 0,
+    });
+
+    expect(isMotionFrameV2(seven)).toBe(true);
+    expect(isMotionFrameV2(eight)).toBe(true);
+    expect(partsText(eight)).not.toBe(partsText(seven));
+
+    // Ids that share the low 32 bits still differ.
+    const low = createDummyMotionFrameV2(0, { observationId: 1, ageMs: 0 });
+    const high = createDummyMotionFrameV2(0, {
+      observationId: 0x1_0000_0001,
+      ageMs: 0,
+    });
+    expect(partsText(high)).not.toBe(partsText(low));
+
+    const distinct = new Set<string>();
+    for (let observationId = 1; observationId <= 200; observationId += 1) {
+      distinct.add(
+        partsText(createDummyMotionFrameV2(0, { observationId, ageMs: 0 })),
+      );
+    }
+    expect(distinct.size).toBe(200);
+  });
+
+  it("accepts identity boundaries including Number.MAX_SAFE_INTEGER", () => {
+    for (const observationId of BOUNDARY_IDS) {
+      const frame = createDummyMotionFrameV2(1000, {
+        observationId,
+        ageMs: 400,
+      });
+
+      expect(isMotionFrameV2(frame)).toBe(true);
+      expect(frame.upperBody).toMatchObject({ observationId, ageMs: 400 });
+      expect(
+        partsText(
+          createDummyMotionFrameV2(9999, { observationId, ageMs: 400 }),
+        ),
+      ).toBe(partsText(frame));
+    }
+  });
+
+  it("generates directions that satisfy the public invariants over the id domain", () => {
+    for (const observationId of sampledIds()) {
+      const frame = createDummyMotionFrameV2(observationId % 100_000, {
+        observationId,
+        ageMs: observationId % 401,
+      });
+      const parts = partsOf(frame);
+
+      expect(Object.keys(parts)).toEqual([
+        "shoulderLine",
+        "leftUpperArm",
+        "leftForearm",
+        "rightUpperArm",
+        "rightForearm",
+      ]);
+      expect(parts.shoulderLine.x).toBeGreaterThan(0);
+
+      for (const direction of Object.values(parts)) {
+        for (const component of [direction.x, direction.y, direction.z]) {
+          expect(Number.isFinite(component)).toBe(true);
+          expect(Math.abs(component)).toBeLessThanOrEqual(1);
+        }
+
+        const norm = Math.hypot(direction.x, direction.y, direction.z);
+        expect(Math.abs(norm - 1)).toBeLessThan(1e-9);
+      }
+
+      expect(isMotionFrameV2(frame)).toBe(true);
+
+      const result = parsePublicMotionFrameText(JSON.stringify(frame));
+      expect(result.ok && result.version).toBe(2);
+      expect(result.ok && result.frame).toEqual(frame);
+    }
+  });
+});
+
+describe("createDummyMotionFrameV2: timestamp domain (P1-F02)", () => {
+  const MESSAGE = "createDummyMotionFrameV2 requires a finite timestampMs";
+
+  it("rejects NaN and both infinities with and without an observation", () => {
+    for (const timestampMs of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      expect(() => createDummyMotionFrameV2(timestampMs)).toThrow(
+        new RangeError(MESSAGE),
+      );
+      expect(() =>
+        createDummyMotionFrameV2(timestampMs, { observationId: 1, ageMs: 0 }),
+      ).toThrow(new RangeError(MESSAGE));
+    }
+  });
+
+  it("keeps accepting finite timestamps and the default timestamp", () => {
+    for (const timestampMs of [
+      0,
+      -0,
+      -1,
+      1.5,
+      Number.MIN_VALUE,
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_VALUE,
+      -Number.MAX_VALUE,
+    ]) {
+      for (const observation of [undefined, { observationId: 3, ageMs: 10 }]) {
+        expect(
+          isMotionFrameV2(createDummyMotionFrameV2(timestampMs, observation)),
+        ).toBe(true);
+      }
+    }
+
+    expect(isMotionFrameV2(createDummyMotionFrameV2())).toBe(true);
+  });
+
+  it("leaves the v1 generators unchanged for non-finite timestamps", () => {
+    for (const timestampMs of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const dummy = createDummyMotionFrame(timestampMs);
+      const neutral = createNeutralMotionFrame(timestampMs);
+
+      expect(dummy.schemaVersion).toBe(1);
+      expect(Object.is(dummy.timestampMs, timestampMs)).toBe(true);
+      expect(neutral.schemaVersion).toBe(1);
+      expect(Object.is(neutral.timestampMs, timestampMs)).toBe(true);
+    }
+  });
+});
+
 describe("package entry point", () => {
   it("exports the v1 API and the new v2 API", () => {
     for (const name of [

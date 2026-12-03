@@ -68,6 +68,44 @@ const mirrorAcrossYZ = (direction: Direction3): Direction3 => ({
   z: direction.z,
 });
 
+const TWO_POW_32 = 0x1_0000_0000;
+
+/** 32-bit integer finalizer (exact integer arithmetic only). */
+const mixUint32 = (value: number): number => {
+  let hash = value >>> 0;
+  hash = Math.imul(hash ^ (hash >>> 16), 0x7feb352d);
+  hash = Math.imul(hash ^ (hash >>> 15), 0x846ca68b);
+  return (hash ^ (hash >>> 16)) >>> 0;
+};
+
+/**
+ * Deterministic value in [0, 1) for one `observationId` and one channel.
+ * The id is split into exact 32-bit halves, so every intermediate value is an
+ * exactly representable integer across the complete safe-integer domain.
+ */
+const observationUnit = (observationId: number, channel: number): number => {
+  const low = observationId % TWO_POW_32;
+  const high = Math.floor(observationId / TWO_POW_32);
+  const channelSeed = mixUint32(high + 0x9e3779b9 * (channel + 1));
+  return mixUint32(low ^ channelSeed) / TWO_POW_32;
+};
+
+/** Deterministic value in [min, max) for one `observationId` and channel. */
+const observationRange = (
+  observationId: number,
+  channel: number,
+  min: number,
+  max: number,
+): number => min + (max - min) * observationUnit(observationId, channel);
+
+const assertFiniteTimestamp = (timestampMs: number): void => {
+  if (!Number.isFinite(timestampMs)) {
+    throw new RangeError(
+      "createDummyMotionFrameV2 requires a finite timestampMs",
+    );
+  }
+};
+
 const assertDummyObservation = (
   observation: DummyUpperBodyObservation,
 ): void => {
@@ -101,25 +139,33 @@ const assertDummyObservation = (
  * `observation`, `upperBody` is `{ state: "unobserved" }`: the generator never
  * invents observation identity or timing. With an explicit `observation`,
  * `upperBody` is `observed` with five deterministic synthetic directions in
- * Camera Frame C derived from `timestampMs`.
+ * Camera Frame C derived only from `observationId` (statelessly): the same
+ * `observationId` always yields byte-identical parts, independent of
+ * `timestampMs` and `ageMs`. The caller is responsible for observation-id
+ * ordering and for non-decreasing `ageMs` across frames of one observation.
+ *
+ * Throws `RangeError` for a non-finite `timestampMs` or an invalid
+ * `observation`.
  */
 export const createDummyMotionFrameV2 = (
   timestampMs: number = Date.now(),
   observation?: DummyUpperBodyObservation,
 ): MotionFrameV2 => {
+  assertFiniteTimestamp(timestampMs);
+
   const faceFrame = createDummyMotionFrame(timestampMs);
   let upperBody: UpperBodyRegion = { state: "unobserved" };
 
   if (observation !== undefined) {
     assertDummyObservation(observation);
 
-    const seconds = timestampMs / 1000;
-    const torsoYaw = Math.sin(seconds * 0.5) * 0.35;
-    const torsoRoll = Math.sin(seconds * 0.4) * 0.08;
+    const id = observation.observationId;
+    const torsoYaw = observationRange(id, 0, -0.35, 0.35);
+    const torsoRoll = observationRange(id, 1, -0.08, 0.08);
 
     upperBody = {
       state: "observed",
-      observationId: observation.observationId,
+      observationId: id,
       ageMs: observation.ageMs,
       parts: {
         shoulderLine: {
@@ -128,23 +174,23 @@ export const createDummyMotionFrameV2 = (
           z: Math.cos(torsoRoll) * Math.sin(torsoYaw),
         },
         leftUpperArm: syntheticLimbDirection(
-          0.35 + Math.sin(seconds * 0.9) * 0.2,
-          Math.sin(seconds * 0.6) * 0.1,
+          observationRange(id, 2, 0.15, 0.55),
+          observationRange(id, 3, -0.1, 0.1),
         ),
         leftForearm: syntheticLimbDirection(
-          0.55 + Math.sin(seconds * 1.3) * 0.35,
-          0.3 + Math.sin(seconds * 0.7) * 0.2,
+          observationRange(id, 4, 0.2, 0.9),
+          observationRange(id, 5, 0.1, 0.5),
         ),
         rightUpperArm: mirrorAcrossYZ(
           syntheticLimbDirection(
-            0.35 + Math.sin(seconds * 0.8 + 1) * 0.2,
-            Math.sin(seconds * 0.5 + 0.4) * 0.1,
+            observationRange(id, 6, 0.15, 0.55),
+            observationRange(id, 7, -0.1, 0.1),
           ),
         ),
         rightForearm: mirrorAcrossYZ(
           syntheticLimbDirection(
-            0.55 + Math.sin(seconds * 1.1 + 0.5) * 0.35,
-            0.3 + Math.sin(seconds * 0.9 + 0.3) * 0.2,
+            observationRange(id, 8, 0.2, 0.9),
+            observationRange(id, 9, 0.1, 0.5),
           ),
         ),
       },
