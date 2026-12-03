@@ -33,6 +33,9 @@ importers:
       '@electron-toolkit/tsconfig':
         specifier: ^2.0.0
         version: 2.0.0(@types/node@22.19.19)
+      '@lvk/motion-protocol':
+        specifier: workspace:*
+        version: link:../../packages/motion-protocol
       '@types/node':
         specifier: ^22.19.1
         version: 22.19.19
