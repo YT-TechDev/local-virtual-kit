@@ -205,7 +205,7 @@ MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exce
 
 ## 10. MotionFrame v2 (dormant)
 
-**Status:** the v2 types, validator, parser, projection, and synthetic v2 dummy generator exist in `@lvk/motion-protocol`. The standalone development bridge (`tools/motion-ws-bridge.mjs`) uses the hardened parser and can relay synthetic v2 input (§10.11). Native Core does not emit v2. The Electron bridge does not accept v2. The Web Preview neither accepts nor renders v2. No runtime flag selects v2. Multi-region tracking is not enabled.
+**Status:** the v2 types, validator, parser, projection, and synthetic v2 dummy generator exist in `@lvk/motion-protocol`. The standalone development bridge (`tools/motion-ws-bridge.mjs`) uses the hardened parser and can relay synthetic v2 input (§10.11). The Electron in-process bridge uses the same parser and can relay v2 if its producer emits it (§10.13). Native Core does not emit v2. The Web Preview neither accepts nor renders v2. No runtime flag selects v2. Multi-region tracking is not enabled.
 
 ### 10.1 v1 compatibility
 
@@ -351,7 +351,7 @@ Failure reasons are fixed strings. They never contain input text. The parser doe
 - The serialized projection of any accepted input is at most **1229 bytes**. That is a construction bound: every unconstrained number at the 25-character JSON maximum, `observationId` at 2^53−1, and `ageMs` at 400.
 - Raw landmarks, matrices, blendshapes, model indices, pixels, helper identifiers, request ids, paths, and diagnostics must never appear in a public frame. The projection guarantees that unapproved fields cannot survive re-serialization.
 
-**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Native transport callers (bridges, and the Web Preview native acceptance path) must additionally require `frame.source === "native"` after a successful parse. The standalone development bridge is the only caller so far (§10.11). The Electron bridge and the Web Preview do not use it yet.
+**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Native transport callers (bridges, and the Web Preview native acceptance path) must additionally require `frame.source === "native"` after a successful parse. The standalone development bridge (§10.11) and the Electron bridge (§10.13) do this. The Web Preview does not use it yet.
 
 ### 10.8 Synthetic v2 dummy frames
 
@@ -475,3 +475,64 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 - No credentials, cookies, tokens, or negotiation are used.
 
 **Gates.** AG-Priv also needs the Electron bridge policy (P3-O), so it is not satisfied by this unit alone. AG-Priv-M (manual OBS and browser Origin check) is not qualified.
+
+### 10.13 Electron in-process bridge (P3a)
+
+**Status:** `apps/desktop/src/main/motionBridgeServer.ts` validates, projects, and bounds its output like the standalone bridge. The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only. The exported functions and their synchronous call model are unchanged: `startMotionBridgeServer(onError?)`, `stopMotionBridgeServer()`, and `publishMotionFrameLine(line): boolean`. `nativePipeline.ts` is unchanged. This bridge does not enforce the Host and Origin policy of §10.12 yet (P3-O), and tracker stdout framing (TB-1) is not changed yet (P3b).
+
+**Shared parser (OD-D5, OD-D8).** `@lvk/desktop` lists `@lvk/motion-protocol` (`workspace:*`) in `devDependencies`. electron-vite bundles `devDependencies` into the main-process output and externalizes only `dependencies`, so the parser is inlined into `out/main/index.js`. At runtime the app needs neither the workspace package, its `dist` directory, nor any repository path. Typechecking and building the desktop app therefore require `@lvk/motion-protocol` to be built first (`pnpm --filter @lvk/motion-protocol build`, as CI already does).
+
+**Per line.** `publishMotionFrameLine` passes the line to `parsePublicMotionFrameText` (§10.6). It then requires `source === "native"`, the session's version lock, and a strictly increasing `timestampMs`. It serializes only the canonical projection, checks the 1229-byte payload bound, and encodes the frame once. It then commits the session state and writes the same buffer to each Open client of the current session.
+
+- It returns `true` when the frame was accepted into the active producer session, whether or not a client is connected.
+- It returns `false` for rejected input and when no session is active. Rejected input changes no state and is never logged.
+- Rejected input includes JSON objects that only carry a `timestampMs`, dummy-source frames, and lines over 2048 bytes. Native Core always writes `source: "native"`.
+
+**Producer session.** One bridge start is one producer session and one server generation. In the desktop app, that is one tracker spawn.
+
+- The first accepted frame fixes the schema version. Frames of the other version are rejected.
+- `timestampMs` must strictly increase within the session.
+- v1: the latest accepted projected frame is replayed to each new client of the same session. v2: nothing is cached or replayed.
+- A repeated start while a session is active changes nothing: same session, server, and error callback.
+- Stop resets the version lock, the timestamp high-water mark, and the cache. The next start opens a new timestamp domain and may use the other version.
+
+**Connection bounds.** The bounds, states, and rules of §10.11 apply unchanged: 24 records, 8 Open, 8 Handshaking, a 4096 B first chunk, a 2000 ms handshake timeout, 8192 B pending output per client, responses of at most 160 B, a 1000 ms linger, and CR-1 to CR-9. Pending output includes an unsent `101` response. The existing Electron handshake checks are kept; their `400`, `404`, and `426` responses are now fixed constants. A valid upgrade beyond 8 Open clients gets the new fixed `503`.
+
+**Shared ownership across server generations.** The bridge runs in the Electron main process. A stop does not end that process, and old sockets can outlive their server.
+
+- The connection-record table and its Open and Handshaking charges are module-scoped and shared by every server generation. A restart never gets a fresh budget.
+- Every record carries its owning generation. Only Open records of the current generation receive frames.
+- Stop retires the session at once: no further publication or upgrade for that generation. It closes the listener, resets the session state, cancels timers, and destroys every record in any state without waiting for peers.
+- A destroyed record keeps its total capacity until its socket's `'close'`. An Open record that moves to Closing also keeps its Open charge until then (D-N03). Each record is released exactly once.
+- A new session may start while old records are still Closing. It can use only the capacity they do not hold. It never sees their frames, cache, timestamps, or version lock.
+- Late events from an old generation are ignored. Its listener errors never reach the current `onError`. A late `'listening'` closes that listener again, and its connections are destroyed without a record. Socket data, errors, write-callback errors, and timers of its records change nothing. Its listener's `'close'` changes nothing.
+- A bind error of the current listener still reaches `onError`. There are no retries, fallbacks, or extra listeners.
+- No list of retired servers or sessions is kept.
+
+**Stop status and resource release.** `stopMotionBridgeServer()` is a synchronous request. When the pipeline reports `motionBridgeStatus: "exited"`, the listener is closed, but old sockets may still be closing. Their capacity is released on their `'close'` events. The pipeline status contract is unchanged.
+
+**Retained payload budget.** The adopted budget is 106 240 B (§10.11). It applies once to all server generations together, not once per generation. In this unit the bridge itself retains at most:
+
+- Open client queues: 8 × 8192 B.
+- Handshake input: 8 × 4096 B.
+- Rejection output: 24 × 160 B.
+- One cached v1 frame: 1233 B or less.
+
+The 2048 B producer carry is reserved for the P3b stdout framer. The pipeline still reads tracker stdout with `readline`, which has no line bound. The complete Electron stdout path is therefore **not** bounded until P3b. Runtime overhead, transient per-line allocations, OS socket and pipe buffers, and browser queues are not covered. No process memory or shutdown-time limit is claimed.
+
+**Runtime qualification.** `tools/check-electron-motion-bridge-bounds.mjs` builds the bridge with electron-vite into a temporary directory outside the repository. It runs the built output with in-memory fake sockets and with real loopback sockets. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1 (`ELECTRON_RUN_AS_NODE=1`). On both, `destroy()` leaves queued output and pending write callbacks in place, all of them are released by `'close'`, and none run after it. Node's own connection count drops at `destroy()`, so it is not relied on. No Electron window, packaged app, tracker, or camera was used.
+
+**Known limits outside this unit.**
+
+- Tracker stdout framing and stdout generation ownership belong to P3b. Through its API, the bridge cannot tell an old tracker's line from a new one. The current pipeline closes the old stdout reader before it can start a new tracker.
+- `nativePipeline.ts` calls `stopMotionBridgeServer()` from a tracker `'error'` handler that does not check which tracker emitted it. Such a call stops the current session safely, with no data or capacity leak. It is a pipeline liveness issue and is not fixed here.
+- If spawning the tracker throws synchronously, the pipeline's `stop()` returns early and the bridge session stays active. The next pipeline start reuses that session, because start is idempotent. No frame was accepted in it, so no state carries over.
+- Host and Origin policy: P3-O.
+
+**Approved v1 behavior changes (OD-D5, OD-D12).**
+
+- Unknown v1 properties are no longer relayed.
+- Non-MotionFrame JSON, dummy-source frames, and lines over 2048 bytes are rejected. Such lines no longer clear the pipeline's no-frame startup warning.
+- Clients and handshakes are capped, and slow clients are disconnected.
+- Rejected sockets are destroyed after a 1000 ms linger.
+- Stop destroys every connection, not only upgraded clients.
