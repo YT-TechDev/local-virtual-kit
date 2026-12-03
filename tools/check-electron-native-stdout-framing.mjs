@@ -221,7 +221,8 @@ const chunkBuffer = (buffer, sizes) => {
 const tmpRoot = mkdtempSync(join(os.tmpdir(), "lvk-electron-stdout-framing-"));
 const bundles = {};
 
-// Cleanup never masks the report. Only the error code is printed, not a path.
+// Cleanup never masks the report, and a failure is a failed check
+// (P3b-R1-F02). Only the error code is reported, not a path.
 const removeTmpRoot = () => {
   try {
     rmSync(tmpRoot, {
@@ -230,10 +231,20 @@ const removeTmpRoot = () => {
       maxRetries: 20,
       retryDelay: 100,
     });
+    results.push({
+      kind: "cleanup",
+      group: "E",
+      name: "temporary build directory removed",
+      status: "pass",
+    });
   } catch (error) {
-    console.log(
-      `NOTE: temporary build directory not removed (${error.code ?? "error"})`,
-    );
+    results.push({
+      kind: "cleanup",
+      group: "E",
+      name: "temporary build directory removed",
+      status: "fail",
+      error: `not removed (${error.code ?? "error"})`,
+    });
   }
 };
 
@@ -890,6 +901,8 @@ await runTest(
 );
 
 if (!buildReady) {
+  removeTmpRoot();
+
   for (const result of results) {
     if (result.status === "fail") {
       console.error(
@@ -898,7 +911,6 @@ if (!buildReady) {
     }
   }
 
-  removeTmpRoot();
   process.exit(1);
 }
 
@@ -1935,9 +1947,18 @@ await ownership(
     env.start();
     const tracker = env.child();
     tracker.respondToSignals = false;
+    // P3b-R1: count the owning stop bodies, not only their side effects
+    // (tracker termination now also joins per tracker).
+    const ownStop = env.manager.stopOwnedPipeline;
+    let owningStops = 0;
+    env.manager.stopOwnedPipeline = function countedStop() {
+      owningStops += 1;
+      return ownStop.call(this);
+    };
     const first = env.stop();
     const second = env.stop();
     const third = env.stop();
+    assertEqual(owningStops, 1, "one owning stop for repeated requests");
     assertDeepEqual(tracker.signals, ["SIGTERM"], "one SIGTERM");
     assertEqual(
       env.timers.countWithDelay(FORCE_KILL_TIMEOUT_MS),
@@ -2189,6 +2210,177 @@ await ownership(
     assertEqual(env.net.servers.length, 2, "fresh listener");
     env.child().stdout.write(line(v1Frame(1)));
     assertDeepEqual(env.publishResults, [true], "fresh session accepts");
+  },
+);
+
+// P3b-R1-F01: one termination sequence per tracker. The bridge failure
+// starts it; stops of the same tracker join it.
+const BRIDGE_BIND_ERROR = "Motion bridge server error: synthetic EADDRINUSE";
+
+await ownership(
+  "C",
+  "P3b-R1-F01: repeated stops after a bridge bind failure join its termination; a delayed exit confirms it",
+  async (env) => {
+    env.start();
+    const tracker = env.child();
+    tracker.respondToSignals = false;
+    env.server().fail("EADDRINUSE");
+    assertDeepEqual(tracker.signals, ["SIGTERM"], "bridge failure terminates");
+    assertEqual(
+      env.timers.countWithDelay(FORCE_KILL_TIMEOUT_MS),
+      1,
+      "one force-kill timer",
+    );
+    assertEqual(
+      tracker.listenerCount("exit"),
+      2,
+      "pipeline exit listener plus one termination listener",
+    );
+    env.timers.advance(500);
+    const first = env.stop();
+    const second = env.stop();
+    assertDeepEqual(tracker.signals, ["SIGTERM"], "stops join; no new SIGTERM");
+    assertEqual(
+      env.timers.countWithDelay(FORCE_KILL_TIMEOUT_MS),
+      1,
+      "still one force-kill timer",
+    );
+    assertEqual(tracker.listenerCount("exit"), 2, "no extra exit listener");
+    env.timers.advance(500);
+    tracker.exit(null, "SIGTERM");
+    const [firstStatus, secondStatus] = await Promise.all([first, second]);
+    assertDeepEqual(secondStatus, firstStatus, "one stop result");
+    assertEqual(firstStatus.nativeTrackerStatus, "exited", "tracker exited");
+    assertEqual(firstStatus.lastMessage, STOPPED_MESSAGE, "exit confirmed");
+    assertEqual(
+      firstStatus.lastError,
+      BRIDGE_BIND_ERROR,
+      "bridge diagnostic kept",
+    );
+    assertEqual(
+      env.timers.countWithDelay(FORCE_KILL_TIMEOUT_MS),
+      0,
+      "termination timer released",
+    );
+    assertEqual(tracker.listenerCount("exit"), 0, "exit listeners released");
+    env.timers.advance(FORCE_KILL_TIMEOUT_MS * 4);
+    assertDeepEqual(tracker.signals, ["SIGTERM"], "never escalated after exit");
+    assertEqual(env.manager.unresolvedTrackerProcesses.size, 0, "resolved");
+
+    env.start();
+    assertEqual(env.spawnCalls.length, 2, "restart permitted");
+    const next = env.child();
+    next.stdout.write(line(v1Frame(1)));
+    assertDeepEqual(env.publishResults, [true], "fresh session accepts");
+    await env.stop();
+    assertDeepEqual(
+      next.signals,
+      ["SIGTERM"],
+      "the next tracker's own sequence",
+    );
+    assertDeepEqual(tracker.signals, ["SIGTERM"], "old tracker untouched");
+  },
+);
+
+await ownership(
+  "C",
+  "P3b-R1-F01: stops across the force-kill timeout after a bridge failure escalate once; a late exit releases ownership",
+  async (env) => {
+    env.start();
+    const tracker = env.child();
+    tracker.respondToSignals = false;
+    env.server().fail("EADDRINUSE");
+    env.timers.advance(1000);
+    const first = env.stop();
+    env.timers.advance(499);
+    const second = env.stop();
+    assertDeepEqual(tracker.signals, ["SIGTERM"], "joined before the timeout");
+    env.timers.advance(1);
+    assertDeepEqual(tracker.signals, ["SIGTERM", "SIGKILL"], "one escalation");
+    assertEqual(
+      env.timers.countWithDelay(FORCE_KILL_TIMEOUT_MS),
+      0,
+      "no second force-kill timer",
+    );
+    const [firstStatus, secondStatus] = await Promise.all([first, second]);
+    assertDeepEqual(secondStatus, firstStatus, "one stop result");
+    assertEqual(
+      firstStatus.lastMessage,
+      UNCONFIRMED_EXIT_MESSAGE,
+      "unconfirmed",
+    );
+    assertEqual(
+      firstStatus.lastError,
+      BRIDGE_BIND_ERROR,
+      "bridge diagnostic kept",
+    );
+    assert(
+      env.manager.unresolvedTrackerProcesses.has(tracker),
+      "unresolved tracker stays owned",
+    );
+    assertEqual(
+      tracker.listenerCount("exit"),
+      1,
+      "only the pipeline exit listener remains",
+    );
+    const again = await env.stop();
+    assertDeepEqual(again, firstStatus, "a later stop is a no-op");
+    const refused = env.start();
+    assertEqual(env.spawnCalls.length, 1, "restart refused while unresolved");
+    assertEqual(refused.lastError, UNRESOLVED_START_ERROR, "refusal reported");
+    env.timers.advance(FORCE_KILL_TIMEOUT_MS * 4);
+    assertDeepEqual(tracker.signals, ["SIGTERM", "SIGKILL"], "no late signals");
+
+    tracker.exit(null, "SIGKILL");
+    assertEqual(tracker.listenerCount("exit"), 0, "exit listeners released");
+    assertEqual(env.manager.unresolvedTrackerProcesses.size, 0, "released");
+    env.start();
+    assertEqual(env.spawnCalls.length, 2, "restart permitted after the exit");
+    const next = env.child();
+    next.stdout.write(line(v1Frame(1)));
+    const before = ownershipOf(env);
+    tracker.emitError("EPERM");
+    tracker.emit("exit", null, "SIGKILL");
+    assertOwnershipUnchanged(before, ownershipOf(env), "old tracker events");
+    assertEqual(next.signals.length, 0, "current tracker not signalled");
+  },
+);
+
+await ownership(
+  "C",
+  "P3b-R1-F01: a stop after the bridge-failure termination already escalated reuses it and signals nothing",
+  async (env) => {
+    env.start();
+    const tracker = env.child();
+    tracker.respondToSignals = false;
+    env.server().fail("EADDRINUSE");
+    env.timers.advance(FORCE_KILL_TIMEOUT_MS);
+    assertDeepEqual(tracker.signals, ["SIGTERM", "SIGKILL"], "escalated");
+    assertEqual(env.manager.trackerProcess, tracker, "still the run's tracker");
+    // Time passes before the stop: every continuation of the escalated
+    // sequence has run.
+    await settle();
+    const pending = env.stop();
+    assertDeepEqual(tracker.signals, ["SIGTERM", "SIGKILL"], "no new sequence");
+    assertEqual(
+      env.timers.countWithDelay(FORCE_KILL_TIMEOUT_MS),
+      0,
+      "no new force-kill timer",
+    );
+    assertEqual(tracker.listenerCount("exit"), 1, "no new exit listener");
+    const stopped = await pending;
+    assertEqual(
+      stopped.lastMessage,
+      UNCONFIRMED_EXIT_MESSAGE,
+      "exit not claimed",
+    );
+    assert(
+      env.manager.unresolvedTrackerProcesses.has(tracker),
+      "unresolved tracker stays owned",
+    );
+    tracker.exit(null, "SIGKILL");
+    env.start();
+    assertEqual(env.spawnCalls.length, 2, "restart permitted after the exit");
   },
 );
 
@@ -2518,42 +2710,97 @@ await production(
 
 // ---- E. real child processes over real pipes (split pipeline, real timers) ----
 
+// The synthetic tracker (P3b-R1-F03). Writes are ordered and asynchronous
+// (fs.write on the thread pool), so a stalled pipe never blocks the event
+// loop. A per-write watchdog, a bounded EAGAIN retry with a delay (never a
+// busy loop), a bounded lifetime, and the parent's input pipe closing each
+// end the fixture. process.exit() can wait for a write blocked in the thread
+// pool, so the fixture reports the reason on stderr and ends itself with
+// SIGKILL.
 const fixturePath = join(tmpRoot, "fixture-tracker.cjs");
 writeFileSync(
   fixturePath,
   `"use strict";
 const fs = require("node:fs");
-const frame = (timestampMs) =>
-  JSON.stringify(${JSON.stringify(v1Frame(0))}).replace('"timestampMs":0', '"timestampMs":' + timestampMs);
-const writeAll = (data) => {
+const WRITE_TIMEOUT_MS = Number(process.env.LVK_P3B_FIXTURE_WRITE_TIMEOUT_MS) || 10000;
+const LIFETIME_MS = Number(process.env.LVK_P3B_FIXTURE_LIFETIME_MS) || 60000;
+const EAGAIN_RETRY_LIMIT = 100;
+const EAGAIN_RETRY_DELAY_MS = 10;
+const terminate = (reason) => {
+  try {
+    fs.writeSync(2, "lvk-p3b-fixture: " + reason + "\\n");
+  } catch {}
+  process.kill(process.pid, "SIGKILL");
+};
+setTimeout(() => terminate("fixture lifetime elapsed"), LIFETIME_MS);
+process.stdin.on("end", () => terminate("parent input closed"));
+process.stdin.on("error", () => terminate("parent input closed"));
+process.stdin.resume();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const writeOnce = (buffer, offset, length) =>
+  new Promise((resolve, reject) => {
+    fs.write(1, buffer, offset, length, (error, written) =>
+      error ? reject(error) : resolve(written),
+    );
+  });
+const writeAll = async (data) => {
   const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
-  let offset = 0;
-  while (offset < buffer.length) {
-    try {
-      offset += fs.writeSync(1, buffer, offset, Math.min(65536, buffer.length - offset));
-    } catch (error) {
-      if (error.code !== "EAGAIN") throw error;
+  const watchdog = setTimeout(() => terminate("fixture write timed out"), WRITE_TIMEOUT_MS);
+  try {
+    let offset = 0;
+    let retries = 0;
+    while (offset < buffer.length) {
+      try {
+        offset += await writeOnce(buffer, offset, Math.min(65536, buffer.length - offset));
+      } catch (error) {
+        if (error.code !== "EAGAIN" || retries >= EAGAIN_RETRY_LIMIT) throw error;
+        retries += 1;
+        await sleep(EAGAIN_RETRY_DELAY_MS);
+      }
     }
+  } finally {
+    clearTimeout(watchdog);
   }
 };
-const mode = process.env.LVK_P3B_FIXTURE_MODE;
-if (mode === "framing") {
-  writeAll(frame(1) + "\\n");
-  for (let index = 0; index < 16; index += 1) writeAll(Buffer.alloc(65536, 0x78));
-  writeAll("\\n");
-  writeAll(Buffer.from([0xff, 0xfe, 0x0a]));
-  writeAll("   \\r\\n");
-  const second = Buffer.from(frame(2) + "\\r\\n");
-  writeAll(second.subarray(0, 10));
-  writeAll(second.subarray(10));
-  writeAll(frame(3) + "\\n");
-  writeAll('{"partial":');
-} else if (mode === "single") {
-  writeAll(frame(Number(process.env.LVK_P3B_FIXTURE_TS)) + "\\n");
-}
-setInterval(() => {}, 1000);
+const frame = (timestampMs) =>
+  JSON.stringify(${JSON.stringify(v1Frame(0))}).replace('"timestampMs":0', '"timestampMs":' + timestampMs);
+const main = async () => {
+  const mode = process.env.LVK_P3B_FIXTURE_MODE;
+  if (mode === "framing") {
+    await writeAll(frame(1) + "\\n");
+    for (let index = 0; index < 16; index += 1) await writeAll(Buffer.alloc(65536, 0x78));
+    await writeAll("\\n");
+    await writeAll(Buffer.from([0xff, 0xfe, 0x0a]));
+    await writeAll("   \\r\\n");
+    const second = Buffer.from(frame(2) + "\\r\\n");
+    await writeAll(second.subarray(0, 10));
+    await writeAll(second.subarray(10));
+    await writeAll(frame(3) + "\\n");
+    await writeAll('{"partial":');
+  } else if (mode === "single") {
+    await writeAll(frame(Number(process.env.LVK_P3B_FIXTURE_TS)) + "\\n");
+  }
+};
+main().catch((error) => terminate("fixture write failed (" + (error.code || "error") + ")"));
 `,
 );
+
+const FIXTURE_ENV_KEYS = [
+  "LVK_P3B_FIXTURE_MODE",
+  "LVK_P3B_FIXTURE_TS",
+  "LVK_P3B_FIXTURE_WRITE_TIMEOUT_MS",
+  "LVK_P3B_FIXTURE_LIFETIME_MS",
+];
+
+const fixtureEnv = (mode, extraEnv = {}) => {
+  const env = { ...process.env };
+
+  for (const key of FIXTURE_ENV_KEYS) {
+    delete env[key];
+  }
+
+  return { ...env, LVK_P3B_FIXTURE_MODE: mode, ...extraEnv };
+};
 
 const realProcessEnv = (mode, extraEnv = {}) =>
   createPipelineEnv({
@@ -2562,66 +2809,437 @@ const realProcessEnv = (mode, extraEnv = {}) =>
       realSpawn(process.execPath, [fixturePath], {
         ...options,
         cwd: os.tmpdir(),
-        env: {
-          ...process.env,
-          LVK_P3B_FIXTURE_MODE: mode,
-          ...extraEnv,
-        },
+        env: fixtureEnv(mode, extraEnv),
       }),
   });
 
-// Quit cleanup, then wait (bounded) for every real child to end, so no
-// fixture outlives its test.
-const releaseRealEnv = async (env) => {
-  env.manager.cleanupOnQuit();
+// ---- E. fail-closed real-process harness (P3b-R1-F02) ------------------------
+//
+// Real-process tests run strictly one at a time. A test's work is awaited, or
+// cancelled and then awaited, before its cleanup starts. Cleanup acts only on
+// children the test registered, and must confirm that each one ended (an exit
+// or a confirmed spawn failure) before the next test starts. If work does not
+// stop after its timeout or an exit cannot be confirmed, the test fails and
+// every later real-process test is reported as not run.
 
-  for (const child of env.children) {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 5000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+const childEnded = (child) =>
+  child.exitCode !== null || child.signalCode !== null;
+
+// Promise must never reject.
+const settleWithin = (promise, ms) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ settled: false }), ms);
+    promise.then((value) => {
+      clearTimeout(timer);
+      resolve({ settled: true, value });
+    });
+  });
+
+// SIGKILL to this owned child only, then a bounded wait for its exit.
+const confirmChildEnded = async (child, timeoutMs) => {
+  if (!childEnded(child)) {
+    await new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        child.removeListener("exit", done);
+        child.removeListener("close", done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      child.once("exit", done);
+      child.once("close", done);
+
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // The outcome is checked below.
+      }
+    });
   }
+
+  if (!childEnded(child)) {
+    return false;
+  }
+
+  // Release the parent's pipe handles of an ended child.
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    stream?.destroy?.();
+  }
+
+  return true;
 };
 
-const realProcess = (group, name, fn) =>
-  runTest(
-    "real-process",
-    group,
-    name,
-    async () => {
-      const envs = [];
+// `owned` entries are pipeline environments ({ manager, children }) or bare
+// fixture entries ({ children }). Returns the problems found.
+const releaseRealOwnership = async (owned, exitTimeoutMs) => {
+  const problems = [];
+
+  for (const entry of owned) {
+    if (entry.manager) {
       try {
-        await fn((mode, extraEnv) => {
-          const env = realProcessEnv(mode, extraEnv);
-          envs.push(env);
-          return env;
-        });
-      } finally {
-        for (const env of envs) {
-          await releaseRealEnv(env);
-        }
+        entry.manager.cleanupOnQuit();
+      } catch (error) {
+        problems.push(`quit cleanup threw (${error.message})`);
       }
-    },
-    30000,
+    }
+
+    for (const child of entry.children) {
+      if (!(await confirmChildEnded(child, exitTimeoutMs))) {
+        problems.push(
+          `owned fixture exit not confirmed within ${exitTimeoutMs} ms`,
+        );
+      }
+    }
+  }
+
+  return problems;
+};
+
+const createRealProcessHarness = ({
+  record,
+  testTimeoutMs = 30000,
+  graceMs = 5000,
+  exitTimeoutMs = 5000,
+  onCleanup = null,
+}) => {
+  const harness = { halted: null };
+
+  harness.run = async (group, name, fn) => {
+    if (harness.halted !== null) {
+      record({
+        kind: "real-process",
+        group,
+        name,
+        status: "not-run",
+        error: `real-process execution halted: ${harness.halted}`,
+      });
+      return;
+    }
+
+    const owned = [];
+    const token = { cancelled: false };
+    const check = () => {
+      if (token.cancelled) {
+        throw new Error("cancelled after the test timeout");
+      }
+    };
+    const ctx = {
+      track: (entry) => {
+        owned.push(entry);
+        return entry;
+      },
+      createEnv: (mode, extraEnv) => ctx.track(realProcessEnv(mode, extraEnv)),
+      delay: async (ms) => {
+        check();
+        await delay(ms);
+        check();
+      },
+      waitUntil: async (predicate, timeoutMs, label) => {
+        const deadline = Date.now() + timeoutMs;
+
+        for (;;) {
+          check();
+
+          if (predicate()) {
+            return;
+          }
+
+          if (Date.now() > deadline) {
+            throw new Error(`timed out waiting for ${label}`);
+          }
+
+          await delay(5);
+        }
+      },
+    };
+    const work = Promise.resolve()
+      .then(() => fn(ctx))
+      .then(
+        () => null,
+        (error) => error,
+      );
+    let failure = null;
+    const outcome = await settleWithin(work, testTimeoutMs);
+
+    if (outcome.settled) {
+      failure = outcome.value;
+    } else {
+      token.cancelled = true;
+      failure = new Error(`timed out after ${testTimeoutMs}ms`);
+
+      if (!(await settleWithin(work, graceMs)).settled) {
+        harness.halted = "test work did not stop after its timeout";
+      }
+    }
+
+    onCleanup?.();
+    const problems = await releaseRealOwnership(owned, exitTimeoutMs);
+
+    if (problems.length > 0) {
+      harness.halted ??= "owned fixture cleanup was not confirmed";
+      failure = new Error(
+        [failure?.message, ...problems].filter(Boolean).join("; "),
+      );
+    }
+
+    record(
+      failure === null
+        ? { kind: "real-process", group, name, status: "pass" }
+        : {
+            kind: "real-process",
+            group,
+            name,
+            status: "fail",
+            error: failure.message,
+          },
+    );
+  };
+
+  return harness;
+};
+
+// Harness self-tests: fake children only, so no real process is left running.
+const harnessTest = (name, fn) => runTest("harness", "E", name, fn);
+
+await harnessTest(
+  "cleanup that cannot confirm an owned child's exit fails the test and halts later real-process work",
+  async () => {
+    const local = [];
+    const harness = createRealProcessHarness({
+      record: (result) => local.push(result),
+      exitTimeoutMs: 30,
+    });
+    let child = null;
+    let other = null;
+    await harness.run("E", "stuck fixture", async (ctx) => {
+      const env = ctx.track(createPipelineEnv());
+      env.start();
+      child = env.child();
+      child.respondToSignals = false;
+      // Started by the test but never registered with the harness.
+      const unowned = createPipelineEnv();
+      unowned.start();
+      other = unowned.child();
+    });
+    assertEqual(local[0].status, "fail", "test failed");
+    assert(
+      local[0].error.includes("owned fixture exit not confirmed"),
+      "cleanup failure reported",
+    );
+    assert(harness.halted !== null, "execution halted");
+    assert(child.signals.includes("SIGKILL"), "owned child killed");
+    assertEqual(other.signals.length, 0, "unowned child never signalled");
+    let called = false;
+    await harness.run("E", "later fixture", async () => {
+      called = true;
+    });
+    assertEqual(called, false, "later work not started");
+    assertEqual(local[1].status, "not-run", "later test reported as not run");
+    child.exit(null, "SIGKILL");
+  },
+);
+
+await harnessTest(
+  "timed-out work is cancelled and awaited before cleanup; later tests still run",
+  async () => {
+    const local = [];
+    const log = [];
+    const harness = createRealProcessHarness({
+      record: (result) => local.push(result),
+      testTimeoutMs: 40,
+      graceMs: 2000,
+      exitTimeoutMs: 2000,
+      onCleanup: () => log.push("cleanup"),
+    });
+    let child = null;
+    await harness.run("E", "slow fixture", async (ctx) => {
+      const env = ctx.track(createPipelineEnv());
+      env.start();
+      child = env.child();
+
+      try {
+        await ctx.waitUntil(() => false, 60000, "a condition that never holds");
+      } finally {
+        log.push("work ended");
+      }
+    });
+    assertDeepEqual(
+      log,
+      ["work ended", "cleanup"],
+      "work ended before cleanup",
+    );
+    assertEqual(local[0].status, "fail", "test failed");
+    assert(local[0].error.includes("timed out after 40ms"), "timeout reported");
+    assertEqual(harness.halted, null, "not halted: cleanup confirmed");
+    assert(childEnded(child), "owned child ended");
+    let ran = false;
+    await harness.run("E", "next fixture", async () => {
+      ran = true;
+    });
+    assert(ran, "next test ran");
+    assertEqual(local[1].status, "pass", "next test passed");
+  },
+);
+
+await harnessTest(
+  "work that ignores cancellation halts real-process execution after its cleanup",
+  async () => {
+    const local = [];
+    const harness = createRealProcessHarness({
+      record: (result) => local.push(result),
+      testTimeoutMs: 20,
+      graceMs: 20,
+      exitTimeoutMs: 1000,
+    });
+    let child = null;
+    let release = null;
+    const blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+    await harness.run("E", "hung fixture", async (ctx) => {
+      const env = ctx.track(createPipelineEnv());
+      env.start();
+      child = env.child();
+      await blocked;
+    });
+    release();
+    assertEqual(local[0].status, "fail", "test failed");
+    assertEqual(
+      harness.halted,
+      "test work did not stop after its timeout",
+      "execution halted",
+    );
+    assert(childEnded(child), "owned child still released");
+    await harness.run("E", "later fixture", async () => {});
+    assertEqual(local[1].status, "not-run", "later test not run");
+  },
+);
+
+await harnessTest(
+  "a failing test body still releases every owned child; a confirmed spawn failure needs no signal",
+  async () => {
+    const local = [];
+    const harness = createRealProcessHarness({
+      record: (result) => local.push(result),
+      exitTimeoutMs: 1000,
+    });
+    let running = null;
+    let failed = null;
+    await harness.run("E", "throwing fixture", async (ctx) => {
+      const first = ctx.track(createPipelineEnv());
+      first.start();
+      running = first.child();
+      const second = ctx.track(createPipelineEnv());
+      second.start();
+      failed = second.child();
+      failed.failSpawn("ENOENT");
+      throw new Error("synthetic test failure");
+    });
+    assertEqual(local[0].status, "fail", "test failed");
+    assertEqual(local[0].error, "synthetic test failure", "failure reported");
+    assertEqual(harness.halted, null, "not halted: cleanup confirmed");
+    assert(childEnded(running), "running child ended");
+    assertDeepEqual(
+      failed.signals,
+      [],
+      "spawn failure confirmed without a signal",
+    );
+  },
+);
+
+const realHarness = createRealProcessHarness({
+  record: (result) => results.push(result),
+});
+const realProcess = (group, name, fn) => realHarness.run(group, name, fn);
+
+const spawnFixture = (ctx, mode, extraEnv = {}) => {
+  const child = realSpawn(process.execPath, [fixturePath], {
+    cwd: os.tmpdir(),
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    env: fixtureEnv(mode, extraEnv),
+  });
+  ctx.track({ children: [child] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (text) => {
+    stderr += text;
+  });
+  return { child, stderr: () => stderr };
+};
+
+// P3b-R1-F03: bounded fixture writes and lifetime, run as real processes.
+await realProcess(
+  "E",
+  "fixture writes are bounded: a pipe the parent never drains ends the fixture with a reported write timeout",
+  async (ctx) => {
+    const started = Date.now();
+    const fixture = spawnFixture(ctx, "framing", {
+      LVK_P3B_FIXTURE_WRITE_TIMEOUT_MS: "300",
+    });
+    fixture.child.stdout.pause();
+    await ctx.waitUntil(() => childEnded(fixture.child), 10000, "fixture end");
+    await ctx.waitUntil(
+      () => fixture.stderr().includes("fixture write timed out"),
+      2000,
+      "the write-timeout report",
+    );
+    assert(fixture.child.exitCode !== 0, "not a successful exit");
+    info(
+      "real-process",
+      "E",
+      `stalled fixture ended itself after ${Date.now() - started} ms`,
+    );
+  },
+);
+
+await realProcess("E", "fixture lifetime is bounded", async (ctx) => {
+  const fixture = spawnFixture(ctx, "single", {
+    LVK_P3B_FIXTURE_TS: "1",
+    LVK_P3B_FIXTURE_LIFETIME_MS: "300",
+  });
+  fixture.child.stdout.resume();
+  await ctx.waitUntil(() => childEnded(fixture.child), 10000, "fixture end");
+  await ctx.waitUntil(
+    () => fixture.stderr().includes("fixture lifetime elapsed"),
+    2000,
+    "the lifetime report",
   );
+});
+
+await realProcess(
+  "E",
+  "fixture ends when its parent's input pipe closes",
+  async (ctx) => {
+    const fixture = spawnFixture(ctx, "single", { LVK_P3B_FIXTURE_TS: "1" });
+    let output = "";
+    fixture.child.stdout.setEncoding("utf8");
+    fixture.child.stdout.on("data", (text) => {
+      output += text;
+    });
+    await ctx.waitUntil(() => output.includes("\n"), 10000, "fixture output");
+    assert(!childEnded(fixture.child), "fixture alive before its input closes");
+    fixture.child.stdin.end();
+    await ctx.waitUntil(() => childEnded(fixture.child), 10000, "fixture end");
+    await ctx.waitUntil(
+      () => fixture.stderr().includes("parent input closed"),
+      2000,
+      "the input-closed report",
+    );
+  },
+);
 
 await realProcess(
   "E",
   "real pipes: a 1 MiB line, invalid UTF-8, CRLF, split writes, and a trailing incomplete line held only in the bounded carry",
-  async (createEnv) => {
+  async (ctx) => {
     // The fixture stays alive after writing: on Windows, stdout EOF reaches
     // the parent only when the child exits, and exit retires the run first.
     // EOF accounting is covered by the fake-stream framing tests.
-    const env = createEnv("framing");
+    const env = ctx.createEnv("framing");
     env.start();
     const partial = '{"partial":';
-    await waitUntil(
+    await ctx.waitUntil(
       () =>
         env.publishCalls.length === 3 &&
         env.reader()?.framer.carryLength === partial.length,
@@ -2639,7 +3257,7 @@ await realProcess(
       { overflowLines: 1, invalidUtf8Lines: 1, partialLinesAtEof: 0 },
       "drops counted",
     );
-    await delay(100);
+    await ctx.delay(100);
     assertEqual(env.publishCalls.length, 3, "incomplete line never published");
     const tracker = env.child();
     assertEqual(tracker.stdout.isPaused(), false, "stdout flowing");
@@ -2657,47 +3275,53 @@ await realProcess(
 await realProcess(
   "E",
   "real asynchronous spawn failure (ENOENT) retires the run",
-  async () => {
-    const env = createPipelineEnv({
-      realTimers: true,
-      spawnImpl: (_file, args, options) =>
-        realSpawn(join(tmpRoot, "missing-tracker-binary"), args, {
-          ...options,
-          cwd: os.tmpdir(),
-        }),
-    });
-    try {
-      env.start();
-      await waitUntil(
-        () => env.status().nativeTrackerStatus === "error",
-        10000,
-        "spawn failure",
-      );
-      assert(env.status().lastError.includes("ENOENT"), "ENOENT diagnostic");
-      assertEqual(env.status().motionBridgeStatus, "exited", "bridge stopped");
-      assertEqual(env.server().closeCalls, 1, "listener closed");
-      assertRunRetired(env, null, "after failure");
-    } finally {
-      await releaseRealEnv(env);
-    }
+  async (ctx) => {
+    const env = ctx.track(
+      createPipelineEnv({
+        realTimers: true,
+        spawnImpl: (_file, args, options) =>
+          realSpawn(join(tmpRoot, "missing-tracker-binary"), args, {
+            ...options,
+            cwd: os.tmpdir(),
+          }),
+      }),
+    );
+    env.start();
+    await ctx.waitUntil(
+      () => env.status().nativeTrackerStatus === "error",
+      10000,
+      "spawn failure",
+    );
+    assert(env.status().lastError.includes("ENOENT"), "ENOENT diagnostic");
+    assertEqual(env.status().motionBridgeStatus, "exited", "bridge stopped");
+    assertEqual(env.server().closeCalls, 1, "listener closed");
+    assertRunRetired(env, null, "after failure");
   },
 );
 
 await realProcess(
   "E",
   "real restart: the second tracker publishes into a fresh session; the first is gone",
-  async (createEnv) => {
-    const env = createEnv("single", { LVK_P3B_FIXTURE_TS: "500" });
+  async (ctx) => {
+    const env = ctx.createEnv("single", { LVK_P3B_FIXTURE_TS: "500" });
     env.start();
     const first = env.child();
-    await waitUntil(() => env.publishCalls.length === 1, 10000, "first frame");
+    await ctx.waitUntil(
+      () => env.publishCalls.length === 1,
+      10000,
+      "first frame",
+    );
     await env.stop();
     assert(first.exitCode !== null || first.signalCode !== null, "first ended");
     env.start();
-    await waitUntil(() => env.publishCalls.length === 2, 10000, "second frame");
+    await ctx.waitUntil(
+      () => env.publishCalls.length === 2,
+      10000,
+      "second frame",
+    );
     assertDeepEqual(env.publishResults, [true, true], "fresh timestamp domain");
     assertEqual(env.net.servers.length, 2, "fresh listener");
-    await delay(100);
+    await ctx.delay(100);
     assertEqual(env.publishCalls.length, 2, "nothing late");
     await env.stop();
   },

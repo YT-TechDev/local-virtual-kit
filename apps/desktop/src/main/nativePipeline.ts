@@ -506,6 +506,15 @@ export class NativePipelineManager {
   // force-kill timeout only requests SIGKILL). Each stays owned until its own
   // 'exit', and no new start may begin before then, so this holds at most one.
   private readonly unresolvedTrackerProcesses = new Set<ChildProcessWithoutNullStreams>()
+  // P3b-R1-F01: the one termination sequence of each tracker (SIGTERM, then
+  // SIGKILL after FORCE_KILL_TIMEOUT_MS). A later stop of the same tracker,
+  // for example after a bridge failure, joins it; a sequence that already
+  // escalated is never restarted. Weakly held, so nothing is retained after
+  // the tracker itself is released.
+  private readonly trackerTerminations = new WeakMap<
+    ChildProcessWithoutNullStreams,
+    Promise<void>
+  >()
   private trackerStdoutReader: TrackerStdoutReader | null = null
   private trackerStderrReader: RlInterface | null = null
   private isStopping = false
@@ -1118,8 +1127,10 @@ export class NativePipelineManager {
     if (!childProcess || hasExited(childProcess)) {
       return
     }
+    const existing = this.trackerTerminations.get(childProcess)
+    if (existing) return existing
 
-    await new Promise<void>((resolvePromise) => {
+    const termination = new Promise<void>((resolvePromise) => {
       let settled = false
 
       const settle = (): void => {
@@ -1130,15 +1141,20 @@ export class NativePipelineManager {
         resolvePromise()
       }
 
+      // Settling on the timeout is not a confirmed exit; callers keep
+      // ownership of a tracker that has not exited (P3b-F01).
       const timeout = setTimeout(() => {
         this.killProcess(childProcess, 'SIGKILL')
         settle()
       }, FORCE_KILL_TIMEOUT_MS)
 
       childProcess.on('exit', settle)
-
-      this.killProcess(childProcess, 'SIGTERM')
     })
+    // Recorded before the first signal, so a synchronous 'error' from kill()
+    // can never start a second sequence for this tracker.
+    this.trackerTerminations.set(childProcess, termination)
+    this.killProcess(childProcess, 'SIGTERM')
+    await termination
   }
 
   private killProcess(
