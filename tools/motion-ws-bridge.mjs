@@ -30,6 +30,24 @@ export const MAX_CLIENT_PENDING_BYTES = 8192;
 export const MAX_REJECTION_RESPONSE_BYTES = 160;
 export const REJECT_LINGER_MS = 1000;
 
+// Handshake Host/Origin policy (Phase D-R1 OP-1..OP-6, OD-D7). Exact string
+// allowlists: no case folding, URL normalization, or partial matching. The
+// policy is evaluated before any upgrade and applies to v1 and v2 alike.
+// It constrains browser-originated subscriptions only; it is not
+// authentication (local processes can omit or forge Origin).
+export const ALLOWED_HOSTS = Object.freeze([
+  "127.0.0.1:45731",
+  "localhost:45731",
+]);
+export const ALLOWED_ORIGINS = Object.freeze([
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+]);
+const POLICY_HEADER_NAMES = Object.freeze(["host", "origin"]);
+// RFC 9110 field-name token. Rejects whitespace before the colon, empty
+// names, obsolete line folding (leading SP/HTAB), and non-ASCII names.
+const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 const LF = 0x0a;
 const CR = 0x0d;
 
@@ -54,6 +72,7 @@ const buildRejectionResponse = (status, body) =>
 // Preformatted, fixed, non-sensitive responses. Request values are never reflected.
 export const REJECTION_RESPONSES = Object.freeze({
   badRequest: buildRejectionResponse("400 Bad Request", "Bad Request\n"),
+  forbidden: buildRejectionResponse("403 Forbidden", "Forbidden\n"),
   notFound: buildRejectionResponse("404 Not Found", "Not Found\n"),
   upgradeRequired: buildRejectionResponse(
     "426 Upgrade Required",
@@ -82,6 +101,9 @@ const COUNTER_NAMES = /** @type {const} */ ([
   "connectionOverflowDestroys",
   "handshakeTimeouts",
   "handshakeRejections",
+  "duplicatePolicyHeaderRejections",
+  "hostPolicyRejections",
+  "originPolicyRejections",
   "capacityRejections",
   "rejectLingerExpirations",
   "clientInputDisconnects",
@@ -105,6 +127,29 @@ const createWebSocketAccept = (key) => {
   return crypto.createHash("sha1").update(`${key}${WS_GUID}`).digest("base64");
 };
 
+/** OP-1: trims only HTTP optional whitespace (ASCII SP and HTAB). */
+const trimOptionalWhitespace = (value) => {
+  let start = 0;
+  let end = value.length;
+
+  while (start < end && (value[start] === " " || value[start] === "\t")) {
+    start += 1;
+  }
+
+  while (end > start && (value[end - 1] === " " || value[end - 1] === "\t")) {
+    end -= 1;
+  }
+
+  return value.slice(start, end);
+};
+
+/**
+ * Returns `null` for a request that cannot be parsed unambiguously (→ 400):
+ * no header terminator, a bare CR or LF, or a header line that is not
+ * `token ":" value`. Malformed lines are never skipped, so a policy-bearing
+ * header cannot hide behind one (OP-1). Duplicate Host/Origin lines are
+ * detected before insertion and reported, never overwritten.
+ */
 const parseHttpRequest = (data) => {
   const request = data.toString("utf8");
   const headerEnd = request.indexOf("\r\n\r\n");
@@ -114,23 +159,45 @@ const parseHttpRequest = (data) => {
   }
 
   const lines = request.slice(0, headerEnd).split("\r\n");
+
+  if (lines.some((line) => line.includes("\r") || line.includes("\n"))) {
+    return null;
+  }
+
   const [method, path] = lines[0].split(" ");
   const headers = new Map();
+  let duplicatePolicyHeader = false;
 
   for (const line of lines.slice(1)) {
     const separatorIndex = line.indexOf(":");
 
     if (separatorIndex === -1) {
+      return null;
+    }
+
+    const name = line.slice(0, separatorIndex);
+
+    if (!HTTP_TOKEN.test(name)) {
+      return null;
+    }
+
+    const key = name.toLowerCase();
+    const value = line.slice(separatorIndex + 1);
+
+    if (POLICY_HEADER_NAMES.includes(key)) {
+      if (headers.has(key)) {
+        duplicatePolicyHeader = true;
+      } else {
+        headers.set(key, trimOptionalWhitespace(value));
+      }
+
       continue;
     }
 
-    headers.set(
-      line.slice(0, separatorIndex).trim().toLowerCase(),
-      line.slice(separatorIndex + 1).trim(),
-    );
+    headers.set(key, value.trim());
   }
 
-  return { method, path, headers };
+  return { method, path, headers, duplicatePolicyHeader };
 };
 
 /**
@@ -404,6 +471,16 @@ export const createMotionBridge = ({ log = () => {} } = {}) => {
   };
 
   // TB-5 / CR-4: the first data chunk must carry the complete request.
+  // Rejection precedence (first match wins; every path rejects before any
+  // upgrade, Open charge, replay, or frame):
+  //   1. > 4096 B, unparseable, or malformed header line   → 400
+  //   2. duplicate Host or Origin line (OP-1)              → 400
+  //   3. method or path                                     → 404
+  //   4. not a WebSocket upgrade                            → 426
+  //   5. Host missing, empty, or not allowlisted (OP-2)     → 400
+  //   6. Origin present and not allowlisted (OP-3)          → 403
+  //   7. Open-client capacity                               → 503
+  // Origin absent is allowed (OP-4). The version lock is never consulted (OP-6).
   const processHandshake = (record, data) => {
     clearRecordTimer(record);
 
@@ -417,6 +494,13 @@ export const createMotionBridge = ({ log = () => {} } = {}) => {
 
     if (request === null) {
       increment(counters, "handshakeRejections");
+      reject(record, REJECTION_RESPONSES.badRequest);
+      return;
+    }
+
+    if (request.duplicatePolicyHeader) {
+      increment(counters, "handshakeRejections");
+      increment(counters, "duplicatePolicyHeaderRejections");
       reject(record, REJECTION_RESPONSES.badRequest);
       return;
     }
@@ -439,6 +523,23 @@ export const createMotionBridge = ({ log = () => {} } = {}) => {
     ) {
       increment(counters, "handshakeRejections");
       reject(record, REJECTION_RESPONSES.upgradeRequired);
+      return;
+    }
+
+    if (!ALLOWED_HOSTS.includes(request.headers.get("host"))) {
+      increment(counters, "handshakeRejections");
+      increment(counters, "hostPolicyRejections");
+      reject(record, REJECTION_RESPONSES.badRequest);
+      return;
+    }
+
+    if (
+      request.headers.has("origin") &&
+      !ALLOWED_ORIGINS.includes(request.headers.get("origin"))
+    ) {
+      increment(counters, "handshakeRejections");
+      increment(counters, "originPolicyRejections");
+      reject(record, REJECTION_RESPONSES.forbidden);
       return;
     }
 
