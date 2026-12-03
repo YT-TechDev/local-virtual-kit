@@ -90,10 +90,18 @@ requireMatch(
 
 // --- terminateBridgeAfterTrackerExit stops the in-process bridge ---
 
+// It stops the run's own bridge session (P3b-F01), and stopBridgeSession()
+// calls stopMotionBridgeServer() for the session it owns.
 requireMatch(
   source,
-  /terminateBridgeAfterTrackerExit[\s\S]{0,600}?stopMotionBridgeServer\s*\(\s*\)/u,
-  "terminateBridgeAfterTrackerExit must call stopMotionBridgeServer() to stop the in-process bridge",
+  /private\s+terminateBridgeAfterTrackerExit\s*\(\s*\):\s*void\s*\{[\s\S]{0,600}?this\.stopBridgeSession\s*\(\s*generation\s*\)/u,
+  "terminateBridgeAfterTrackerExit must call stopBridgeSession(generation) to stop the in-process bridge",
+);
+
+requireMatch(
+  source,
+  /private\s+stopBridgeSession\s*\([\s\S]{0,300}?stopMotionBridgeServer\s*\(\s*\)/u,
+  "stopBridgeSession() must call stopMotionBridgeServer() to stop the in-process bridge",
 );
 
 console.log(

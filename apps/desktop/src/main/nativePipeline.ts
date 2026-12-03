@@ -18,6 +18,7 @@ import {
   stopMotionBridgeServer,
   publishMotionFrameLine
 } from './motionBridgeServer'
+import { createTrackerStdoutReader, type TrackerStdoutReader } from './trackerStdoutFramer'
 
 const PREVIEW_DUMMY_URL = 'http://localhost:5173/?source=dummy'
 const PREVIEW_NATIVE_URL = 'http://localhost:5173/?source=native'
@@ -28,6 +29,12 @@ const FORCE_KILL_TIMEOUT_MS = 1_500
 const NO_FRAME_STARTUP_TIMEOUT_MS = 8_000
 const NO_FRAME_STARTUP_WARNING_MESSAGE =
   'No MotionFrame has been received yet since the native pipeline started. Check the tracker/camera configuration or rebuild the native tracker.'
+// P3b-F01: a start is refused while an earlier tracker, run, bridge session,
+// or stop is still unresolved. Fixed text; never interpolates private values.
+const PREVIOUS_TRACKER_UNRESOLVED_ERROR =
+  'The previous native tracker has not confirmed its exit yet. Stop the pipeline if it is still active, wait for the tracker to exit, then start again.'
+const TRACKER_EXIT_UNCONFIRMED_MESSAGE =
+  'Native MotionFrame pipeline stopped, but the native tracker has not confirmed its exit yet. A new start waits for that exit.'
 const MAX_STATUS_MESSAGE_LENGTH = 360
 const DEFAULT_CAMERA_FPS = 60
 const DEFAULT_CAMERA_WIDTH = 640
@@ -495,11 +502,23 @@ export async function queryNativeRuntimeCapabilities(): Promise<NativeRuntimeCap
 export class NativePipelineManager {
   private status = createInitialStatus()
   private trackerProcess: ChildProcessWithoutNullStreams | null = null
-  private trackerStdoutReader: RlInterface | null = null
+  // P3b-F01: trackers retired by a stop or quit without a confirmed exit (the
+  // force-kill timeout only requests SIGKILL). Each stays owned until its own
+  // 'exit', and no new start may begin before then, so this holds at most one.
+  private readonly unresolvedTrackerProcesses = new Set<ChildProcessWithoutNullStreams>()
+  private trackerStdoutReader: TrackerStdoutReader | null = null
   private trackerStderrReader: RlInterface | null = null
   private isStopping = false
   private noFrameStartupTimer: NodeJS.Timeout | null = null
   private hasReceivedMotionFrameSinceStart = false
+  // P3b-F01: each start that reaches bridge startup opens a new run. Its
+  // asynchronous callbacks act only while that run is current, and only the
+  // run that started a bridge session may stop it.
+  private lastRunGeneration = 0
+  private currentRunGeneration: number | null = null
+  private bridgeSessionGeneration: number | null = null
+  // One stop owns cleanup at a time; a repeated stop joins it.
+  private pendingStop: Promise<LvkRuntimeStatus> | null = null
   // Bounded, in-memory-only [helper-session] lifecycle evidence for the
   // current pipeline lifetime. Reset on every new pipeline start; never
   // persisted, never containing raw stderr outside the fixed matched forms.
@@ -530,6 +549,12 @@ export class NativePipelineManager {
       isActiveStatus(this.status.nativeTrackerStatus) ||
       isActiveStatus(this.status.motionBridgeStatus)
     ) {
+      return this.getStatus()
+    }
+
+    // P3b-F01: status values are no proof that the previous tracker is gone.
+    if (this.ownsUnresolvedResources()) {
+      this.status = { ...this.status, lastError: PREVIOUS_TRACKER_UNRESOLVED_ERROR }
       return this.getStatus()
     }
 
@@ -696,6 +721,7 @@ export class NativePipelineManager {
       return this.getStatus()
     }
 
+    const generation = this.beginRun()
     this.isStopping = false
     this.helperSessionDiagnostics = []
     this.status = {
@@ -715,7 +741,7 @@ export class NativePipelineManager {
 
     try {
       startMotionBridgeServer((error) => {
-        if (!this.isStopping) {
+        if (!this.isStopping && this.currentRunGeneration === generation) {
           this.clearNoFrameStartupTimer()
           this.status = {
             ...this.status,
@@ -723,8 +749,11 @@ export class NativePipelineManager {
             startupWarning: 'none',
             lastError: `Motion bridge server error: ${truncateStatusMessage(error.message)}`
           }
+          // The producer session ends with its bridge session.
+          this.trackerStdoutReader?.close()
+          this.trackerStdoutReader = null
           void this.terminateProcess(this.trackerProcess)
-          stopMotionBridgeServer()
+          this.stopBridgeSession(generation)
         }
       })
 
@@ -734,7 +763,7 @@ export class NativePipelineManager {
         stdio: ['pipe', 'pipe', 'pipe'],
         ...(trackerEnv ? { env: trackerEnv } : {})
       })
-      this.attachProcessHandlers('tracker', this.trackerProcess)
+      this.attachProcessHandlers('tracker', this.trackerProcess, generation)
 
       this.trackerStderrReader = createInterface({
         input: this.trackerProcess.stderr,
@@ -742,15 +771,13 @@ export class NativePipelineManager {
         terminal: false
       })
       this.trackerStderrReader.on('line', (line: string) => {
-        this.handleTrackerStderrLine(line)
+        if (this.currentRunGeneration === generation) {
+          this.handleTrackerStderrLine(line)
+        }
       })
 
-      this.trackerStdoutReader = createInterface({
-        input: this.trackerProcess.stdout,
-        crlfDelay: Infinity,
-        terminal: false
-      })
-      this.trackerStdoutReader.on('line', (line: string) => {
+      // TB-1/TB-2: bounded byte-level framing; one publication per line.
+      this.trackerStdoutReader = createTrackerStdoutReader(this.trackerProcess.stdout, (line) => {
         if (publishMotionFrameLine(line)) {
           this.handleValidMotionFrameReceived()
         }
@@ -779,6 +806,10 @@ export class NativePipelineManager {
         startupWarning: 'none',
         lastError: error instanceof Error ? error.message : 'Failed to start native pipeline.'
       }
+      // P3b-F02: retire this run and the bridge session it started directly.
+      // No status value is used to find them, and no tracker may exist yet.
+      this.retireCurrentRun()
+      this.stopBridgeSession(generation)
       void this.stop()
     }
 
@@ -786,16 +817,52 @@ export class NativePipelineManager {
   }
 
   async stop(): Promise<LvkRuntimeStatus> {
+    // P3b-F01: one cleanup owner at a time; a repeated stop joins it.
+    if (this.pendingStop !== null) {
+      return this.pendingStop
+    }
+
     if (
       !this.trackerProcess &&
+      this.currentRunGeneration === null &&
+      this.bridgeSessionGeneration === null &&
       !isActiveStatus(this.status.nativeTrackerStatus) &&
       !isActiveStatus(this.status.motionBridgeStatus)
     ) {
       return this.getStatus()
     }
 
+    const pendingStop: Promise<LvkRuntimeStatus> = this.stopOwnedPipeline().finally(() => {
+      if (this.pendingStop === pendingStop) {
+        this.pendingStop = null
+      }
+    })
+    this.pendingStop = pendingStop
+    return pendingStop
+  }
+
+  cleanupOnQuit(): void {
     this.isStopping = true
     this.clearNoFrameStartupTimer()
+    const bridgeGeneration = this.bridgeSessionGeneration
+
+    this.retireCurrentRun()
+
+    this.killProcess(this.trackerProcess)
+    this.retainIfUnresolved(this.trackerProcess)
+    this.trackerProcess = null
+
+    this.stopBridgeSession(bridgeGeneration)
+  }
+
+  // The body of the single owning stop. It owns exactly the tracker and the
+  // bridge session it captures here; it never clears or stops anything that
+  // replaced them.
+  private async stopOwnedPipeline(): Promise<LvkRuntimeStatus> {
+    this.isStopping = true
+    this.clearNoFrameStartupTimer()
+    const trackerProcess = this.trackerProcess
+    const bridgeGeneration = this.bridgeSessionGeneration
     try {
       this.status = {
         ...this.status,
@@ -804,21 +871,24 @@ export class NativePipelineManager {
         lastMessage: 'Stopping native MotionFrame pipeline.'
       }
 
-      this.trackerStdoutReader?.close()
-      this.trackerStdoutReader = null
-      this.trackerStderrReader?.close()
-      this.trackerStderrReader = null
+      // Readers, timer, and callbacks of the run stop before any signal.
+      this.retireCurrentRun()
 
-      await this.terminateProcess(this.trackerProcess)
-      stopMotionBridgeServer()
+      await this.terminateProcess(trackerProcess)
+      this.stopBridgeSession(bridgeGeneration)
 
-      this.trackerProcess = null
+      if (this.trackerProcess === trackerProcess) {
+        this.trackerProcess = null
+      }
       this.status = {
         ...this.status,
         nativeTrackerStatus: 'exited',
         motionBridgeStatus: 'exited',
         startupWarning: 'none',
         lastMessage: 'Native MotionFrame pipeline stopped.'
+      }
+      if (this.retainIfUnresolved(trackerProcess)) {
+        this.status = { ...this.status, lastMessage: TRACKER_EXIT_UNCONFIRMED_MESSAGE }
       }
     } finally {
       this.isStopping = false
@@ -827,30 +897,85 @@ export class NativePipelineManager {
     return this.getStatus()
   }
 
-  cleanupOnQuit(): void {
-    this.isStopping = true
-    this.clearNoFrameStartupTimer()
+  // P3b-F01: opens a new run. Callbacks of every earlier run are stale from
+  // here on, and this run owns the bridge session it is about to start, even
+  // before the start call returns (P3b-F02). Only called when nothing is
+  // unresolved, so an earlier tracker reference is one that already exited
+  // (an asynchronous spawn failure emits 'error' but no 'exit').
+  private beginRun(): number {
+    this.trackerProcess = null
+    this.lastRunGeneration += 1
+    this.currentRunGeneration = this.lastRunGeneration
+    this.bridgeSessionGeneration = this.lastRunGeneration
+    return this.lastRunGeneration
+  }
 
+  // Retires the current run: its stdout consumer is detached and its framing
+  // state reset, its stderr reader is closed, its startup timer is cleared,
+  // and its callbacks become stale. Idempotent.
+  private retireCurrentRun(): void {
+    this.currentRunGeneration = null
+    this.clearNoFrameStartupTimer()
     this.trackerStdoutReader?.close()
     this.trackerStdoutReader = null
     this.trackerStderrReader?.close()
     this.trackerStderrReader = null
+  }
 
-    this.killProcess(this.trackerProcess)
-    this.trackerProcess = null
+  // Stops the bridge session started by `generation`, and only that one.
+  // Idempotent; an old cleanup can never stop a newer session.
+  private stopBridgeSession(generation: number | null): void {
+    if (generation === null || this.bridgeSessionGeneration !== generation) {
+      return
+    }
 
+    this.bridgeSessionGeneration = null
     stopMotionBridgeServer()
+  }
+
+  // Keeps ownership of a retired tracker whose exit is not confirmed. Returns
+  // true when it is retained.
+  private retainIfUnresolved(childProcess: ChildProcessWithoutNullStreams | null): boolean {
+    if (!childProcess || hasExited(childProcess)) {
+      return false
+    }
+
+    this.unresolvedTrackerProcesses.add(childProcess)
+    return true
+  }
+
+  // True only for the tracker spawned by the current run and still owned by
+  // this manager: identity, not status, decides.
+  private ownsCurrentTracker(
+    generation: number,
+    childProcess: ChildProcessWithoutNullStreams
+  ): boolean {
+    return this.currentRunGeneration === generation && this.trackerProcess === childProcess
+  }
+
+  private ownsUnresolvedResources(): boolean {
+    return (
+      this.pendingStop !== null ||
+      this.currentRunGeneration !== null ||
+      this.bridgeSessionGeneration !== null ||
+      (this.trackerProcess !== null && !hasExited(this.trackerProcess)) ||
+      this.unresolvedTrackerProcesses.size > 0
+    )
   }
 
   private attachProcessHandlers(
     kind: 'tracker',
-    childProcess: ChildProcessWithoutNullStreams
+    childProcess: ChildProcessWithoutNullStreams,
+    generation: number
   ): void {
-    // tracker stdout is consumed by the readline interface created in start()
+    // tracker stdout is consumed by the bounded TB-1 reader created in start()
     // tracker stderr is consumed by the readline interface created in start()
 
-    childProcess.once('error', (error) => {
-      if (kind === 'tracker') {
+    // Persistent, not once(): a later 'error' (for example from a failed
+    // kill()) must never become an unhandled EventEmitter error, whichever
+    // tracker emitted it. Only the current run's own tracker changes state.
+    childProcess.on('error', (error) => {
+      if (kind === 'tracker' && this.ownsCurrentTracker(generation, childProcess)) {
         this.clearNoFrameStartupTimer()
         this.status = {
           ...this.status,
@@ -863,6 +988,8 @@ export class NativePipelineManager {
     })
 
     childProcess.once('exit', (code, signal) => {
+      // A confirmed exit releases a retired tracker's retained ownership.
+      this.unresolvedTrackerProcesses.delete(childProcess)
       if (kind === 'tracker' && this.trackerProcess === childProcess) {
         this.trackerProcess = null
         this.clearNoFrameStartupTimer()
@@ -884,8 +1011,14 @@ export class NativePipelineManager {
   private armNoFrameStartupTimer(): void {
     this.clearNoFrameStartupTimer()
     this.hasReceivedMotionFrameSinceStart = false
-    this.noFrameStartupTimer = setTimeout(() => {
-      this.noFrameStartupTimer = null
+    const generation = this.currentRunGeneration
+    const timer = setTimeout(() => {
+      if (this.noFrameStartupTimer === timer) {
+        this.noFrameStartupTimer = null
+      }
+      if (this.currentRunGeneration !== generation) {
+        return
+      }
       if (this.hasReceivedMotionFrameSinceStart || this.isStopping) {
         return
       }
@@ -898,6 +1031,7 @@ export class NativePipelineManager {
         lastMessage: NO_FRAME_STARTUP_WARNING_MESSAGE
       }
     }, NO_FRAME_STARTUP_TIMEOUT_MS)
+    this.noFrameStartupTimer = timer
   }
 
   private clearNoFrameStartupTimer(): void {
@@ -952,15 +1086,15 @@ export class NativePipelineManager {
     }
   }
 
+  // Callers have verified that the event came from the tracker this manager
+  // currently owns, so the current run (if still open) is that tracker's run.
   private terminateBridgeAfterTrackerExit(): void {
     if (this.isStopping) {
       return
     }
 
-    this.trackerStdoutReader?.close()
-    this.trackerStdoutReader = null
-    this.trackerStderrReader?.close()
-    this.trackerStderrReader = null
+    const generation = this.currentRunGeneration
+    this.retireCurrentRun()
 
     this.status = {
       ...this.status,
@@ -968,7 +1102,7 @@ export class NativePipelineManager {
       lastMessage: 'Native tracker stopped unexpectedly. Stopping the MotionFrame bridge.'
     }
 
-    stopMotionBridgeServer()
+    this.stopBridgeSession(generation)
 
     if (!this.isStopping) {
       this.status = {

@@ -222,10 +222,17 @@ requireMatch(
   "NativePipelineManager must define clearNoFrameStartupTimer(): void",
 );
 
+// stop() runs one owning stop (P3b-F01); that body clears the timer.
 requireMatch(
   pipelineSrc,
-  /async\s+stop\s*\(\s*\)[\s\S]{0,300}?this\.clearNoFrameStartupTimer\s*\(\s*\)/u,
-  "stop() must call this.clearNoFrameStartupTimer()",
+  /async\s+stop\s*\(\s*\)[\s\S]{0,800}?this\.stopOwnedPipeline\s*\(\s*\)/u,
+  "stop() must delegate to stopOwnedPipeline()",
+);
+
+requireMatch(
+  pipelineSrc,
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,300}?this\.clearNoFrameStartupTimer\s*\(\s*\)/u,
+  "stop() (stopOwnedPipeline) must call this.clearNoFrameStartupTimer()",
 );
 
 requireMatch(
@@ -236,7 +243,7 @@ requireMatch(
 
 requireMatch(
   pipelineSrc,
-  /childProcess\.once\s*\(\s*['"]error['"][\s\S]{0,200}?this\.clearNoFrameStartupTimer\s*\(\s*\)/u,
+  /childProcess\.on\s*\(\s*['"]error['"][\s\S]{0,200}?this\.clearNoFrameStartupTimer\s*\(\s*\)/u,
   "the tracker spawn error handler must call this.clearNoFrameStartupTimer()",
 );
 

@@ -5,13 +5,15 @@
 //   A. Active-status guard — isActiveStatus set and start() early-return contract.
 //   B. Start preflight error transitions — missing tracker, opencv without cascade.
 //   C. Successful start transition — isStopping reset, starting status, bridge start,
-//      tracker spawn, readline setup, publishMotionFrameLine, running status.
-//   D. Stop transition — early-return guard, isStopping set, stopping status,
-//      readline close, bridge stop, tracker termination, null ref, exited status,
-//      isStopping reset.
-//   E. Cleanup-on-quit — isStopping set, readline close, kill, null ref, bridge stop.
+//      tracker spawn, bounded stdout reader setup, publishMotionFrameLine, running status.
+//   D. Stop transition — early-return guard, pending-stop join, isStopping set,
+//      stopping status, run retirement (reader close), owned bridge-session stop,
+//      tracker termination, null ref, exited status, isStopping reset.
+//   E. Cleanup-on-quit — isStopping set, run retirement, kill, unresolved retention,
+//      null ref, owned bridge-session stop.
 //   F. Unexpected exit/error transitions — tracker error, tracker unexpected exit,
-//      in-process bridge server error, stdout not logged directly.
+//      in-process bridge server error, current-tracker ownership, stdout not logged
+//      directly.
 //   G. Termination hardening — settle helper, SIGTERM/SIGKILL, killProcess guard.
 //
 // Source-level only. No Electron, no child_process spawn, no transpilation.
@@ -181,20 +183,29 @@ requireMatch(
   "start() must spawn tracker using trackerExecutablePath and trackerArgs",
 );
 
-// Tracker stdout must be consumed by a readline interface
-const readlineOnTrackerStdout = src.match(
-  /createInterface\s*\(\s*\{[\s\S]{0,200}?input:\s*this\.trackerProcess\.stdout/u,
+// Tracker stdout must be consumed by the bounded byte-level reader (P3b TB-1),
+// never by readline.
+const boundedReaderOnTrackerStdout = src.match(
+  /this\.trackerStdoutReader\s*=\s*createTrackerStdoutReader\s*\(\s*this\.trackerProcess\.stdout\s*,/u,
 );
-if (!readlineOnTrackerStdout) {
+if (!boundedReaderOnTrackerStdout) {
   fail(
-    "start() must create a readline interface with input: this.trackerProcess.stdout",
+    "start() must consume tracker stdout with createTrackerStdoutReader(this.trackerProcess.stdout, ...)",
   );
 }
 
-// readline lines must be published via publishMotionFrameLine
+if (
+  /createInterface\s*\(\s*\{[\s\S]{0,200}?input:\s*this\.trackerProcess\.stdout/u.test(
+    src,
+  )
+) {
+  fail("start() must not create a readline interface on tracker stdout");
+}
+
+// Each framed line is published once; only an accepted frame counts (TB-2)
 requireMatch(
-  /publishMotionFrameLine\s*\(\s*line\s*\)/u,
-  "start() must call publishMotionFrameLine(line) for each readline line",
+  /createTrackerStdoutReader\s*\([\s\S]{0,120}?if\s*\(\s*publishMotionFrameLine\s*\(\s*line\s*\)\s*\)\s*\{\s*this\.handleValidMotionFrameReceived\s*\(\s*\)/u,
+  "start() must call publishMotionFrameLine(line) once per framed line and handleValidMotionFrameReceived() only when it returns true",
 );
 
 // After successful start, status must transition to running
@@ -226,12 +237,25 @@ if (!stopEarlyReturn) {
   );
 }
 
-// stop() must set isStopping = true
+// stop() joins a pending stop and otherwise runs one owning stop (P3b-F01)
+const stopJoinsPendingStop = src.match(
+  /async\s+stop\s*\(\s*\)[\s\S]{0,200}?if\s*\(\s*this\.pendingStop\s*!==\s*null\s*\)\s*\{\s*return\s+this\.pendingStop/u,
+);
+if (!stopJoinsPendingStop) {
+  fail("stop() must return the pending stop when one is in progress");
+}
+
+requireMatch(
+  /async\s+stop\s*\(\s*\)[\s\S]{0,800}?this\.stopOwnedPipeline\s*\(\s*\)[\s\S]{0,200}?this\.pendingStop\s*=\s*pendingStop/u,
+  "stop() must run stopOwnedPipeline() and record it as the pending stop",
+);
+
+// The owning stop must set isStopping = true
 const stopSetsIsStopping = src.match(
-  /async\s+stop\s*\(\s*\)[\s\S]{0,600}?this\.isStopping\s*=\s*true/u,
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,200}?this\.isStopping\s*=\s*true/u,
 );
 if (!stopSetsIsStopping) {
-  fail("stop() must set this.isStopping = true");
+  fail("stop() (stopOwnedPipeline) must set this.isStopping = true");
 }
 
 // stop() must set tracker status to 'stopping' when trackerProcess exists
@@ -251,23 +275,44 @@ requireMatch(
   "stop() must set lastMessage to 'Stopping native MotionFrame pipeline.'",
 );
 
-// stop() must close the readline interface before terminating tracker
-const readlineCloseBeforeTerminate = src.match(
-  /async\s+stop[\s\S]{0,600}?trackerStdoutReader\?\.close\s*\(\s*\)[\s\S]{0,400}?terminateProcess\s*\(\s*this\.trackerProcess\s*\)/u,
+// Retiring a run closes both readers, clears the timer, and ends the run
+const retireClosesReaders = src.match(
+  /private\s+retireCurrentRun\s*\(\s*\):\s*void\s*\{\s*this\.currentRunGeneration\s*=\s*null\s*this\.clearNoFrameStartupTimer\s*\(\s*\)\s*this\.trackerStdoutReader\?\.close\s*\(\s*\)\s*this\.trackerStdoutReader\s*=\s*null\s*this\.trackerStderrReader\?\.close\s*\(\s*\)\s*this\.trackerStderrReader\s*=\s*null/u,
 );
-if (!readlineCloseBeforeTerminate) {
+if (!retireClosesReaders) {
   fail(
-    "stop() must close trackerStdoutReader before terminating the tracker process",
+    "retireCurrentRun() must end the run, clear the startup timer, and close and release both tracker readers",
   );
 }
 
-// stop() must call stopMotionBridgeServer() after terminating tracker
+// stop() must retire the run (closing trackerStdoutReader) before terminating
+// the tracker it captured
+const readerCloseBeforeTerminate = src.match(
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,200}?const\s+trackerProcess\s*=\s*this\.trackerProcess[\s\S]{0,600}?this\.retireCurrentRun\s*\(\s*\)[\s\S]{0,200}?await\s+this\.terminateProcess\s*\(\s*trackerProcess\s*\)/u,
+);
+if (!readerCloseBeforeTerminate) {
+  fail(
+    "stop() must retire the run (closing trackerStdoutReader) before terminating the captured tracker process",
+  );
+}
+
+// stop() must stop its own bridge session after terminating the tracker
 const stopBridgeAfterTerminate = src.match(
-  /await\s+this\.terminateProcess\s*\(\s*this\.trackerProcess\s*\)[\s\S]{0,200}?stopMotionBridgeServer\s*\(\s*\)/u,
+  /const\s+bridgeGeneration\s*=\s*this\.bridgeSessionGeneration[\s\S]{0,800}?await\s+this\.terminateProcess\s*\(\s*trackerProcess\s*\)\s*this\.stopBridgeSession\s*\(\s*bridgeGeneration\s*\)/u,
 );
 if (!stopBridgeAfterTerminate) {
   fail(
-    "stop() must call stopMotionBridgeServer() after awaiting terminateProcess(this.trackerProcess)",
+    "stop() must call stopBridgeSession(bridgeGeneration) after awaiting terminateProcess(trackerProcess)",
+  );
+}
+
+// A bridge session is stopped only by the run that owns it
+const stopBridgeSessionGuarded = src.match(
+  /private\s+stopBridgeSession\s*\(\s*generation:\s*number\s*\|\s*null\s*\):\s*void\s*\{\s*if\s*\(\s*generation\s*===\s*null\s*\|\|\s*this\.bridgeSessionGeneration\s*!==\s*generation\s*\)\s*\{\s*return\s*\}\s*this\.bridgeSessionGeneration\s*=\s*null\s*stopMotionBridgeServer\s*\(\s*\)/u,
+);
+if (!stopBridgeSessionGuarded) {
+  fail(
+    "stopBridgeSession(generation) must call stopMotionBridgeServer() only for the session it owns",
   );
 }
 
@@ -296,7 +341,7 @@ requireMatch(
 
 // isStopping must be reset to false after stopping
 const isStoppingFalseAfterStop = src.match(
-  /nativeTrackerStatus:\s*['"]exited['"][\s\S]{0,200}?this\.isStopping\s*=\s*false/u,
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,2000}?nativeTrackerStatus:\s*['"]exited['"][\s\S]{0,500}?\}\s*finally\s*\{\s*this\.isStopping\s*=\s*false/u,
 );
 if (!isStoppingFalseAfterStop) {
   fail("stop() must reset this.isStopping = false after setting exited status");
@@ -319,12 +364,12 @@ if (!cleanupSetsIsStopping) {
   fail("cleanupOnQuit() must set this.isStopping = true");
 }
 
-// cleanupOnQuit must close readline interface
+// cleanupOnQuit must retire the run, which closes trackerStdoutReader
 const cleanupClosesReader = src.match(
-  /cleanupOnQuit\s*\(\s*\)[\s\S]{0,400}?trackerStdoutReader\?\.close\s*\(\s*\)/u,
+  /cleanupOnQuit\s*\(\s*\)[\s\S]{0,400}?this\.retireCurrentRun\s*\(\s*\)/u,
 );
 if (!cleanupClosesReader) {
-  fail("cleanupOnQuit() must close trackerStdoutReader");
+  fail("cleanupOnQuit() must retire the run (closing trackerStdoutReader)");
 }
 
 // cleanupOnQuit must kill tracker
@@ -343,13 +388,21 @@ if (!cleanupNullTracker) {
   fail("cleanupOnQuit() must set trackerProcess to null");
 }
 
-// cleanupOnQuit must stop the in-process bridge
+// cleanupOnQuit must stop the in-process bridge session it owns
 const cleanupStopsBridge = src.match(
-  /cleanupOnQuit\s*\(\s*\)[\s\S]{0,800}?stopMotionBridgeServer\s*\(\s*\)/u,
+  /cleanupOnQuit\s*\(\s*\)[\s\S]{0,200}?const\s+bridgeGeneration\s*=\s*this\.bridgeSessionGeneration[\s\S]{0,600}?this\.stopBridgeSession\s*\(\s*bridgeGeneration\s*\)/u,
 );
 if (!cleanupStopsBridge) {
-  fail("cleanupOnQuit() must call stopMotionBridgeServer()");
+  fail(
+    "cleanupOnQuit() must call stopBridgeSession() for the bridge session it owns",
+  );
 }
+
+// cleanupOnQuit keeps ownership of a tracker whose exit is not confirmed
+requireMatch(
+  /cleanupOnQuit\s*\(\s*\)[\s\S]{0,600}?this\.killProcess\s*\(\s*this\.trackerProcess\s*\)\s*this\.retainIfUnresolved\s*\(\s*this\.trackerProcess\s*\)\s*this\.trackerProcess\s*=\s*null/u,
+  "cleanupOnQuit() must retain an unresolved tracker before releasing trackerProcess",
+);
 
 // ---------------------------------------------------------------------------
 // F. Unexpected exit/error transitions
@@ -379,15 +432,27 @@ requireMatch(
   "tracker unexpected exit must call terminateBridgeAfterTrackerExit()",
 );
 
-// terminateBridgeAfterTrackerExit must close readline and stop bridge server
+// terminateBridgeAfterTrackerExit must retire the run (closing the stdout
+// reader) and stop that run's bridge session
 const bridgeStopOnTrackerExit = src.match(
-  /terminateBridgeAfterTrackerExit[\s\S]{0,600}?trackerStdoutReader\?\.close[\s\S]{0,400}?stopMotionBridgeServer\s*\(\s*\)/u,
+  /private\s+terminateBridgeAfterTrackerExit\s*\(\s*\):\s*void\s*\{[\s\S]{0,200}?const\s+generation\s*=\s*this\.currentRunGeneration\s*this\.retireCurrentRun\s*\(\s*\)[\s\S]{0,400}?this\.stopBridgeSession\s*\(\s*generation\s*\)/u,
 );
 if (!bridgeStopOnTrackerExit) {
   fail(
-    "terminateBridgeAfterTrackerExit must close trackerStdoutReader and call stopMotionBridgeServer()",
+    "terminateBridgeAfterTrackerExit must retire the run (closing trackerStdoutReader) and call stopBridgeSession() for its session",
   );
 }
+
+// Tracker events change state only for the tracker the current run owns
+requireMatch(
+  /childProcess\.on\s*\(\s*['"]error['"]\s*,\s*\(\s*error\s*\)\s*=>\s*\{\s*if\s*\(\s*kind\s*===\s*['"]tracker['"]\s*&&\s*this\.ownsCurrentTracker\s*\(\s*generation\s*,\s*childProcess\s*\)\s*\)/u,
+  "the tracker 'error' listener must stay attached and act only for the current run's own tracker",
+);
+
+requireMatch(
+  /private\s+ownsCurrentTracker\s*\([\s\S]{0,200}?return\s+this\.currentRunGeneration\s*===\s*generation\s*&&\s*this\.trackerProcess\s*===\s*childProcess/u,
+  "ownsCurrentTracker() must compare the run generation and the tracker identity",
+);
 
 // In-process bridge server error must guard with !this.isStopping
 requireMatch(
@@ -413,11 +478,17 @@ if (!bridgeServerErrorTerminatesTracker) {
   fail("startMotionBridgeServer error callback must terminate trackerProcess");
 }
 
-// tracker stdout must NOT be logged directly (consumed via readline instead)
+// tracker stdout must NOT be logged directly (consumed via the bounded reader)
 requireMatch(
-  /tracker\s+stdout\s+is\s+consumed\s+by\s+the\s+readline/u,
-  "attachProcessHandlers must document that tracker stdout is consumed by the readline interface",
+  /tracker\s+stdout\s+is\s+consumed\s+by\s+the\s+bounded\s+TB-1\s+reader/u,
+  "attachProcessHandlers must document that tracker stdout is consumed by the bounded TB-1 reader",
 );
+
+if (/trackerProcess\??\.stdout\??\.(?:on|once|addListener)\s*\(/u.test(src)) {
+  fail(
+    "nativePipeline.ts must not read tracker stdout outside the bounded reader",
+  );
+}
 
 // ---------------------------------------------------------------------------
 // G. Termination hardening
@@ -425,22 +496,25 @@ requireMatch(
 
 // stop() must reset isStopping = false in a finally block
 const isStoppingResetInFinally = src.match(
-  /async\s+stop\s*\(\s*\)[\s\S]{0,2000}?finally\s*\{[\s\S]{0,200}?this\.isStopping\s*=\s*false/u,
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,2000}?finally\s*\{[\s\S]{0,200}?this\.isStopping\s*=\s*false/u,
 );
 if (!isStoppingResetInFinally) {
   fail("stop() must reset this.isStopping = false inside a finally block");
 }
 
-// stop() must null tracker ref and set exited status before the finally block
+// stop() must null its own tracker ref and set exited status before the
+// finally block; a tracker that replaced it is never cleared (P3b-F01)
 const nullRefInsideTry = src.match(
-  /async\s+stop\s*\(\s*\)[\s\S]{0,2000}?this\.trackerProcess\s*=\s*null[\s\S]{0,300}?finally/u,
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,2000}?if\s*\(\s*this\.trackerProcess\s*===\s*trackerProcess\s*\)\s*\{\s*this\.trackerProcess\s*=\s*null[\s\S]{0,600}?\}\s*finally/u,
 );
 if (!nullRefInsideTry) {
-  fail("stop() must null trackerProcess before the finally block");
+  fail(
+    "stop() must null trackerProcess, only while it is still the captured tracker, before the finally block",
+  );
 }
 
 const exitedStatusInsideTry = src.match(
-  /async\s+stop\s*\(\s*\)[\s\S]{0,2000}?nativeTrackerStatus:\s*['"]exited['"][\s\S]{0,100}?motionBridgeStatus:\s*['"]exited['"][\s\S]{0,300}?finally/u,
+  /private\s+async\s+stopOwnedPipeline\s*\(\s*\)[\s\S]{0,2000}?nativeTrackerStatus:\s*['"]exited['"][\s\S]{0,100}?motionBridgeStatus:\s*['"]exited['"][\s\S]{0,450}?\}\s*finally/u,
 );
 if (!exitedStatusInsideTry) {
   fail(
@@ -526,19 +600,20 @@ console.log(
     "  C. Successful start transition — isStopping reset to false; starting status set before bridge start; " +
     "startMotionBridgeServer() called before tracker spawn; " +
     "tracker spawned with trackerExecutablePath and trackerArgs; " +
-    "readline interface reads tracker stdout and calls publishMotionFrameLine(line); " +
+    "bounded createTrackerStdoutReader (not readline) reads tracker stdout and calls publishMotionFrameLine(line) once per line; " +
     "running status set with native preview URL.\n" +
     "  D. Stop transition — early return when no tracker process and no active statuses; " +
-    "isStopping set to true; stopping status and message set; readline closed before terminate; " +
-    "tracker terminated via terminateProcess; stopMotionBridgeServer() called after; " +
-    "tracker ref nulled; exited status and stopped message set; isStopping reset in finally.\n" +
-    "  E. Cleanup-on-quit — isStopping set; readline closed; tracker killed; " +
-    "tracker ref nulled; stopMotionBridgeServer() called.\n" +
+    "a pending stop is joined; isStopping set to true; stopping status and message set; run retired (stdout reader closed) before terminate; " +
+    "captured tracker terminated via terminateProcess; owned bridge session stopped after; " +
+    "tracker ref nulled only if unchanged; exited status and stopped message set; isStopping reset in finally.\n" +
+    "  E. Cleanup-on-quit — isStopping set; run retired; tracker killed and retained until exit; " +
+    "tracker ref nulled; owned bridge session stopped.\n" +
     "  F. Unexpected exit/error — tracker error sets nativeTrackerStatus='error' with truncated description; " +
     "tracker unexpected exit maps code===0 to 'exited' and non-zero to 'error', calls terminateBridgeAfterTrackerExit; " +
-    "terminateBridgeAfterTrackerExit closes readline and calls stopMotionBridgeServer(); " +
+    "terminateBridgeAfterTrackerExit retires the run and stops its bridge session; " +
+    "tracker 'error' listener stays attached and acts only for the current run's own tracker; " +
     "startMotionBridgeServer error callback guards !isStopping, sets motionBridgeStatus='error', terminates tracker; " +
-    "tracker stdout documented as consumed by readline (not logged directly).\n" +
+    "tracker stdout documented as consumed by the bounded TB-1 reader (not logged directly).\n" +
     "  G. Termination hardening — stop() resets isStopping in finally block; " +
     "tracker ref nulled and exited status set before finally; " +
     "terminateProcess() uses local settle() helper; settle() clears timeout and removes exit listener; " +
