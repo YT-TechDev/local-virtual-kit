@@ -36,6 +36,8 @@ When changing the schema, update all affected producers and consumers in the sam
 - native serializer draft or implementation
 - this document
 
+Exception (MotionFrame v2 only, owner decision OD-D2): v2 is introduced through a staged, consumer-first sequence instead of one atomic PR. The invariant is that no commit on `main` lets an in-repository producer emit a schema version that an in-repository consumer rejects. See §10.9.
+
 ---
 
 ## 3. Current TypeScript Shape
@@ -196,3 +198,177 @@ If a breaking change is necessary:
 1. increment `schemaVersion`
 2. update all producers and consumers in the same PR
 3. include migration notes in this document
+
+MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exception in §2 (OD-D2): consumers gain v2 support before any producer can emit v2. v1 is not replaced or retired; v2 is an additional version. Retiring v1 would be a separate, separately authorized migration.
+
+---
+
+## 10. MotionFrame v2 (dormant)
+
+**Status:** the v2 types, validator, parser, projection, and synthetic v2 dummy generator exist in `@lvk/motion-protocol`. No other part of the repository uses them. Native Core does not emit v2. Neither bridge accepts v2. The Web Preview neither accepts nor renders v2. No runtime flag selects v2. Multi-region tracking is not enabled.
+
+### 10.1 v1 compatibility
+
+v2 does not change v1. The following exports keep their signatures and behavior:
+
+- `MotionFrame` (still the v1 type, not a union)
+- `MOTION_FRAME_SCHEMA_VERSION` (still `1`)
+- `createNeutralMotionFrame` and `createDummyMotionFrame` (still emit v1)
+- `isMotionFrame` and `isNativeMotionFrame` (still v1-only and lenient about unknown properties)
+- `parseNativeMotionFrameJson` (still v1-only; still returns the parsed object, unknown properties included; no size limit)
+
+These legacy entry points reject `schemaVersion: 2`. The new hardened parsing path is a separate API (§10.6).
+
+### 10.2 Shape
+
+```ts
+export type UpperBodyState =
+  | "observed"
+  | "partial"
+  | "no_detection"
+  | "unobserved"
+  | "unavailable"
+  | "failed";
+
+export type Direction3 = Vector3;
+
+export type UpperBodyParts = {
+  shoulderLine?: Direction3; // right shoulder -> left shoulder
+  leftUpperArm?: Direction3; // left shoulder -> left elbow
+  leftForearm?: Direction3; // left elbow -> left wrist
+  rightUpperArm?: Direction3; // right shoulder -> right elbow
+  rightForearm?: Direction3; // right elbow -> right wrist
+};
+
+export type UpperBodyRegion =
+  | {
+      state: "observed";
+      observationId: number;
+      ageMs: number;
+      parts: Required<UpperBodyParts>;
+    }
+  | {
+      state: "partial";
+      observationId: number;
+      ageMs: number;
+      parts: UpperBodyParts;
+    }
+  | { state: "no_detection"; observationId: number; ageMs: number }
+  | { state: "unobserved" | "unavailable" | "failed" };
+
+export type MotionFrameV2 = Omit<MotionFrame, "schemaVersion"> & {
+  schemaVersion: 2;
+  upperBody: UpperBodyRegion;
+};
+
+export type AnyMotionFrame = MotionFrame | MotionFrameV2;
+```
+
+All v1 fields keep their v1 meaning, accepted numeric domain, and serialization. `tracking.status` and `tracking.confidence` stay Face-specific. They never describe whole-body or upper-body quality.
+
+### 10.3 Upper-body state rules
+
+| `state`        | Meaning                                                  | `observationId` | `ageMs`   | `parts`         |
+| -------------- | -------------------------------------------------------- | --------------- | --------- | --------------- |
+| `observed`     | Current observation, all parts present                   | required        | required  | exactly 5 parts |
+| `partial`      | Current observation, some parts present                  | required        | required  | 1 to 4 parts    |
+| `no_detection` | Current observation, no usable upper body                | required        | required  | forbidden       |
+| `unobserved`   | Lane running; no current observation published           | forbidden       | forbidden | forbidden       |
+| `unavailable`  | Lane not running yet, or not running                     | forbidden       | forbidden | forbidden       |
+| `failed`       | Ordinary terminal Pose failure for this producer session | forbidden       | forbidden | forbidden       |
+
+Validation rules (stateless):
+
+- `observationId`: safe integer, `>= 1`.
+- `ageMs`: integer, `0` to `400` inclusive (`PUBLIC_MAX_OBSERVATION_AGE_MS`).
+- Every direction component is a finite number in `[-1, 1]`.
+- V-DIR: `abs(norm - 1) <= 1e-3`, evaluated in IEEE-754 double precision exactly as written.
+- V-HEMI: `shoulderLine.x > 0` (strict) whenever `shoulderLine` is present.
+- V-DEP: `leftForearm` requires `leftUpperArm`; `rightForearm` requires `rightUpperArm`.
+- A missing part is an omitted property. `null`, empty objects, zero vectors, sentinel numbers, unknown part names, and empty part sets are invalid.
+- v2 requires exact keys at every object level. Any unknown key rejects the frame, including `__proto__`, which `JSON.parse` creates as an own property.
+- Any state and field combination not in the table is invalid.
+
+Invalid input is rejected whole. Directions are never renormalized, values are never clamped, and missing observations are never synthesized.
+
+**Face and body independence.** Face Lost (`tracking.status: "lost"`) does not invalidate a valid upper-body observation in the same frame. Body states never change the meaning of the Face fields.
+
+### 10.4 Coordinates: Camera Frame C
+
+- Directions are unit vectors in Camera Frame C. It is right-handed and direction-only (no origin, no scale). Its axes are fixed to the camera and do not rotate with the subject.
+- +X points toward the right edge of the **unmirrored** camera image, +Y toward the top edge, and +Z from the scene toward the camera.
+- Part labels (`left…`, `right…`) name the subject's **anatomical** side, not an image side. An upright subject facing the camera has their anatomical left toward +X, so `shoulderLine.x > 0`.
+- All directions are absolute in Camera Frame C, not relative to the torso.
+- V-HEMI is a scope restriction. `shoulderLine` is published only while the torso faces the camera hemisphere. V-HEMI does **not** detect a mirrored capture source: a mirrored image yields a self-consistent mirror-world pose. v1 `face.position.x` mirrors the same way.
+- Backend conversion to Camera Frame C is a producer responsibility. Presentation mirroring is a renderer responsibility. Neither is implemented in this package.
+
+### 10.5 `observationId`, `ageMs`, and `failed`
+
+- `observationId` identifies one upper-body observation within one producer session. Repeated frames may carry the same id. It is not a capture sequence number or a helper request id. It does not persist across producer sessions.
+- `ageMs` is the producer-measured time, in whole milliseconds, from completion of the camera read of the observed frame to the snapshot taken for serialization. It is a lower bound on the true observation age. It excludes sensor exposure and driver buffering, serialization, pipes, bridges, sockets, browser delivery, and renderer scheduling.
+- The 400 ms bound is a publication and expiry contract. It is **not** a measured or guaranteed physical end-to-end latency. Consumer freshness rules (per-observation deadlines, high-water marks) belong to the consuming units, not to this package.
+- `failed` means that the Pose lane of this producer session failed terminally for an ordinary reason, and no further upper-body values will be published in that session. It says nothing about helper-process cleanup and never implies that cleanup succeeded.
+- A containment-integrity failure is never represented as `failed`, `unavailable`, or `unobserved`. Its public handling is stream suppression (owner decision OD-D11), owned by Native Core in a later unit.
+
+### 10.6 Hardened parser and projection API
+
+| Export                          | Purpose                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `parsePublicMotionFrameText`    | Bounded text parser for v1 and v2; returns a canonical projection                           |
+| `projectMotionFrameV1`          | Canonical copy of a valid v1 frame without unknown properties; throws `TypeError` otherwise |
+| `isMotionFrameV2`               | Strict v2 type guard (exact keys, state, and numeric rules)                                 |
+| `PUBLIC_MOTION_FRAME_MAX_BYTES` | `2048`: UTF-8 byte limit for one public MotionFrame text                                    |
+| `PUBLIC_MAX_OBSERVATION_AGE_MS` | `400`: maximum `upperBody.ageMs`                                                            |
+| `createDummyMotionFrameV2`      | Explicitly selected synthetic v2 generator (§10.8)                                          |
+
+`parsePublicMotionFrameText(text: unknown)` returns:
+
+```ts
+| { ok: true; version: 1; frame: MotionFrame }
+| { ok: true; version: 2; frame: MotionFrameV2 }
+| { ok: false; reason: "not_string" | "too_large" | "invalid_json" | "unsupported_version" | "invalid_frame" }
+```
+
+Processing order:
+
+1. Reject non-string input.
+2. Reject text longer than 2048 UTF-8 bytes **before** JSON parsing.
+3. `JSON.parse`. Duplicate keys keep the last value, as in standard JSON parsing. No custom grammar is used.
+4. Discriminate `schemaVersion` exactly: `1` or `2`. Anything else, including `"2"`, is `unsupported_version`.
+5. v1: existing lenient validation (`isMotionFrame`). v2: strict validation (`isMotionFrameV2`).
+6. Build a new canonical object by explicit allowlisted projection, and return only that object.
+
+Failure reasons are fixed strings. They never contain input text. The parser does not log.
+
+**UTF-8 accounting.** The limit counts UTF-8 bytes, not UTF-16 string length. Surrogate pairs count 4 bytes. Unpaired surrogates count 3 bytes, as if encoded as U+FFFD. Input longer than 2048 code units is rejected without scanning. The implementation uses only ECMAScript string operations, with no DOM, Node.js, Electron, React, or Three.js dependency.
+
+### 10.7 Canonical projection and privacy
+
+- The projection rebuilds every nested object, reading only allowlisted keys. It never spreads input objects and never returns the parsed object.
+- Key order: `schemaVersion, timestampMs, source, tracking, face, eyes, mouth, upperBody`. Inside `upperBody`: `state, observationId, ageMs, parts`. Part order: `shoulderLine, leftUpperArm, leftForearm, rightUpperArm, rightForearm`.
+- v1: unknown properties are accepted under the existing lenient rules (subject to the 2048-byte limit) and removed at every nesting level.
+- v2: unknown properties are rejected. The projection is still built independently of the validator.
+- The serialized projection of any accepted input is at most **1229 bytes**. That is a construction bound: every unconstrained number at the 25-character JSON maximum, `observationId` at 2^53−1, and `ageMs` at 400.
+- Raw landmarks, matrices, blendshapes, model indices, pixels, helper identifiers, request ids, paths, and diagnostics must never appear in a public frame. The projection guarantees that unapproved fields cannot survive re-serialization.
+
+**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Native transport callers (bridges, and the Web Preview native acceptance path) must additionally require `frame.source === "native"` after a successful parse. In this release no caller uses the new parser yet.
+
+### 10.8 Synthetic v2 dummy frames
+
+`createDummyMotionFrameV2(timestampMs?, observation?)` is a separate, explicitly selected development generator. `createDummyMotionFrame` remains the default and still emits v1.
+
+- `source` is `"dummy"`. Face fields equal `createDummyMotionFrame(timestampMs)`.
+- Without `observation`, `upperBody` is `{ state: "unobserved" }`. The generator never invents observation identity or timing.
+- With `observation: { observationId, ageMs }` (validated; out-of-range values throw `RangeError`), `upperBody` is `observed` with five deterministic synthetic directions that satisfy V-DIR, V-HEMI, and V-DEP.
+- It never accesses a camera, backend, model, or network. No application selects it automatically.
+
+### 10.9 Migration and rollback boundaries
+
+Consumer-first sequence (OD-D2): this shared protocol unit first, then the standalone bridge, the Electron bridge, and Web Preview acceptance, each adopting `parsePublicMotionFrameText`. Only after every consumer accepts v2, and every other required gate is satisfied, may a producer emit v2. Native output checkers keep using `parseNativeMotionFrameJson` for v1 output.
+
+- **Version selection:** a producer process chooses its schema version once, at startup, and never mixes versions within one session. Version locks, freshness state, and transport framing are consumer responsibilities in later units.
+- **Rollback:** before any dependent unit adopts it, this protocol unit can be reverted without affecting runtime behavior. After a v2 producer runs, returning to v1 needs a new producer session (and, for the standalone bridge, a bridge restart).
+
+### 10.10 Activation restrictions
+
+The v2 contract is dormant. It does not by itself enable multi-region tracking, Pose inference, camera use, v2 emission, or body rendering. Each activation level (native multi-region execution, public v2 emission, renderer-visible body, release) has separate gates owned by the project owner. All of them remain blocked. Nothing in this package selects or enables v2 at runtime.
