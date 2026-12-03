@@ -476,9 +476,9 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 
 **Gates.** AG-Priv also needs the Electron bridge policy (P3-O), so it is not satisfied by this unit alone. AG-Priv-M (manual OBS and browser Origin check) is not qualified.
 
-### 10.13 Electron in-process bridge (P3a)
+### 10.13 Electron in-process bridge (P3a) and pipeline producer (P3b)
 
-**Status:** `apps/desktop/src/main/motionBridgeServer.ts` validates, projects, and bounds its output like the standalone bridge. The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only. The exported functions and their synchronous call model are unchanged: `startMotionBridgeServer(onError?)`, `stopMotionBridgeServer()`, and `publishMotionFrameLine(line): boolean`. `nativePipeline.ts` is unchanged. This bridge does not enforce the Host and Origin policy of §10.12 yet (P3-O), and tracker stdout framing (TB-1) is not changed yet (P3b).
+**Status:** `apps/desktop/src/main/motionBridgeServer.ts` validates, projects, and bounds its output like the standalone bridge (P3a). The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only. The exported functions and their synchronous call model are unchanged: `startMotionBridgeServer(onError?)`, `stopMotionBridgeServer()`, and `publishMotionFrameLine(line): boolean`. P3b changes only the producer side, in `nativePipeline.ts` and its internal stdout framer `trackerStdoutFramer.ts`: tracker stdout is framed with the bounded rules of §10.11 (TB-1), each line is published once (TB-2), and every pipeline run owns its tracker and its bridge session (P3b-F01, P3b-F02). P3b does not change the bridge module. This bridge does not enforce the Host and Origin policy of §10.12 yet (P3-O).
 
 **Shared parser (OD-D5, OD-D8).** `@lvk/desktop` lists `@lvk/motion-protocol` (`workspace:*`) in `devDependencies`. electron-vite bundles `devDependencies` into the main-process output and externalizes only `dependencies`, so the parser is inlined into `out/main/index.js`. At runtime the app needs neither the workspace package, its `dist` directory, nor any repository path. Typechecking and building the desktop app therefore require `@lvk/motion-protocol` to be built first (`pnpm --filter @lvk/motion-protocol build`, as CI already does).
 
@@ -488,7 +488,7 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 - It returns `false` for rejected input and when no session is active. Rejected input changes no state and is never logged.
 - Rejected input includes JSON objects that only carry a `timestampMs`, dummy-source frames, and lines over 2048 bytes. Native Core always writes `source: "native"`.
 
-**Producer session.** One bridge start is one producer session and one server generation. In the desktop app, that is one tracker spawn.
+**Producer session.** One bridge start is one producer session and one server generation. In the desktop app, one pipeline run starts exactly one bridge session and spawns at most one tracker (see **Pipeline ownership** below).
 
 - The first accepted frame fixes the schema version. Frames of the other version are rejected.
 - `timestampMs` must strictly increase within the session.
@@ -511,22 +511,48 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 
 **Stop status and resource release.** `stopMotionBridgeServer()` is a synchronous request. When the pipeline reports `motionBridgeStatus: "exited"`, the listener is closed, but old sockets may still be closing. Their capacity is released on their `'close'` events. The pipeline status contract is unchanged.
 
-**Retained payload budget.** The adopted budget is 106 240 B (§10.11). It applies once to all server generations together, not once per generation. In this unit the bridge itself retains at most:
+**Tracker stdout (P3b, TB-1 and TB-2).** The pipeline reads tracker stdout with a byte-level framer instead of `readline`. Tracker stderr keeps its `readline` reader. The framing rules are those of §10.11 for stdin:
+
+- LF is the only delimiter. A line may be at most 2048 bytes, and a trailing CR counts toward the limit; the CR is stripped only after the size check.
+- An oversized line is counted once and dropped, and framing resumes after the next LF. An oversized line still being discarded at EOF is not counted again.
+- Each complete line is decoded with a fatal UTF-8 decoder, including multibyte sequences split across chunks. Invalid UTF-8 is counted and dropped, never replaced. A BOM is not stripped, as in P2: a BOM-only line is blank, and a BOM-prefixed frame is rejected by the parser.
+- Empty and whitespace-only lines are ignored. An unterminated line at stdout EOF is counted and dropped, never parsed.
+- The carry is one owned 2048-byte allocation. Input chunks are never retained.
+- Each eligible line is passed to `publishMotionFrameLine` exactly once and synchronously. Only a `true` result counts as a received MotionFrame, so rejected lines never clear the no-frame startup warning.
+- Stdout is never paused, throttled, or queued because of clients. There is no drain wait and no retry queue; a slow client is disconnected by the bridge (§10.11).
+- The overflow, invalid-UTF-8, and EOF-partial counters are private bounded integers. They are not status fields, are never logged, and raw stdout is never stored or logged.
+
+**Pipeline ownership (P3b-F01).** The bridge API carries no session token, so the pipeline enforces ownership. Each start opens a new run, which owns the tracker it spawns, that tracker's stdout and stderr readers, its no-frame startup timer, and the bridge session it starts.
+
+- A retired run's callbacks change nothing: stdout data and EOF, stderr lines, tracker `'error'` and `'exit'`, bridge `onError`, and the startup timer. Only the current run's own tracker changes tracker status.
+- Retiring a run detaches its stdout reader, resets its framing state, closes its stderr reader, and clears its timer. A retired tracker's stdout keeps draining and its output is discarded.
+- One stop owns cleanup at a time; a repeated stop returns the same pending result. Stop retires the run before signalling, terminates only the tracker it captured, stops only the bridge session it captured, and clears the pipeline's tracker reference only while it still refers to that tracker. Old cleanup cannot stop a newer bridge session or clear a newer tracker.
+- Termination escalation is unchanged: `SIGTERM`, then `SIGKILL` after 1500 ms. Each tracker has exactly one termination sequence. A stop that follows a bridge failure joins the sequence the failure started, and a sequence that already escalated is not restarted. The force-kill timeout is not treated as a confirmed exit. A tracker without a confirmed `'exit'` stays owned, the stop result keeps the `exited` status values but says in `lastMessage` that the exit is unconfirmed, and `start()` changes nothing except a fixed `lastError` until that tracker exits.
+- Quit cleanup kills the tracker, retires the run, and stops the bridge session it owns.
+- Every tracker keeps its `'error'` listener, and its stdout keeps an error absorber, so a late error is never an unhandled event.
+- The public API stays synchronous, and the status contract is unchanged.
+
+**Startup failures (P3b-F02).** If spawning the tracker throws synchronously after the bridge session started, the run is retired and that bridge session is stopped directly. This does not depend on status values. The status keeps the spawn error (`error` for both components), and a later stop changes nothing. An asynchronous spawn failure (`'error'` without `'exit'`) also retires the run and stops its bridge session. A bridge bind failure detaches the run's stdout reader, stops its bridge session, and terminates its tracker. The run ends when that tracker exits, and the tracker stays owned until then. The next start opens a fresh session: a new listener, clean framing, a new version lock and timestamp domain, and no replayed frame. There are no retries or fallbacks.
+
+**Retained payload budget.** The adopted budget is 106 240 B (§10.11). It applies once to all server generations and pipeline runs together, not once per generation or run. The Electron path retains at most:
 
 - Open client queues: 8 × 8192 B.
 - Handshake input: 8 × 4096 B.
 - Rejection output: 24 × 160 B.
-- One cached v1 frame: 1233 B or less.
+- Producer carry: 2048 B. At most one stdout reader is attached at a time, and a retired reader holds no carry.
+- One cached v1 frame: 1233 B or less, budgeted as 2048 B.
 
-The 2048 B producer carry is reserved for the P3b stdout framer. The pipeline still reads tracker stdout with `readline`, which has no line bound. The complete Electron stdout path is therefore **not** bounded until P3b. Runtime overhead, transient per-line allocations, OS socket and pipe buffers, and browser queues are not covered. No process memory or shutdown-time limit is claimed.
+This is **not** a process memory limit. It does not cover Node.js and Electron runtime overhead or transient per-chunk and per-line allocations. It also does not cover the bounded number of records, timers, listeners, and retained tracker handles, or OS socket and pipe buffers and browser queues. Tracker stderr is outside the budget: its `readline` reader is unchanged and has no line bound. Event-loop delay and stdout pipe backpressure are not eliminated. No process memory, latency, or shutdown-time limit is claimed.
 
 **Runtime qualification.** `tools/check-electron-motion-bridge-bounds.mjs` builds the bridge with electron-vite into a temporary directory outside the repository. It runs the built output with in-memory fake sockets and with real loopback sockets. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1 (`ELECTRON_RUN_AS_NODE=1`). On both, `destroy()` leaves queued output and pending write callbacks in place, all of them are released by `'close'`, and none run after it. Node's own connection count drops at `destroy()`, so it is not relied on. No Electron window, packaged app, tracker, or camera was used.
 
-**Known limits outside this unit.**
+`tools/check-electron-native-stdout-framing.mjs` (P3b) builds the stdout framer and the pipeline with electron-vite into a temporary directory outside the repository. It builds the pipeline twice: once with the bridge module external, so calls into the real built bridge can be recorded, and once with the bridge inlined as in the app. It runs them with fake processes, streams, sockets, and timers. It compares the framer with the P2 framer over seeded random streams and also spawns a local Node.js fixture over real pipes. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1. On Windows, a child's stdout EOF reaches the parent only when the child exits, and that exit retires the run first. EOF accounting is therefore qualified with fake streams. No Electron window, packaged app, native tracker, camera, or OBS was used.
 
-- Tracker stdout framing and stdout generation ownership belong to P3b. Through its API, the bridge cannot tell an old tracker's line from a new one. The current pipeline closes the old stdout reader before it can start a new tracker.
-- `nativePipeline.ts` calls `stopMotionBridgeServer()` from a tracker `'error'` handler that does not check which tracker emitted it. Such a call stops the current session safely, with no data or capacity leak. It is a pipeline liveness issue and is not fixed here.
-- If spawning the tracker throws synchronously, the pipeline's `stop()` returns early and the bridge session stays active. The next pipeline start reuses that session, because start is idempotent. No frame was accepted in it, so no state carries over.
+**Known limits.**
+
+- A tracker that never confirms its exit keeps `start()` refused until it exits or the app quits. There is no automatic recovery.
+- Tracker stderr is still read by `readline` without a line bound.
+- The stdout reader never pauses the tracker, so event-loop delay and OS pipe buffering remain the only backpressure. No latency bound is claimed.
 - Host and Origin policy: P3-O.
 
 **Approved v1 behavior changes (OD-D5, OD-D12).**
@@ -536,3 +562,9 @@ The 2048 B producer carry is reserved for the P3b stdout framer. The pipeline st
 - Clients and handshakes are capped, and slow clients are disconnected.
 - Rejected sockets are destroyed after a 1000 ms linger.
 - Stop destroys every connection, not only upgraded clients.
+
+**Tracker stdout behavior changes (P3b, TB-1).**
+
+- Only LF ends a line; a lone CR no longer does.
+- Lines over 2048 bytes and lines with invalid UTF-8 are dropped before publication.
+- An unterminated final line at stdout EOF is dropped.
