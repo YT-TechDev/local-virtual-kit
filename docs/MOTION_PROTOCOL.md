@@ -205,7 +205,7 @@ MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exce
 
 ## 10. MotionFrame v2 (dormant)
 
-**Status:** the v2 types, validator, parser, projection, and synthetic v2 dummy generator exist in `@lvk/motion-protocol`. The standalone development bridge (`tools/motion-ws-bridge.mjs`) uses the hardened parser and can relay synthetic v2 input (§10.11). The Electron in-process bridge uses the same parser and can relay v2 if its producer emits it (§10.13). Native Core does not emit v2. The Web Preview neither accepts nor renders v2. No runtime flag selects v2. Multi-region tracking is not enabled.
+**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Electron in-process bridge can relay canonical v1 and v2 (§10.11, §10.13). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core still emits v1. Multi-region tracking and v2 producer activation remain gated.
 
 ### 10.1 v1 compatibility
 
@@ -351,7 +351,7 @@ Failure reasons are fixed strings. They never contain input text. The parser doe
 - The serialized projection of any accepted input is at most **1229 bytes**. That is a construction bound: every unconstrained number at the 25-character JSON maximum, `observationId` at 2^53−1, and `ageMs` at 400.
 - Raw landmarks, matrices, blendshapes, model indices, pixels, helper identifiers, request ids, paths, and diagnostics must never appear in a public frame. The projection guarantees that unapproved fields cannot survive re-serialization.
 
-**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Native transport callers (bridges, and the Web Preview native acceptance path) must additionally require `frame.source === "native"` after a successful parse. The standalone development bridge (§10.11) and the Electron bridge (§10.13) do this. The Web Preview does not use it yet.
+**Native-source requirement.** The general schema accepts both `source: "native"` and `source: "dummy"`. Both bridges and the Web Preview native path require `frame.source === "native"` after a successful parse.
 
 ### 10.8 Synthetic v2 dummy frames
 
@@ -369,7 +369,7 @@ Failure reasons are fixed strings. They never contain input text. The parser doe
 
 Consumer-first sequence (OD-D2): this shared protocol unit first, then the standalone bridge, the Electron bridge, and Web Preview acceptance, each adopting `parsePublicMotionFrameText`. Only after every consumer accepts v2, and every other required gate is satisfied, may a producer emit v2. Native output checkers keep using `parseNativeMotionFrameJson` for v1 output.
 
-- **Version selection:** a producer process chooses its schema version once, at startup, and never mixes versions within one session. Version locks, freshness state, and transport framing are consumer responsibilities in later units.
+- **Version selection.** A producer process chooses its schema version once at startup. The bridges lock the version per producer session. Web Preview locks the version per WebSocket connection (§10.14).
 - **Rollback:** before any dependent unit adopts it, this protocol unit can be reverted without affecting runtime behavior. After a v2 producer runs, returning to v1 needs a new producer session (and, for the standalone bridge, a bridge restart).
 
 ### 10.10 Activation restrictions
@@ -589,3 +589,23 @@ Over real loopback, it checks the fixed endpoint, allowed and rejected requests,
 - Only LF ends a line; a lone CR no longer does.
 - Lines over 2048 bytes and lines with invalid UTF-8 are dropped before publication.
 - An unterminated final line at stdout EOF is dropped.
+
+### 10.14 Web Preview native acceptance and observation freshness (P4)
+
+The native WebSocket path uses `parsePublicMotionFrameText`. It accepts canonical v1 and v2 with `source: "native"` and applies the 2048-byte UTF-8 limit before JSON parsing. v1 keeps its existing numeric validation, and the projection drops unknown v1 properties at every level. v2 requires the exact public shape.
+
+The first valid frame locks the connection to its schema version. Every accepted `timestampMs` must be strictly greater than the last accepted timestamp. Rejected frames leave the accepted frame, version and timestamp, body state, accepted-frame metrics, and whole-frame stale timer as they were. Rejections are counted privately with saturation. A valid frame with a body-only anomaly still updates Face, frame metrics, timestamp ordering, and the whole-frame stale timer.
+
+Web Preview samples the renderer's monotonic `performance.now()` once at message-handler entry. For receipt time `r` and producer `ageMs = a`, the candidate deadline is `r + (400 - a)`. A valid repeat of the current observation can only tighten its deadline, using the minimum of the established and candidate deadlines. The producer timestamp is only for ordering. The 400 ms contract excludes unknown delays from capture, serialization, transport, and scheduling and provides no physical end-to-end latency guarantee.
+
+- `observed` and `partial` supply usable parts through the inclusive deadline when their observation id equals the connection high-water mark. `readUpperBody()` evaluates the deadline at each use, including when no further messages arrive. The first evaluation after expiry releases the observation data and keeps only its id and deadline, so a later frame cannot revive the same id.
+- Higher ids establish a new deadline and release the previous parts. A newer `no_detection` advances the high-water mark without supplying parts. Lower ids make that frame's effective body `unobserved`.
+- Repeated ids require non-decreasing age, identical state, and identical canonical parts. An inconsistent repeat makes the effective body `unobserved` while preserving the last valid observation and deadline. Missing parts stay absent.
+- `unobserved` and `unavailable` temporarily invalidate usable parts while preserving the high-water mark and deadline. A valid repeat can recover only within the original non-extending deadline. `failed` releases the observation data, latches for the remainder of the connection, and counts each subsequent non-failed body state as a violation. Valid Face data continues to flow.
+- One observation and a fixed set of saturating counters give O(1) retention. A disconnect retires the whole connection. Reconnect, source switch, enable toggle, and unmount discard the old session state. An open connection's 1800 ms whole-frame stale fallback only clears its displayed Face frame and evaluates existing body expiry. Its version, timestamp, observation high-water mark, and terminal latch persist. Reconnect uses the existing 1000 ms delay.
+
+The Face path receives the existing Face fields with their actual schema version. The upper-body read boundary supplies effective data for future F1 consumption, while avatar rendering continues to use the existing Face mapping. v1 supplies no body capability.
+
+**Deterministic evidence.** On Node.js 24.22.3, `tools/check-web-preview-motionframe-v2-acceptance.mjs` passed 34 cases against the production acceptance, freshness, connection, and hook code with an injected clock and fake WebSockets. Phase D-R1 S1–S14 passed, including the inclusive deadline, S9's deadline of 1314.2 ms and S10's deadline of 380 ms. N18 rejected both ASCII and multibyte input at 2049 bytes before `JSON.parse` and the checker accepted schema-valid 2048-byte input. The checker also covered both version-mix directions, the accepted-frame metrics, sticky failure, and retired socket and timer isolation.
+
+**Gates.** P4 is dormant consumer support (AL-0). AG-P requires integration and verification of P1 through P4 on `main`. AG-Priv is satisfied by P2-O and P3-O. AG-Priv-M remains unqualified and AL-1 through AL-4 remain blocked.

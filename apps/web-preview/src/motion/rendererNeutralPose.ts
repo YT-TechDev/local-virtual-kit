@@ -13,7 +13,7 @@ export const canCaptureNativeNeutralPose = ({
   nativeStatus,
   source,
 }: {
-  nativeFrame: MotionFrame | null;
+  nativeFrame: Pick<MotionFrame, "tracking"> | null;
   nativeStatus: NativeMotionConnectionStatus;
   source: PreviewSource;
 }): boolean => {
