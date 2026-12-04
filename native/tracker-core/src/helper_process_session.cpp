@@ -2695,6 +2695,11 @@ void HelperProcessSession::testOnlyRunEmergencyResolveChildOwnership() {
   emergencyResolveChildOwnership();
 }
 
+void HelperProcessSession::testOnlySetLastRequestId(
+    std::uint64_t lastRequestId) {
+  nextRequestId_ = lastRequestId;
+}
+
 namespace test_seam {
 // Shared (platform-independent) flag and throw site both live in this TU, so a
 // single definition here covers both platforms.
@@ -2873,6 +2878,28 @@ bool isSupportedHelperStderrPolicy(HelperStderrPolicy policy) {
   return policy == HelperStderrPolicy::StrictPrefixedDiagnostics ||
          policy == HelperStderrPolicy::BoundedOpaqueDiscard;
 }
+
+// v0.16.0 Phase E / E4b (Phase C R2/R3): closed result-kind validity and
+// identity/transport consistency, checked before child launch. Pose requires
+// the exact Pose ready identity and frame transport; the Pose identity is
+// never valid for a FaceV1 session. Every configuration valid before E4b is a
+// FaceV1 configuration without the (then unsupported) Pose identity, so it
+// stays valid.
+bool isConsistentHelperResultConfiguration(const HelperSessionConfig& config) {
+  switch (config.resultKind) {
+    case HelperResultKind::FaceV1:
+      return config.expectedReadySource != kMediaPipePoseLandmarkerReadySource;
+    case HelperResultKind::Pose:
+      return config.expectedReadySource ==
+                 kMediaPipePoseLandmarkerReadySource &&
+             config.enableFrameTransport;
+  }
+  return false;  // Unsupported enum value: reject before platformLaunch().
+}
+
+// The largest request id whose decimal text round-trips through the parser's
+// signed 64-bit integer domain (PV-5).
+constexpr std::uint64_t kMaxPoseRequestId = 9223372036854775807ull;
 
 }  // namespace
 
@@ -3155,6 +3182,15 @@ bool HelperProcessSession::start() {
     return false;
   }
 
+  // v0.16.0 Phase E / E4b: validate the closed result kind and its required
+  // ready identity and frame transport BEFORE launching a child (same shape
+  // as the checks above: MalformedMessage, no launch attempt).
+  if (!isConsistentHelperResultConfiguration(config_)) {
+    lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
+    state_ = HelperSessionState::Failed;
+    return false;
+  }
+
   // v0.13.0 (#568): select the final child argv before any child exists.
   // Mixed-mode configuration (extraArgs with ExactArguments, exactArguments
   // with SyntheticSession) and an unsupported invocationMode value all fail
@@ -3247,59 +3283,97 @@ HelperTrackOutcome HelperProcessSession::trackWithFrame(
   return trackInternal(frameTimestampMs, &frame);
 }
 
-HelperTrackOutcome HelperProcessSession::trackInternal(
-    long long frameTimestampMs, const FramePixelView* frame) {
-  HelperTrackOutcome outcome;
-
+bool HelperProcessSession::beginExchange(
+    long long frameTimestampMs,
+    const FramePixelView* frame,
+    ExchangeState& exchange) {
   if (state_ == HelperSessionState::Ready) {
     state_ = HelperSessionState::Running;
   }
   if (state_ != HelperSessionState::Running) {
     // Failed / Stopped / NotStarted: return not-ok immediately, no waiting.
-    return outcome;
+    return false;
   }
 
-  const std::uint64_t requestId = ++nextRequestId_;
+  exchange.requestId = ++nextRequestId_;
   // v0.13.0 (#616): diagnostic-only. writeMs ends at the result wait's own
   // deadline-setup sample, so this is the only extra clock read per exchange
   // besides the wait's successful-line sample.
   const long long writeStartMs = nowMs();
-  if (!writeControlLine(buildRequestLine(requestId, frameTimestampMs))) {
+  if (!writeControlLine(buildRequestLine(exchange.requestId, frameTimestampMs))) {
     lastDiagnostic_ = HelperDiagnosticCategory::ChildExit;
     state_ = HelperSessionState::Failed;
-    return outcome;
+    return false;
   }
 
-  std::uint32_t expectedChecksum = 0;
-  std::uint64_t expectedPayloadBytes = 0;
   if (frame != nullptr) {
     if (!writeFramePacket(
-            requestId, frameTimestampMs, *frame, expectedChecksum,
-            expectedPayloadBytes)) {
+            exchange.requestId, frameTimestampMs, *frame,
+            exchange.expectedChecksum, exchange.expectedPayloadBytes)) {
       // lastDiagnostic_ is already set by writeFramePacket. A frame write
       // failure fails the session immediately without waiting for a result.
       state_ = HelperSessionState::Failed;
-      return outcome;
+      return false;
     }
   }
 
-  std::string line;
-  WaitTiming waitTiming;
   if (!nextStdoutLine(
-          line, config_.resultTimeoutMs,
-          HelperDiagnosticCategory::ResultTimeout, &waitTiming)) {
+          exchange.line, config_.resultTimeoutMs,
+          HelperDiagnosticCategory::ResultTimeout, &exchange.waitTiming)) {
     // v0.13.0 (#616): diagnostic-only capture of the failed exchange. Records
     // already-measured values only; the failure path itself is unchanged.
     if (lastDiagnostic_ == HelperDiagnosticCategory::ResultTimeout) {
       timingHasResultTimeout_ = true;
-      timingFailedAtMs_ = waitTiming.endMs;
-      timingFailedWriteMs_ = waitTiming.startMs - writeStartMs;
-      timingFailedMaxGapMs_ = waitTiming.maxGapMs;
-      timingFailedOvershootMs_ = waitTiming.overshootMs;
+      timingFailedAtMs_ = exchange.waitTiming.endMs;
+      timingFailedWriteMs_ = exchange.waitTiming.startMs - writeStartMs;
+      timingFailedMaxGapMs_ = exchange.waitTiming.maxGapMs;
+      timingFailedOvershootMs_ = exchange.waitTiming.overshootMs;
     }
     state_ = HelperSessionState::Failed;
+    return false;
+  }
+  return true;
+}
+
+void HelperProcessSession::recordSuccessfulExchange(
+    const WaitTiming& waitTiming, double inferenceMs) {
+  // v0.13.0 (#616): diagnostic-only per-generation aggregates over successful
+  // exchanges (including legitimate no-face results).
+  const long long waitMs = waitTiming.endMs - waitTiming.startMs;
+  if (timingExchanges_ < kHelperTimingSaturationCap) {
+    ++timingExchanges_;
+  }
+  timingLastWaitMs_ = waitMs;
+  if (waitMs > timingMaxWaitMs_) {
+    timingMaxWaitMs_ = waitMs;
+  }
+  if (waitMs >= static_cast<long long>(config_.resultTimeoutMs / 2) &&
+      timingSlowWaits_ < kHelperTimingSaturationCap) {
+    ++timingSlowWaits_;
+  }
+  timingLastInferenceMs_ = saturateHelperTimingDouble(inferenceMs);
+  if (timingLastInferenceMs_ > timingMaxInferenceMs_) {
+    timingMaxInferenceMs_ = timingLastInferenceMs_;
+  }
+}
+
+HelperTrackOutcome HelperProcessSession::trackInternal(
+    long long frameTimestampMs, const FramePixelView* frame) {
+  HelperTrackOutcome outcome;
+
+  // v0.16.0 Phase E / E4b: a Pose session never dispatches a Face exchange.
+  // Checked before any state transition, so nothing about the session
+  // changes.
+  if (config_.resultKind != HelperResultKind::FaceV1) {
     return outcome;
   }
+
+  ExchangeState exchange;
+  if (!beginExchange(frameTimestampMs, frame, exchange)) {
+    return outcome;
+  }
+  const std::uint64_t requestId = exchange.requestId;
+  const std::string& line = exchange.line;
 
   if (classifyHelperLine(line) != HelperLineType::Result) {
     lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
@@ -3332,35 +3406,76 @@ HelperTrackOutcome HelperProcessSession::trackInternal(
       return outcome;
     }
     if (ack.sequence != requestId ||
-        ack.payloadBytes != expectedPayloadBytes ||
-        ack.checksum != expectedChecksum) {
+        ack.payloadBytes != exchange.expectedPayloadBytes ||
+        ack.checksum != exchange.expectedChecksum) {
       lastDiagnostic_ = HelperDiagnosticCategory::FrameAckMismatch;
       state_ = HelperSessionState::Failed;
       return outcome;
     }
   }
 
-  // v0.13.0 (#616): diagnostic-only per-generation aggregates over successful
-  // exchanges (including legitimate no-face results).
-  const long long waitMs = waitTiming.endMs - waitTiming.startMs;
-  if (timingExchanges_ < kHelperTimingSaturationCap) {
-    ++timingExchanges_;
-  }
-  timingLastWaitMs_ = waitMs;
-  if (waitMs > timingMaxWaitMs_) {
-    timingMaxWaitMs_ = waitMs;
-  }
-  if (waitMs >= static_cast<long long>(config_.resultTimeoutMs / 2) &&
-      timingSlowWaits_ < kHelperTimingSaturationCap) {
-    ++timingSlowWaits_;
-  }
-  timingLastInferenceMs_ = saturateHelperTimingDouble(parsed.payload.inferenceMs);
-  if (timingLastInferenceMs_ > timingMaxInferenceMs_) {
-    timingMaxInferenceMs_ = timingLastInferenceMs_;
-  }
+  recordSuccessfulExchange(exchange.waitTiming, parsed.payload.inferenceMs);
 
   outcome.ok = true;
   outcome.result = parsed.payload;
+  return outcome;
+}
+
+HelperPoseTrackOutcome HelperProcessSession::trackPoseWithFrame(
+    long long frameTimestampMs, const FramePixelView& frame) {
+  HelperPoseTrackOutcome outcome;
+
+  // A FaceV1 session never dispatches a Pose exchange (and a Pose session is
+  // always a frame-transport session; see start()). Checked before any state
+  // transition, so nothing about the session changes.
+  if (config_.resultKind != HelperResultKind::Pose ||
+      !config_.enableFrameTransport) {
+    return outcome;
+  }
+
+  // Request-id exhaustion: the next id must round-trip through the parser's
+  // signed 64-bit domain. Fail closed before anything is sent.
+  if ((state_ == HelperSessionState::Ready ||
+       state_ == HelperSessionState::Running) &&
+      nextRequestId_ >= kMaxPoseRequestId) {
+    lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
+    state_ = HelperSessionState::Failed;
+    return outcome;
+  }
+
+  ExchangeState exchange;
+  if (!beginExchange(frameTimestampMs, &frame, exchange)) {
+    return outcome;
+  }
+
+  ParsedPoseResult parsed;
+  std::string reason;
+  if (!parsePoseResultEnvelope(exchange.line, parsed, reason)) {
+    lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
+    state_ = HelperSessionState::Failed;
+    return outcome;
+  }
+
+  PoseResultExpectation expected;
+  expected.requestId = exchange.requestId;
+  expected.frameTimestampMs = frameTimestampMs;
+  expected.payloadBytes = exchange.expectedPayloadBytes;
+  expected.checksum = exchange.expectedChecksum;
+  const PoseResultCorrelation correlation =
+      correlatePoseResult(parsed, expected);
+  if (correlation != PoseResultCorrelation::Match) {
+    lastDiagnostic_ = correlation == PoseResultCorrelation::FrameAckMismatch
+        ? HelperDiagnosticCategory::FrameAckMismatch
+        : HelperDiagnosticCategory::MalformedMessage;
+    state_ = HelperSessionState::Failed;
+    return outcome;
+  }
+
+  recordSuccessfulExchange(
+      exchange.waitTiming, parsed.inferenceMs.value_or(0.0));
+
+  outcome.ok = true;
+  outcome.result = parsed;
   return outcome;
 }
 

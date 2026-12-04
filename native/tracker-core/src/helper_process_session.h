@@ -158,6 +158,24 @@ enum class HelperInvocationMode {
   ExactArguments,
 };
 
+// v0.16.0 Phase E / E4b (Phase C R3): closed, Native Core-internal selector
+// of the ONE result envelope a session accepts, fixed for the session's
+// lifetime. Never auto-detected from child output. FaceV1 is the default:
+// the existing "result" envelope through track()/trackWithFrame(), unchanged.
+// Pose accepts only the private "poseResult" envelope through
+// trackPoseWithFrame(). start() validates the selector before any child is
+// launched and fails closed (Failed / MalformedMessage, no launch) when:
+//   - the value is outside the closed set;
+//   - Pose is selected without expectedReadySource ==
+//     kMediaPipePoseLandmarkerReadySource or without enableFrameTransport;
+//   - FaceV1 is selected with expectedReadySource ==
+//     kMediaPipePoseLandmarkerReadySource.
+// No production route selects Pose (AL-0).
+enum class HelperResultKind {
+  FaceV1,
+  Pose,
+};
+
 struct HelperSessionConfig {
   std::string executablePath;
   // Extra helper arguments appended after "--session" (and after
@@ -228,11 +246,24 @@ struct HelperSessionConfig {
   int launchTimeoutMs = 2000;
   // Private cleanup identity. Existing routes use the default Face lane.
   CleanupLane transportLane = CleanupLane::Face;
+  // v0.16.0 Phase E / E4b: the accepted result envelope (see
+  // HelperResultKind). Defaults to FaceV1, so every existing caller is
+  // source- and behavior-compatible.
+  HelperResultKind resultKind = HelperResultKind::FaceV1;
 };
 
 struct HelperTrackOutcome {
   bool ok = false;                // false -> caller must emit safe lost tracking
   HelperTrackingResult result;    // valid only when ok == true
+};
+
+// v0.16.0 Phase E / E4b: the typed outcome of one Pose exchange. When ok is
+// false, result is always default-constructed (detection None, no parts): no
+// partially validated or previous observation is ever exposed. A successful
+// noDetection is ok == true.
+struct HelperPoseTrackOutcome {
+  bool ok = false;
+  ParsedPoseResult result;  // complete and correlated only when ok == true
 };
 
 // v0.13.0 (#616): the fixed saturation cap for every diagnostic-only helper
@@ -335,6 +366,9 @@ class HelperProcessSession {
   // immediately without waiting. On any write/timeout/exit/malformed/stale-
   // correlation failure it transitions to Failed and returns a not-ok outcome
   // (caller emits safe lost tracking). Behavior is unchanged from #533.
+  // E4b: on a session configured with HelperResultKind::Pose, track() and
+  // trackWithFrame() return a not-ok outcome immediately, without sending a
+  // request, consuming a request id, or changing the session state.
   HelperTrackOutcome track(long long frameTimestampMs);
 
   // v0.13.0 (#534): runs one bounded request/frame/result exchange. Only
@@ -347,6 +381,27 @@ class HelperProcessSession {
   // Any write/timeout/mismatch failure transitions the session to Failed and
   // returns a not-ok outcome without ever retrying or reusing stale tracking.
   HelperTrackOutcome trackWithFrame(
+      long long frameTimestampMs, const FramePixelView& frame);
+
+  // v0.16.0 Phase E / E4b: runs one bounded request/frame/poseResult exchange
+  // through the same request, frame-write, and result-wait path as
+  // trackWithFrame(). Only valid on a session configured with
+  // HelperResultKind::Pose (which requires frame transport); on any other
+  // session it returns a not-ok outcome immediately, without sending a
+  // request, consuming a request id, or changing the session state.
+  //
+  // The line is accepted only if parsePoseResultEnvelope() succeeds and
+  // correlatePoseResult() matches the outstanding requestId,
+  // frameTimestampMs, and the frame actually sent (sequence, payload length,
+  // Native Core's FNV-1a32 checksum). A structural or identity failure
+  // transitions the session to Failed with MalformedMessage; a structurally
+  // valid acknowledgement that does not match the sent frame fails with
+  // FrameAckMismatch. A failed Pose session is never retried or recovered.
+  // Before any request is sent, a session whose next request id would exceed
+  // INT64_MAX (and so could not round-trip through the parser) fails closed
+  // with MalformedMessage. Diagnostic timing is updated only after full
+  // validation and correlation.
+  HelperPoseTrackOutcome trackPoseWithFrame(
       long long frameTimestampMs, const FramePixelView& frame);
 
   // Requests a graceful stop, waits a bounded time, then force-terminates if the
@@ -410,6 +465,10 @@ class HelperProcessSession {
   // asserted deterministically without provoking a real throw. Exposes no raw
   // pid/HANDLE value; compiled out of production.
   void testOnlyRunEmergencyResolveChildOwnership();
+  // v0.16.0 Phase E / E4b: test-only. Sets the last issued request id so the
+  // Pose request-id exhaustion guard can be exercised without 2^63 exchanges.
+  // Compiled out of production.
+  void testOnlySetLastRequestId(std::uint64_t lastRequestId);
 #endif
 
  private:
@@ -446,6 +505,28 @@ class HelperProcessSession {
   bool drainStderrOpaque();
   ShutdownOutcome drainUntilStopped(int timeoutMs);
   bool writeControlLine(const std::string& line);
+  // v0.16.0 Phase E / E4b: one in-flight exchange of the shared
+  // request/(frame)/result path. The expected frame fields are set only when
+  // a frame was sent.
+  struct ExchangeState {
+    std::uint64_t requestId = 0;
+    std::uint32_t expectedChecksum = 0;
+    std::uint64_t expectedPayloadBytes = 0;
+    WaitTiming waitTiming;
+    std::string line;
+  };
+  // The kind-independent part of every exchange (unchanged from #533/#534):
+  // Ready->Running, request id assignment, control-line write, optional
+  // frame write, and the bounded result-line wait. Returns false, with the
+  // session already Failed (or not running), when no result line is
+  // available; the caller then returns its not-ok outcome.
+  bool beginExchange(
+      long long frameTimestampMs,
+      const FramePixelView* frame,
+      ExchangeState& exchange);
+  // Diagnostic-only per-generation aggregates for one fully validated and
+  // correlated exchange (unchanged #616 semantics).
+  void recordSuccessfulExchange(const WaitTiming& waitTiming, double inferenceMs);
   // v0.13.0 (#534): shared request/(frame)/result exchange. `frame` is null
   // for the #533 result-only path (track()) and non-null for trackWithFrame().
   HelperTrackOutcome trackInternal(
