@@ -23,14 +23,34 @@ export type NativeMotionFrameConnectionCallbacks = {
   setConnectionStatus: (status: NativeMotionConnectionStatus) => void;
 };
 
+declare const nativeMotionConnectionIdentityBrand: unique symbol;
+
+/**
+ * Opaque identity of one WebSocket connection. A new identity is created for
+ * every socket, and identities are compared by reference only, so they cannot
+ * collide across reconnects or hook recreation. Observation ids are scoped to
+ * one identity.
+ */
+export type NativeMotionConnectionIdentity = {
+  readonly [nativeMotionConnectionIdentityBrand]: true;
+};
+
+/** One coherent read of the effective body and the connection it belongs to. */
+export type NativeUpperBodySession = {
+  readonly connection: NativeMotionConnectionIdentity;
+  readonly body: UpperBodyRegion | null;
+};
+
 export type NativeMotionFrameConnection = {
   start: () => void;
   stop: () => void;
   readUpperBody: () => UpperBodyRegion | null;
+  readUpperBodySession: () => NativeUpperBodySession | null;
 };
 
 type SocketSession = {
   socket: WebSocket;
+  identity: NativeMotionConnectionIdentity;
   versionLock: AnyMotionFrame["schemaVersion"] | null;
   latestTimestampMs: number;
   upperBody: UpperBodyFreshness | null;
@@ -139,6 +159,7 @@ export const createNativeMotionFrameConnection = (options: {
     const activeWebSocket = runtime.createWebSocket(url);
     session = {
       socket: activeWebSocket,
+      identity: Object.freeze({}) as NativeMotionConnectionIdentity,
       versionLock: null,
       latestTimestampMs: -Infinity,
       upperBody: null,
@@ -228,6 +249,16 @@ export const createNativeMotionFrameConnection = (options: {
     callbacks.setConnectionStatus(connectingStatus);
   }
 
+  const readUpperBodySession = (): NativeUpperBodySession | null => {
+    if (session?.socket.readyState !== WebSocket.OPEN) {
+      return null;
+    }
+    return {
+      connection: session.identity,
+      body: session.upperBody?.read(runtime.now()) ?? null,
+    };
+  };
+
   return {
     start: () => {
       connect();
@@ -240,11 +271,7 @@ export const createNativeMotionFrameConnection = (options: {
       clearStaleFrameTimer();
       socket?.close();
     },
-    readUpperBody: () => {
-      if (session?.socket.readyState !== WebSocket.OPEN) {
-        return null;
-      }
-      return session.upperBody?.read(runtime.now()) ?? null;
-    },
+    readUpperBody: () => readUpperBodySession()?.body ?? null,
+    readUpperBodySession,
   };
 };
