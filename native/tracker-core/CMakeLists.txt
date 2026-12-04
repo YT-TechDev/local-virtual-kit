@@ -52,6 +52,7 @@ endif()
 
 add_executable(lvk-tracker-core
   src/camera_source.cpp
+  src/captured_frame.cpp
   src/face_detector.cpp
   src/face_tracking_pipeline.cpp
   src/frame_preprocessor.cpp
@@ -524,7 +525,9 @@ endif()
 # lvk-tracker-core runtime.
 if(LVK_HAS_OPENCV_CAMERA)
   add_executable(lvk-tracking-backend-result-timeout-recovery-smoke
+    src/captured_frame.cpp
     src/face_tracking_pipeline.cpp
+    src/frame_preprocessor.cpp
     src/helper_frame_packet.cpp
     src/helper_message.cpp
     src/helper_process_cleanup_registry.cpp
@@ -658,4 +661,69 @@ if(MSVC)
   target_compile_options(lvk-region-model-smoke PRIVATE /W4)
 else()
   target_compile_options(lvk-region-model-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# v0.16.0 Phase E / E1: immutable captured-frame qualification (pure). Drives
+# the production captured_frame.cpp and the normalizeBgr24Rows it reuses on
+# synthetic in-memory buffers: no OpenCV, no camera, no helper process, no
+# clock reads, no MotionFrame. LVK_CAPTURED_FRAME_TEST_SEAM enables the
+# test-only lifetime counters and is never defined on lvk-tracker-core. See
+# docs/TRACKING_SPEC.md section 9.
+add_executable(lvk-captured-frame-smoke
+  src/captured_frame.cpp
+  src/captured_frame_smoke.cpp
+  src/helper_frame_packet.cpp
+)
+
+target_compile_features(lvk-captured-frame-smoke PRIVATE cxx_std_17)
+target_compile_definitions(lvk-captured-frame-smoke PRIVATE LVK_CAPTURED_FRAME_TEST_SEAM=1)
+
+if(MSVC)
+  target_compile_options(lvk-captured-frame-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-captured-frame-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# v0.16.0 Phase E / E1: OpenCV-enabled captured-frame ownership smoke. Drives
+# the production capture-owned preparation boundary (frame_preprocessor.cpp)
+# and the production frame-helper backend path (tracking_backend.cpp ->
+# HelperProcessSession) against lvk-synthetic-helper with synthetic in-memory
+# cv::Mat images only: no camera, MediaPipe, Python, model, or network. Like
+# the #589 recovery smoke it compiles the real OpenCV-enabled sources, so it
+# exists only when OpenCV camera support is available. Both test seams are
+# target-local and never defined on lvk-tracker-core. Not wired into the
+# lvk-tracker-core runtime.
+if(LVK_HAS_OPENCV_CAMERA)
+  add_executable(lvk-captured-frame-opencv-smoke
+    src/captured_frame.cpp
+    src/captured_frame_opencv_smoke.cpp
+    src/face_tracking_pipeline.cpp
+    src/frame_preprocessor.cpp
+    src/helper_frame_packet.cpp
+    src/helper_message.cpp
+    src/helper_process_cleanup_registry.cpp
+    src/helper_process_session.cpp
+    src/helper_tracking_result.cpp
+    src/motion_frame_writer.cpp
+    src/tracking_backend.cpp
+    src/tracking_sample_factory.cpp
+  )
+
+  target_compile_features(lvk-captured-frame-opencv-smoke PRIVATE cxx_std_17)
+  target_link_libraries(lvk-captured-frame-opencv-smoke PRIVATE Threads::Threads ${LVK_OPENCV_CAMERA_LIBS})
+  target_include_directories(lvk-captured-frame-opencv-smoke PRIVATE ${LVK_OPENCV_CAMERA_INCLUDE_DIRS})
+  target_compile_definitions(lvk-captured-frame-opencv-smoke PRIVATE
+    LVK_HAS_OPENCV_CAMERA=1
+    LVK_HAS_OPENCV_IMAGE=1
+    LVK_CAPTURED_FRAME_TEST_SEAM=1
+    LVK_HELPER_LIFECYCLE_TEST_SEAM=1
+  )
+  # Runtime-only dependency: the smoke launches lvk-synthetic-helper.
+  add_dependencies(lvk-captured-frame-opencv-smoke lvk-synthetic-helper)
+
+  if(MSVC)
+    target_compile_options(lvk-captured-frame-opencv-smoke PRIVATE /W4)
+  else()
+    target_compile_options(lvk-captured-frame-opencv-smoke PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
 endif()

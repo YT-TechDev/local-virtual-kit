@@ -224,3 +224,95 @@ The ratio is undefined when completions = 0. Skipped, superseded, unfinished, ex
   - Threads, the mailbox, try-lock contention, the atomic terminal-outcome mirror, and real interleavings (E5).
   - The helper envelope and T-F06-6 (E4).
   - Any MotionFrame mapping (E7a).
+
+---
+
+## 9. Immutable Captured Frame (v0.16.0 E1)
+
+Status: active for the frame-helper routes only (`synthetic-frame-helper`, `mediapipe-face-landmarker`). Default Face, noop/dummy, synthetic helper without frame transport, and OpenCV cascade routes keep the existing `NoopFramePreprocessor` path and their existing grayscale/BGRA handling. The route is resolved from the existing `--tracking-backend` value; there is no new option and no hidden fallback. Sources: `native/tracker-core/src/captured_frame.h`, `captured_frame.cpp`, `frame_preprocessor.h`, `frame_preprocessor.cpp`.
+
+### 9.1 Representation
+
+- `CapturedFrame` is a private, non-copyable, non-movable value shared read-only as `FrameRef = std::shared_ptr<const CapturedFrame>`.
+- Metadata and pixels are `const` members fixed at construction. Pixels are tightly packed BGR24 (`width * height * 3` bytes, row stride `width * 3`), exclusively owned, and moved in without a second copy.
+- The only accessor is `const std::uint8_t* pixels() const`. There is no writable accessor, `cv::Mat`, driver buffer, model or helper data, history, or pool.
+- The only constructor is private and reachable only through `createCapturedFrame()`, which validates first and never retains caller storage.
+
+### 9.2 Capture Identity and Clock
+
+| Field               | Meaning                                                                                        |
+| ------------------- | ---------------------------------------------------------------------------------------------- |
+| `captureSeq`        | process-wide `uint64`, +1 per successful capture read, including reads whose image is rejected |
+| `captureReadDoneNs` | signed 64-bit steady-clock ns taken immediately after a successful `nextFrame()` (E3 domain)   |
+| `legacyTimestampMs` | the unchanged nominal camera timestamp used by Face tracking and MotionFrame v1                |
+
+- `captureSeq` starts at 1, is owned by the capture loop's `CapturedFramePreparer`, is never derived from a helper `requestId` or session generation, and is never reset by #589 recovery.
+- The sequence never wraps: the read after `UINT64_MAX` produces no frame (fail closed to Lost).
+- `captureReadDoneNs` reuses the existing capture-completion time point. It is a read-completion time, not a sensor exposure time.
+- Neither value is exposed in MotionFrame, stdout, diagnostics, or any public interface.
+
+### 9.3 Single Normalization Boundary
+
+The only production call of `normalizeBgr24Rows` is in `createCapturedFrame()`, reached only from `CapturedFramePreparer::prepare()`. `FrameHelperTrackingBackend` never normalizes and never reads a `cv::Mat`.
+
+Before any narrowing, allocation, or pixel access, preparation requires:
+
+- a non-empty, 2-D, `CV_8UC3` image with non-null data;
+- positive metadata dimensions that equal the image rows and columns;
+- the LVKF bounds (1–7680 by 1–4320);
+- a source row stride of at least `width * 3` that fits `uint32`;
+- an overflow-safe (`uint64`) payload size within the 32 MiB LVKF limit.
+
+Any failure publishes no frame. The frame-helper backend then returns the existing safe Lost result for that call, dispatches no helper request, and never reuses an earlier frame.
+
+Allocation failure keeps the existing limitation: as before E1, `std::bad_alloc` from the payload allocation is not caught and is not converted to Lost. E1 adds no exception handling.
+
+### 9.4 Mat Release and Lifetime
+
+For each frame-helper iteration, `main.cpp` performs these steps in order:
+
+1. Read with `nextFrame()`.
+2. Take the read-completion time.
+3. `prepare()`: assign identity, validate, normalize, release `CameraFrame.image` (the only capture-owned alias), then publish the `FrameRef` in a metadata-only `PreprocessedFrame`. Its `image` and `cameraFrame.image` fields stay empty.
+4. Run the synchronous `track()`.
+5. Write output.
+
+The `PreprocessedFrame` is local to the loop body, so its `FrameRef` is released before the next read.
+
+On rejection the source is released too. Pacing and diagnostics use only the retained metadata.
+
+The backend borrows a read-only `FramePixelView` for the single `trackWithFrame` exchange. It dispatches only when the frame's legacy timestamp and dimensions match the call's metadata, and it retains neither the view nor the `FrameRef`.
+
+#589 recovery is still evaluated at `track()` entry before any prepared-frame access, so a missing frame never skips it. #587, #592, and #616 behavior is unchanged.
+
+### 9.5 Qualification
+
+- `lvk-captured-frame-smoke` (pure, OpenCV-free) covers:
+  - compile-time immutability and non-copyability;
+  - contiguous and strided normalization with padding exclusion;
+  - source independence;
+  - every rejection status, including the exact 32 MiB boundary, `uint32` stride narrowing, and sequence exhaustion;
+  - a 2,000-iteration lifetime run.
+- `lvk-captured-frame-opencv-smoke` drives the production preparer and frame-helper backend against `lvk-synthetic-helper` with synthetic in-memory `cv::Mat`s (no camera). It covers:
+  - a counting `cv::MatAllocator` to prove source aliases are released at publication, including the ROI parent refcount;
+  - 240 valid frames with and without interleaved rejected images, where valid-frame MotionFrames are byte-identical, so no request is dispatched for rejected images;
+  - a bad-ack failure path;
+  - #589 recovery on a missing-frame call, with `captureSeq` continuing across generations.
+- `tools/check-native-frame-helper-backend-boundary.mjs` enforces:
+  - the single production normalization call;
+  - release-before-publication ordering;
+  - read-only, non-retaining backend consumption;
+  - recovery-before-exchange ordering.
+- Proven E1 bound: at most one live `CapturedFrame`, at most one capture-owned source `Mat` allocation, no source alias at publication, and zero live frames after the run. Counters are test-only (`LVK_CAPTURED_FRAME_TEST_SEAM`), and there is no production telemetry.
+- These counts cover normalized payload storage and the synthetic source `Mat` only. Camera-driver buffers, the encoded LVKF session packet, the existing Windows writer copy, and allocator overhead are separate and unmeasured. No process RSS bound is claimed.
+- LVKF v1 (48-byte header, FNV-1a32 frameAck) and MotionFrame v1 output are unchanged. Byte-identity was qualified against the pre-E1 baseline with synthetic images only; this is not real-camera evidence.
+
+### 9.6 Remaining for E5
+
+E1 is synchronous and single-consumer. The following remain E5 ownership and concurrency qualification:
+
+- the three-`CapturedFrame` multi-region bound;
+- the Pose-pending and Pose-inflight portions of T-F05-3;
+- cross-thread `FrameRef` hand-off, the mailbox, and worker lifetimes.
+
+E1 does not activate multi-region tracking and makes no physical end-to-end latency claim.

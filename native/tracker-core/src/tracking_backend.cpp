@@ -7,13 +7,11 @@
 #include <utility>
 
 #if LVK_HAS_OPENCV_CAMERA
-#include "helper_frame_packet.h"
+#include "captured_frame.h"
 
 #include <cstdint>
-#include <opencv2/core.hpp>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #endif
 
 namespace lvk::tracker {
@@ -526,30 +524,28 @@ TrackingSample FrameHelperTrackingBackend::track(
     return createTrackingSampleFromHelperResult(lost);
   }
 
-  // Only a valid CV_8UC3 CPU image with dimensions matching the preprocessed
-  // frame is eligible for transport; anything else fails closed to safe lost
-  // tracking without ever touching the helper for this frame.
-  const bool validImage = !frame.image.empty() &&
-      frame.image.type() == CV_8UC3 && frame.image.rows == frame.height &&
-      frame.image.cols == frame.width;
+  // v0.16.0 Phase E / E1: consume only the immutable frame published by the
+  // capture-owned preparation boundary (CapturedFramePreparer). This backend
+  // never normalizes and never reads a cv::Mat. A missing frame (its image
+  // was rejected at preparation) or one whose timestamp or dimensions
+  // disagree with this call's metadata fails closed to safe lost tracking
+  // without touching the helper for this frame. The FrameRef stays owned by
+  // the caller's PreprocessedFrame for this whole synchronous call; the
+  // borrowed read-only pixel view below never outlives it and is never
+  // stored.
+  const CapturedFrame* const capturedFrame = frame.capturedFrame.get();
+  const bool validFrame = capturedFrame != nullptr && frame.width > 0 &&
+      frame.height > 0 &&
+      capturedFrame->legacyTimestampMs() == frameTimestampMs &&
+      capturedFrame->width() == static_cast<std::uint32_t>(frame.width) &&
+      capturedFrame->height() == static_cast<std::uint32_t>(frame.height);
 
   HelperTrackOutcome outcome;
-  if (validImage) {
-    std::vector<std::uint8_t> payload;
-    // Strips any source row padding (non-contiguous cv::Mat) into a bounded
-    // contiguous BGR24 payload. This is the ONLY row-copy implementation
-    // used anywhere in the codebase; the pure frame-transport smoke exercises
-    // the exact same function against a deliberately strided buffer.
-    const FrameNormalizeStatus normalizeStatus = normalizeBgr24Rows(
-        frame.image.data, static_cast<std::uint32_t>(frame.width),
-        static_cast<std::uint32_t>(frame.height),
-        static_cast<std::uint32_t>(frame.image.step), payload);
-    if (normalizeStatus == FrameNormalizeStatus::Ok) {
-      FramePixelView pixelView{
-          payload.data(), static_cast<std::uint32_t>(frame.width),
-          static_cast<std::uint32_t>(frame.height)};
-      outcome = session_->trackWithFrame(frameTimestampMs, pixelView);
-    }
+  if (validFrame) {
+    const FramePixelView pixelView{
+        capturedFrame->pixels(), capturedFrame->width(),
+        capturedFrame->height()};
+    outcome = session_->trackWithFrame(frameTimestampMs, pixelView);
   }
 
   if (reportHelperSessionTerminalFailure(*session_, terminalDiagnostic_)) {
