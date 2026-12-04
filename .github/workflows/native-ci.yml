@@ -52,6 +52,11 @@ jobs:
       # frame-bridge check above (its smoke resolves the library next to
       # itself exactly like lvk-tracker-core does).
       - run: python3 -B native/tracker-core/helpers/mediapipe_face_landmarker/test_helper_frame_rgb.py --native-library "$GITHUB_WORKSPACE/native/tracker-core/build/liblvk-fnv1a32.so"
+      # v0.16.0 Phase E / E4a (dormant): the actual compiled library through
+      # the Pose helper session's real loader, reader (real pipe), and RGB
+      # stage. With --native-library the native cases must run; any skip
+      # fails the step.
+      - run: python3 -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_helper_session.py --native-library "$GITHUB_WORKSPACE/native/tracker-core/build/liblvk-fnv1a32.so"
       # P2-C: building only lvk-tracker-core in a fresh tree must also produce
       # liblvk-fnv1a32.so next to it (build-order dependency, never a link).
       - run: |

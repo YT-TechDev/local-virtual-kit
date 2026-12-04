@@ -330,3 +330,74 @@ The public pump, the short-lived worker's 25 ms polling loop, and the final tear
 The registry smoke uses deterministic resources on both platforms to exercise rollback, mixed commit order, generation attribution, concurrent accounting and teardown. The transport smoke uses synthetic child sessions for cross-lane child cleanup on Windows and POSIX. On Windows it also exercises unresolved writer cancellation and the real same-lane writer admission path.
 
 E5/E6 will qualify the coordinator's production topology (T-R2-02-3): at most one live child reservation per lane, two total, with at most two lifetime Face generations and one Pose generation. That topology permits at most three pending children, two reserved or pending writers, and five pending entries. E2 enforces the per-lane writer slot. The remaining limits depend on future session ownership by the coordinator.
+
+## 11. Isolated Pose Landmarker helper (v0.16.0 E4a, dormant)
+
+Status: a Python helper qualified only by direct tests. No Native Core route launches it. E4b adds the C++ `poseResult` parser and the Pose ready identity to Native Core. E4c adds the Pose route factory. It has no CLI, Electron, environment, or renderer surface, and no MediaPipe installation or model is needed to qualify it. Sources: `native/tracker-core/helpers/mediapipe_face_landmarker/pose_landmarker_helper_session.py`, `pose_landmarker_runtime.py`, `pose_landmarker_direction_mapping.py`, `pose_landmarker_result_json.py`.
+
+### 11.1 Session
+
+- Startup arguments are exactly `--model-asset-path <abs> --native-fnv-library-path <abs>`, as for Face.
+- Both paths must have a local absolute form. `main()` and direct session entry both check this, before the native load, any import, or runtime initialization.
+  - Windows accepts only drive-qualified paths (`C:\` or `C:/`). It rejects UNC, device (`\\?\`, `\\.\`), NT-object, root-relative, and drive-relative forms.
+  - POSIX requires a single leading `/` and rejects a leading `//`.
+  - The check is lexical only. It does not show that a mapped drive, symlink, reparse point, or mounted filesystem is physically local.
+- The native `lvk-fnv1a32` library loads once, before NumPy and MediaPipe are imported and before READY. The same callable validates frame assembly and the RGB stage. There is no Python checksum fallback.
+- The helper reuses `helper_frame_reader`, `helper_frame_rgb`, and `helper_native_fnv` unchanged. LVKF v1 and the control lines are unchanged.
+- READY is `{"type":"ready","schemaVersion":1,"source":"mediapipe-pose-landmarker"}`. STOP and EOF produce the same lifecycle lines, in the same order, as Face. Every line is LF-terminated and flushed. `main()` disables newline translation, so Windows emits no CR.
+- The runtime is one MediaPipe Tasks `PoseLandmarker` in IMAGE mode. It uses `num_poses=1` and `output_segmentation_masks=False`. Detection, presence, and tracking confidences are 0.5, and there is no result callback. Each validated request runs exactly one synchronous `detect()`.
+- These failures end the session with one fixed stderr code: transport, checksum, inference (`detect()` raising or returning `None`), malformed runtime output, composition, and output. No later request is read. Unlike the Face helper, an inference failure is never reported as an empty observation.
+- The session never retains parts, frames, or results between requests. Each frame input and its BGR24 payload are released before the next blocking read. This describes object lifetime only; no process memory or RSS bound is claimed. The reader and runtime are each closed at most once. Both closes are attempted even if one fails.
+
+### 11.2 Camera Frame C conversion
+
+Only `pose_landmarks` (normalized image coordinates) is read for every endpoint. `pose_world_landmarks` is never read, because current MediaPipe documentation gives no axis directions for world landmarks.
+
+| Backend fact                                                                  | Source                                                                                                                                      |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| x and y are normalized by image width and height                              | MediaPipe Tasks `NormalizedLandmark` API reference (Web and Android); Pose Landmarker guide; legacy MediaPipe Pose docs (v0.8.11, v0.10.14) |
+| Image origin is the top-left corner (+x right, +y down)                       | Installed `mediapipe` 0.10.35 `NormalizedRect` / `RectF` docstrings                                                                         |
+| z is depth with its origin at the hip midpoint                                | Pose Landmarker guide; legacy MediaPipe Pose docs (v0.8.11, v0.10.14)                                                                       |
+| Smaller z is closer to the camera; z magnitude is roughly the same scale as x | MediaPipe Tasks `NormalizedLandmark` API reference (Web and Android); legacy MediaPipe Pose docs (v0.8.11, v0.10.14)                        |
+| Landmarks 11-16 are left/right shoulder, elbow, wrist                         | Installed `PoseLandmark` enum; Pose Landmarker guide                                                                                        |
+
+The backend-isotropic point, in image widths, is `b = (x, y * H / W, z)`. The camera-frame point is `C = T_backend * b`, with `T_backend = diag(1, -1, -1)`: a rotation of 180 degrees about X, with no reflection. Native Core never mirrors frames. Tests derive backend input independently from the Phase D-R1 §5.6.4 fixtures, including both depth signs.
+
+Assumptions, not verified with a real model:
+
+- The depth sign and scale come from the generic Tasks `NormalizedLandmark` container reference, which is shared by several tasks. No Pose-specific or Python reference states them, so they are assumed to apply to the Python Pose Landmarker's `pose_landmarks`.
+- `left_*` landmarks are the subject's anatomical left. If they were image-left, V-HEMI would omit every front-facing `shoulderLine` (Phase D-R1 X9).
+- The z scale is approximate, so depth components are less reliable than x and y.
+
+### 11.3 Producer thresholds (internal, not configurable)
+
+| Constant                  | Value                    | Rationale                                                                                         |
+| ------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------- |
+| Endpoint visibility       | >= 0.5                   | Same as the Phase B predicate and MediaPipe's own drawing utilities                               |
+| Endpoint presence         | >= 0.5                   | Same as above                                                                                     |
+| Endpoint position         | x and y in [0, 1]        | Out-of-image landmarks are extrapolations (Phase B `OUT_OF_IMAGE`)                                |
+| Minimum segment length    | > 0.02 image widths (3D) | Prevents near-degenerate normalization; far below plausible segment lengths at upper-body framing |
+| `shoulderLine` hemisphere | omit when x < cos 80°    | Phase D §7.4 producer policy; the V-HEMI acceptance rule (x > 0) is unchanged                     |
+
+These values were not tuned on camera input. They need owner review before activation.
+
+### 11.4 Omission and failure
+
+- **Omitted (an ordinary result):** no pose, which gives `noDetection`; an endpoint below a threshold or outside the image; a segment at or below the minimum length; a `shoulderLine` below the hemisphere policy; a forearm without its same-side upper arm (V-DEP). Missing parts are absent properties. Nothing is repaired, sign-flipped, or inherited.
+- **Malformed runtime output (terminal):** a missing or non-list `pose_landmarks`; more than one pose; a pose without exactly 33 landmarks; segmentation masks present. Also any required landmark whose x, y, z, visibility, or presence is not a finite float, or whose visibility or presence is outside [0, 1].
+
+### 11.5 Envelope
+
+The envelope is Phase D-R1 §5.3, Option A. Directions use 6 fixed decimals and `diag.inferenceMs` uses 3, clamped to [0, 999999999.999]. The composer validates V-DIR, V-HEMI, V-DEP, and the outcome/part-count rule against both the input values and a strict re-parse of its own text. It returns a complete line or nothing. Emitted content is capped at 2047 bytes, and the 2048-byte parser cap is unchanged.
+
+| Envelope                                                                       | Content bytes |
+| ------------------------------------------------------------------------------ | ------------- |
+| Largest composable line (i64 extremes, payload 33554432, widest five-part set) | 563           |
+| PP3 parser-domain fixture (payload 2^63-1, which the composer refuses)         | 574           |
+| Conservative arithmetic bound (not a valid envelope)                           | 585           |
+
+### 11.6 Qualification and limits
+
+- Fake-runtime unit and process tests: `test_pose_landmarker_result_json.py`, `test_pose_landmarker_direction_mapping.py`, `test_pose_landmarker_runtime.py`, `test_pose_landmarker_helper_session.py`.
+- Native CI runs the session test with `--native-library`. That run sends the actual `lvk-fnv1a32` library through the real reader on a real pipe and through the RGB stage. Any skip fails the step.
+- No real-model execution, physical accuracy, latency, memory bound, Native Core parsing (E4b), route factory (E4c), lane worker (E5), or activation is claimed. The helper is AL-0.

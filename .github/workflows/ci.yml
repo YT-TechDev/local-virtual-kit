@@ -113,3 +113,17 @@ jobs:
 
       - name: MediaPipe Face Landmarker helper session tests
         run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_face_landmarker_helper_session.py
+
+      # v0.16.0 Phase E / E4a (dormant): isolated Pose Landmarker helper.
+      # Fake MediaPipe/NumPy only; no model, no MediaPipe install.
+      - name: MediaPipe Pose Landmarker result JSON tests
+        run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_result_json.py
+
+      - name: MediaPipe Pose Landmarker direction mapping tests
+        run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_direction_mapping.py
+
+      - name: MediaPipe Pose Landmarker runtime tests
+        run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_runtime.py
+
+      - name: MediaPipe Pose Landmarker helper session tests
+        run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_helper_session.py
