@@ -61,6 +61,11 @@ jobs:
           test -f native/tracker-core/build-fnv-adjacency/liblvk-fnv1a32.so
           if readelf -d native/tracker-core/build-fnv-adjacency/lvk-tracker-core | grep -q 'lvk-fnv1a32'; then echo "lvk-tracker-core must not link lvk-fnv1a32"; exit 1; fi
           echo "lvk-fnv1a32 adjacency check passed"
+      # v0.16.0 Phase E / E3 (dormant): deterministic region model and
+      # scheduling policy qualification, plus static checks that no runtime
+      # target compiles or includes the E3 sources. The smoke is built by the
+      # baseline (OpenCV-free) build above.
+      - run: node tools/check-native-region-model.mjs native/tracker-core/build/lvk-region-model-smoke
       # v0.13.0 (#589): bounded helper result-timeout recovery smoke. The
       # OpenCV-linked recovery smoke drives the real FrameHelperTrackingBackend
       # owner path, which is only compiled with OpenCV enabled. The baseline
