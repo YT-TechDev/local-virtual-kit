@@ -540,6 +540,10 @@ function main() {
   );
   assert(retainedConfigDeclIdx !== -1 && sessionPtrDeclIdx !== -1);
   assert(retainedConfigDeclIdx < sessionPtrDeclIdx);
+  const generationDeclIdx = genericPrivateMasked.indexOf(
+    "std::uint32_t sessionGeneration_ = 1;",
+  );
+  assert(generationDeclIdx !== -1 && generationDeclIdx < sessionPtrDeclIdx);
   assert(
     countOccurrences(
       genericPrivateOriginal,
@@ -607,7 +611,7 @@ function main() {
   assert(ctorInitList.masked.includes("retainedConfig_(config)"));
   assert(
     ctorInitList.masked.includes(
-      "session_(std::make_unique<HelperProcessSession>(std::move(config)))",
+      "session_(std::make_unique<HelperProcessSession>(std::move(config), sessionGeneration_))",
     ),
   );
   assert(ctorInitList.masked.includes("recoveryPolicy_(recoveryPolicy)"));
@@ -684,7 +688,7 @@ function main() {
   );
   assert(
     recoverBody.masked.includes(
-      "std::make_unique<HelperProcessSession>(retainedConfig_)",
+      "std::make_unique<HelperProcessSession>(retainedConfig_, sessionGeneration_)",
     ),
   );
   assert(recoverBody.masked.includes("armHelperSessionTerminalDiagnostic("));

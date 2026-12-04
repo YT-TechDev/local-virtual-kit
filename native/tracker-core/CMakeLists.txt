@@ -419,14 +419,29 @@ add_executable(lvk-helper-frame-transport-smoke
 target_compile_features(lvk-helper-frame-transport-smoke PRIVATE cxx_std_17)
 target_link_libraries(lvk-helper-frame-transport-smoke PRIVATE Threads::Threads)
 
-# Test-target-only lifecycle fault-injection seam. Defined ONLY here, never on
-# lvk-tracker-core, so production binaries contain no fault-injection surface.
+# Compile lifecycle fault injection into the qualification targets only.
 target_compile_definitions(lvk-helper-frame-transport-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
 
 if(MSVC)
   target_compile_options(lvk-helper-frame-transport-smoke PRIVATE /W4)
 else()
   target_compile_options(lvk-helper-frame-transport-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# E2: exercise the production registry with deterministic cleanup owners.
+add_executable(lvk-helper-cleanup-lane-smoke
+  src/helper_cleanup_lane_smoke.cpp
+  src/helper_process_cleanup_registry.cpp
+)
+
+target_compile_features(lvk-helper-cleanup-lane-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-helper-cleanup-lane-smoke PRIVATE Threads::Threads)
+target_compile_definitions(lvk-helper-cleanup-lane-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+
+if(MSVC)
+  target_compile_options(lvk-helper-cleanup-lane-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-helper-cleanup-lane-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # MediaPipe helper route configuration smoke (v0.13.0, #570). Standalone,

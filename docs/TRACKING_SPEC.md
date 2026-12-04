@@ -316,3 +316,17 @@ E1 is synchronous and single-consumer. The following remain E5 ownership and con
 - cross-thread `FrameRef` hand-off, the mailbox, and worker lifetimes.
 
 E1 does not activate multi-region tracking and makes no physical end-to-end latency claim.
+
+## 10. Durable helper cleanup (v0.16.0 E2)
+
+Each helper session has one private transport lane for its lifetime. All production sessions use the default `Face` lane. Only qualification fixtures select `UpperBody`. A durable registry entry owns one cleanup resource and records its lane, its kind (`Writer` or `ChildProcess`), and its session generation. The Face backend passes its existing generation to the initial session and to the #589 replacement. This diagnostic metadata is independent of the capture sequence and helper request ID. Generation 1 can still block a writer from generation 2 in the same lane.
+
+Under the registry mutex, a Windows frame write first polls pending entries from its own lane. It can reserve that lane's writer slot when the lane has zero writer reservations, zero pending writers and zero pending children. Outstanding child-fallback reservations allow writes to proceed. Child launch reserves its own fallback without polling, even if that lane already has an unresolved writer. The generic registry imposes no cap on child reservations or pending children. POSIX retains its existing pipe write and reap paths.
+
+One vector holds committed resources from both lanes. Before granting either kind of reservation, the registry checks that the vector can hold every committed entry and all outstanding reservations across both lanes, including the new reservation. A move-only token carries the lane, kind and generation. If reservation or preparation fails, the caller retains its resource and any acquired token rolls back. Commit consumes the token, moves the prepared owner into the pre-grown vector without allocation, and increments its lane's pending count. Worker startup follows that transfer. If startup fails, the registry still owns the entry.
+
+The public pump, the short-lived worker's 25 ms polling loop, and the final teardown drain cover both lanes and kinds. A confirmed release removes one entry and decrements its matching count. A lane-scoped writer reserve never polls the other lane. Both share a mutex and vector capacity. The mutex provides no fairness guarantee or bound on lock wait time.
+
+The registry smoke uses deterministic resources on both platforms to exercise rollback, mixed commit order, generation attribution, concurrent accounting and teardown. The transport smoke uses synthetic child sessions for cross-lane child cleanup on Windows and POSIX. On Windows it also exercises unresolved writer cancellation and the real same-lane writer admission path.
+
+E5/E6 will qualify the coordinator's production topology (T-R2-02-3): at most one live child reservation per lane, two total, with at most two lifetime Face generations and one Pose generation. That topology permits at most three pending children, two reserved or pending writers, and five pending entries. E2 enforces the per-lane writer slot. The remaining limits depend on future session ownership by the coordinator.
