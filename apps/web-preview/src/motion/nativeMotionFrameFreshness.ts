@@ -1,8 +1,8 @@
-import type { MotionFrame } from "@lvk/motion-protocol";
+import type { AnyMotionFrame } from "@lvk/motion-protocol";
 
 export const isFreshMotionFrame = (
-  frame: MotionFrame | null,
+  frame: AnyMotionFrame | null,
   latestTimestampMs: number,
-): frame is MotionFrame => {
+): frame is AnyMotionFrame => {
   return frame !== null && frame.timestampMs > latestTimestampMs;
 };

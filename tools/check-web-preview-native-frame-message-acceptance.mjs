@@ -83,7 +83,7 @@ const loadConnectionModule = async () => {
     );
     await writeFile(
       join(tempProtocolDir, "index.mjs"),
-      `export { parseNativeMotionFrameJson } from ${JSON.stringify(
+      `export { parsePublicMotionFrameText, PUBLIC_MAX_OBSERVATION_AGE_MS } from ${JSON.stringify(
         MOTION_FRAME_VALIDATION_URL.href,
       )};\n`,
       "utf8",
@@ -93,6 +93,19 @@ const loadConnectionModule = async () => {
     await writeFile(
       join(tempDir, "nativeMotionFrameFreshness.mjs"),
       transpileSource(freshnessSource, "nativeMotionFrameFreshness.ts"),
+      "utf8",
+    );
+
+    const upperBodySource = await readFile(
+      new URL(
+        "../apps/web-preview/src/motion/upperBodyFreshness.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    await writeFile(
+      join(tempDir, "upperBodyFreshness.mjs"),
+      transpileSource(upperBodySource, "upperBodyFreshness.ts"),
       "utf8",
     );
 
@@ -132,6 +145,7 @@ const loadConnectionModule = async () => {
         'from "./nativeMotionFrameAcceptance"',
         'from "./nativeMotionFrameAcceptance.mjs"',
       )
+      .replace('from "./upperBodyFreshness"', 'from "./upperBodyFreshness.mjs"')
       .replace(
         'from "./nativeMotionFrameFallback"',
         'from "./nativeMotionFrameFallback.mjs"',
@@ -200,6 +214,7 @@ const makeRuntime = (fakeWsRef, timers) => ({
     fakeWsRef.current = ws;
     return ws;
   },
+  now: () => 0,
   setTimeout: timers.setTimeout,
   clearTimeout: timers.clearTimeout,
 });

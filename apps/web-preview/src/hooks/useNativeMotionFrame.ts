@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
-import type { MotionFrame } from "@lvk/motion-protocol";
-import { createNativeMotionFrameConnection } from "../motion/nativeMotionFrameConnection";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  createNativeMotionFrameConnection,
+  type NativeMotionFaceFrame,
+  type NativeMotionFrameConnection,
+} from "../motion/nativeMotionFrameConnection";
 import type { NativeMotionConnectionStatus } from "../motion/nativeMotionFrameLifecycle";
 import { createBrowserNativeMotionFrameRuntime } from "../motion/nativeMotionFrameRuntime";
 export type { NativeMotionConnectionStatus } from "../motion/nativeMotionFrameLifecycle";
@@ -10,20 +13,28 @@ export const RECONNECT_DELAY_MS = 1000;
 export const NATIVE_FRAME_STALE_TIMEOUT_MS = 1800;
 
 type NativeMotionFrameState = {
-  latestFrame: MotionFrame | null;
+  latestFrame: NativeMotionFaceFrame | null;
+  readUpperBody: NativeMotionFrameConnection["readUpperBody"];
   connectionStatus: NativeMotionConnectionStatus;
   receivedFrameCount: number;
   lastFrameReceivedAtMs: number | null;
 };
 
 export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
-  const [latestFrame, setLatestFrame] = useState<MotionFrame | null>(null);
+  const [latestFrame, setLatestFrame] = useState<NativeMotionFaceFrame | null>(
+    null,
+  );
   const [connectionStatus, setConnectionStatus] =
     useState<NativeMotionConnectionStatus>("disabled");
   const [receivedFrameCount, setReceivedFrameCount] = useState(0);
   const [lastFrameReceivedAtMs, setLastFrameReceivedAtMs] = useState<
     number | null
   >(null);
+  const connectionRef = useRef<NativeMotionFrameConnection | null>(null);
+  const readUpperBody = useCallback(
+    () => (enabled ? (connectionRef.current?.readUpperBody() ?? null) : null),
+    [enabled],
+  );
 
   useEffect(() => {
     const resetNativeFrameState = () => {
@@ -33,12 +44,12 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
       setLastFrameReceivedAtMs(null);
     };
 
+    resetNativeFrameState();
     if (!enabled) {
-      resetNativeFrameState();
       return;
     }
 
-    const setReceivedNativeFrame = (frame: MotionFrame | null) => {
+    const setReceivedNativeFrame = (frame: NativeMotionFaceFrame | null) => {
       setLatestFrame(frame);
 
       if (frame === null) {
@@ -60,16 +71,18 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
       reconnectDelayMs: RECONNECT_DELAY_MS,
       staleFrameTimeoutMs: NATIVE_FRAME_STALE_TIMEOUT_MS,
     });
+    connectionRef.current = connection;
     connection.start();
 
     return () => {
+      connectionRef.current = null;
       connection.stop();
-      resetNativeFrameState();
     };
   }, [enabled]);
 
   return {
     latestFrame: enabled ? latestFrame : null,
+    readUpperBody,
     connectionStatus: enabled ? connectionStatus : "disabled",
     receivedFrameCount: enabled ? receivedFrameCount : 0,
     lastFrameReceivedAtMs: enabled ? lastFrameReceivedAtMs : null,

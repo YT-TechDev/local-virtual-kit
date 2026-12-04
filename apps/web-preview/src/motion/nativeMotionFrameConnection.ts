@@ -1,4 +1,9 @@
-import type { MotionFrame } from "@lvk/motion-protocol";
+import type {
+  AnyMotionFrame,
+  MotionFrame,
+  MotionFrameV2,
+  UpperBodyRegion,
+} from "@lvk/motion-protocol";
 import type { NativeMotionFrameRuntime } from "./nativeMotionFrameRuntime";
 import type { NativeMotionConnectionStatus } from "./nativeMotionFrameLifecycle";
 import { parseFreshNativeMotionFrame } from "./nativeMotionFrameAcceptance";
@@ -7,15 +12,33 @@ import {
   getNativeMotionConnectingStatus,
   getNativeMotionReconnectStatus,
 } from "./nativeMotionFrameLifecycle";
+import { UpperBodyFreshness } from "./upperBodyFreshness";
+
+export type NativeMotionFaceFrame =
+  | MotionFrame
+  | (Omit<MotionFrameV2, "upperBody"> & { upperBody?: never });
 
 export type NativeMotionFrameConnectionCallbacks = {
-  setLatestFrame: (frame: MotionFrame | null) => void;
+  setLatestFrame: (frame: NativeMotionFaceFrame | null) => void;
   setConnectionStatus: (status: NativeMotionConnectionStatus) => void;
 };
 
 export type NativeMotionFrameConnection = {
   start: () => void;
   stop: () => void;
+  readUpperBody: () => UpperBodyRegion | null;
+};
+
+type SocketSession = {
+  socket: WebSocket;
+  versionLock: AnyMotionFrame["schemaVersion"] | null;
+  latestTimestampMs: number;
+  upperBody: UpperBodyFreshness | null;
+  rejectedFrameCount: number;
+};
+
+type ScheduledTimer = {
+  handle: number;
 };
 
 export const createNativeMotionFrameConnection = (options: {
@@ -28,24 +51,25 @@ export const createNativeMotionFrameConnection = (options: {
   const { runtime, callbacks, url, reconnectDelayMs, staleFrameTimeoutMs } =
     options;
 
-  let websocket: WebSocket | null = null;
-  let reconnectTimer: number | undefined;
-  let staleFrameTimer: number | undefined;
+  let session: SocketSession | null = null;
+  let reconnectTimer: ScheduledTimer | undefined;
+  let staleFrameTimer: ScheduledTimer | undefined;
   let isStopped = false;
   let hasAttemptedConnection = false;
-  let latestTimestamp = -Infinity;
 
   const clearReconnectTimer = () => {
-    if (reconnectTimer !== undefined) {
-      runtime.clearTimeout(reconnectTimer);
-      reconnectTimer = undefined;
+    const timer = reconnectTimer;
+    reconnectTimer = undefined;
+    if (timer !== undefined) {
+      runtime.clearTimeout(timer.handle);
     }
   };
 
   const clearStaleFrameTimer = () => {
-    if (staleFrameTimer !== undefined) {
-      runtime.clearTimeout(staleFrameTimer);
-      staleFrameTimer = undefined;
+    const timer = staleFrameTimer;
+    staleFrameTimer = undefined;
+    if (timer !== undefined) {
+      runtime.clearTimeout(timer.handle);
     }
   };
 
@@ -57,23 +81,30 @@ export const createNativeMotionFrameConnection = (options: {
     if (
       !isNativeFallbackReady(
         isStopped,
-        websocket?.readyState ?? null,
+        session?.socket.readyState ?? null,
         WebSocket.OPEN,
       )
     ) {
       return;
     }
 
+    session?.upperBody?.expire(runtime.now());
     clearNativeFrame();
     callbacks.setConnectionStatus("fallback");
   };
 
   const resetStaleFrameTimer = () => {
     clearStaleFrameTimer();
-    staleFrameTimer = runtime.setTimeout(() => {
-      staleFrameTimer = undefined;
-      markFallbackIfSocketIsOpen();
-    }, staleFrameTimeoutMs);
+    const timer: ScheduledTimer = {
+      handle: runtime.setTimeout(() => {
+        if (staleFrameTimer !== timer) {
+          return;
+        }
+        staleFrameTimer = undefined;
+        markFallbackIfSocketIsOpen();
+      }, staleFrameTimeoutMs),
+    };
+    staleFrameTimer = timer;
   };
 
   const scheduleReconnect = () => {
@@ -86,62 +117,94 @@ export const createNativeMotionFrameConnection = (options: {
     }
 
     clearStaleFrameTimer();
+    const timer: ScheduledTimer = {
+      handle: runtime.setTimeout(() => {
+        if (reconnectTimer !== timer) {
+          return;
+        }
+        reconnectTimer = undefined;
+        connect();
+      }, reconnectDelayMs),
+    };
+    reconnectTimer = timer;
     clearNativeFrame();
     callbacks.setConnectionStatus(reconnectStatus);
-    reconnectTimer = runtime.setTimeout(() => {
-      reconnectTimer = undefined;
-      connect();
-    }, reconnectDelayMs);
   };
 
   function connect() {
-    if (isStopped) {
+    if (isStopped || session !== null || reconnectTimer !== undefined) {
       return;
     }
 
-    clearStaleFrameTimer();
-    latestTimestamp = -Infinity;
-    clearNativeFrame();
-    callbacks.setConnectionStatus(
-      getNativeMotionConnectingStatus(hasAttemptedConnection),
-    );
-    hasAttemptedConnection = true;
     const activeWebSocket = runtime.createWebSocket(url);
-    websocket = activeWebSocket;
-
-    const isActiveWebSocketOpen = () =>
-      !isStopped &&
-      websocket === activeWebSocket &&
-      activeWebSocket.readyState === WebSocket.OPEN;
+    session = {
+      socket: activeWebSocket,
+      versionLock: null,
+      latestTimestampMs: -Infinity,
+      upperBody: null,
+      rejectedFrameCount: 0,
+    };
 
     activeWebSocket.onopen = () => {
-      if (!isActiveWebSocketOpen()) {
+      if (
+        session?.socket !== activeWebSocket ||
+        activeWebSocket.readyState !== WebSocket.OPEN
+      ) {
         return;
       }
 
-      callbacks.setConnectionStatus("connected_waiting_for_frame");
       resetStaleFrameTimer();
+      callbacks.setConnectionStatus("connected_waiting_for_frame");
     };
 
     activeWebSocket.onmessage = (event: MessageEvent<unknown>) => {
-      if (!isActiveWebSocketOpen()) {
+      const receivedAtMs = runtime.now();
+      const current = session;
+      if (
+        current?.socket !== activeWebSocket ||
+        activeWebSocket.readyState !== WebSocket.OPEN
+      ) {
         return;
       }
 
-      const frame = parseFreshNativeMotionFrame(event.data, latestTimestamp);
-
-      if (frame === null) {
+      const frame = parseFreshNativeMotionFrame(
+        event.data,
+        current.latestTimestampMs,
+      );
+      if (
+        frame === null ||
+        (current.versionLock !== null &&
+          frame.schemaVersion !== current.versionLock)
+      ) {
+        current.rejectedFrameCount = Math.min(
+          current.rejectedFrameCount + 1,
+          65_535,
+        );
         return;
       }
 
-      latestTimestamp = frame.timestampMs;
-      callbacks.setLatestFrame(frame);
-      callbacks.setConnectionStatus("connected");
+      current.versionLock = frame.schemaVersion;
+      current.latestTimestampMs = frame.timestampMs;
+
+      let faceFrame: NativeMotionFaceFrame;
+      if (frame.schemaVersion === 2) {
+        const { upperBody, ...face } = frame;
+        current.upperBody ??= new UpperBodyFreshness();
+        current.upperBody.accept(upperBody, receivedAtMs);
+        faceFrame = face;
+      } else {
+        faceFrame = frame;
+      }
+
       resetStaleFrameTimer();
+      callbacks.setLatestFrame(faceFrame);
+      if (session === current) {
+        callbacks.setConnectionStatus("connected");
+      }
     };
 
     activeWebSocket.onerror = () => {
-      if (websocket !== activeWebSocket) {
+      if (session?.socket !== activeWebSocket) {
         return;
       }
 
@@ -149,12 +212,20 @@ export const createNativeMotionFrameConnection = (options: {
     };
 
     activeWebSocket.onclose = () => {
-      if (websocket !== activeWebSocket) {
+      if (session?.socket !== activeWebSocket) {
         return;
       }
 
+      session = null;
       scheduleReconnect();
     };
+
+    const connectingStatus = getNativeMotionConnectingStatus(
+      hasAttemptedConnection,
+    );
+    hasAttemptedConnection = true;
+    clearNativeFrame();
+    callbacks.setConnectionStatus(connectingStatus);
   }
 
   return {
@@ -163,10 +234,17 @@ export const createNativeMotionFrameConnection = (options: {
     },
     stop: () => {
       isStopped = true;
+      const socket = session?.socket;
+      session = null;
       clearReconnectTimer();
       clearStaleFrameTimer();
-      websocket?.close();
-      websocket = null;
+      socket?.close();
+    },
+    readUpperBody: () => {
+      if (session?.socket.readyState !== WebSocket.OPEN) {
+        return null;
+      }
+      return session.upperBody?.read(runtime.now()) ?? null;
     },
   };
 };

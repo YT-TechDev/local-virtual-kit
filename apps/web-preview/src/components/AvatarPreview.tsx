@@ -1,7 +1,7 @@
 import { Canvas, useFrame } from "@react-three/fiber";
 import type * as THREE from "three";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { createDummyMotionFrame, type MotionFrame } from "@lvk/motion-protocol";
+import { createDummyMotionFrame } from "@lvk/motion-protocol";
 import { DummyAvatar } from "./DummyAvatar";
 import { LoadedGlbAvatar } from "./LoadedGlbAvatar";
 import {
@@ -11,6 +11,7 @@ import {
   useNativeMotionFrame,
   type NativeMotionConnectionStatus,
 } from "../hooks/useNativeMotionFrame";
+import type { NativeMotionFaceFrame } from "../motion/nativeMotionFrameConnection";
 import {
   applyRendererIdleApproximation,
   createNeutralAvatarMotionState,
@@ -69,7 +70,7 @@ type AvatarSceneProps = {
   localAvatarScale: number;
   localAvatarVerticalOffset: number;
   localAvatarYawDegrees: number;
-  nativeFrame: MotionFrame | null;
+  nativeFrame: NativeMotionFaceFrame | null;
   smoothing: TrackingSmoothingOptions;
   source: PreviewSource;
 };
@@ -77,7 +78,7 @@ type AvatarSceneProps = {
 type MotionDebugOverlayProps = {
   connectionStatus: NativeMotionConnectionStatus;
   currentTimeMs: number;
-  frame: MotionFrame | null;
+  frame: NativeMotionFaceFrame | null;
   lastFrameReceivedAtMs: number | null;
   receivedFrameCount: number;
   source: PreviewSource;
@@ -319,7 +320,7 @@ function getNeutralPoseCaptureGuidance({
   source,
 }: {
   canCapture: boolean;
-  nativeFrame: MotionFrame | null;
+  nativeFrame: NativeMotionFaceFrame | null;
   nativeStatus: NativeMotionConnectionStatus;
   source: PreviewSource;
 }) {

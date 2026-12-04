@@ -1,12 +1,19 @@
-import { parseNativeMotionFrameJson } from "@lvk/motion-protocol";
-import type { MotionFrame } from "@lvk/motion-protocol";
+import {
+  parsePublicMotionFrameText,
+  type AnyMotionFrame,
+} from "@lvk/motion-protocol";
 import { isFreshMotionFrame } from "./nativeMotionFrameFreshness";
 
 export const parseFreshNativeMotionFrame = (
   data: unknown,
   latestTimestampMs: number,
-): MotionFrame | null => {
-  const frame = parseNativeMotionFrameJson(data);
+): AnyMotionFrame | null => {
+  const parsed = parsePublicMotionFrameText(data);
+  if (!parsed.ok || parsed.frame.source !== "native") {
+    return null;
+  }
 
-  return isFreshMotionFrame(frame, latestTimestampMs) ? frame : null;
+  return isFreshMotionFrame(parsed.frame, latestTimestampMs)
+    ? parsed.frame
+    : null;
 };

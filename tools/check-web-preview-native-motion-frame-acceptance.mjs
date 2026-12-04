@@ -91,7 +91,7 @@ const loadAcceptanceModule = async () => {
     );
     await writeFile(
       join(tempProtocolDir, "index.mjs"),
-      `export { parseNativeMotionFrameJson } from ${JSON.stringify(
+      `export { parsePublicMotionFrameText } from ${JSON.stringify(
         MOTION_FRAME_VALIDATION_URL.href,
       )};\n`,
       "utf8",

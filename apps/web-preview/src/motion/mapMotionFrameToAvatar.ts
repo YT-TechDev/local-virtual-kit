@@ -230,7 +230,7 @@ export const applyRendererIdleApproximation = (
  * behavior is unchanged unless a caller passes a different calibration.
  */
 export const mapMotionFrameToAvatar = (
-  frame: MotionFrame,
+  frame: Pick<MotionFrame, "tracking" | "face" | "eyes" | "mouth">,
   calibration: FaceFollowingCalibration = DEFAULT_FACE_FOLLOWING_CALIBRATION,
 ): AvatarMotionState => {
   return {
