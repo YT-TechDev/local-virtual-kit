@@ -253,7 +253,7 @@ static void appendOptionalHelperTimingValue(
 // while formatting) omits this line without affecting the #587 line, the
 // session, or #589 recovery.
 static void reportHelperSessionFailureTiming(
-    const HelperProcessSession& session, int generation) noexcept {
+    const HelperProcessSession& session, std::uint32_t generation) noexcept {
   if (session.lastDiagnostic() != HelperDiagnosticCategory::ResultTimeout ||
       (generation != 1 && generation != 2)) {
     return;
@@ -306,7 +306,7 @@ FrameHelperTrackingBackend::FrameHelperTrackingBackend(
     // (for exact #589 reconstruction) while `config` is still intact, before
     // session_ moves from it.
     : retainedConfig_(config),
-      session_(std::make_unique<HelperProcessSession>(std::move(config))),
+      session_(std::make_unique<HelperProcessSession>(std::move(config), sessionGeneration_)),
       diagnostics_(FaceDetectionDiagnostics{
           isValidFrameHelperBackendLabel(backendLabel, backendLabelBytes)
               ? std::string(backendLabel, backendLabelBytes)
@@ -473,7 +473,7 @@ void FrameHelperTrackingBackend::maybeRecoverAfterResultTimeout() {
           "lvk-589-recovery-test-invalid-ready-source";
     }
 #endif
-    session_ = std::make_unique<HelperProcessSession>(retainedConfig_);
+    session_ = std::make_unique<HelperProcessSession>(retainedConfig_, sessionGeneration_);
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     retainedConfig_ = savedRetainedConfigForTest;
 #endif

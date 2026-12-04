@@ -48,6 +48,8 @@ void expect(bool condition, const std::string& what) {
   }
 }
 
+using lvk::tracker::CleanupKind;
+using lvk::tracker::CleanupLane;
 using lvk::tracker::FramePixelView;
 using lvk::tracker::HelperDiagnosticCategory;
 using lvk::tracker::HelperInvocationMode;
@@ -146,6 +148,147 @@ void testSequenceCorrelationOneFrameInFlight(const std::string& helperPath) {
             " succeeds (no queue, no second frame in flight)");
   }
   session.stop();
+}
+
+// Three result-only sessions use the default configuration, apart from the
+// executable path. Launch them sequentially and keep all three alive.
+void testThreeDefaultSessions(const std::string& helperPath) {
+  HelperSessionConfig config;
+  config.executablePath = helperPath;
+  HelperProcessSession first(config);
+  HelperProcessSession second(config);
+  HelperProcessSession third(config);
+  for (auto* session : {&first, &second, &third}) {
+    if (!session->start()) {
+      expect(false, "default sessions: all three must start and stay live");
+      return;
+    }
+  }
+
+  auto& registry = HelperProcessCleanupRegistry::instance();
+  const auto live = registry.snapshotForTest();
+  expect(live.valid && live.lanes[0].childReservations == 3 &&
+             live.lanes[1].childReservations == 0 && live.pending == 0,
+         "default sessions: each live child owns one Face reservation");
+  auto writer = registry.tryReserveWriter(CleanupLane::Face, 1);
+  expect(static_cast<bool>(writer) &&
+             !registry.tryReserveWriter(CleanupLane::Face, 2),
+         "default sessions: three live child reservations still allow one writer");
+  writer.release();
+  for (auto* session : {&first, &second, &third}) {
+    expect(session->track(1000).ok,
+           "default sessions: each live default helper can exchange a result");
+  }
+  for (auto* session : {&first, &second, &third}) {
+    session->stop();
+  }
+  expect(registry.childFallbackReservationCountForTest() == 0,
+         "default sessions: all three child reservations released");
+}
+
+// Run the real Face frame path while a real UpperBody OS cleanup is pending.
+// Only Windows uses a writer thread. POSIX still exercises all 100 exchanges
+// alongside the transferred child without launching processes concurrently.
+void testCrossLaneFrameExchange(
+    const std::string& helperPath, CleanupKind kind) {
+  const std::string label = kind == CleanupKind::ChildProcess
+      ? "cross-lane child: "
+      : "cross-lane writer: ";
+  auto& registry = HelperProcessCleanupRegistry::instance();
+  expect(pumpUntilEmptyOrDeadline(2000) == 0,
+         label + "registry drained before test");
+  constexpr auto upper = CleanupLane::UpperBody;
+  constexpr std::uint32_t generation = 7;
+  auto config = baseConfig(helperPath);
+  config.transportLane = upper;
+  config.stopTimeoutMs = 100;
+  if (kind == CleanupKind::ChildProcess) {
+    config.extraArgs = {"--session-ignore-stop"};
+  }
+#ifdef _WIN32
+  else {
+    config.extraArgs = {"--session-frame-ignore"};
+    config.frameTimeoutMs = 50;
+  }
+  auto probeConfig = baseConfig(helperPath);
+  probeConfig.transportLane = upper;
+  probeConfig.stopTimeoutMs = 100;
+  HelperProcessSession probe(probeConfig, generation + 1);
+  if (!probe.start()) {
+    expect(false, label + "same-lane writer probe starts");
+    return;
+  }
+#endif
+  HelperProcessSession face(baseConfig(helperPath));
+  HelperProcessSession source(config, generation);
+  if (!face.start() || !source.start()) {
+    expect(false, label + "both synthetic sessions start");
+    return;
+  }
+
+  if (kind == CleanupKind::ChildProcess) {
+    test_seam::setForceNextChildCleanupTimeout(true);
+    source.stop();
+    expect(!source.testOnlyDirectlyOwnsChild(),
+           label + "source transferred direct child ownership");
+  }
+#ifdef _WIN32
+  else {
+    const auto large = makeDeterministicBgr24(256, 300);
+    const FramePixelView blocked{large.data(), 256, 300};
+    test_seam::setForceFrameWriteUnresolvedTransfer(true);
+    const auto result = source.trackWithFrame(2500, blocked);
+    test_seam::setForceFrameWriteUnresolvedTransfer(false);
+    expect(!result.ok &&
+               source.lastDiagnostic() ==
+                   HelperDiagnosticCategory::FrameWriteTimeout &&
+               test_seam::durableWriterThreadHandleCountForTest() == 1,
+           label + "unresolved real writer transferred to registry");
+  }
+#endif
+  expect(registry.pendingCountForTest(upper, kind, generation) == 1,
+         label + "pending resource attributed to source lane, kind and generation");
+
+  const auto frame = makeDeterministicBgr24(2, 2);
+  const FramePixelView view{frame.data(), 2, 2};
+  const auto before = registry.snapshotForTest();
+  int completed = 0;
+  for (; completed < 100; ++completed) {
+    if (!face.trackWithFrame(3000 + completed, view).ok) {
+      break;
+    }
+  }
+  const auto after = registry.snapshotForTest();
+  expect(completed == 100,
+         label + "Face completed 100 ordered frame/ack exchanges");
+  expect(after.valid && after.pending == 1 &&
+             after.lanes[0].pendingWriters == 0 &&
+             after.lanes[0].writerReservations == 0 &&
+             registry.pendingCountForTest(upper, kind, generation) == 1,
+         label + "original resource remains solely owned, Face slot released");
+  expect(after.pollAttempts[1] == before.pollAttempts[1],
+         label + "Face exchanges never polled UpperBody cleanup");
+#ifdef _WIN32
+  // The killed child may already be signaled. Hold its release confirmation
+  // for this one same-lane poll to exercise the unresolved admission path
+  // independently of OS scheduling. No hold applies during the Face writes.
+  registry.holdCleanupForTest(upper, true);
+  const auto rejected = probe.trackWithFrame(3500, view);
+  registry.holdCleanupForTest(upper, false);
+  expect(!rejected.ok && probe.state() == HelperSessionState::Failed &&
+             probe.lastDiagnostic() ==
+                 HelperDiagnosticCategory::FrameWriteTimeout &&
+             registry.snapshotForTest().pollAttempts[1] ==
+                 after.pollAttempts[1] + 1 &&
+             registry.pendingCountForTest(upper, kind, generation) == 1,
+         label + "real same-lane writer refused while cleanup is unresolved");
+  probe.stop();
+#endif
+  source.stop();
+  face.stop();
+  expect(pumpUntilEmptyOrDeadline(5000) == 0 &&
+             registry.childFallbackReservationCountForTest() == 0,
+         label + "released real cleanup and session reservations");
 }
 
 void testNonContiguousNormalization(const std::string& helperPath) {
@@ -1602,30 +1745,26 @@ void testExactOnceCleanup(const std::string& helperPath) {
   expect(true, "exact-once-cleanup: repeated stop() calls do not crash");
 }
 
-// Deterministic reservation test (#534 blocker #4): the process-wide
-// unresolved-operation slot is an ATOMIC reservation, so two would-be
-// concurrent operations can never both pass a zero-count check. Exercised
-// directly on the registry (single-threaded, but modelling the exact
-// check-then-act the atomic reservation eliminates): a first tryReserve()
-// succeeds; a second is rejected while the first is outstanding; after
-// releaseReservation() the slot is free again; and an unused reservation
-// never becomes a durable entry.
+// Legacy default-lane bound (#534): a live Face token excludes another
+// writer in the same lane. Giving it back leaves the registry empty.
 void testRegistryReservationBoundAndRelease() {
   auto& registry = HelperProcessCleanupRegistry::instance();
   expect(pumpUntilEmptyOrDeadline(2000) == 0,
          "reservation-bound: registry drained before test");
-  expect(registry.tryReserve(),
+  auto first = registry.tryReserveWriter(CleanupLane::Face, 1);
+  expect(static_cast<bool>(first),
          "reservation-bound: first writer-slot reservation succeeds");
-  expect(!registry.tryReserve(),
+  expect(!registry.tryReserveWriter(CleanupLane::Face, 1),
          "reservation-bound: a second reservation is rejected while the first "
          "is outstanding (atomic bound, no check-then-act race)");
   expect(registryCount() == 0,
          "reservation-bound: an outstanding reservation is not yet a durable "
          "entry (pendingCount counts only committed entries)");
-  registry.releaseReservation();
-  expect(registry.tryReserve(),
+  first.release();
+  auto next = registry.tryReserveWriter(CleanupLane::Face, 1);
+  expect(static_cast<bool>(next),
          "reservation-bound: after release the slot can be reserved again");
-  registry.releaseReservation();
+  next.release();
   expect(registryCount() == 0,
          "reservation-bound: releasing an unused reservation leaves no entry");
 }
@@ -2519,7 +2658,10 @@ int main(int argc, char** argv) {
   testHelperExitDuringTransfer(helperPath);
   testHelperIgnoresFramePipeParentTimeoutAndShutdownUnblocks(helperPath);
   testRegistryReservationBoundAndRelease();
+  testThreeDefaultSessions(helperPath);
+  testCrossLaneFrameExchange(helperPath, CleanupKind::ChildProcess);
 #ifdef _WIN32
+  testCrossLaneFrameExchange(helperPath, CleanupKind::Writer);
   testReserveFailureRejectsWriteNoOperation(helperPath);
   testWindowsNormalCompletionLeavesRegistryEmpty(helperPath);
   testWindowsWriterTransferBoundReleaseAndDestruction(helperPath);

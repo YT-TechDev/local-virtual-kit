@@ -1,32 +1,95 @@
 #include "helper_process_cleanup_registry.h"
 
+#include <algorithm>
 #include <chrono>
-
-// v0.13.0 (#534): platform-independent container + short-lived worker for the
-// durable cleanup registry. The platform-specific PendingCleanup entry types
-// (POSIX pid reap, Windows process-handle wait, Windows writer-thread wait)
-// live in helper_process_session.cpp, inside its per-platform #ifdef blocks;
-// this file only owns the generic lifecycle (reserve / commit / pump / worker).
+#include <exception>
+#include <new>
+#include <type_traits>
+#include <utility>
 
 namespace lvk::tracker {
 
-// The worker's wake slice: short enough that a resolvable entry (e.g. a
-// zombie that just became reapable, or a writer thread that just exited after
-// the child was terminated) is cleaned up promptly, without busy-spinning.
+namespace {
 constexpr int kWorkerSliceMs = 25;
+
+bool validLane(CleanupLane lane) noexcept {
+  return lane == CleanupLane::Face || lane == CleanupLane::UpperBody;
+}
+
+// Reserve rejects unknown identities. Stored entries and live tokens only
+// ever carry a checked identity; fail closed on an internal contract error.
+std::size_t laneIndex(CleanupLane lane) noexcept {
+  if (!validLane(lane)) {
+    std::terminate();
+  }
+  return static_cast<std::size_t>(lane);
+}
+}  // namespace
+
+RegistryReservation::RegistryReservation(HelperProcessCleanupRegistry& registry,
+                                         CleanupLane lane, CleanupKind kind,
+                                         std::uint32_t generation) noexcept
+    : registry_(&registry), lane_(lane), kind_(kind), generation_(generation) {}
+
+RegistryReservation::RegistryReservation(RegistryReservation&& other) noexcept
+    : registry_(std::exchange(other.registry_, nullptr)),
+      lane_(other.lane_), kind_(other.kind_), generation_(other.generation_) {}
+
+RegistryReservation& RegistryReservation::operator=(RegistryReservation&& other) noexcept {
+  if (this != &other) {
+    release();
+    registry_ = std::exchange(other.registry_, nullptr);
+    lane_ = other.lane_;
+    kind_ = other.kind_;
+    generation_ = other.generation_;
+  }
+  return *this;
+}
+
+void RegistryReservation::release() noexcept {
+  if (registry_) {
+    registry_->release(*this);
+  }
+}
+
+void RegistryReservation::commit(std::unique_ptr<PendingCleanup> cleanup) noexcept {
+  if (!registry_ || !cleanup || cleanup->kind() != kind_) {
+    std::terminate();
+  }
+  registry_->commit(*this, std::move(cleanup));
+}
 
 HelperProcessCleanupRegistry& HelperProcessCleanupRegistry::instance() {
   static HelperProcessCleanupRegistry registry;
   return registry;
 }
 
-std::size_t HelperProcessCleanupRegistry::pumpLocked() {
+std::size_t HelperProcessCleanupRegistry::pumpLocked(std::optional<CleanupLane> lane) {
   for (auto it = pending_.begin(); it != pending_.end();) {
-    if ((*it)->poll()) {
-      it = pending_.erase(it);
-    } else {
+    if (lane && it->lane != *lane) {
       ++it;
+      continue;
     }
+    const auto index = laneIndex(it->lane);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    ++pollAttempts_[index];
+    if (holdPoll_[index]) {
+      ++it;
+      continue;
+    }
+#endif
+    if (!it->cleanup->poll()) {
+      ++it;
+      continue;
+    }
+    auto& account = lanes_[index];
+    auto& count = it->kind == CleanupKind::Writer ? account.pendingWriters
+                                                 : account.pendingChildren;
+    if (count == 0) {
+      std::terminate();
+    }
+    --count;
+    it = pending_.erase(it);
   }
   return pending_.size();
 }
@@ -40,151 +103,137 @@ void HelperProcessCleanupRegistry::workerMain() {
     }
     cv_.wait_for(lock, std::chrono::milliseconds(kWorkerSliceMs));
   }
-  // Exit when drained (or stopping): no permanent background thread remains
-  // once the pending set is empty. A later commit() joins this (now-exited)
-  // thread before starting a fresh one.
   workerActive_ = false;
 }
 
-// Starts the short-lived worker if enabled and not already running. noexcept:
-// any std::thread start-up failure (resource exhaustion) is swallowed -- the
-// committed entry is still resolved by opportunistic pump() calls and the
-// teardown drain, so the worker is only an optimization, never a correctness
-// requirement. Caller holds mutex_.
+// Entry insertion is complete before worker startup is attempted. If startup
+// fails, public pump and the final teardown drain still own/resolve the entry.
 void HelperProcessCleanupRegistry::startWorkerLocked() noexcept {
-  if (!autoWorker_ || workerActive_) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (!autoWorker_) {
+    return;
+  }
+#endif
+  if (workerActive_) {
     return;
   }
   if (worker_.joinable()) {
-    // A previous worker already returned (drained the set) but has not been
-    // joined yet. It never re-locks mutex_ after clearing workerActive_, so
-    // this join is bounded (the thread is exiting).
+    // The previous worker cleared workerActive_ under this mutex and never
+    // re-locks it after that point.
     worker_.join();
   }
   stopping_ = false;
   try {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (std::exchange(forceNextWorkerStartFailure_, false)) {
+      throw std::bad_alloc();
+    }
+#endif
     worker_ = std::thread([this]() { workerMain(); });
     workerActive_ = true;
   } catch (...) {
-    // Could not start the worker (thread resource exhaustion). The entry is
-    // already committed and will resolve via pump()/teardown; leave
-    // workerActive_ false so a later commit() can retry the start.
     workerActive_ = false;
   }
 }
 
-// Grows pending_'s capacity to cover every committed entry plus every
-// outstanding reservation of BOTH kinds (including the one about to be
-// added), so each later commit()/commitChildFallback() push_back is
-// guaranteed not to reallocate -- which is what makes both non-throwing.
-// Caller holds mutex_.
 bool HelperProcessCleanupRegistry::growPendingCapacityLocked() {
+  const auto limit = pending_.max_size();
+  auto needed = pending_.size();
+  for (const auto& account : lanes_) {
+    for (auto count : {account.writerReservations, account.childReservations}) {
+      if (count > limit - needed) {
+        return false;
+      }
+      needed += count;
+    }
+  }
+  if (needed == limit) {
+    return false;
+  }
+  pending_.reserve(needed + 1);
+  return true;
+}
+
+RegistryReservation HelperProcessCleanupRegistry::tryReserveWriter(
+    CleanupLane lane, std::uint32_t generation) {
+  return reserve(lane, CleanupKind::Writer, generation);
+}
+
+RegistryReservation HelperProcessCleanupRegistry::reserveChildFallback(
+    CleanupLane lane, std::uint32_t generation) {
+  return reserve(lane, CleanupKind::ChildProcess, generation);
+}
+
+RegistryReservation HelperProcessCleanupRegistry::reserve(
+    CleanupLane lane, CleanupKind kind, std::uint32_t generation) {
+  if (!validLane(lane)) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto index = laneIndex(lane);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // Preserve the default one-shot injection before polling or any mutation.
+  if (std::exchange(forceNextReserveFailure_, false)) {
+    return {};
+  }
+#endif
+  auto& account = lanes_[index];
+  if (kind == CleanupKind::Writer) {
+    pumpLocked(lane);
+    if (account.writerReservations || account.pendingWriters || account.pendingChildren) {
+      return {};
+    }
+  }
   try {
-    pending_.reserve(
-        pending_.size() + reservations_ + childFallbackReservations_ + 1);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (std::exchange(failReserve_[index], false)) {
+      throw std::bad_alloc();
+    }
+#endif
+    if (!growPendingCapacityLocked()) {
+      return {};
+    }
   } catch (...) {
-    return false;  // out of memory: nothing changed, caller keeps ownership
+    return {};  // Allocation failed before granting a token or taking ownership.
   }
-  return true;
+  auto& count = kind == CleanupKind::Writer ? account.writerReservations
+                                           : account.childReservations;
+  ++count;
+  return RegistryReservation(*this, lane, kind, generation);
 }
 
-// Reserves the single process-wide unresolved-WRITER slot: refuses if any
-// entry is pending or a writer reservation is already outstanding. Never
-// looks at childFallbackReservations_, so a healthy session's own pre-
-// reserved child fallback can never falsely block this. Caller holds mutex_.
-bool HelperProcessCleanupRegistry::reserveLocked() {
-#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  if (forceNextReserveFailure_) {
-    forceNextReserveFailure_ = false;
-    return false;  // simulate capacity-growth failure; caller keeps ownership
+void HelperProcessCleanupRegistry::consumeLocked(RegistryReservation& token) noexcept {
+  auto& account = lanes_[laneIndex(token.lane_)];
+  auto& count = token.kind_ == CleanupKind::Writer ? account.writerReservations
+                                                   : account.childReservations;
+  if (token.registry_ != this || count == 0) {
+    std::terminate();
   }
-#endif
-  pumpLocked();  // drop already-resolved entries so a finished op never blocks
-  if (reservations_ > 0 || !pending_.empty()) {
-    return false;
-  }
-  if (!growPendingCapacityLocked()) {
-    return false;
-  }
-  ++reservations_;
-  return true;
+  --count;
+  token.registry_ = nullptr;
 }
 
-// Reserves a child-cleanup-fallback slot UNCONDITIONALLY (ignoring the writer
-// bound entirely): every launched session holds exactly one of these for its
-// whole lifetime. Only fails on genuine allocation failure, leaving the
-// caller as sole owner (no child was created yet -- see platformLaunch).
-// Deliberately does NOT pumpLocked() first (unlike reserveLocked()): there is
-// no bound here for a stale resolved entry to falsely block, and this runs on
-// every session launch (a common path), so opportunistically polling -- and
-// thereby re-issuing CancelSynchronousIo/TerminateProcess retries against --
-// EVERY other session's unrelated pending entries here would perturb their
-// timing (observed by existing writer-bound tests). Caller holds mutex_.
-bool HelperProcessCleanupRegistry::reserveChildFallbackLocked() {
-#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  if (forceNextReserveFailure_) {
-    forceNextReserveFailure_ = false;
-    return false;
-  }
-#endif
-  if (!growPendingCapacityLocked()) {
-    return false;
-  }
-  ++childFallbackReservations_;
-  return true;
-}
-
-bool HelperProcessCleanupRegistry::tryReserve() {
+void HelperProcessCleanupRegistry::release(RegistryReservation& token) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
-  return reserveLocked();
-}
-
-void HelperProcessCleanupRegistry::releaseReservation() noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (reservations_ > 0) {
-    --reservations_;
-  }
+  consumeLocked(token);
 }
 
 void HelperProcessCleanupRegistry::commit(
-    std::unique_ptr<PendingCleanup> cleanup) noexcept {
+    RegistryReservation& token, std::unique_ptr<PendingCleanup> cleanup) noexcept {
+  static_assert(std::is_nothrow_move_constructible_v<RegistryEntry>);
+  static_assert(std::is_nothrow_move_assignable_v<RegistryEntry>);
   std::lock_guard<std::mutex> lock(mutex_);
-  if (reservations_ > 0) {
-    --reservations_;
+  if (pending_.size() >= pending_.capacity()) {
+    std::terminate();
   }
-  if (cleanup == nullptr) {
-    return;
-  }
-  // Capacity was pre-grown by the matching reserve, so this push_back never
-  // reallocates and (with unique_ptr's noexcept move) never throws.
-  pending_.push_back(std::move(cleanup));
-  startWorkerLocked();
-}
-
-bool HelperProcessCleanupRegistry::reserveChildFallback() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return reserveChildFallbackLocked();
-}
-
-void HelperProcessCleanupRegistry::releaseChildFallbackReservation() noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (childFallbackReservations_ > 0) {
-    --childFallbackReservations_;
-  }
-}
-
-void HelperProcessCleanupRegistry::commitChildFallback(
-    std::unique_ptr<PendingCleanup> cleanup) noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (childFallbackReservations_ > 0) {
-    --childFallbackReservations_;
-  }
-  if (cleanup == nullptr) {
-    return;
-  }
-  // Capacity was pre-grown by the matching reserveChildFallback(), so this
-  // push_back never reallocates and never throws.
-  pending_.push_back(std::move(cleanup));
+  consumeLocked(token);
+  // Pre-grown storage and nothrow move make insertion allocation-free. The
+  // token supplies all metadata; callers cannot choose a different lane.
+  pending_.push_back({token.lane_, token.kind_, token.generation_, std::move(cleanup)});
+  auto& account = lanes_[laneIndex(token.lane_)];
+  auto& count = token.kind_ == CleanupKind::Writer ? account.pendingWriters
+                                                   : account.pendingChildren;
+  ++count;
   startWorkerLocked();
 }
 
@@ -199,6 +248,53 @@ std::size_t HelperProcessCleanupRegistry::pendingCount() {
 }
 
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+HelperProcessCleanupRegistry::Snapshot HelperProcessCleanupRegistry::snapshotForTest() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Snapshot snapshot{lanes_, pollAttempts_, pending_.size(), pending_.capacity(),
+                    true, workerActive_};
+  std::array<std::size_t, kCleanupLaneCount> writers{}, children{};
+  for (const auto& entry : pending_) {
+    if (!validLane(entry.lane) || !entry.cleanup ||
+        entry.cleanup->kind() != entry.kind) {
+      snapshot.valid = false;
+      return snapshot;
+    }
+    auto& counts = entry.kind == CleanupKind::Writer ? writers : children;
+    ++counts[laneIndex(entry.lane)];
+  }
+  auto free = snapshot.capacity - snapshot.pending;
+  for (std::size_t i = 0; i < lanes_.size(); ++i) {
+    const auto& account = lanes_[i];
+    if (writers[i] != account.pendingWriters || children[i] != account.pendingChildren ||
+        writers[i] > 1 || account.writerReservations > 1 - writers[i] ||
+        account.writerReservations > free) {
+      snapshot.valid = false;
+      break;
+    }
+    free -= account.writerReservations;
+    if (account.childReservations > free) {
+      snapshot.valid = false;
+      break;
+    }
+    free -= account.childReservations;
+  }
+  return snapshot;
+}
+
+std::size_t HelperProcessCleanupRegistry::pendingCountForTest(
+    CleanupLane lane, CleanupKind kind, std::uint32_t generation) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return static_cast<std::size_t>(std::count_if(pending_.begin(), pending_.end(),
+      [&](const RegistryEntry& e) {
+        return e.lane == lane && e.kind == kind && e.generation == generation;
+      }));
+}
+
+void HelperProcessCleanupRegistry::holdCleanupForTest(CleanupLane lane, bool hold) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  holdPoll_[laneIndex(lane)] = hold;
+}
+
 void HelperProcessCleanupRegistry::disableAutoWorkerForTest() {
   std::lock_guard<std::mutex> lock(mutex_);
   autoWorker_ = false;
@@ -207,9 +303,18 @@ void HelperProcessCleanupRegistry::setForceNextReserveFailureForTest() {
   std::lock_guard<std::mutex> lock(mutex_);
   forceNextReserveFailure_ = true;
 }
+void HelperProcessCleanupRegistry::setForceNextReserveFailureForTest(CleanupLane lane) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  failReserve_[laneIndex(lane)] = true;
+}
+void HelperProcessCleanupRegistry::setForceNextWorkerStartFailureForTest() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  forceNextWorkerStartFailure_ = true;
+}
 std::size_t HelperProcessCleanupRegistry::childFallbackReservationCountForTest() {
   std::lock_guard<std::mutex> lock(mutex_);
-  return childFallbackReservations_;
+  return lanes_[laneIndex(CleanupLane::Face)].childReservations +
+         lanes_[laneIndex(CleanupLane::UpperBody)].childReservations;
 }
 #endif
 
@@ -220,15 +325,10 @@ HelperProcessCleanupRegistry::~HelperProcessCleanupRegistry() {
   }
   cv_.notify_all();
   if (worker_.joinable()) {
-    // Bounded: the worker wakes within one slice, observes stopping_, and
-    // returns.
     worker_.join();
   }
-  // Process is exiting. Do one final non-blocking drain; any residual
-  // entries are then destroyed with the vector, and each entry's destructor
-  // performs its own bounded last-resort release (see helper_process_session
-  // .cpp). This is the single point where an OS resource can outlast the
-  // registry, and only at genuine process teardown.
+  // Final non-blocking drain. Residual owners run their last-resort
+  // destructors when the vector is destroyed, after this lock is released.
   std::lock_guard<std::mutex> lock(mutex_);
   pumpLocked();
 }

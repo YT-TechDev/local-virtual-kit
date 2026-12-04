@@ -119,45 +119,13 @@ inline bool launchFailed(LaunchResult result) {
   return result != LaunchResult::Launched;
 }
 
-// v0.13.0 (#534 final-ownership hardening): exception/early-return-safe
-// rollback guard for a session's pre-launch-prepared child-cleanup fallback
-// (registry capacity + platform cleanup entry -- POSIX PidCleanup / Windows
-// ProcessHandleCleanup -- both reserved/allocated before any child exists;
-// see platformLaunch). Armed from the moment the reservation succeeds until
-// EITHER the launch succeeds (the fallback must then live for the whole
-// session lifetime, resolved later by platformReleaseChildProcess or
-// transferChildProcessToRegistry) OR an already-adopted, unresolved child is
-// committed to the registry (which itself resolves the reservation). On any
-// earlier return -- including the entry's own allocation throwing -- the
-// destructor drops the still-unadopted entry and releases the reservation
-// exactly once; disarm() hands that responsibility elsewhere. Shared,
-// platform-independent template: instantiated separately in each platform
-// section below with its own concrete cleanup-entry type.
-template <typename ChildFallbackEntry>
-class ChildFallbackReservationGuard {
- public:
-  ChildFallbackReservationGuard(
-      HelperProcessCleanupRegistry& registry,
-      std::unique_ptr<ChildFallbackEntry>& fallback)
-      : registry_(registry), fallback_(fallback) {}
-
-  ChildFallbackReservationGuard(const ChildFallbackReservationGuard&) = delete;
-  ChildFallbackReservationGuard& operator=(
-      const ChildFallbackReservationGuard&) = delete;
-
-  ~ChildFallbackReservationGuard() noexcept {
-    if (armed_) {
-      fallback_.reset();
-      registry_.releaseChildFallbackReservation();
-    }
-  }
-
-  void disarm() noexcept { armed_ = false; }
-
- private:
-  HelperProcessCleanupRegistry& registry_;
-  std::unique_ptr<ChildFallbackEntry>& fallback_;
-  bool armed_ = true;
+// Prepared before launch. A partial preparation or failed launch destroys
+// the local entry and releases its reservation. Successful launch moves both
+// into the session, ready for confirmed release or allocation-free transfer.
+template <typename Entry>
+struct PreparedChildFallback {
+  RegistryReservation reservation;
+  std::unique_ptr<Entry> entry;
 };
 
 }  // namespace
@@ -525,7 +493,7 @@ class IdleWaitTimer {
 // already-fully-formed entry with no further allocation.
 class ProcessHandleCleanup : public PendingCleanup {
  public:
-  ProcessHandleCleanup() = default;
+  ProcessHandleCleanup() : PendingCleanup(CleanupKind::ChildProcess) {}
 
   ProcessHandleCleanup(const ProcessHandleCleanup&) = delete;
   ProcessHandleCleanup& operator=(const ProcessHandleCleanup&) = delete;
@@ -606,12 +574,12 @@ struct HelperSessionHandles {
   HANDLE thread = nullptr;
   bool launched = false;
   // v0.13.0 (#534 final-ownership hardening): this session's pre-launch-
-  // prepared child-cleanup fallback (see ChildFallbackReservationGuard /
-  // platformLaunch). Non-null and unadopted (no live HANDLEs) for the whole
+  // prepared child-cleanup fallback (see platformLaunch). Its entry is
+  // non-null and unadopted (no live HANDLEs) for the whole
   // span between successful pre-launch preparation and either a confirmed
   // clean release (platformReleaseChildProcess resets it) or an unresolved
   // commit (transferChildProcessToRegistry moves it into the registry).
-  std::unique_ptr<ProcessHandleCleanup> childFallback;
+  PreparedChildFallback<ProcessHandleCleanup> childFallback;
   // Session-owned optional idle-wait timer (see IdleWaitTimer). Independent
   // of child-process, pipe, writer-thread, and registry ownership.
   IdleWaitTimer idleTimer;
@@ -646,7 +614,8 @@ class ThreadOwnedWriterCleanup : public PendingCleanup {
   ThreadOwnedWriterCleanup(
       std::shared_ptr<FrameWriteOperationState> state,
       std::shared_ptr<std::vector<std::uint8_t>> buffer)
-      : state_(std::move(state)), buffer_(std::move(buffer)) {}
+      : PendingCleanup(CleanupKind::Writer),
+        state_(std::move(state)), buffer_(std::move(buffer)) {}
 
   ThreadOwnedWriterCleanup(const ThreadOwnedWriterCleanup&) = delete;
   ThreadOwnedWriterCleanup& operator=(const ThreadOwnedWriterCleanup&) =
@@ -782,11 +751,10 @@ std::vector<char> buildChildEnvironmentWithFrameHandle(HANDLE frameReadHandle) {
 // what it created.
 LaunchResult platformLaunch(
     HelperSessionHandles& handles,
-    const std::string& executablePath,
+    const HelperSessionConfig& config,
     const std::vector<std::string>& arguments,
-    bool enableFrameTransport,
-    int launchTimeoutMs) {
-  (void)launchTimeoutMs;  // CreateProcess reports launch synchronously.
+    std::uint32_t generation) {
+  const bool enableFrameTransport = config.enableFrameTransport;
 
   // v0.13.0 (#534 final-ownership hardening): reserve durable-registry
   // capacity and pre-allocate the platform cleanup entry BEFORE any child
@@ -796,15 +764,15 @@ LaunchResult platformLaunch(
   // launch fails closed before any pipe/CreateProcess activity: no child, no
   // reservation left outstanding.
   auto& registry = HelperProcessCleanupRegistry::instance();
-  if (!registry.reserveChildFallback()) {
+  PreparedChildFallback<ProcessHandleCleanup> fallback{
+      registry.reserveChildFallback(config.transportLane, generation), nullptr};
+  if (!fallback.reservation) {
     return LaunchResult::FailedBeforeChild;
   }
-  ChildFallbackReservationGuard<ProcessHandleCleanup> fallbackGuard(
-      registry, handles.childFallback);
   try {
-    handles.childFallback = std::make_unique<ProcessHandleCleanup>();
+    fallback.entry = std::make_unique<ProcessHandleCleanup>();
   } catch (...) {
-    return LaunchResult::FailedBeforeChild;  // guard releases the reservation
+    return LaunchResult::FailedBeforeChild;
   }
 
   SECURITY_ATTRIBUTES securityAttributes{};
@@ -906,7 +874,7 @@ LaunchResult platformLaunch(
   startupInfo.StartupInfo.hStdError = stderrWrite;
   startupInfo.lpAttributeList = attributeList;
 
-  std::string commandLine = quoteArgument(executablePath);
+  std::string commandLine = quoteArgument(config.executablePath);
   for (const std::string& argument : arguments) {
     commandLine += " ";
     commandLine += quoteArgument(argument);
@@ -958,11 +926,7 @@ LaunchResult platformLaunch(
   handles.process = processInfo.hProcess;
   handles.thread = processInfo.hThread;
   handles.launched = true;
-  // The prepared, still-unadopted fallback now lives for this session's
-  // whole lifetime -- resolved later by platformReleaseChildProcess
-  // (confirmed release) or transferChildProcessToRegistry (unresolved
-  // commit), never by this guard.
-  fallbackGuard.disarm();
+  handles.childFallback = std::move(fallback);
   return LaunchResult::Launched;
 }
 
@@ -1115,10 +1079,7 @@ ChildCleanupOutcome platformForceTerminate(
 void platformReleaseChildProcess(HelperSessionHandles& handles) {
   closeHandleOnce(handles.process);
   closeHandleOnce(handles.thread);
-  if (handles.childFallback != nullptr) {
-    handles.childFallback.reset();
-    HelperProcessCleanupRegistry::instance().releaseChildFallbackReservation();
-  }
+  handles.childFallback = {};
 }
 
 // Transfers an unresolved child process (TerminateProcess requested but exit
@@ -1128,7 +1089,7 @@ void platformReleaseChildProcess(HelperSessionHandles& handles) {
 // v0.13.0 (#534 final-ownership hardening): infallible. The durable-registry
 // capacity and the ProcessHandleCleanup entry itself were both already
 // reserved/allocated before this child ever existed (see platformLaunch), so
-// this is now just adopt() (noexcept) + commitChildFallback() (non-throwing,
+// this is now just adopt() (noexcept) + reservation.commit() (non-throwing,
 // capacity pre-grown at reserve) -- no allocation, cannot fail. Defensive
 // no-op only if there is genuinely nothing to transfer (handles.process is
 // null) or the fallback was somehow never prepared (unreachable for any
@@ -1139,45 +1100,17 @@ void platformReleaseChildProcess(HelperSessionHandles& handles) {
 // semantics, or allocation guarantee.
 bool transferChildProcessToRegistry(
     HelperSessionHandles& handles, bool terminationDelivered) {
-  if (handles.process == nullptr || handles.childFallback == nullptr) {
+  if (handles.process == nullptr || !handles.childFallback.entry) {
     return false;  // nothing to transfer
   }
-  handles.childFallback->adopt(
+  handles.childFallback.entry->adopt(
       handles.process, handles.thread, terminationDelivered);
-  HelperProcessCleanupRegistry::instance().commitChildFallback(
-      std::move(handles.childFallback));
+  handles.childFallback.reservation.commit(
+      std::move(handles.childFallback.entry));
   handles.process = nullptr;
   handles.thread = nullptr;
   return true;
 }
-
-// v0.13.0 (#534 hardening): exception-safe rollback guard for the process-
-// wide unresolved-operation reservation. Armed for the span between a
-// successful tryReserve() and a successfully-constructed writer thread: if a
-// throwing setup step in between unwinds the stack, the destructor releases
-// the reservation exactly once. disarm() hands rollback responsibility back
-// to the existing (unchanged) post-thread release()/commit() call sites.
-class FrameWriterReservationGuard {
- public:
-  explicit FrameWriterReservationGuard(HelperProcessCleanupRegistry& registry)
-      : registry_(registry) {}
-
-  FrameWriterReservationGuard(const FrameWriterReservationGuard&) = delete;
-  FrameWriterReservationGuard& operator=(const FrameWriterReservationGuard&) =
-      delete;
-
-  ~FrameWriterReservationGuard() noexcept {
-    if (armed_) {
-      registry_.releaseReservation();
-    }
-  }
-
-  void disarm() noexcept { armed_ = false; }
-
- private:
-  HelperProcessCleanupRegistry& registry_;
-  bool armed_ = true;
-};
 
 // v0.13.0 (#534 hardening): exception-safe rollback guard for the just-
 // duplicated frame-write pipe HANDLE (ownHandle). Armed from the moment
@@ -1296,13 +1229,9 @@ unsigned __stdcall runFrameWriterThread(void* rawContext) {
 // handed, via the writer's own FrameWriterThreadContext, exclusively to the
 // writer thread, which closes it itself on every exit path.
 //
-// Process-wide accumulation bound: at most one unresolved cleanup operation
-// may exist process-wide. This function ATOMICALLY reserves the single
-// registry slot up front (tryReserve, which drains resolved entries then fails
-// closed if anything is pending or reserved from ANY session -- no pump-then-
-// count race), holds it for the whole operation, and either releases it on a
-// resolved outcome or commits it into a durable ThreadOwnedWriterCleanup on
-// an unresolved one. So writers never stack across sessions.
+// At most one writer reservation or pending writer can occupy this lane.
+// The reservation acquired before setup owns rollback until it expires or
+// commits the prepared ThreadOwnedWriterCleanup after unresolved cancellation.
 //
 // Sequence (every durable-ownership allocation happens BEFORE the writer
 // thread starts, removing the historical post-start-allocation-failure
@@ -1313,7 +1242,7 @@ unsigned __stdcall runFrameWriterThread(void* rawContext) {
 //      FrameWriterThreadContext, and the durable ThreadOwnedWriterCleanup
 //      entry (still holding no live thread HANDLE). Any failure here means
 //      no writer thread is ever started -- ordinary pre-thread rollback via
-//      the existing reservation/pipe-handle guards, exactly like Slice 2.
+//      the reservation and pipe-handle guard.
 //   2. Start the writer via _beginthreadex, handing it the already-allocated
 //      context (context.release()). If this fails, again no writer thread
 //      exists -- the same pre-thread rollback applies; the pre-allocated
@@ -1323,14 +1252,14 @@ unsigned __stdcall runFrameWriterThread(void* rawContext) {
 //      adoptThreadHandle() -- noexcept, cannot fail -- so `entry` is now a
 //      fully-formed durable owner, ready to commit with no further
 //      allocation, for the remainder of this call.
-//   4. First wait up to `timeoutMs` against the returned thread HANDLE.
+//   4. First wait up to `frameTimeoutMs` against the returned thread HANDLE.
 //      WAIT_OBJECT_0: confirmed done -- finalize synchronously (entry->poll(),
 //      which closes the HANDLE and releases entry's own state/buffer
 //      references -- never a join(), since no std::thread is involved),
 //      release the reservation, return the outcome.
 //   5. WAIT_TIMEOUT / WAIT_FAILED: CancelSynchronousIo, then
 //      platformForceTerminate the child, then a second wait bounded by
-//      cancelTimeoutMs. WAIT_OBJECT_0: finalize synchronously as above,
+//      frameCancelTimeoutMs. WAIT_OBJECT_0: finalize synchronously as above,
 //      release the reservation, return false.
 //   6. Still unconfirmed: commit the ALREADY fully-formed `entry` into the
 //      durable registry (non-throwing, no allocation). The registry -- never
@@ -1340,33 +1269,23 @@ unsigned __stdcall runFrameWriterThread(void* rawContext) {
 bool platformWriteFrame(
     HelperSessionHandles& handles,
     const std::vector<std::uint8_t>& packetBytes,
-    int timeoutMs,
-    int cancelTimeoutMs) {
+    const HelperSessionConfig& config,
+    std::uint32_t generation) {
   if (handles.frameWrite == nullptr) {
     return false;
   }
 
-  // Process-wide unresolved-operation bound, enforced ATOMICALLY: reserve the
-  // single slot up front (this drains already-resolved entries first, then
-  // fails closed if anything is pending or already reserved -- no pump-then-
-  // count race where two sessions both observe zero). The reservation is held
-  // for the whole operation; every path below either releaseReservation()s it
-  // (write resolved / setup failed) or commit()s it into a durable
-  // ThreadOwnedWriterCleanup (unresolved transfer). Bounds total unresolved
-  // writers/handles/buffers to at most one across all sessions.
   auto& registry = HelperProcessCleanupRegistry::instance();
-  if (!registry.tryReserve()) {
-    return false;  // fail closed rather than accumulate a second operation
+  auto reservation = registry.tryReserveWriter(config.transportLane, generation);
+  if (!reservation) {
+    return false;
   }
-  // Armed until the writer thread below is successfully started; see
-  // FrameWriterReservationGuard.
-  FrameWriterReservationGuard reservationGuard(registry);
 
   HANDLE ownHandle = nullptr;
   if (!DuplicateHandle(
           GetCurrentProcess(), handles.frameWrite, GetCurrentProcess(),
           &ownHandle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-    return false;  // reservationGuard releases the reservation on unwind
+    return false;  // the writer token rolls back
   }
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   g_duplicatedFrameWriterHandleCount.fetch_add(1, std::memory_order_acq_rel);
@@ -1411,12 +1330,9 @@ bool platformWriteFrame(
 #endif
   } catch (...) {
     // Every allocation above (state, buffer, context, entry) happens before
-    // any writer thread exists: handleGuard closes ownHandle and
-    // reservationGuard releases the reservation as this scope unwinds (both
-    // still armed). context/entry, if partially constructed, are destroyed
-    // harmlessly by their own RAII -- neither owns ownHandle itself
-    // (handleGuard does), and entry's thread HANDLE was never adopted. Fail
-    // closed exactly like every other setup failure.
+    // any writer thread exists. The handle guard closes ownHandle and the
+    // token releases the lane reservation. The partial context and entry
+    // own no OS handles.
     return false;
   }
 
@@ -1428,8 +1344,7 @@ bool platformWriteFrame(
   const HANDLE threadHandle = reinterpret_cast<HANDLE>(_beginthreadex(
       nullptr, 0, runFrameWriterThread, rawContext, 0, &threadId));
   if (threadHandle == nullptr) {
-    // The writer never started: handleGuard/reservationGuard (still armed)
-    // roll back exactly as above. context/entry are destroyed harmlessly.
+    // The writer never started. The handle and reservation roll back here.
     return false;
   }
 
@@ -1443,10 +1358,7 @@ bool platformWriteFrame(
   // allocation, for the remainder of this call.
   entry->adoptThreadHandle(threadHandle);
 
-  handleGuard.disarm();       // ownHandle is now exclusively the (released)
-                               // context's, owned by the running thread.
-  reservationGuard.disarm();  // the reservation's fate is decided below,
-                               // either by releaseReservation() or commit().
+  handleGuard.disarm();  // the running thread now owns ownHandle.
 
   // Resolves a CONFIRMED-complete writer synchronously. This is the only
   // finalization path platformWriteFrame ever takes: it is called only after
@@ -1456,11 +1368,10 @@ bool platformWriteFrame(
   const auto finalizeConfirmedCompletion = [&]() { entry->poll(); };
 
   const DWORD firstWaitMs =
-      timeoutMs < 0 ? INFINITE : static_cast<DWORD>(timeoutMs);
+      config.frameTimeoutMs < 0 ? INFINITE : static_cast<DWORD>(config.frameTimeoutMs);
   const DWORD firstWait = WaitForSingleObject(threadHandle, firstWaitMs);
   if (firstWait == WAIT_OBJECT_0) {
     finalizeConfirmedCompletion();
-    registry.releaseReservation();  // resolved: no durable entry committed
     return state->success.load(std::memory_order_acquire);
   }
   // WAIT_TIMEOUT / WAIT_FAILED: not confirmed done -- run the bounded
@@ -1479,15 +1390,15 @@ bool platformWriteFrame(
     // the second wait) is the real confirmation, not this return value.
     (void)cancelResult;
     const ChildCleanupOutcome terminateOutcome =
-        platformForceTerminate(handles, cancelTimeoutMs);
+        platformForceTerminate(handles, config.frameCancelTimeoutMs);
     (void)terminateOutcome;  // informational; second wait is the write's signal
 
-    const DWORD secondWaitMs =
-        cancelTimeoutMs < 0 ? INFINITE : static_cast<DWORD>(cancelTimeoutMs);
+    const DWORD secondWaitMs = config.frameCancelTimeoutMs < 0
+        ? INFINITE
+        : static_cast<DWORD>(config.frameCancelTimeoutMs);
     const DWORD secondWait = WaitForSingleObject(threadHandle, secondWaitMs);
     if (secondWait == WAIT_OBJECT_0) {
       finalizeConfirmedCompletion();
-      registry.releaseReservation();  // resolved: no durable entry committed
       return false;
     }
   }
@@ -1502,7 +1413,7 @@ bool platformWriteFrame(
   // detached or joinable thread -- becomes the sole owner from here. This is
   // the ONLY other outcome besides the confirmed-synchronous one above: no
   // third fallback exists.
-  registry.commit(std::move(entry));
+  reservation.commit(std::move(entry));
   return false;
 }
 
@@ -1627,12 +1538,12 @@ struct HelperSessionHandles {
   pid_t pid = -1;
   bool launched = false;
   // v0.13.0 (#534 final-ownership hardening): this session's pre-launch-
-  // prepared child-cleanup fallback (see ChildFallbackReservationGuard /
-  // platformLaunch). Non-null and unadopted (pid_ == -1) for the whole span
+  // prepared child-cleanup fallback (see platformLaunch). Its entry is
+  // non-null and unadopted (pid_ == -1) for the whole span
   // between successful pre-launch preparation and either a confirmed clean
   // release (platformReleaseChildProcess resets it) or an unresolved commit
   // (transferChildProcessToRegistry moves it into the registry).
-  std::unique_ptr<PidCleanup> childFallback;
+  PreparedChildFallback<PidCleanup> childFallback;
 };
 
 namespace {
@@ -1924,7 +1835,7 @@ enum class PidClaimResult {
 // the caller, immediately before adopt(), exactly as before).
 class PidCleanup : public PendingCleanup {
  public:
-  PidCleanup() = default;
+  PidCleanup() : PendingCleanup(CleanupKind::ChildProcess) {}
 
   PidCleanup(const PidCleanup&) = delete;
   PidCleanup& operator=(const PidCleanup&) = delete;
@@ -1934,8 +1845,8 @@ class PidCleanup : public PendingCleanup {
   // BEFORE any child exists. Inserting a transient sentinel forces exactly one
   // node allocation, which extract() then hands to us to keep -- so the
   // real-pid insert done post-fork (activateClaim) never allocates. Returns
-  // false on allocation failure (caller fails launch closed before fork; the
-  // ChildFallbackReservationGuard drops this entry). Called at most once per
+  // false on allocation failure (the local fallback drops this entry before
+  // any child exists). Called at most once per
   // entry, strictly pre-fork -- the only place this may allocate.
   bool prepareClaim() {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
@@ -2067,7 +1978,7 @@ class PidCleanup : public PendingCleanup {
 };
 
 // Adopts `pid` into the session's already-prepared PidCleanup fallback
-// (handles.childFallback) and commits it to the durable registry (which
+// and commits it to the durable registry (which
 // outlives the session and reaps it later via bounded WNOHANG).
 //
 // v0.13.0 (#534 final-ownership hardening; allocation-free): infallible AND
@@ -2075,25 +1986,25 @@ class PidCleanup : public PendingCleanup {
 // std::set node used to claim pid ownership were all reserved/preallocated
 // before this child ever existed (see platformLaunch / PidCleanup::
 // prepareClaim), so this is now just activateClaim() (noexcept, reuses the
-// preallocated node) + adopt() (noexcept) + commitChildFallback()
+// preallocated node) + adopt() (noexcept) + reservation.commit()
 // (non-throwing, capacity pre-grown at reserve) -- no allocation anywhere,
 // cannot throw. This is what makes the destructor emergency path (see
 // HelperProcessSession::emergencyResolveChildOwnership) genuinely noexcept.
 // activateClaim() now reports WHY it failed (see PidClaimResult), so a live
 // direct pid is dropped ONLY when the drop is provably safe. Clears `pid` and
-// handles.childFallback on a successful transfer.
+// consumes the fallback on a successful transfer.
 // v0.13.0 (#592): returns true only when this call actually commits child
 // ownership to HelperProcessCleanupRegistry (the Claimed case that reaches
-// adopt() + commitChildFallback() below). Observability only -- the return
+// adopt() + reservation.commit() below). Observability only -- the return
 // value changes no transfer behavior, control flow, ownership semantics, or
 // allocation guarantee.
 bool transferPidToRegistry(
-    HelperSessionHandles& handles, pid_t& pid, bool terminationDelivered) {
-  if (pid < 0 || handles.childFallback == nullptr) {
+    PreparedChildFallback<PidCleanup>& fallback, pid_t& pid,
+    bool terminationDelivered) {
+  if (pid < 0 || !fallback.entry) {
     return false;  // nothing to transfer
   }
-  auto& registry = HelperProcessCleanupRegistry::instance();
-  switch (handles.childFallback->activateClaim(pid)) {
+  switch (fallback.entry->activateClaim(pid)) {
     case PidClaimResult::Claimed:
       break;  // sole owner established; adopt + commit below
     case PidClaimResult::DuplicateActive:
@@ -2108,8 +2019,7 @@ bool transferPidToRegistry(
       // waitpid owner. (Unreachable in correct code, since a transferred pid is
       // always cleared, but now provably safe if it ever occurs.)
       pid = -1;
-      handles.childFallback.reset();
-      registry.releaseChildFallbackReservation();
+      fallback = {};
       return false;
     case PidClaimResult::NoPreparedNode:
       // Contradiction: a launched session always prepared its claim node
@@ -2120,8 +2030,8 @@ bool transferPidToRegistry(
       // still-held reservation.
       return false;
   }
-  handles.childFallback->adopt(pid, terminationDelivered);
-  registry.commitChildFallback(std::move(handles.childFallback));
+  fallback.entry->adopt(pid, terminationDelivered);
+  fallback.reservation.commit(std::move(fallback.entry));
   pid = -1;  // ownership moved to the registry entry
   return true;
 }
@@ -2131,15 +2041,16 @@ bool transferPidToRegistry(
 // when a commit actually occurred (see transferPidToRegistry above).
 bool transferChildProcessToRegistry(
     HelperSessionHandles& handles, bool terminationDelivered) {
-  return transferPidToRegistry(handles, handles.pid, terminationDelivered);
+  return transferPidToRegistry(
+      handles.childFallback, handles.pid, terminationDelivered);
 }
 
 LaunchResult platformLaunch(
     HelperSessionHandles& handles,
-    const std::string& executablePath,
+    const HelperSessionConfig& config,
     const std::vector<std::string>& arguments,
-    bool enableFrameTransport,
-    int launchTimeoutMs) {
+    std::uint32_t generation) {
+  const bool enableFrameTransport = config.enableFrameTransport;
   // Writing to a helper that has closed its stdin must yield EPIPE, never a
   // process-terminating SIGPIPE. Set once, process-wide; idempotent.
   static const bool ignoredSigpipe = []() {
@@ -2156,22 +2067,22 @@ LaunchResult platformLaunch(
   // destruction time. Failure here means launch fails closed before any
   // pipe/fork() activity: no child, no reservation left outstanding.
   auto& registry = HelperProcessCleanupRegistry::instance();
-  if (!registry.reserveChildFallback()) {
+  PreparedChildFallback<PidCleanup> fallback{
+      registry.reserveChildFallback(config.transportLane, generation), nullptr};
+  if (!fallback.reservation) {
     return LaunchResult::FailedBeforeChild;
   }
-  ChildFallbackReservationGuard<PidCleanup> fallbackGuard(
-      registry, handles.childFallback);
   try {
-    handles.childFallback = std::make_unique<PidCleanup>();
+    fallback.entry = std::make_unique<PidCleanup>();
   } catch (...) {
-    return LaunchResult::FailedBeforeChild;  // guard releases the reservation
+    return LaunchResult::FailedBeforeChild;
   }
   // Preallocate (pre-fork) the std::set node this session's fallback will use
   // to claim pid ownership, so an unresolved shutdown's transfer never
   // allocates after the child exists. Any allocation failure here is still
-  // strictly before fork() -- fail closed with no child, guard rolls back.
-  if (!handles.childFallback->prepareClaim()) {
-    return LaunchResult::FailedBeforeChild;  // guard releases the reservation
+  // strictly before fork(). The local reservation rolls back.
+  if (!fallback.entry->prepareClaim()) {
+    return LaunchResult::FailedBeforeChild;
   }
 
   int stdinPipe[2] = {-1, -1};
@@ -2256,13 +2167,13 @@ LaunchResult platformLaunch(
     }
 
     std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(executablePath.c_str()));
+    argv.push_back(const_cast<char*>(config.executablePath.c_str()));
     for (const std::string& argument : arguments) {
       argv.push_back(const_cast<char*>(argument.c_str()));
     }
     argv.push_back(nullptr);
 
-    execv(executablePath.c_str(), argv.data());
+    execv(config.executablePath.c_str(), argv.data());
 
     // exec failed: report errno to the parent through the CLOEXEC error pipe,
     // then exit. On success this write never happens and the pipe closes on
@@ -2291,7 +2202,7 @@ LaunchResult platformLaunch(
   enum class ExecOutcome { Success, ChildReportedFailure, Ambiguous };
   int childErrno = 0;
   const ssize_t reported = readExactBounded(
-      execErrPipe[0], &childErrno, sizeof(childErrno), launchTimeoutMs);
+      execErrPipe[0], &childErrno, sizeof(childErrno), config.launchTimeoutMs);
   closeFdOnce(execErrPipe[0]);
 
   ExecOutcome execOutcome;
@@ -2338,12 +2249,10 @@ LaunchResult platformLaunch(
     closeFdOnce(stderrPipe[0]);
     closeFdOnce(framePipe[1]);
     if (childOwnershipReleased(outcome)) {
-      return LaunchResult::FailedChildReleased;  // fallbackGuard releases
-                                                  // the reservation on unwind
+      return LaunchResult::FailedChildReleased;
     }
     transferPidToRegistry(
-        handles, deadChild, terminationConfirmedDelivered(outcome));
-    fallbackGuard.disarm();  // reservation resolved by the commit above
+        fallback, deadChild, terminationConfirmedDelivered(outcome));
     return LaunchResult::FailedOwnershipTransferred;
   };
 
@@ -2370,11 +2279,7 @@ LaunchResult platformLaunch(
   handles.frameWrite = framePipe[1];
   handles.pid = pid;
   handles.launched = true;
-  // The prepared, still-unadopted fallback now lives for this session's
-  // whole lifetime -- resolved later by platformReleaseChildProcess
-  // (confirmed release) or transferChildProcessToRegistry (unresolved
-  // commit), never by this guard.
-  fallbackGuard.disarm();
+  handles.childFallback = std::move(fallback);
   return LaunchResult::Launched;
 }
 
@@ -2462,21 +2367,18 @@ void platformPump(
 // against one overall deadline for header+payload together. A helper that
 // never reads exhausts the deadline and this returns false (fail closed);
 // there is no thread to cancel because nothing was ever blocked.
-// `cancelTimeoutMs` is accepted for signature parity with the Windows
-// implementation (which uses it for its writer-thread cancellation
-// confirmation) but is unused here: POSIX has no writer thread or
-// cancellation stage, so timeoutMs alone already bounds the whole write.
+// frameTimeoutMs bounds this write. Only the Windows writer needs a
+// registry reservation and a separate cancellation wait.
 bool platformWriteFrame(
     HelperSessionHandles& handles,
     const std::vector<std::uint8_t>& packetBytes,
-    int timeoutMs,
-    int cancelTimeoutMs) {
-  (void)cancelTimeoutMs;
+    const HelperSessionConfig& config,
+    std::uint32_t /*generation*/) {
   if (handles.frameWrite < 0) {
     return false;
   }
 
-  const long long deadline = nowMs() + timeoutMs;
+  const long long deadline = nowMs() + config.frameTimeoutMs;
   std::size_t written = 0;
   while (written < packetBytes.size()) {
     const ssize_t chunk = write(
@@ -2556,10 +2458,7 @@ ChildCleanupOutcome platformForceTerminate(
 // stop() has a uniform, platform-independent call site (see the Windows
 // implementation, which also closes real HANDLEs).
 void platformReleaseChildProcess(HelperSessionHandles& handles) {
-  if (handles.childFallback != nullptr) {
-    handles.childFallback.reset();
-    HelperProcessCleanupRegistry::instance().releaseChildFallbackReservation();
-  }
+  handles.childFallback = {};
 }
 
 void platformClose(HelperSessionHandles& handles) {
@@ -2789,7 +2688,7 @@ bool HelperProcessSession::testOnlyDirectlyOwnsChild() const {
 }
 
 bool HelperProcessSession::testOnlyHasPreparedChildFallback() const {
-  return handles_ && handles_->childFallback != nullptr;
+  return handles_ && handles_->childFallback.entry != nullptr;
 }
 
 void HelperProcessSession::testOnlyRunEmergencyResolveChildOwnership() {
@@ -2859,8 +2758,10 @@ IdleTimerWaitProbe exerciseIdleTimerWaitForTest(
 }  // namespace test_seam
 #endif
 
-HelperProcessSession::HelperProcessSession(HelperSessionConfig config)
+HelperProcessSession::HelperProcessSession(
+    HelperSessionConfig config, std::uint32_t generation)
     : config_(std::move(config)),
+      generation_(generation),
       handles_(std::make_unique<HelperSessionHandles>()) {}
 
 HelperProcessSession::~HelperProcessSession() {
@@ -2899,7 +2800,7 @@ HelperChildCleanupDisposition HelperProcessSession::resolveChildCleanup() noexce
 // See the header for the full contract. Every operation below is bounded,
 // noexcept, and allocation-free: platformClose (handle/fd closes only),
 // platformForceTerminate (kill/Terminate + bounded wait), the infallible
-// transfer (activateClaim reuses the pre-fork node; adopt + commitChildFallback
+// transfer (activateClaim reuses the pre-fork node; adopt + token commit
 // never allocate), and platformReleaseChildProcess (closes/reset + reservation
 // release). No graceful protocol, no parsing, no string growth -- so nothing
 // here can throw, which is what lets this be a genuine noexcept last resort.
@@ -3215,9 +3116,7 @@ bool HelperProcessSession::writeFramePacket(
       packetBytes.end(), frame.data,
       frame.data + static_cast<std::size_t>(header.payloadBytes));
 
-  if (!platformWriteFrame(
-          *handles_, packetBytes, config_.frameTimeoutMs,
-          config_.frameCancelTimeoutMs)) {
+  if (!platformWriteFrame(*handles_, packetBytes, config_, generation_)) {
     lastDiagnostic_ = HelperDiagnosticCategory::FrameWriteTimeout;
     return false;
   }
@@ -3283,9 +3182,8 @@ bool HelperProcessSession::start() {
   // Sleep; see IdleWaitTimer).
   platformPrepareIdleWait(*handles_);
 #endif
-  const LaunchResult launchResult = platformLaunch(
-      *handles_, config_.executablePath, arguments,
-      config_.enableFrameTransport, config_.launchTimeoutMs);
+  const LaunchResult launchResult =
+      platformLaunch(*handles_, config_, arguments, generation_);
   if (launchFailed(launchResult)) {
     lastDiagnostic_ = HelperDiagnosticCategory::LaunchFailure;
     state_ = HelperSessionState::Failed;

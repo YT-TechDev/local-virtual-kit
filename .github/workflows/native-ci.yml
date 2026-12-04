@@ -14,6 +14,7 @@ jobs:
       - run: node tools/check-helper-message-parse.mjs native/tracker-core/build/lvk-helper-message-parse-smoke
       - run: node tools/check-helper-frame-packet.mjs native/tracker-core/build/lvk-helper-frame-packet-smoke
       - run: node tools/check-helper-result-mapping.mjs native/tracker-core/build/lvk-helper-result-mapping-smoke
+      - run: native/tracker-core/build/lvk-helper-cleanup-lane-smoke
       - run: node tools/check-helper-process-supervision.mjs native/tracker-core/build/lvk-helper-process-supervision-smoke native/tracker-core/build/lvk-synthetic-helper
       - run: node tools/check-helper-runtime-integration.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
       - run: node tools/check-helper-runtime-fallback.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
@@ -89,3 +90,14 @@ jobs:
       # is built in CI. Same OpenCV-enabled build directory as above.
       - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-captured-frame-opencv-smoke lvk-tracker-core
       - run: native/tracker-core/build-recovery-opencv/lvk-captured-frame-opencv-smoke native/tracker-core/build-recovery-opencv/lvk-synthetic-helper
+
+  windows-cleanup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+      - run: cmake --build native/tracker-core/build --config Release --target lvk-helper-cleanup-lane-smoke lvk-helper-frame-transport-smoke lvk-synthetic-helper
+      - run: ./native/tracker-core/build/Release/lvk-helper-cleanup-lane-smoke.exe
+      - run: |
+          $bin = Resolve-Path native/tracker-core/build/Release
+          & "$bin/lvk-helper-frame-transport-smoke.exe" "$bin/lvk-synthetic-helper.exe"

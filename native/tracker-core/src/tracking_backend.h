@@ -7,6 +7,7 @@
 #include "tracker.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -207,6 +208,9 @@ class FrameHelperTrackingBackend final : public TrackingBackend {
   // moved-from constructor argument. Never logged or exposed; may hold a
   // private interpreter/helper/model path.
   HelperSessionConfig retainedConfig_;
+  // #616 diagnostic generation. The initial and replacement sessions copy
+  // this identity into their cleanup reservations when constructed.
+  std::uint32_t sessionGeneration_ = 1;
   // v0.13.0 (#589): owned helper session held by unique_ptr (not a value
   // member) so the single approved recovery attempt can destroy the failed
   // generation through the existing ~HelperProcessSession() -- bounded stop()
@@ -257,12 +261,6 @@ class FrameHelperTrackingBackend final : public TrackingBackend {
   // on a successful replacement start().
   HelperTerminalDiagnosticDisposition terminalDiagnostic_ =
       HelperTerminalDiagnosticDisposition::SuppressedUntilStarted;
-
-  // v0.13.0 (#616): backend-owned generation of the current session_, printed
-  // only in the fixed diagnostic-only "[helper-session] failure timing (...)"
-  // line: 1 for the initial session, 2 once the single #589 replacement is
-  // constructed. Never changes recovery policy, budget, or control flow.
-  int sessionGeneration_ = 1;
 };
 
 // v0.13.0 (#569) thin compatibility wrapper preserving the existing

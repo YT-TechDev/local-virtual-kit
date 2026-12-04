@@ -1,5 +1,6 @@
 #pragma once
 
+#include "helper_cleanup_lane.h"
 #include "helper_message.h"
 #include "helper_tracking_result.h"
 
@@ -225,6 +226,8 @@ struct HelperSessionConfig {
   // readyTimeoutMs. Ignored on Windows (CreateProcess reports launch
   // synchronously).
   int launchTimeoutMs = 2000;
+  // Private cleanup identity. Existing routes use the default Face lane.
+  CleanupLane transportLane = CleanupLane::Face;
 };
 
 struct HelperTrackOutcome {
@@ -314,7 +317,8 @@ struct HelperSessionTimingSnapshot {
 
 class HelperProcessSession {
  public:
-  explicit HelperProcessSession(HelperSessionConfig config);
+  explicit HelperProcessSession(
+      HelperSessionConfig config, std::uint32_t generation = 1);
   ~HelperProcessSession();
 
   HelperProcessSession(const HelperProcessSession&) = delete;
@@ -468,7 +472,8 @@ class HelperProcessSession {
       std::uint32_t& checksumOut,
       std::uint64_t& payloadBytesOut);
 
-  HelperSessionConfig config_;
+  const HelperSessionConfig config_;
+  const std::uint32_t generation_;  // owner-attributed cleanup metadata
   std::unique_ptr<HelperSessionHandles> handles_;
   HelperSessionState state_ = HelperSessionState::NotStarted;
   HelperDiagnosticCategory lastDiagnostic_ = HelperDiagnosticCategory::None;
