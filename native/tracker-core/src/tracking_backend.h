@@ -120,14 +120,17 @@ constexpr std::size_t kMaxFrameHelperBackendLabelBytes = 64;
 
 // v0.13.0 (#569) generalized frame-helper tracking backend. Owns the reusable
 // mechanics originally introduced for the opt-in synthetic frame-transport
-// helper backend (#534): normalizes the incoming OpenCV frame into a bounded
-// contiguous BGR24 payload (via normalizeBgr24Rows in helper_frame_packet.h --
-// the same function pure smoke tests use) and sends it to the helper over the
-// private frame pipe, correlated by the existing requestId. Development-only:
-// requires --camera-source opencv and is compiled only when
-// LVK_HAS_OPENCV_CAMERA=1; never available otherwise. On any normalization or
-// transport failure it returns a safe lost sample and never reuses stale
-// tracking. Not the default backend.
+// helper backend (#534): sends one bounded contiguous BGR24 frame to the
+// helper over the private frame pipe, correlated by the existing requestId.
+// v0.16.0 Phase E / E1: it no longer normalizes. It consumes only the
+// immutable CapturedFrame (PreprocessedFrame::capturedFrame) that the
+// capture-owned CapturedFramePreparer normalized once, borrowing a read-only
+// FramePixelView from it for the synchronous exchange and retaining neither
+// the frame nor the view after track() returns. It never reads a cv::Mat.
+// Development-only: requires --camera-source opencv and is compiled only when
+// LVK_HAS_OPENCV_CAMERA=1; never available otherwise. On a missing or
+// mismatched prepared frame, or any transport failure, it returns a safe lost
+// sample and never reuses stale tracking. Not the default backend.
 //
 // The backend/diagnostic label has no public constructor: this class cannot
 // be constructed with a label from outside this translation unit's trust
@@ -264,8 +267,10 @@ class FrameHelperTrackingBackend final : public TrackingBackend {
 
 // v0.13.0 (#569) thin compatibility wrapper preserving the existing
 // SyntheticFrameHelperTrackingBackend identity and one-argument constructor.
-// All mechanics (frame validation, normalization, session exchange, mapping,
-// fallback, diagnostics, start/stop) live only in FrameHelperTrackingBackend;
+// All backend mechanics (prepared-frame consumption, session exchange,
+// mapping, fallback, diagnostics, start/stop) live only in
+// FrameHelperTrackingBackend; frame normalization lives only at the
+// capture-owned CapturedFramePreparer (v0.16.0 E1);
 // this wrapper is delegation only, via composition (not inheritance), so both
 // remain explicit TrackingBackend implementations.
 class SyntheticFrameHelperTrackingBackend final : public TrackingBackend {
@@ -284,10 +289,11 @@ class SyntheticFrameHelperTrackingBackend final : public TrackingBackend {
 // v0.13.0 (#572) thin trusted wrapper composing the merged MediaPipe Face
 // Landmarker Python helper route (#568 exact invocation, #569 generic
 // frame-helper mechanics, #570 route configuration factory, #571 deterministic
-// frame bridge) into a TrackingBackend. All mechanics (frame validation,
-// normalization, session exchange, mapping, fallback, diagnostics,
-// start/stop) live only in FrameHelperTrackingBackend; this wrapper is
-// delegation only, via composition (not inheritance), and owns no
+// frame bridge) into a TrackingBackend. All backend mechanics
+// (prepared-frame consumption, session exchange, mapping, fallback,
+// diagnostics, start/stop) live only in FrameHelperTrackingBackend; frame
+// normalization lives only at CapturedFramePreparer (v0.16.0 E1); this
+// wrapper is delegation only, via composition (not inheritance), and owns no
 // HelperProcessSession directly. Uses only the fixed code-owned label
 // "mediapipe-face-landmarker"; main.cpp never supplies a CLI/child-controlled
 // label here. Development-only route; not the default backend.

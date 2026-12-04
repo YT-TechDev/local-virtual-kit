@@ -66,6 +66,9 @@ jobs:
       # target compiles or includes the E3 sources. The smoke is built by the
       # baseline (OpenCV-free) build above.
       - run: node tools/check-native-region-model.mjs native/tracker-core/build/lvk-region-model-smoke
+      # v0.16.0 Phase E / E1: pure (OpenCV-free) immutable captured-frame
+      # qualification, built by the baseline build above.
+      - run: native/tracker-core/build/lvk-captured-frame-smoke
       # v0.13.0 (#589): bounded helper result-timeout recovery smoke. The
       # OpenCV-linked recovery smoke drives the real FrameHelperTrackingBackend
       # owner path, which is only compiled with OpenCV enabled. The baseline
@@ -79,3 +82,10 @@ jobs:
       - run: cmake -S native/tracker-core -B native/tracker-core/build-recovery-opencv
       - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-tracking-backend-result-timeout-recovery-smoke
       - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke
+      # v0.16.0 Phase E / E1: OpenCV-enabled captured-frame ownership smoke
+      # (synthetic in-memory images through the production preparation
+      # boundary and frame-helper backend; no camera), plus a compile of the
+      # OpenCV-enabled lvk-tracker-core so the main.cpp preparation call site
+      # is built in CI. Same OpenCV-enabled build directory as above.
+      - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-captured-frame-opencv-smoke lvk-tracker-core
+      - run: native/tracker-core/build-recovery-opencv/lvk-captured-frame-opencv-smoke native/tracker-core/build-recovery-opencv/lvk-synthetic-helper

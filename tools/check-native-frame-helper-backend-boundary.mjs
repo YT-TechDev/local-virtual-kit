@@ -8,7 +8,12 @@
 // composition boundary described in Issue #569, without ever printing file
 // paths, source snippets, regex text, exception text, line numbers, or
 // private helper markers.
-import { readFileSync } from "node:fs";
+//
+// v0.16.0 Phase E / E1 also inspects captured_frame.{h,cpp},
+// frame_preprocessor.{h,cpp}, and the normalizeBgr24Rows call census of the
+// production sources (section G): normalization moved from track() to the
+// capture-owned CapturedFramePreparer.
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -685,9 +690,61 @@ function main() {
   assert(recoverBody.masked.includes("armHelperSessionTerminalDiagnostic("));
 
   // --- C. One implementation source within track() ---------------------------
-  assert(countOccurrences(trackBody.masked, "normalizeBgr24Rows(") === 1);
+  //
+  // v0.16.0 Phase E / E1: normalization moved out of track() to the
+  // capture-owned preparation boundary (section G below). track() must
+  // consume only the immutable prepared frame, read-only, with no mutable
+  // image fallback and no normalization of its own.
+  assert(countOccurrences(trackBody.masked, "normalizeBgr24Rows(") === 0);
+  assert(!trackBody.masked.includes("payload"));
+  assert(!trackBody.masked.includes(".image"));
+  assert(!trackBody.masked.includes("cv::"));
+  assert(!trackBody.masked.includes("CV_8U"));
+  assert(!trackBody.masked.includes(".step"));
+  assert(
+    countOccurrences(
+      trackBody.masked,
+      "const CapturedFrame* const capturedFrame = frame.capturedFrame.get();",
+    ) === 1,
+  );
+  assert(countOccurrences(trackBody.masked, "frame.capturedFrame") === 1);
+  // Borrow only: no FrameRef copy, move, or reset inside track().
+  assert(!trackBody.masked.includes("FrameRef"));
+  assert(!trackBody.masked.includes("shared_ptr"));
+  assert(!trackBody.masked.includes("std::move("));
+  assert(countOccurrences(trackBody.masked, "capturedFrame != nullptr") === 1);
+  assert(
+    normalizeWhitespace(trackBody.masked).includes(
+      "const FramePixelView pixelView{ capturedFrame->pixels(), capturedFrame->width(), capturedFrame->height()};",
+    ),
+  );
+  assert(countOccurrences(trackBody.masked, "pixelView") === 2);
+  assert(
+    countOccurrences(
+      trackBody.masked,
+      "session_->trackWithFrame(frameTimestampMs, pixelView)",
+    ) === 1,
+  );
   assert(countOccurrences(trackBody.masked, "session_->trackWithFrame(") === 1);
   assert(!trackBody.masked.includes("session_.trackWithFrame("));
+  // The prepared frame's legacy timestamp and dimensions must agree with this
+  // call's metadata before anything is dispatched.
+  assert(
+    trackBody.masked.includes(
+      "capturedFrame->legacyTimestampMs() == frameTimestampMs",
+    ),
+  );
+  assert(
+    trackBody.masked.includes(
+      "capturedFrame->width() == static_cast<std::uint32_t>(frame.width)",
+    ),
+  );
+  assert(
+    trackBody.masked.includes(
+      "capturedFrame->height() == static_cast<std::uint32_t>(frame.height)",
+    ),
+  );
+  assert(countOccurrences(trackBody.masked, "if (validFrame) {") === 1);
   // #589: the recovery attempt adds exactly one more safe-fallback return
   // (the null-session fail-closed path), so the existing two-mapping-call
   // count becomes three -- still the ONLY three mapping call sites, and the
@@ -699,7 +756,8 @@ function main() {
       "createTrackingSampleFromHelperResult(",
     ) === 3,
   );
-  assert(trackBody.masked.includes("std::vector<std::uint8_t> payload;"));
+  // E1: the in-backend payload buffer is gone (see the payload/normalize
+  // absence checks above).
   assert(trackBody.masked.includes("HelperTrackOutcome outcome;"));
   assert(
     countOccurrences(trackBody.masked, "HelperTrackingResult lost;") === 2,
@@ -723,10 +781,11 @@ function main() {
   assert(!trackBody.masked.includes("static "));
 
   // #589: the single recovery evaluation happens exactly once, strictly
-  // before the null-session fail-closed check and before frame
-  // normalization/exchange -- so the rest of the method only ever observes a
+  // before the null-session fail-closed check and before any prepared-frame
+  // access or exchange -- so the rest of the method only ever observes a
   // post-recovery session (a fresh replacement, or fail-closed null), never a
-  // stale pre-recovery one.
+  // stale pre-recovery one. E1: it also precedes the prepared-frame check, so
+  // a missing prepared frame can never skip recovery.
   assert(
     countOccurrences(trackBody.masked, "maybeRecoverAfterResultTimeout()") ===
       1,
@@ -735,25 +794,47 @@ function main() {
     "maybeRecoverAfterResultTimeout();",
   );
   const nullSessionCheckIdx = trackBody.masked.indexOf("if (!session_) {");
-  const normalizeCallIdx = trackBody.masked.indexOf("normalizeBgr24Rows(");
+  const preparedFrameAccessIdx = trackBody.masked.indexOf(
+    "frame.capturedFrame",
+  );
   const frameExchangeCallIdx = trackBody.masked.indexOf(
     "session_->trackWithFrame(",
   );
   assert(recoverCallIdx !== -1);
   assert(nullSessionCheckIdx !== -1);
-  assert(normalizeCallIdx !== -1);
+  assert(preparedFrameAccessIdx !== -1);
   assert(frameExchangeCallIdx !== -1);
   assert(recoverCallIdx < nullSessionCheckIdx);
-  assert(recoverCallIdx < normalizeCallIdx);
-  assert(recoverCallIdx < frameExchangeCallIdx);
+  assert(recoverCallIdx < preparedFrameAccessIdx);
+  assert(nullSessionCheckIdx < preparedFrameAccessIdx);
+  assert(preparedFrameAccessIdx < frameExchangeCallIdx);
+  // No early return between recovery and the prepared-frame check other than
+  // the existing null-session fail-closed path.
+  assert(
+    countOccurrences(
+      trackBody.masked.slice(recoverCallIdx, preparedFrameAccessIdx),
+      "return",
+    ) === 1,
+  );
 
-  // Whole-file uniqueness: these two calls are specific to the frame-transport
-  // path (distinct from the result-only session_.track() used elsewhere), so
-  // a file-wide count of 1 proves no second call site exists anywhere. The old
-  // value-member call shape must never reappear anywhere in the file.
-  assert(countOccurrences(cppMasked, "normalizeBgr24Rows(") === 1);
+  // Whole-file uniqueness: the frame-transport call is specific to this path
+  // (distinct from the result-only session_.track() used elsewhere), so a
+  // file-wide count of 1 proves no second call site exists anywhere. The old
+  // value-member call shape must never reappear anywhere in the file. E1: the
+  // backend translation unit never normalizes and never touches a cv::Mat.
+  assert(countOccurrences(cppMasked, "normalizeBgr24Rows(") === 0);
+  assert(!cppMasked.includes("opencv2"));
+  assert(!cppMasked.includes("cv::"));
+  assert(!cppMasked.includes(".image"));
   assert(countOccurrences(cppMasked, "session_->trackWithFrame(") === 1);
   assert(countOccurrences(cppMasked, "session_.trackWithFrame(") === 0);
+  // The generic backend keeps no frame state: no FrameRef, CapturedFrame,
+  // pixel view, or payload member can outlive track().
+  assert(!genericClass.masked.includes("FrameRef"));
+  assert(!genericClass.masked.includes("CapturedFrame"));
+  assert(!genericClass.masked.includes("FramePixelView"));
+  assert(!genericClass.masked.includes("std::vector"));
+  assert(!genericClass.masked.includes("cv::"));
 
   // --- D. Thin compatibility wrapper ------------------------------------------
   const wrapperClass = extractClassBody(
@@ -1113,6 +1194,323 @@ function main() {
       "std::make_unique<lvk::tracker::MediaPipeFaceLandmarkerHelperTrackingBackend>( std::move(*mediaPipeHelperRouteConfig));",
     ),
   );
+
+  checkCaptureOwnedPreparationBoundary(mainSrc, mainMasked);
+}
+
+// --- G. Capture-owned preparation boundary (v0.16.0 Phase E / E1) -----------
+//
+// The frame-helper routes normalize each captured image exactly once, at the
+// capture-owned CapturedFramePreparer, into an immutable CapturedFrame shared
+// read-only through FrameRef; the source cv::Mat is released before
+// publication; and main.cpp selects this path only from the existing
+// --tracking-backend value.
+function checkCaptureOwnedPreparationBoundary(mainSrc, mainMasked) {
+  const srcRelative = "native/tracker-core/src";
+  const read = (name) => {
+    const original = readBoundedUtf8(`${srcRelative}/${name}`);
+    return { original, masked: maskCommentsAndStrings(original) };
+  };
+  const capturedHeader = read("captured_frame.h");
+  const capturedCpp = read("captured_frame.cpp");
+  const preprocHeader = read("frame_preprocessor.h");
+  const preprocCpp = read("frame_preprocessor.cpp");
+
+  // G1. Census: exactly one production normalization call in the codebase,
+  // inside createCapturedFrame(). helper_frame_packet.{h,cpp} only declare and
+  // define it; smoke sources are excluded (they exercise it directly).
+  const expectedNormalizeCounts = new Map([
+    ["helper_frame_packet.h", 1],
+    ["helper_frame_packet.cpp", 1],
+    ["captured_frame.cpp", 1],
+  ]);
+  const sourceNames = readdirSync(join(repoRoot, srcRelative)).filter(
+    (name) => /\.(?:h|cpp)$/.test(name) && !/_smoke\.cpp$/.test(name),
+  );
+  assert(sourceNames.includes("captured_frame.cpp"));
+  for (const name of sourceNames) {
+    const masked = maskCommentsAndStrings(
+      readBoundedUtf8(`${srcRelative}/${name}`),
+    );
+    assert(
+      countOccurrences(masked, "normalizeBgr24Rows(") ===
+        (expectedNormalizeCounts.get(name) ?? 0),
+    );
+  }
+
+  const createBody = extractMethodBody(
+    capturedCpp.masked,
+    capturedCpp.original,
+    "CapturedFrameResult createCapturedFrame(",
+  );
+  assert(createBody !== null);
+  assert(countOccurrences(createBody.masked, "normalizeBgr24Rows(") === 1);
+  const normalizeIdx = createBody.masked.indexOf("normalizeBgr24Rows(");
+  // Every validation runs before the normalizer is reached (and therefore
+  // before narrowing, allocation, or pixel access).
+  for (const check of [
+    "identity.captureSeq == 0",
+    "source.data == nullptr",
+    "source.width > kFramePacketMaxWidth",
+    "source.height > kFramePacketMaxHeight",
+    "static_cast<std::uint64_t>(source.rowStrideBytes) < packedRowBytes",
+    "std::numeric_limits<std::uint32_t>::max()",
+    "packedPayloadBytes > kFramePacketMaxPayloadBytes",
+  ]) {
+    const idx = createBody.masked.indexOf(check);
+    assert(idx !== -1 && idx < normalizeIdx);
+  }
+  // Fresh storage, moved (never copied) into exactly one immutable frame; no
+  // reusable static storage or pool.
+  assert(createBody.masked.includes("std::vector<std::uint8_t> payload;"));
+  assert(countOccurrences(createBody.masked, "new CapturedFrame(") === 1);
+  assert(
+    normalizeWhitespace(createBody.masked).includes(
+      "new CapturedFrame(identity, source.width, source.height, std::move(payload))",
+    ),
+  );
+  assert(!createBody.masked.includes("static "));
+  assert(!capturedCpp.masked.includes("opencv2"));
+  assert(!capturedCpp.masked.includes("cv::"));
+
+  // G2. CapturedFrame: pure, immutable, read-only, no cv::Mat.
+  assert(!capturedHeader.masked.includes("opencv2"));
+  assert(!capturedHeader.masked.includes("cv::"));
+  assert(!capturedHeader.masked.includes("Mat"));
+  assert(
+    capturedHeader.masked.includes(
+      "using FrameRef = std::shared_ptr<const CapturedFrame>;",
+    ),
+  );
+  const frameClass = extractClassBody(
+    capturedHeader.masked,
+    capturedHeader.original,
+    "CapturedFrame",
+  );
+  assert(frameClass !== null);
+  for (const deleted of [
+    "CapturedFrame(const CapturedFrame&) = delete;",
+    "CapturedFrame& operator=(const CapturedFrame&) = delete;",
+    "CapturedFrame(CapturedFrame&&) = delete;",
+    "CapturedFrame& operator=(CapturedFrame&&) = delete;",
+  ]) {
+    assert(frameClass.masked.includes(deleted));
+  }
+  const framePrivateIdx = frameClass.masked.indexOf("private:");
+  assert(framePrivateIdx !== -1);
+  const framePublic = frameClass.masked.slice(0, framePrivateIdx);
+  const framePrivate = frameClass.masked.slice(framePrivateIdx);
+  // Only the two deleted constructors are public; the real one is private
+  // and reachable only through createCapturedFrame().
+  assert((framePublic.match(/(?<!~)CapturedFrame\(/g) ?? []).length === 2);
+  assert(
+    framePrivate.includes("friend CapturedFrameResult createCapturedFrame("),
+  );
+  assert(
+    normalizeWhitespace(framePrivate).includes(
+      "std::vector<std::uint8_t>&& payload) noexcept;",
+    ),
+  );
+  for (const member of [
+    "const CaptureIdentity identity_;",
+    "const std::uint32_t width_;",
+    "const std::uint32_t height_;",
+    "const std::vector<std::uint8_t> payload_;",
+  ]) {
+    assert(countOccurrences(framePrivate, member) === 1);
+  }
+  assert(!frameClass.masked.includes("mutable"));
+  assert(!frameClass.masked.includes("FrameRef"));
+  assert(!frameClass.masked.includes("shared_ptr"));
+  // No writable pixel access: every std::uint8_t pointer is const.
+  assert(
+    !frameClass.masked
+      .split("const std::uint8_t*")
+      .join(" ")
+      .includes("std::uint8_t*"),
+  );
+  assert(
+    normalizeWhitespace(framePublic).includes(
+      "const std::uint8_t* pixels() const noexcept { return payload_.data(); }",
+    ),
+  );
+
+  // G3. PreprocessedFrame carries the FrameRef; the preparer holds no frame.
+  const opencvImageGuard = "#if LVK_HAS_OPENCV_IMAGE";
+  const preprocStructIdx = preprocHeader.masked.indexOf(
+    "struct PreprocessedFrame {",
+  );
+  assert(preprocStructIdx !== -1);
+  const preprocStructEnd = findMatchingBracket(
+    preprocHeader.masked,
+    preprocHeader.masked.indexOf("{", preprocStructIdx),
+    "{",
+    "}",
+  );
+  const preprocStruct = preprocHeader.masked.slice(
+    preprocStructIdx,
+    preprocStructEnd,
+  );
+  assert(countOccurrences(preprocStruct, "FrameRef capturedFrame;") === 1);
+  assert(
+    preprocStruct.indexOf(opencvImageGuard) <
+      preprocStruct.indexOf("FrameRef capturedFrame;"),
+  );
+  const preparerClass = extractClassBody(
+    preprocHeader.masked,
+    preprocHeader.original,
+    "CapturedFramePreparer",
+  );
+  assert(preparerClass !== null);
+  assert(
+    preprocHeader.masked.lastIndexOf(
+      opencvImageGuard,
+      preprocHeader.masked.indexOf("class CapturedFramePreparer final"),
+    ) > preprocStructEnd,
+  );
+  assert(!preparerClass.masked.includes("FrameRef"));
+  assert(!preparerClass.masked.includes("cv::"));
+  // Its only state is the capture sequence and the last status.
+  const preparerPrivate = preparerClass.masked.slice(
+    preparerClass.masked.lastIndexOf("private:"),
+  );
+  assert(
+    normalizeWhitespace(preparerPrivate) ===
+      "private: CaptureSequence captureSequence_; CapturedFrameStatus lastStatus_ = CapturedFrameStatus::MissingIdentity;",
+  );
+  assert(
+    normalizeWhitespace(preparerClass.masked).includes(
+      "PreprocessedFrame prepare( CameraFrame& capturedFrame, std::chrono::steady_clock::time_point captureReadDoneAt);",
+    ),
+  );
+
+  // G4. prepare(): identity first, single release, release before
+  // publication, metadata-only prepared frame, one exit.
+  const prepareBody = extractMethodBody(
+    preprocCpp.masked,
+    preprocCpp.original,
+    "PreprocessedFrame CapturedFramePreparer::prepare(",
+  );
+  assert(prepareBody !== null);
+  const pb = prepareBody.masked;
+  assert(countOccurrences(pb, "captureSequence_.next(") === 1);
+  assert(
+    pb.includes(
+      "identity.captureReadDoneNs = steadyClockNanoseconds(captureReadDoneAt);",
+    ),
+  );
+  assert(
+    pb.includes("identity.legacyTimestampMs = capturedFrame.timestampMs;"),
+  );
+  assert(countOccurrences(pb, "createFromCapturedImage(") === 1);
+  assert(countOccurrences(pb, "capturedFrame.image.release();") === 1);
+  assert(
+    countOccurrences(
+      pb,
+      "prepared.capturedFrame = std::move(result.frame);",
+    ) === 1,
+  );
+  assert(countOccurrences(pb, "prepared.capturedFrame") === 1);
+  const nextIdx = pb.indexOf("captureSequence_.next(");
+  const createIdx = pb.indexOf("createFromCapturedImage(");
+  const releaseIdx = pb.indexOf("capturedFrame.image.release();");
+  const publishIdx = pb.indexOf("prepared.capturedFrame = ");
+  assert(
+    nextIdx < createIdx && createIdx < releaseIdx && releaseIdx < publishIdx,
+  );
+  assert(!pb.includes("prepared.image"));
+  assert(!pb.includes("prepared.cameraFrame.image"));
+  assert(!pb.includes("prepared.cameraFrame ="));
+  assert(!pb.includes("normalizeBgr24Rows("));
+  assert(countOccurrences(pb, "return") === 1);
+  assert(pb.trimEnd().endsWith("return prepared;"));
+
+  const adapterBody = extractMethodBody(
+    preprocCpp.masked,
+    preprocCpp.original,
+    "CapturedFrameResult createFromCapturedImage(",
+  );
+  assert(adapterBody !== null);
+  for (const check of [
+    "image.empty()",
+    "image.dims != 2",
+    "image.type() != CV_8UC3",
+    "image.cols != capturedFrame.width",
+    "image.rows != capturedFrame.height",
+  ]) {
+    const idx = adapterBody.masked.indexOf(check);
+    assert(
+      idx !== -1 && idx < adapterBody.masked.indexOf("createCapturedFrame("),
+    );
+  }
+  assert(adapterBody.masked.includes("source.rowStrideBytes = image.step[0];"));
+  assert(!adapterBody.masked.includes("static_cast<std::uint32_t>(image.step"));
+  assert(countOccurrences(preprocCpp.masked, "createCapturedFrame(") === 1);
+
+  // G5. main.cpp: preparation is selected only by the existing backend value,
+  // runs once per successful read after the read-completion time, and its
+  // result is local to one loop iteration.
+  const mainFlat = normalizeWhitespace(mainMasked);
+  // Code shape on the masked text (a commented-out copy cannot satisfy it),
+  // then the two exact route names on the original text.
+  assert(
+    countOccurrences(
+      mainFlat,
+      "const bool frameHelperRoute = options.trackingBackendName == || options.trackingBackendName == ;",
+    ) === 1,
+  );
+  assert(
+    normalizeWhitespace(mainSrc).includes(
+      'const bool frameHelperRoute = options.trackingBackendName == "synthetic-frame-helper" || options.trackingBackendName == "mediapipe-face-landmarker";',
+    ),
+  );
+  assert(
+    countOccurrences(
+      mainMasked,
+      "lvk::tracker::CapturedFramePreparer capturedFramePreparer;",
+    ) === 1,
+  );
+  assert(
+    countOccurrences(
+      mainFlat,
+      "const auto preprocessedFrame = frameHelperRoute ? capturedFramePreparer.prepare(cameraFrame, captureStoppedAt) : framePreprocessor.process(cameraFrame);",
+    ) === 1,
+  );
+  assert(countOccurrences(mainMasked, "capturedFramePreparer.prepare(") === 1);
+  assert(!mainMasked.includes(".capturedFrame"));
+  const loopIdx = mainMasked.indexOf("for (long long frameIndex = 0;");
+  assert(loopIdx !== -1);
+  const loopBodyOpen = mainMasked.indexOf("{", loopIdx);
+  const loopBodyClose = findMatchingBracket(mainMasked, loopBodyOpen, "{", "}");
+  assert(loopBodyClose !== -1);
+  const nextFrameIdx = mainMasked.indexOf(
+    "cameraSource->nextFrame(cameraFrame)",
+    loopBodyOpen,
+  );
+  const readDoneIdx = mainMasked.indexOf(
+    "const auto captureStoppedAt = std::chrono::steady_clock::now();",
+    loopBodyOpen,
+  );
+  const prepareIdx = mainMasked.indexOf("capturedFramePreparer.prepare(");
+  const trackIdx = mainMasked.indexOf(
+    "trackingBackend->track(preprocessedFrame)",
+  );
+  assert(
+    loopBodyOpen < nextFrameIdx &&
+      nextFrameIdx < readDoneIdx &&
+      readDoneIdx < prepareIdx &&
+      prepareIdx < trackIdx &&
+      trackIdx < loopBodyClose,
+  );
+  // Every preprocessedFrame declaration is inside the loop body.
+  let declIdx = mainMasked.indexOf("const auto preprocessedFrame");
+  let declCount = 0;
+  while (declIdx !== -1) {
+    assert(declIdx > loopBodyOpen && declIdx < loopBodyClose);
+    declCount++;
+    declIdx = mainMasked.indexOf("const auto preprocessedFrame", declIdx + 1);
+  }
+  assert(declCount === 2);
 }
 
 try {

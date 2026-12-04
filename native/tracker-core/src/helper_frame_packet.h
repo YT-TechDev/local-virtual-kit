@@ -106,10 +106,12 @@ enum class FrameNormalizeStatus {
 // view into `destPayload`, producing exactly width*height*3 tightly-packed
 // bytes (destPayload is resized to that size on success; left untouched on
 // failure). srcRowStrideBytes must be >= width*3. This is the only row-copy
-// implementation in the codebase: the OpenCV backend passes
-// (cv::Mat::data, .step) and pure smoke tests pass a synthetic strided
-// buffer through this exact same function, so there is no duplicated
-// normalization logic anywhere else.
+// implementation in the codebase. Its only production caller is
+// createCapturedFrame() (captured_frame.cpp), reached from the capture-owned
+// CapturedFramePreparer with (cv::Mat::data, .step) after validation
+// (v0.16.0 E1); the frame-helper backend never calls it. Pure smoke tests
+// pass synthetic strided buffers through this exact same function, so there
+// is no duplicated normalization logic anywhere else.
 FrameNormalizeStatus normalizeBgr24Rows(
     const std::uint8_t* srcData,
     std::uint32_t width,

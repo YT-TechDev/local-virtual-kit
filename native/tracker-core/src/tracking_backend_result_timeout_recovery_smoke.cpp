@@ -84,6 +84,7 @@ void expect(bool condition, const std::string& what) {
 }
 
 using lvk::tracker::CameraFrame;
+using lvk::tracker::CapturedFramePreparer;
 using lvk::tracker::HelperInvocationMode;
 using lvk::tracker::HelperProcessCleanupRegistry;
 using lvk::tracker::HelperSessionConfig;
@@ -600,25 +601,28 @@ ParsedTiming expectResultTimeoutWithTiming(
   return expectTimingLineAt(lines, 1, generation, label);
 }
 
+// v0.16.0 Phase E / E1: every fixture frame goes through the production
+// capture-owned preparation boundary, exactly as main.cpp's frame-helper
+// routes do, so the backend sees only an immutable prepared frame. One
+// preparer for the whole smoke, like one capture loop per process.
+CapturedFramePreparer& fixturePreparer() {
+  static CapturedFramePreparer preparer;
+  return preparer;
+}
+
 // A small valid BGR24 frame (CV_8UC3). Never a camera frame.
 PreprocessedFrame makeValidFrame(long long timestampMs) {
-  PreprocessedFrame frame;
-  frame.cameraFrame = CameraFrame{0, timestampMs, 4, 3, 30.0};
-  frame.width = 4;
-  frame.height = 3;
-  frame.image = cv::Mat(3, 4, CV_8UC3, cv::Scalar(10, 20, 30));
-  return frame;
+  CameraFrame captured{
+      0, timestampMs, 4, 3, 30.0,
+      cv::Mat(3, 4, CV_8UC3, cv::Scalar(10, 20, 30))};
+  return fixturePreparer().prepare(captured, std::chrono::steady_clock::now());
 }
 
 // An invalid (empty) image: eligible for nothing, must fail closed to LOST
 // without ever touching the helper for that frame.
 PreprocessedFrame makeInvalidFrame(long long timestampMs) {
-  PreprocessedFrame frame;
-  frame.cameraFrame = CameraFrame{0, timestampMs, 4, 3, 30.0};
-  frame.width = 4;
-  frame.height = 3;
-  frame.image = cv::Mat();  // empty
-  return frame;
+  CameraFrame captured{0, timestampMs, 4, 3, 30.0, cv::Mat()};  // empty
+  return fixturePreparer().prepare(captured, std::chrono::steady_clock::now());
 }
 
 HelperSessionConfig baseChildConfig(const std::string& selfPath) {

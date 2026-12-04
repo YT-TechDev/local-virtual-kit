@@ -1096,6 +1096,16 @@ int main(int argc, char *argv[]) {
   }
 
   lvk::tracker::NoopFramePreprocessor framePreprocessor;
+#if LVK_HAS_OPENCV_CAMERA
+  // v0.16.0 Phase E / E1: the frame-helper routes take the capture-owned
+  // immutable BGR24 preparation path instead of the legacy shallow-alias
+  // preprocessor. Selected only by the existing --tracking-backend value;
+  // every other route keeps NoopFramePreprocessor unchanged.
+  const bool frameHelperRoute =
+      options.trackingBackendName == "synthetic-frame-helper" ||
+      options.trackingBackendName == "mediapipe-face-landmarker";
+  lvk::tracker::CapturedFramePreparer capturedFramePreparer;
+#endif
   lvk::tracker::DummyMotionTracker motionTracker;
   std::unique_ptr<lvk::tracker::TrackingBackend> trackingBackend;
   if (options.trackingBackendName == "synthetic-helper") {
@@ -1185,10 +1195,23 @@ int main(int argc, char *argv[]) {
       trackingBackend->stop();
       return 1;
     }
+    // Also the private capture-read completion time of this frame (E1).
     const auto captureStoppedAt = std::chrono::steady_clock::now();
 
     const auto preprocessStartedAt = std::chrono::steady_clock::now();
+#if LVK_HAS_OPENCV_CAMERA
+    // E1: on the frame-helper routes, prepare() issues this read's capture
+    // identity, normalizes once into an immutable frame, and releases
+    // cameraFrame.image before publication. preprocessedFrame (and its
+    // FrameRef) is local to this iteration, so it is released before the
+    // next nextFrame() and on every exit path.
+    const auto preprocessedFrame =
+        frameHelperRoute
+            ? capturedFramePreparer.prepare(cameraFrame, captureStoppedAt)
+            : framePreprocessor.process(cameraFrame);
+#else
     const auto preprocessedFrame = framePreprocessor.process(cameraFrame);
+#endif
     const auto preprocessStoppedAt = std::chrono::steady_clock::now();
 
     const auto trackingStartedAt = std::chrono::steady_clock::now();
