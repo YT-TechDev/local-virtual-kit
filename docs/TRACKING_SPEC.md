@@ -337,29 +337,35 @@ Status: a Python helper qualified only by direct tests. No Native Core route lau
 
 ### 11.1 Session
 
-- Startup arguments are exactly `--model-asset-path <abs> --native-fnv-library-path <abs>`, as for Face. The native `lvk-fnv1a32` library loads once, before NumPy and MediaPipe are imported and before READY. The same callable validates frame assembly and the RGB stage. There is no Python checksum fallback.
+- Startup arguments are exactly `--model-asset-path <abs> --native-fnv-library-path <abs>`, as for Face.
+- Both paths must have a local absolute form. `main()` and direct session entry both check this, before the native load, any import, or runtime initialization.
+  - Windows accepts only drive-qualified paths (`C:\` or `C:/`). It rejects UNC, device (`\\?\`, `\\.\`), NT-object, root-relative, and drive-relative forms.
+  - POSIX requires a single leading `/` and rejects a leading `//`.
+  - The check is lexical only. It does not show that a mapped drive, symlink, reparse point, or mounted filesystem is physically local.
+- The native `lvk-fnv1a32` library loads once, before NumPy and MediaPipe are imported and before READY. The same callable validates frame assembly and the RGB stage. There is no Python checksum fallback.
 - The helper reuses `helper_frame_reader`, `helper_frame_rgb`, and `helper_native_fnv` unchanged. LVKF v1 and the control lines are unchanged.
 - READY is `{"type":"ready","schemaVersion":1,"source":"mediapipe-pose-landmarker"}`. STOP and EOF produce the same lifecycle lines, in the same order, as Face. Every line is LF-terminated and flushed. `main()` disables newline translation, so Windows emits no CR.
 - The runtime is one MediaPipe Tasks `PoseLandmarker` in IMAGE mode. It uses `num_poses=1` and `output_segmentation_masks=False`. Detection, presence, and tracking confidences are 0.5, and there is no result callback. Each validated request runs exactly one synchronous `detect()`.
 - These failures end the session with one fixed stderr code: transport, checksum, inference (`detect()` raising or returning `None`), malformed runtime output, composition, and output. No later request is read. Unlike the Face helper, an inference failure is never reported as an empty observation.
-- The session never retains parts, frames, or results between requests. The reader and runtime are each closed at most once. Both closes are attempted even if one fails.
+- The session never retains parts, frames, or results between requests. Each frame input and its BGR24 payload are released before the next blocking read. This describes object lifetime only; no process memory or RSS bound is claimed. The reader and runtime are each closed at most once. Both closes are attempted even if one fails.
 
 ### 11.2 Camera Frame C conversion
 
 Only `pose_landmarks` (normalized image coordinates) is read for every endpoint. `pose_world_landmarks` is never read, because current MediaPipe documentation gives no axis directions for world landmarks.
 
-| Backend fact                                                                   | Source                                                                          |
-| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| x and y are normalized by image width and height                               | MediaPipe Pose Landmarker guide; legacy MediaPipe Pose docs (v0.8.11, v0.10.14) |
-| Image origin is the top-left corner (+x right, +y down)                        | Installed `mediapipe` 0.10.35 `NormalizedRect` / `RectF` docstrings             |
-| z is depth from the hip midpoint; smaller z is closer; scale roughly matches x | Legacy MediaPipe Pose docs (v0.8.11, v0.10.14)                                  |
-| Landmarks 11-16 are left/right shoulder, elbow, wrist                          | Installed `PoseLandmark` enum; Pose Landmarker guide                            |
+| Backend fact                                                                  | Source                                                                                                                                      |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| x and y are normalized by image width and height                              | MediaPipe Tasks `NormalizedLandmark` API reference (Web and Android); Pose Landmarker guide; legacy MediaPipe Pose docs (v0.8.11, v0.10.14) |
+| Image origin is the top-left corner (+x right, +y down)                       | Installed `mediapipe` 0.10.35 `NormalizedRect` / `RectF` docstrings                                                                         |
+| z is depth with its origin at the hip midpoint                                | Pose Landmarker guide; legacy MediaPipe Pose docs (v0.8.11, v0.10.14)                                                                       |
+| Smaller z is closer to the camera; z magnitude is roughly the same scale as x | MediaPipe Tasks `NormalizedLandmark` API reference (Web and Android); legacy MediaPipe Pose docs (v0.8.11, v0.10.14)                        |
+| Landmarks 11-16 are left/right shoulder, elbow, wrist                         | Installed `PoseLandmark` enum; Pose Landmarker guide                                                                                        |
 
 The backend-isotropic point, in image widths, is `b = (x, y * H / W, z)`. The camera-frame point is `C = T_backend * b`, with `T_backend = diag(1, -1, -1)`: a rotation of 180 degrees about X, with no reflection. Native Core never mirrors frames. Tests derive backend input independently from the Phase D-R1 §5.6.4 fixtures, including both depth signs.
 
 Assumptions, not verified with a real model:
 
-- The Tasks Pose Landmarker keeps the legacy depth convention. The current guide gives the same z origin but no sign.
+- The depth sign and scale come from the generic Tasks `NormalizedLandmark` container reference, which is shared by several tasks. No Pose-specific or Python reference states them, so they are assumed to apply to the Python Pose Landmarker's `pose_landmarks`.
 - `left_*` landmarks are the subject's anatomical left. If they were image-left, V-HEMI would omit every front-facing `shoulderLine` (Phase D-R1 X9).
 - The z scale is approximate, so depth components are less reliable than x and y.
 

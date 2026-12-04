@@ -35,7 +35,7 @@ written anywhere.
 
 from __future__ import annotations
 
-import os
+import re
 import sys
 from enum import Enum
 from importlib import import_module
@@ -83,6 +83,8 @@ STOPPED_EOF_LINE = '{"type":"stopped","schemaVersion":1,"reason":"session-eof"}\
 
 _MODEL_ASSET_PATH_FLAG = "--model-asset-path"
 _NATIVE_FNV_LIBRARY_PATH_FLAG = "--native-fnv-library-path"
+# Windows startup paths must be drive-qualified absolute paths ("C:\" or "C:/").
+_WINDOWS_DRIVE_ABSOLUTE_PATH = re.compile(r"[A-Za-z]:[\\/]")
 
 
 class PoseLandmarkerHelperSessionStatus(Enum):
@@ -113,6 +115,39 @@ def _is_valid_startup_path(value: object) -> bool:
     return True
 
 
+def _is_local_absolute_windows_path(value: str) -> bool:
+    """Drive-qualified absolute form only: "C:\\..." or "C:/...".
+
+    Rejects UNC ("\\\\server\\share", "//server/share"), device and NT
+    namespaces ("\\\\?\\", "\\\\.\\", "\\??\\"), root-relative ("\\x", "/x"),
+    and drive-relative ("C:x") forms.
+    """
+    return _WINDOWS_DRIVE_ABSOLUTE_PATH.match(value) is not None
+
+
+def _is_local_absolute_posix_path(value: str) -> bool:
+    """A single leading "/". A leading "//" is implementation-defined in
+    POSIX (and names a network share on some systems), so it is rejected."""
+    return value.startswith("/") and not value.startswith("//")
+
+
+def _are_valid_session_paths(*paths: object) -> bool:
+    """Lexical local-absolute check for both startup paths.
+
+    It touches no filesystem or network, and cannot show that a mapped
+    drive, symlink, reparse point, or mounted filesystem is physically
+    local. The native FNV loader keeps its own stricter library-path rule.
+    """
+    is_local_absolute = (
+        _is_local_absolute_windows_path
+        if sys.platform == "win32"
+        else _is_local_absolute_posix_path
+    )
+    return all(
+        _is_valid_startup_path(path) and is_local_absolute(path) for path in paths
+    )
+
+
 def parse_startup_arguments(argv: object) -> tuple[str, str] | None:
     """Accepts exactly the private startup contract, in order, nothing else."""
     if type(argv) is not list or len(argv) != 4:
@@ -121,9 +156,8 @@ def parse_startup_arguments(argv: object) -> tuple[str, str] | None:
         return None
     model_asset_path = argv[1]
     native_fnv_library_path = argv[3]
-    for path in (model_asset_path, native_fnv_library_path):
-        if not _is_valid_startup_path(path) or not os.path.isabs(path):
-            return None
+    if not _are_valid_session_paths(model_asset_path, native_fnv_library_path):
+        return None
     return model_asset_path, native_fnv_library_path
 
 
@@ -374,9 +408,9 @@ def run_pose_landmarker_helper_session(
         return final_status
 
     def _body() -> PoseLandmarkerHelperSessionStatus:
-        if not _is_valid_startup_path(model_asset_path):
-            return _fail(failed.STARTUP_FAILED)
-        if not _is_valid_startup_path(native_fnv_library_path):
+        # Direct entry applies the same local-absolute rule as main(), before
+        # the native load, any import, or runtime initialization.
+        if not _are_valid_session_paths(model_asset_path, native_fnv_library_path):
             return _fail(failed.STARTUP_FAILED)
         if not callable(module_importer) or not callable(native_fnv_loader):
             return _fail(failed.STARTUP_FAILED)
@@ -451,6 +485,10 @@ def run_pose_landmarker_helper_session(
                 )
                 if frame_failure is not None:
                     return _fail(frame_failure)
+                # Current-request-only ownership: drop this frame before the
+                # next blocking read, which would otherwise run while the
+                # previous outcome (and its BGR24 payload) is still bound.
+                del outcome
                 continue
             if status is HelperFrameInputReadStatus.STOP:
                 return _finish_stop(cleanup, output_stream, error_stream)

@@ -26,6 +26,7 @@ the real stdin/stdout/stderr):
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import os
@@ -36,9 +37,12 @@ import tempfile
 import threading
 import types
 import unittest
+import weakref
 from unittest import mock
 
 import helper_frame_reader
+from helper_frame_input import ValidatedHelperFrameInput
+from helper_frame_reader import HelperFrameInputReadOutcome, HelperFrameInputReadStatus
 import pose_landmarker_helper_session as session
 import pose_landmarker_runtime
 from helper_native_fnv import load_native_fnv1a32
@@ -820,6 +824,248 @@ class LifecycleTest(unittest.TestCase):
                 self.assertNotIn(secret, combined)
             for line in run.stderr.splitlines(keepends=True):
                 self.assertRegex(line, r"^\[helper\] session: failed \(code=[a-z_]+\)\n$")
+
+
+# =============================================================================
+# E4a-R1: frame lifetime (current-request-only ownership, E4a-F01)
+# =============================================================================
+
+
+class _LifetimeReader:
+    """Synthetic reader driven by the real session loop.
+
+    Each outcome is built on demand. The reader keeps only a weak reference
+    to the frame input it issued, so it never retains a frame itself. At the
+    start of every read it records whether the previously issued frame input
+    is still alive.
+    """
+
+    def __init__(self, plan, checksum):
+        self._plan = list(plan)
+        self._checksum = checksum
+        self.previous = None
+        self.alive_at_read: list[bool] = []
+        self.reads = 0
+        self.close_calls = 0
+
+    def read_next(self):
+        self.reads += 1
+        if self.previous is not None:
+            self.alive_at_read.append(self.previous() is not None)
+        step = self._plan.pop(0)
+        if step == "stop":
+            return HelperFrameInputReadOutcome(HelperFrameInputReadStatus.STOP, None)
+        if step == "eof":
+            return HelperFrameInputReadOutcome(HelperFrameInputReadStatus.EOF, None)
+        request_id, timestamp_ms, width, height = step
+        payload = _bgr_payload(width, height, request_id)
+        frame_input = ValidatedHelperFrameInput(
+            request_id=request_id,
+            frame_timestamp_ms=timestamp_ms,
+            width=width,
+            height=height,
+            row_stride_bytes=width * 3,
+            payload_bytes=len(payload),
+            bgr24_bytes=payload,
+            checksum=self._checksum(payload),
+        )
+        self.previous = weakref.ref(frame_input)
+        return HelperFrameInputReadOutcome(HelperFrameInputReadStatus.FRAME, frame_input)
+
+    def close(self):
+        self.close_calls += 1
+        return True
+
+
+class _LifetimeBackend:
+    """Fake runtime. A failure raises a fresh exception inside detect(), so
+    no pre-built exception (or its traceback) outlives the failure."""
+
+    def __init__(self, results, fail_on=None):
+        self._results = tuple(results)
+        self._fail_on = fail_on
+        self.detect_calls = 0
+        self.close_calls = 0
+
+    def detect(self, image):
+        self.detect_calls += 1
+        if self.detect_calls == self._fail_on:
+            raise RuntimeError("synthetic detect failure")
+        return self._results[(self.detect_calls - 1) % len(self._results)]
+
+    def close(self):
+        self.close_calls += 1
+
+
+def _run_lifetime(plan, results=(OBSERVED,), fail_on=None):
+    backend = _LifetimeBackend(results, fail_on)
+    readers = []
+
+    def factory(control_stream, checksum):
+        readers.append(_LifetimeReader(plan, checksum))
+        return readers[-1]
+
+    output = _Output()
+    error = io.StringIO()
+    # Garbage collection is disabled so that any release observed comes
+    # from the session dropping its reference, never from a collection.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with mock.patch.object(
+            session, "HelperFrameInputReader", side_effect=factory
+        ), mock.patch.object(pose_landmarker_runtime, "monotonic", _Clock()):
+            status = run_pose_landmarker_helper_session(
+                _ABS_MODEL_PATH, _ABS_LIBRARY_PATH, io.BytesIO(b""), output, error,
+                module_importer=_fake_modules(backend), native_fnv_loader=_oracle_loader,
+            )
+        reader = readers[0]
+        released_after_return = reader.previous is not None and reader.previous() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+    return types.SimpleNamespace(
+        status=status,
+        reader=reader,
+        backend=backend,
+        output=output,
+        stdout=output.text(),
+        stderr=error.getvalue(),
+        released_after_return=released_after_return,
+    )
+
+
+class FrameLifetimeTest(unittest.TestCase):
+    def test_fixture_does_not_retain_issued_frames(self) -> None:
+        reader = _LifetimeReader([(1, 0, 2, 2)], _reference_fnv1a32)
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            outcome = reader.read_next()
+            self.assertIsNotNone(reader.previous())
+            del outcome
+            self.assertIsNone(reader.previous())
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    def test_previous_frame_released_before_next_read(self) -> None:
+        plan = [(1, 0, 2, 2), (2, 33, 64, 48), (3, -40, 3, 1), ((1 << 63) - 1, 99, 4, 3), "eof"]
+        run = _run_lifetime(plan, results=(OBSERVED, PARTIAL_NO_LEFT_ARM, NO_DETECTION))
+        self.assertIs(run.status, Status.EOF_STOPPED, run.stderr)
+        self.assertEqual(run.reader.alive_at_read, [False, False, False, False])
+        self.assertTrue(run.released_after_return)
+        documents = _results(run.stdout)
+        self.assertEqual(
+            [d["outcome"] for d in documents],
+            ["observed", "partialObserved", "noDetection", "observed"],
+        )
+        for step, document in zip(plan, documents):
+            request_id, timestamp_ms, width, height = step
+            payload = _bgr_payload(width, height, request_id)
+            self.assertEqual(document["requestId"], request_id)
+            self.assertEqual(document["frameTimestampMs"], timestamp_ms)
+            self.assertEqual(
+                document["frameAck"],
+                {"sequence": request_id, "payloadBytes": len(payload),
+                 "checksum": _reference_fnv1a32(payload)},
+            )
+        self.assertEqual(documents[0]["parts"], _NEUTRAL_PARTS)
+        self.assertEqual(run.output.lines[-1], STOPPED_EOF_LINE)
+        self.assertEqual((run.reader.close_calls, run.backend.close_calls), (1, 1))
+
+    def test_stop_path_releases_frames(self) -> None:
+        run = _run_lifetime([(1, 0, 2, 2), (2, 33, 2, 2), "stop"])
+        self.assertIs(run.status, Status.STOPPED, run.stderr)
+        self.assertEqual(run.reader.alive_at_read, [False, False])
+        self.assertTrue(run.released_after_return)
+        self.assertEqual(len(_results(run.stdout)), 2)
+        self.assertEqual(run.output.lines[-2:], [STOPPING_LINE, STOPPED_EXPLICIT_LINE])
+        self.assertEqual(run.stderr, "")
+        self.assertEqual((run.reader.close_calls, run.backend.close_calls), (1, 1))
+
+    def test_terminal_failure_releases_owned_resources(self) -> None:
+        run = _run_lifetime([(1, 0, 2, 2), (2, 33, 2, 2), (3, 66, 2, 2), "eof"], fail_on=2)
+        self.assertIs(run.status, Status.INFERENCE_FAILED)
+        self.assertEqual(run.reader.alive_at_read, [False])
+        self.assertEqual(run.reader.reads, 2)
+        self.assertTrue(run.released_after_return)
+        self.assertEqual(len(_results(run.stdout)), 1)
+        self.assertEqual(run.stderr, _diag_line(Status.INFERENCE_FAILED))
+        self.assertEqual((run.reader.close_calls, run.backend.close_calls), (1, 1))
+
+
+# =============================================================================
+# E4a-R1: local absolute path forms (lexical; no filesystem or network access)
+# =============================================================================
+
+# Rejected on every host: UNC, device and NT namespaces, root-relative,
+# drive-relative, and relative forms.
+_NON_LOCAL_OR_RELATIVE_FORMS = {
+    "unc": r"\\server\share\pose.task",
+    "unc-forward": "//server/share/pose.task",
+    "device-unc": r"\\?\UNC\server\share\pose.task",
+    "device-drive": r"\\?\C:\models\pose.task",
+    "device-dot": r"\\.\C:\models\pose.task",
+    "device-forward": "//?/C:/models/pose.task",
+    "nt-object": r"\??\C:\models\pose.task",
+    "root-relative": r"\models\pose.task",
+    "drive-relative": "C:pose.task",
+    "relative": "pose.task",
+    "dot-relative": "./pose.task",
+}
+
+
+class LocalPathBoundaryTest(unittest.TestCase):
+    def test_windows_lexical_rule(self) -> None:
+        for path in (r"C:\models\pose.task", "C:/models/pose.task", r"z:\a b\pose.task"):
+            with self.subTest(path):
+                self.assertTrue(session._is_local_absolute_windows_path(path))
+        rejected = dict(_NON_LOCAL_OR_RELATIVE_FORMS)
+        rejected.update({"posix-root": "/models/pose.task", "drive-only": "C:", "empty": ""})
+        for label, path in rejected.items():
+            with self.subTest(label):
+                self.assertFalse(session._is_local_absolute_windows_path(path))
+
+    def test_posix_lexical_rule(self) -> None:
+        for path in ("/models/pose.task", "/a"):
+            with self.subTest(path):
+                self.assertTrue(session._is_local_absolute_posix_path(path))
+        rejected = dict(_NON_LOCAL_OR_RELATIVE_FORMS)
+        rejected.update({"windows-drive": r"C:\models\pose.task", "empty": ""})
+        for label, path in rejected.items():
+            with self.subTest(label):
+                self.assertFalse(session._is_local_absolute_posix_path(path))
+
+    def test_parse_rejects_non_local_forms_for_both_paths(self) -> None:
+        for label, path in _NON_LOCAL_OR_RELATIVE_FORMS.items():
+            with self.subTest(label):
+                self.assertIsNone(parse_startup_arguments(
+                    ["--model-asset-path", path, "--native-fnv-library-path", _ABS_LIBRARY_PATH]
+                ))
+                self.assertIsNone(parse_startup_arguments(
+                    ["--model-asset-path", _ABS_MODEL_PATH, "--native-fnv-library-path", path]
+                ))
+
+    def test_direct_session_entry_rejects_before_any_load(self) -> None:
+        cases = {"model-" + k: (v, _ABS_LIBRARY_PATH) for k, v in _NON_LOCAL_OR_RELATIVE_FORMS.items()}
+        cases["library-relative"] = (_ABS_MODEL_PATH, "lvk-fnv1a32.dll")
+        cases["library-unc"] = (_ABS_MODEL_PATH, r"\\server\share\lvk-fnv1a32.dll")
+        for label, (model_path, library_path) in cases.items():
+            with self.subTest(label):
+                loader = mock.Mock(side_effect=_oracle_loader)
+                importer = mock.Mock(side_effect=_fake_modules(_FakeBackend([OBSERVED])))
+                output = _Output()
+                error = io.StringIO()
+                status = run_pose_landmarker_helper_session(
+                    model_path, library_path, io.BytesIO(b""), output, error,
+                    module_importer=importer, native_fnv_loader=loader,
+                )
+                self.assertIs(status, Status.STARTUP_FAILED)
+                loader.assert_not_called()
+                importer.assert_not_called()
+                self.assertEqual(output.text(), "")
+                self.assertEqual(error.getvalue(), _diag_line(Status.STARTUP_FAILED))
 
 
 # =============================================================================
