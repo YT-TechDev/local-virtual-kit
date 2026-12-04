@@ -117,3 +117,110 @@ Possible calibration targets:
 - sensitivity values
 
 Do not block early dummy preview or native skeleton work on calibration.
+
+---
+
+## 8. Internal Region Model (v0.16.0 E3, dormant)
+
+Status: a pure, deterministic model qualified only by `lvk-region-model-smoke` and `tools/check-native-region-model.mjs`. It is not compiled into `lvk-tracker-core`, has no CLI, environment, Electron, persisted, or renderer setting, and nothing in it is serialized into MotionFrame. It is not multi-region tracking. Sources: `native/tracker-core/src/region_schedule_policy.h`, `region_observation.h`, `region_fusion.h`, `region_fusion.cpp`.
+
+### 8.1 Schedule Policy
+
+| Region    | Mode                                 | Expiry                       |
+| --------- | ------------------------------------ | ---------------------------- |
+| Face      | frame-driven, synchronous (OD-6)     | none; timing diagnostic only |
+| UpperBody | grid-gated per captured frame (OD-7) | `E = 2P`, enforced           |
+
+- UpperBody rate: nominal 5 Hz, valid range 1–10 Hz. Any other rate fails closed: no clamp, no default.
+- `P = ceil(1e9 / rate)` ns. This is exact for 1, 2, 4, 5, 8, and 10 Hz; at 3, 6, 7, and 9 Hz P is rounded up by under 1 ns, so the grid never runs faster than nominal. `E = 2P` exactly. At 5 Hz, P = 200 ms and E = 400 ms.
+- All times are caller-supplied Native Core steady-clock nanoseconds. The model never reads a clock.
+
+### 8.2 Grid Gate
+
+For each captured frame with read-completion time `t` and an explicit grid origin `t0`:
+
+```txt
+lane not Available  -> skippedLaneUnavailable
+t < nextDue         -> skippedRate
+otherwise           -> offer
+                       missedTicks += floor((t - nextDue) / P)
+                       nextDue = t0 + (floor((t - t0) / P) + 1) * P
+```
+
+- The gate makes at most one offer per grid interval and never catches up. Offers have no minimum spacing, so two offers on either side of a grid point can be less than P apart.
+- Arithmetic is exact integer arithmetic over the full `int64` range. If the next grid point is not representable, the gate is exhausted and only rate-skips from then on.
+- A lane-unavailable skip leaves `nextDue` unchanged. The first offer afterwards therefore counts the grid points that passed as `missedTicks` (the literal formula).
+
+### 8.3 Axes and Usability
+
+- **Detection** (of the last published record): `None` (no record), `Observed` (all five parts), `PartialObserved` (one to four parts), `NoDetection` (no values).
+- **Freshness**, evaluated at each consumption from `captureReadDone`: `Fresh` (age ≤ P), `Retained` (P < age ≤ E), `Stale` (age > E). Two further values are never usable: `NoRecord`, and `InconsistentTime` (consumption earlier than the record's accepted publication time; see §8.4).
+- **Availability**, from lane status: `Available` maps to Available; `NotStarted` and `Starting` map to Unavailable; `Failed` maps to Failed; `Stopping`, `Stopped`, `StopDeferred`, and `StopUnknown` map to Stopped.
+- A part is usable only when all of these hold: the lane is Available, detection is `Observed` or `PartialObserved`, the part is present, freshness is `Fresh` or `Retained`, and the record's generation equals the lane generation.
+- **Content invariants (Phase D):** the five parts are shoulderLine, leftUpperArm, leftForearm, rightUpperArm, and rightForearm.
+  - V-DIR: every component is finite and in [−1, 1], and |norm − 1| ≤ 1e−3.
+  - V-HEMI: shoulderLine.x > 0.
+  - V-DEP: a forearm requires its same-side upper arm.
+
+### 8.4 Single Record, Publication, and Consumption
+
+Each lane owns one slot holding at most one record. `publish(observation, publicationNs)` applies these checks in order:
+
+0. Invalid content, or `completed < captureReadDone`, or `publicationNs < completed`, is rejected with no counter and no mutation.
+1. If the slot is closed (closed at Stopping), the result is `publishRejectedAfterStop`.
+2. If the status is not `Available`, the observation is rejected with no counter.
+3. If `publicationNs − captureReadDone > E`, the result is `expiredAtPublication`. Expiry is always judged at publication, never at completion.
+4. If the generation differs from the lane generation, the result is `rejectedPreviousGeneration`. If the capture sequence is ≤ the last accepted one, the result is `rejectedDuplicateOrOlder`.
+5. Otherwise the whole record is replaced (no part merge, no re-stamping), `publicationNs` is kept as the record's private accepted publication time, and `completed<Kind>` is incremented. The observation counts as `lateAccepted` if age > P, otherwise as `onTime`.
+
+A rejected publication never changes the retained record, its accepted publication time, or the capture-sequence high-water mark.
+
+Lane transitions:
+
+- `NotStarted` → `Starting` → `Available`.
+- `Starting` or `Available` → `Failed`: the record is cleared, and the private terminal outcome (`OrdinaryFailure` or `ContainmentIntegrityFailure`) latches on the first writer and is never cleared.
+- `Available` or `Failed` → `Stopping`: the record is cleared and the slot is closed.
+- `Stopping` → `Stopped` on `ConfirmedRelease`, → `StopDeferred` on `DeferredRegistryTransfer`, and → `StopUnknown` on `Unknown` or any other value. `StopUnknown` never becomes `Stopped`.
+- Every other request is either rejected or idempotent.
+
+Consumption ordering: a retained record cannot be observed before it was published. If `consumedNs` is earlier than the accepted publication time, the result is `InconsistentTime` with no usable parts and no counter change. Because publication ≥ completion ≥ capture, this also covers consumption before completion or before capture. At or after publication, freshness is the age since the original `captureReadDone`, with the exact P and E boundaries above. Failure and stop clear the record together with its publication time.
+
+Consumption never mutates the record. A stale consumption increments `expiredAtConsumption`.
+
+### 8.5 Counters
+
+There are 21 private diagnostic counters:
+
+- **Scheduling:** `offered`, `skippedRate`, `skippedLaneUnavailable`, `skippedContention`, `missedTicks`, `superseded`.
+- **Dispatch:** `unfinishedAtStop`, `expiredBeforeDispatch`, `dispatched`, `inferenceFailed` (reserved), `sessionFailed`.
+- **Publication:** `completedObserved`, `completedPartial`, `completedNoDetection`, `onTime`, `lateAccepted`, `expiredAtPublication`, `publishRejectedAfterStop`, `rejectedPreviousGeneration`, `rejectedDuplicateOrOlder`.
+- **Consumption:** `expiredAtConsumption`.
+
+Every counter saturates at 999,999,999 (the #616 cap) and never wraps. The counters produce no logs, public statistics, or MotionFrame fields.
+
+Deadline-miss ratio:
+
+- misses = `lateAccepted + expiredAtPublication`
+- completions = `completedObserved + completedPartial + completedNoDetection + expiredAtPublication`
+
+The ratio is undefined when completions = 0. Skipped, superseded, unfinished, expired-before-dispatch, rejected, and after-stop work are excluded.
+
+### 8.6 Reconciliation Notes
+
+- `expiredAtPublication` (Phase C-R2) replaces the earlier `expiredAfterCompletion`. It is one counter, never double-counted.
+- On-time versus late is classified at the publication step, so `onTime + lateAccepted` equals the sum of the `completed*` counters. The equality holds before saturation: each counter saturates independently, so it is not guaranteed once any of them reaches the cap.
+- Invalid content, inconsistent time ordering, and a non-Available status have result codes but no adopted counter.
+- Closing a `NotStarted` or `Starting` lane has no adopted Stopping edge. E3 rejects it, and it remains an explicit E5 integration item.
+- The grid origin is an explicit input that the integration unit chooses.
+- Any generation mismatch, including a future generation, is counted as `rejectedPreviousGeneration`.
+- `observationId` and the public `min(E, 400 ms)` bound belong to the MotionFrame mapping unit.
+- Face independence is structural: no UpperBody API accepts Face input.
+
+### 8.7 Qualification and Later Units
+
+- `lvk-region-model-smoke` covers six groups: policy; scheduling, including T-F05-5; time arithmetic; axes, including the T-F06-1 event table and T-F06-2 to T-F06-5; adversarial sequences 1–18; and a 100,000-step bounded-retention run against an independent reference model.
+- `node tools/check-native-region-model.mjs <smoke>` adds the dormancy checks.
+- Out of scope for E3:
+  - Threads, the mailbox, try-lock contention, the atomic terminal-outcome mirror, and real interleavings (E5).
+  - The helper envelope and T-F06-6 (E4).
+  - Any MotionFrame mapping (E7a).

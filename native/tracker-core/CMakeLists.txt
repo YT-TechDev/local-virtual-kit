@@ -639,3 +639,23 @@ if(MSVC)
 else()
   target_compile_options(lvk-fnv1a32-abi-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# v0.16.0 Phase E / E3 (dormant): deterministic qualification smoke for the
+# internal region model and scheduling policy (region_schedule_policy.h,
+# region_observation.h, region_fusion.h/.cpp). Pure and standard-library only:
+# injected steady-clock values, no threads, no clock reads, no OpenCV, no
+# camera, no helper process, no network, and no MotionFrame mapping. The E3
+# sources are intentionally NOT part of lvk-tracker-core; a later authorized
+# integration unit wires them. See docs/TRACKING_SPEC.md section 8.
+add_executable(lvk-region-model-smoke
+  src/region_fusion.cpp
+  src/region_model_smoke.cpp
+)
+
+target_compile_features(lvk-region-model-smoke PRIVATE cxx_std_17)
+
+if(MSVC)
+  target_compile_options(lvk-region-model-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-region-model-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
