@@ -21,6 +21,17 @@ const REJECT_LINGER_MS = 1000
 // frame adds at most a 4-byte header (1233 B).
 const MAX_PROJECTED_PAYLOAD_BYTES = 1229
 
+// Handshake Host/Origin policy (Phase D-R1 OP-1..OP-6, OD-D7), identical to
+// the standalone bridge. Fixed exact-string allowlists: no case folding, URL
+// normalization, partial matching, or configuration. The policy constrains
+// browser-originated subscriptions only; it is not authentication (local
+// processes can omit or forge Origin).
+const ALLOWED_HOSTS: readonly string[] = ['127.0.0.1:45731', 'localhost:45731']
+const ALLOWED_ORIGINS: readonly string[] = ['http://localhost:5173', 'http://127.0.0.1:5173']
+// RFC 9110 field-name token. Rejects whitespace before the colon, empty
+// names, obsolete line folding (leading SP/HTAB), and non-ASCII names.
+const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
 type ConnectionState = 'Handshaking' | 'Rejecting' | 'Open' | 'Closing'
 
 // One bridge start = one producer session = one server generation.
@@ -72,6 +83,7 @@ function buildRejectionResponse(status: string, body: string): Buffer {
 // CR-5: preformatted, fixed responses (each <= 160 B). Request values are
 // never reflected.
 const BAD_REQUEST_RESPONSE = buildRejectionResponse('400 Bad Request', 'Bad Request\n')
+const FORBIDDEN_RESPONSE = buildRejectionResponse('403 Forbidden', 'Forbidden\n')
 const NOT_FOUND_RESPONSE = buildRejectionResponse('404 Not Found', 'Not Found\n')
 const UPGRADE_REQUIRED_RESPONSE = buildRejectionResponse(
   '426 Upgrade Required',
@@ -106,20 +118,55 @@ function encodeTextFrame(text: string, payloadBytes: number): Buffer {
   return frame
 }
 
-function parseHttpRequest(
-  data: Buffer
-): { method: string; path: string; headers: Map<string, string> } | null {
+// OP-1: trims only HTTP optional whitespace (ASCII SP and HTAB).
+function trimOptionalWhitespace(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && (value[start] === ' ' || value[start] === '\t')) start += 1
+  while (end > start && (value[end - 1] === ' ' || value[end - 1] === '\t')) end -= 1
+  return value.slice(start, end)
+}
+
+interface HttpRequest {
+  method: string
+  path: string
+  headers: Map<string, string>
+  duplicatePolicyHeader: boolean
+}
+
+// Returns null for a request that cannot be parsed unambiguously (400): no
+// header terminator, a bare CR or LF, or a header line that is not
+// `token ":" value`. Malformed lines are never skipped, so a policy header
+// cannot hide behind one (OP-1). A second Host or Origin line is detected
+// before it is stored and reported, never overwritten. A present empty value
+// stays distinct from an absent header.
+function parseHttpRequest(data: Buffer): HttpRequest | null {
   const text = data.toString('utf8')
   const end = text.indexOf('\r\n\r\n')
   if (end === -1) return null
   const lines = text.slice(0, end).split('\r\n')
+  if (lines.some((line) => line.includes('\r') || line.includes('\n'))) return null
   const parts = lines[0].split(' ')
   const headers = new Map<string, string>()
+  let duplicatePolicyHeader = false
   for (const line of lines.slice(1)) {
     const sep = line.indexOf(':')
-    if (sep !== -1) headers.set(line.slice(0, sep).trim().toLowerCase(), line.slice(sep + 1).trim())
+    if (sep === -1) return null
+    const name = line.slice(0, sep)
+    if (!HTTP_TOKEN.test(name)) return null
+    const key = name.toLowerCase()
+    const value = line.slice(sep + 1)
+    if (key === 'host' || key === 'origin') {
+      if (headers.has(key)) {
+        duplicatePolicyHeader = true
+      } else {
+        headers.set(key, trimOptionalWhitespace(value))
+      }
+      continue
+    }
+    headers.set(key, value.trim())
   }
-  return { method: parts[0], path: parts[1], headers }
+  return { method: parts[0], path: parts[1], headers, duplicatePolicyHeader }
 }
 
 function clearRecordTimer(record: ConnectionRecord): void {
@@ -205,6 +252,17 @@ function acceptOpen(record: ConnectionRecord, session: ProducerSession, wsKey: s
 }
 
 // TB-5 / CR-4: the first data chunk must carry the complete request.
+// Rejection precedence (first match wins; every rejection happens before any
+// 101, Open charge, replay, or live frame):
+//   1. > 4096 B, no header terminator, or malformed header line  -> 400
+//   2. duplicate Host or Origin line (OP-1)                      -> 400
+//   3. method or path                                            -> 404
+//   4. not a WebSocket upgrade                                   -> 426
+//   5. Host missing, empty, or not allowlisted (OP-2)            -> 400
+//   6. Origin present and not allowlisted (OP-3)                 -> 403
+//   7. Open-client capacity                                      -> 503
+// An absent Origin is allowed (OP-4). The version lock is never consulted
+// (OP-6). Rejections reflect and log no request value.
 function processHandshake(record: ConnectionRecord, data: Buffer): void {
   clearRecordTimer(record)
   const session = activeSession
@@ -223,6 +281,10 @@ function processHandshake(record: ConnectionRecord, data: Buffer): void {
     reject(record, BAD_REQUEST_RESPONSE)
     return
   }
+  if (req.duplicatePolicyHeader) {
+    reject(record, BAD_REQUEST_RESPONSE)
+    return
+  }
   const upgrade = req.headers.get('upgrade')?.toLowerCase()
   const connection = req.headers.get('connection')?.toLowerCase() ?? ''
   const wsKey = req.headers.get('sec-websocket-key')
@@ -232,6 +294,16 @@ function processHandshake(record: ConnectionRecord, data: Buffer): void {
   }
   if (!upgrade?.includes('websocket') || !connection.includes('upgrade') || !wsKey) {
     reject(record, UPGRADE_REQUIRED_RESPONSE)
+    return
+  }
+  const host = req.headers.get('host')
+  if (host === undefined || !ALLOWED_HOSTS.includes(host)) {
+    reject(record, BAD_REQUEST_RESPONSE)
+    return
+  }
+  const origin = req.headers.get('origin')
+  if (origin !== undefined && !ALLOWED_ORIGINS.includes(origin)) {
+    reject(record, FORBIDDEN_RESPONSE)
     return
   }
   if (openCharges >= MAX_OPEN_CLIENTS) {

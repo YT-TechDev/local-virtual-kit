@@ -431,9 +431,9 @@ This is **not** a process memory limit. It excludes Node.js runtime overhead, tr
 
 **Not in this unit.** Electron bridge changes (P3), Web Preview acceptance (P4), and stateful body freshness rules are out of scope. The Host and Origin policy is added by P2-O (§10.12). Revert this unit only while no v2 producer is enabled.
 
-### 10.12 Standalone bridge Host and Origin policy (P2-O)
+### 10.12 Bridge Host and Origin policy (P2-O standalone, P3-O Electron)
 
-**Status:** implemented in `tools/motion-ws-bridge.mjs` only. The Electron in-process bridge does not enforce this policy yet (P3-O). The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only.
+**Status:** implemented in both bridges: the standalone `tools/motion-ws-bridge.mjs` (P2-O) and the Electron in-process `apps/desktop/src/main/motionBridgeServer.ts` (P3-O). Both use the same allowlists, header parsing, rejection precedence, and fixed responses described below. Neither allowlist can be configured, extended, or bypassed through the environment. The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only.
 
 The policy is checked during the handshake, before any upgrade. A rejected connection gets no `101`, no cached v1 frame, and no live v1 or v2 frame. It takes no Open-client charge and changes no producer-session state (version lock, timestamp, or cache). The policy applies to v1 and v2 alike, and the version lock is never consulted. This changes existing v1 behavior (owner decision OD-D7).
 
@@ -474,11 +474,20 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 - Browser private-network or local-network restrictions are not relied on.
 - No credentials, cookies, tokens, or negotiation are used.
 
-**Gates.** AG-Priv also needs the Electron bridge policy (P3-O), so it is not satisfied by this unit alone. AG-Priv-M (manual OBS and browser Origin check) is not qualified.
+**Automated qualification.** The two bridges are checked against one set of synthetic request vectors, `tools/motion-ws-origin-policy-cases.mjs`. That module writes the expected outcomes and the exact response bytes as literals and imports nothing from either bridge. Phase D-R1 refers to fixtures "O1–O15" and "H1–H5", but no design artifact defines them, so explicit case tables are used instead.
+
+- `tools/check-motion-ws-origin-policy.mjs` (P2-O) checks the standalone bridge with in-memory sockets, real loopback sockets, and the bridge process on the production endpoint.
+- `tools/check-electron-motion-bridge-origin-policy.mjs` (P3-O) builds the Electron bridge with electron-vite into a temporary directory outside the repository and checks the built output with in-memory sockets and fake timers, and with real loopback sockets.
+- The P3-O checker runs 410 vectors against both the actual standalone bridge and the built Electron bridge, in memory and over real loopback. It compares each bridge with the expected contract, not with the other bridge. It compares the outcome, the exact response bytes, the `Sec-WebSocket-Accept` value, frame visibility (replay and live), Open-client capacity use, and producer-session state.
+- The vectors cover all allowed combinations of both Host values, both Origin values or no Origin, header-name case, SP/HTAB trimming, and header order. They also cover the rejected Host, Origin, duplicate, malformed, and precedence cases.
+- P3-O ran on Node.js 24.16.0 and on Electron 39.8.10's embedded Node.js 22.22.1 (`ELECTRON_RUN_AS_NODE=1`).
+- No browser, OBS Browser Source, Electron window, packaged app, tracker, or camera was used.
+
+**Gates.** AG-Priv requires both P2-O and P3-O on `main`, under the adopted gate contract (OD-D7). AG-Priv-M, the manual check that a browser and the OBS Browser Source connect with an allowlisted `Origin`, is not qualified. Synthetic HTTP requests do not establish browser or OBS compatibility. This policy does not activate v2.
 
 ### 10.13 Electron in-process bridge (P3a) and pipeline producer (P3b)
 
-**Status:** `apps/desktop/src/main/motionBridgeServer.ts` validates, projects, and bounds its output like the standalone bridge (P3a). The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only. The exported functions and their synchronous call model are unchanged: `startMotionBridgeServer(onError?)`, `stopMotionBridgeServer()`, and `publishMotionFrameLine(line): boolean`. P3b changes only the producer side, in `nativePipeline.ts` and its internal stdout framer `trackerStdoutFramer.ts`: tracker stdout is framed with the bounded rules of §10.11 (TB-1), each line is published once (TB-2), and every pipeline run owns its tracker and its bridge session (P3b-F01, P3b-F02). P3b does not change the bridge module. This bridge does not enforce the Host and Origin policy of §10.12 yet (P3-O).
+**Status:** `apps/desktop/src/main/motionBridgeServer.ts` validates, projects, and bounds its output like the standalone bridge (P3a). The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only. The exported functions and their synchronous call model are unchanged: `startMotionBridgeServer(onError?)`, `stopMotionBridgeServer()`, and `publishMotionFrameLine(line): boolean`. P3b changes only the producer side, in `nativePipeline.ts` and its internal stdout framer `trackerStdoutFramer.ts`: tracker stdout is framed with the bounded rules of §10.11 (TB-1), each line is published once (TB-2), and every pipeline run owns its tracker and its bridge session (P3b-F01, P3b-F02). P3b does not change the bridge module. P3-O adds the Host and Origin policy of §10.12 to this bridge's handshake, with the same allowlists, parsing, precedence, and fixed responses as the standalone bridge.
 
 **Shared parser (OD-D5, OD-D8).** `@lvk/desktop` lists `@lvk/motion-protocol` (`workspace:*`) in `devDependencies`. electron-vite bundles `devDependencies` into the main-process output and externalizes only `dependencies`, so the parser is inlined into `out/main/index.js`. At runtime the app needs neither the workspace package, its `dist` directory, nor any repository path. Typechecking and building the desktop app therefore require `@lvk/motion-protocol` to be built first (`pnpm --filter @lvk/motion-protocol build`, as CI already does).
 
@@ -496,7 +505,7 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 - A repeated start while a session is active changes nothing: same session, server, and error callback.
 - Stop resets the version lock, the timestamp high-water mark, and the cache. The next start opens a new timestamp domain and may use the other version.
 
-**Connection bounds.** The bounds, states, and rules of §10.11 apply unchanged: 24 records, 8 Open, 8 Handshaking, a 4096 B first chunk, a 2000 ms handshake timeout, 8192 B pending output per client, responses of at most 160 B, a 1000 ms linger, and CR-1 to CR-9. Pending output includes an unsent `101` response. The existing Electron handshake checks are kept; their `400`, `404`, and `426` responses are now fixed constants. A valid upgrade beyond 8 Open clients gets the new fixed `503`.
+**Connection bounds.** The bounds, states, and rules of §10.11 apply unchanged: 24 records, 8 Open, 8 Handshaking, a 4096 B first chunk, a 2000 ms handshake timeout, 8192 B pending output per client, responses of at most 160 B, a 1000 ms linger, and CR-1 to CR-9. Pending output includes an unsent `101` response. The existing Electron handshake checks are kept; their `400`, `404`, and `426` responses are now fixed constants. A valid upgrade beyond 8 Open clients gets the new fixed `503`. P3-O inserts the §10.12 checks in the adopted order, with the fixed 116-byte `403`. Policy rejections use the same `Rejecting` lifecycle, the shared cross-generation record table, and the D-N03 Open-charge rule. A rejected request takes no Open charge, gets no `101`, replay, or live frame, and changes no version lock, timestamp, or cache. The non-policy upgrade test keeps its existing Electron semantics: the `Upgrade` value must contain `websocket`, while the standalone bridge requires exactly `websocket`. This difference only affects `426`; every upgrade in either bridge still passes the Host and Origin policy first.
 
 **Shared ownership across server generations.** The bridge runs in the Electron main process. A stop does not end that process, and old sockets can outlive their server.
 
@@ -546,6 +555,17 @@ This is **not** a process memory limit. It does not cover Node.js and Electron r
 
 **Runtime qualification.** `tools/check-electron-motion-bridge-bounds.mjs` builds the bridge with electron-vite into a temporary directory outside the repository. It runs the built output with in-memory fake sockets and with real loopback sockets. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1 (`ELECTRON_RUN_AS_NODE=1`). On both, `destroy()` leaves queued output and pending write callbacks in place, all of them are released by `'close'`, and none run after it. Node's own connection count drops at `destroy()`, so it is not relied on. No Electron window, packaged app, tracker, or camera was used.
 
+`tools/check-electron-motion-bridge-origin-policy.mjs` (P3-O, §10.12) checks the same electron-vite build of the bridge. Besides the shared vectors, it qualifies session isolation before the first frame, in a v1 session with a cached frame, in a v2-locked session, and across stop and restart. It also qualifies resource accounting for policy rejections:
+
+- Rejection linger and delayed `'close'`.
+- 24 lingering rejections exhausting record capacity.
+- 10,000 repeated rejections with delayed closes.
+- Stop while records are `Rejecting`.
+- Restart while rejected records are still `Closing`.
+- Late events from a retired generation.
+
+Over real loopback, it checks the fixed endpoint, allowed and rejected requests, a half-open rejected peer destroyed by the linger, and stop and restart with a lingering peer.
+
 `tools/check-electron-native-stdout-framing.mjs` (P3b) builds the stdout framer and the pipeline with electron-vite into a temporary directory outside the repository. It builds the pipeline twice: once with the bridge module external, so calls into the real built bridge can be recorded, and once with the bridge inlined as in the app. It runs them with fake processes, streams, sockets, and timers. It compares the framer with the P2 framer over seeded random streams and also spawns a local Node.js fixture over real pipes. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1. On Windows, a child's stdout EOF reaches the parent only when the child exits, and that exit retires the run first. EOF accounting is therefore qualified with fake streams. No Electron window, packaged app, native tracker, camera, or OBS was used.
 
 **Known limits.**
@@ -553,15 +573,16 @@ This is **not** a process memory limit. It does not cover Node.js and Electron r
 - A tracker that never confirms its exit keeps `start()` refused until it exits or the app quits. There is no automatic recovery.
 - Tracker stderr is still read by `readline` without a line bound.
 - The stdout reader never pauses the tracker, so event-loop delay and OS pipe buffering remain the only backpressure. No latency bound is claimed.
-- Host and Origin policy: P3-O.
+- The Host and Origin policy filters browser origins; it is not authentication. Any local process can omit or forge `Origin`, and another local application serving from an allowlisted origin cannot be told apart from the Web Preview (§10.12, trust limits).
 
-**Approved v1 behavior changes (OD-D5, OD-D12).**
+**Approved v1 behavior changes (OD-D5, OD-D7, OD-D12).**
 
 - Unknown v1 properties are no longer relayed.
 - Non-MotionFrame JSON, dummy-source frames, and lines over 2048 bytes are rejected. Such lines no longer clear the pipeline's no-frame startup warning.
 - Clients and handshakes are capped, and slow clients are disconnected.
 - Rejected sockets are destroyed after a 1000 ms linger.
 - Stop destroys every connection, not only upgraded clients.
+- Handshakes with a missing or non-allowlisted `Host`, a present non-allowlisted `Origin`, a duplicate `Host` or `Origin`, or a malformed header line are rejected (OD-D7). Clients that send `Host: 127.0.0.1:45731` and no `Origin` still connect.
 
 **Tracker stdout behavior changes (P3b, TB-1).**
 
