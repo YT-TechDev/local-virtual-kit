@@ -11,7 +11,10 @@ import {
   useNativeMotionFrame,
   type NativeMotionConnectionStatus,
 } from "../hooks/useNativeMotionFrame";
-import type { NativeMotionFaceFrame } from "../motion/nativeMotionFrameConnection";
+import type {
+  NativeMotionFaceFrame,
+  NativeMotionFrameConnection,
+} from "../motion/nativeMotionFrameConnection";
 import {
   applyRendererIdleApproximation,
   createNeutralAvatarMotionState,
@@ -71,6 +74,7 @@ type AvatarSceneProps = {
   localAvatarVerticalOffset: number;
   localAvatarYawDegrees: number;
   nativeFrame: NativeMotionFaceFrame | null;
+  readUpperBodySession: NativeMotionFrameConnection["readUpperBodySession"];
   smoothing: TrackingSmoothingOptions;
   source: PreviewSource;
 };
@@ -429,6 +433,7 @@ function AvatarScene({
   localAvatarVerticalOffset,
   localAvatarYawDegrees,
   nativeFrame,
+  readUpperBodySession,
   smoothing,
   source,
 }: AvatarSceneProps) {
@@ -518,7 +523,12 @@ function AvatarScene({
       <ambientLight intensity={0.8} />
       <pointLight position={[3, 3, 4]} intensity={2} />
       {localAvatarScene === null ? (
-        <DummyAvatar motion={fallbackState.renderedMotion} />
+        <DummyAvatar
+          motion={fallbackState.renderedMotion}
+          readUpperBodySession={
+            source === "native" ? readUpperBodySession : null
+          }
+        />
       ) : (
         <LoadedGlbAvatar
           motion={fallbackState.renderedMotion}
@@ -535,6 +545,7 @@ function AvatarScene({
 export function AvatarPreview({ debugMode, mode, source }: AvatarPreviewProps) {
   const {
     latestFrame: nativeFrame,
+    readUpperBodySession,
     connectionStatus: nativeStatus,
     receivedFrameCount,
     lastFrameReceivedAtMs,
@@ -1249,6 +1260,7 @@ export function AvatarPreview({ debugMode, mode, source }: AvatarPreviewProps) {
             localAvatarVerticalOffset={localAvatarVerticalOffset}
             localAvatarYawDegrees={localAvatarYawDegrees}
             nativeFrame={nativeFrame}
+            readUpperBodySession={readUpperBodySession}
             smoothing={selectedPreset.smoothing}
             source={source}
           />

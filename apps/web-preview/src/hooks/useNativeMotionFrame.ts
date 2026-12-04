@@ -15,6 +15,7 @@ export const NATIVE_FRAME_STALE_TIMEOUT_MS = 1800;
 type NativeMotionFrameState = {
   latestFrame: NativeMotionFaceFrame | null;
   readUpperBody: NativeMotionFrameConnection["readUpperBody"];
+  readUpperBodySession: NativeMotionFrameConnection["readUpperBodySession"];
   connectionStatus: NativeMotionConnectionStatus;
   receivedFrameCount: number;
   lastFrameReceivedAtMs: number | null;
@@ -33,6 +34,11 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
   const connectionRef = useRef<NativeMotionFrameConnection | null>(null);
   const readUpperBody = useCallback(
     () => (enabled ? (connectionRef.current?.readUpperBody() ?? null) : null),
+    [enabled],
+  );
+  const readUpperBodySession = useCallback(
+    () =>
+      enabled ? (connectionRef.current?.readUpperBodySession() ?? null) : null,
     [enabled],
   );
 
@@ -83,6 +89,7 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
   return {
     latestFrame: enabled ? latestFrame : null,
     readUpperBody,
+    readUpperBodySession,
     connectionStatus: enabled ? connectionStatus : "disabled",
     receivedFrameCount: enabled ? receivedFrameCount : 0,
     lastFrameReceivedAtMs: enabled ? lastFrameReceivedAtMs : null,
