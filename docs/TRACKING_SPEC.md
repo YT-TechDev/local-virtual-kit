@@ -154,7 +154,7 @@ otherwise           -> offer
 ### 8.3 Axes and Usability
 
 - **Detection** (of the last published record): `None` (no record), `Observed` (all five parts), `PartialObserved` (one to four parts), `NoDetection` (no values).
-- **Freshness**, evaluated at each consumption from `captureReadDone`: `Fresh` (age ≤ P), `Retained` (P < age ≤ E), `Stale` (age > E). Two further values are never usable: `NoRecord`, and `InconsistentTime` (consumption earlier than capture).
+- **Freshness**, evaluated at each consumption from `captureReadDone`: `Fresh` (age ≤ P), `Retained` (P < age ≤ E), `Stale` (age > E). Two further values are never usable: `NoRecord`, and `InconsistentTime` (consumption earlier than the record's accepted publication time; see §8.4).
 - **Availability**, from lane status: `Available` maps to Available; `NotStarted` and `Starting` map to Unavailable; `Failed` maps to Failed; `Stopping`, `Stopped`, `StopDeferred`, and `StopUnknown` map to Stopped.
 - A part is usable only when all of these hold: the lane is Available, detection is `Observed` or `PartialObserved`, the part is present, freshness is `Fresh` or `Retained`, and the record's generation equals the lane generation.
 - **Content invariants (Phase D):** the five parts are shoulderLine, leftUpperArm, leftForearm, rightUpperArm, and rightForearm.
@@ -171,7 +171,9 @@ Each lane owns one slot holding at most one record. `publish(observation, public
 2. If the status is not `Available`, the observation is rejected with no counter.
 3. If `publicationNs − captureReadDone > E`, the result is `expiredAtPublication`. Expiry is always judged at publication, never at completion.
 4. If the generation differs from the lane generation, the result is `rejectedPreviousGeneration`. If the capture sequence is ≤ the last accepted one, the result is `rejectedDuplicateOrOlder`.
-5. Otherwise the whole record is replaced (no part merge, no re-stamping) and `completed<Kind>` is incremented. The observation counts as `lateAccepted` if age > P, otherwise as `onTime`.
+5. Otherwise the whole record is replaced (no part merge, no re-stamping), `publicationNs` is kept as the record's private accepted publication time, and `completed<Kind>` is incremented. The observation counts as `lateAccepted` if age > P, otherwise as `onTime`.
+
+A rejected publication never changes the retained record, its accepted publication time, or the capture-sequence high-water mark.
 
 Lane transitions:
 
@@ -180,6 +182,8 @@ Lane transitions:
 - `Available` or `Failed` → `Stopping`: the record is cleared and the slot is closed.
 - `Stopping` → `Stopped` on `ConfirmedRelease`, → `StopDeferred` on `DeferredRegistryTransfer`, and → `StopUnknown` on `Unknown` or any other value. `StopUnknown` never becomes `Stopped`.
 - Every other request is either rejected or idempotent.
+
+Consumption ordering: a retained record cannot be observed before it was published. If `consumedNs` is earlier than the accepted publication time, the result is `InconsistentTime` with no usable parts and no counter change. Because publication ≥ completion ≥ capture, this also covers consumption before completion or before capture. At or after publication, freshness is the age since the original `captureReadDone`, with the exact P and E boundaries above. Failure and stop clear the record together with its publication time.
 
 Consumption never mutates the record. A stale consumption increments `expiredAtConsumption`.
 
@@ -204,9 +208,9 @@ The ratio is undefined when completions = 0. Skipped, superseded, unfinished, ex
 ### 8.6 Reconciliation Notes
 
 - `expiredAtPublication` (Phase C-R2) replaces the earlier `expiredAfterCompletion`. It is one counter, never double-counted.
-- On-time versus late is classified at the publication step, so `onTime + lateAccepted` equals the sum of the `completed*` counters.
+- On-time versus late is classified at the publication step, so `onTime + lateAccepted` equals the sum of the `completed*` counters. The equality holds before saturation: each counter saturates independently, so it is not guaranteed once any of them reaches the cap.
 - Invalid content, inconsistent time ordering, and a non-Available status have result codes but no adopted counter.
-- Closing a `NotStarted` or `Starting` lane has no adopted Stopping edge. E3 rejects it, and the integration unit must resolve it.
+- Closing a `NotStarted` or `Starting` lane has no adopted Stopping edge. E3 rejects it, and it remains an explicit E5 integration item.
 - The grid origin is an explicit input that the integration unit chooses.
 - Any generation mismatch, including a future generation, is counted as `rejectedPreviousGeneration`.
 - `observationId` and the public `min(E, 400 ms)` bound belong to the MotionFrame mapping unit.

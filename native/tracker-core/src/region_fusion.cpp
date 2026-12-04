@@ -216,6 +216,14 @@ UpperBodyObservationSlot::lastAcceptedCaptureSequence() const noexcept {
   return lastAcceptedSequence_;
 }
 
+std::optional<std::int64_t> UpperBodyObservationSlot::acceptedPublicationNs()
+    const noexcept {
+  if (!record_.has_value()) {
+    return std::nullopt;
+  }
+  return acceptedPublicationNs_;
+}
+
 LaneTransitionResult UpperBodyObservationSlot::markStarting() noexcept {
   switch (status_) {
     case LaneStatus::NotStarted:
@@ -260,6 +268,7 @@ LaneTransitionResult UpperBodyObservationSlot::fail(
     case LaneStatus::Available:
       status_ = LaneStatus::Failed;
       record_.reset();
+      acceptedPublicationNs_ = 0;
       if (terminalOutcome_ == LaneTerminalOutcome::None) {
         terminalOutcome_ = outcome;
       }
@@ -279,6 +288,7 @@ LaneTransitionResult UpperBodyObservationSlot::beginStopping() noexcept {
     case LaneStatus::Failed:
       status_ = LaneStatus::Stopping;
       record_.reset();
+      acceptedPublicationNs_ = 0;
       closed_ = true;
       return LaneTransitionResult::Applied;
     case LaneStatus::Stopping:
@@ -309,6 +319,7 @@ LaneTransitionResult UpperBodyObservationSlot::finishStopping(
       break;
   }
   record_.reset();
+  acceptedPublicationNs_ = 0;
   return LaneTransitionResult::Applied;
 }
 
@@ -357,8 +368,10 @@ PublishResult UpperBodyObservationSlot::publish(
     return PublishResult::RejectedDuplicateOrOlder;
   }
 
-  // 5. Whole-record replacement: no part merge, no re-stamping.
+  // 5. Whole-record replacement: no part merge, no re-stamping. The actual
+  // publication time is kept only alongside a successfully replaced record.
   record_ = observation;
+  acceptedPublicationNs_ = publicationNs;
   hasAcceptedSequence_ = true;
   lastAcceptedSequence_ = observation.captureSequence;
   switch (observation.detection) {
@@ -396,6 +409,13 @@ UpperBodyConsumption UpperBodyObservationSlot::consume(
   }
 
   consumption.detection = record_->detection;
+  // A record cannot be observed before its accepted publication time. Since
+  // publication >= completion >= capture read completion (publish step 0),
+  // this also rejects consumption before completion or before capture.
+  if (consumedNs < acceptedPublicationNs_) {
+    consumption.freshness = RegionFreshness::InconsistentTime;
+    return consumption;
+  }
   const std::optional<std::uint64_t> age =
       checkedElapsedNs(record_->captureReadDoneNs, consumedNs);
   if (!age.has_value()) {

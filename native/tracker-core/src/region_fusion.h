@@ -258,15 +258,22 @@ class UpperBodyObservationSlot {
   //   4. generation mismatch (rejectedPreviousGeneration), then capture
   //      sequence not strictly greater than the last accepted one
   //      (rejectedDuplicateOrOlder);
-  //   5. replace the whole record; count completed<Detection> and onTime
+  //   5. replace the whole record and record publicationNs as the accepted
+  //      publication time; count completed<Detection> and onTime
   //      (age <= P) or lateAccepted (P < age <= E).
-  // A rejection never mutates the retained record.
+  // A rejection never mutates the retained record, the accepted publication
+  // time, or the capture sequence high-water mark.
   PublishResult publish(const UpperBodyObservation& observation,
                         std::int64_t publicationNs,
                         UpperBodyRegionCounters& counters) noexcept;
 
   // Consumption at the explicitly supplied Native Core steady-clock time.
-  // Never mutates the slot; a Stale record counts expiredAtConsumption.
+  // A retained record cannot be observed before it was published: when
+  // consumedNs < the accepted publication time (which also covers times
+  // before capture read completion and before completion), the result is
+  // InconsistentTime with no usable parts and no counter change. Otherwise
+  // freshness is the age since the original capture read completion. Never
+  // mutates the slot; a Stale record counts expiredAtConsumption.
   UpperBodyConsumption consume(std::int64_t consumedNs,
                                UpperBodyRegionCounters& counters) const noexcept;
 
@@ -284,6 +291,9 @@ class UpperBodyObservationSlot {
     return record_;
   }
   std::optional<std::uint64_t> lastAcceptedCaptureSequence() const noexcept;
+  // Actual publication time of the retained record; nullopt without a
+  // record. Private diagnostic metadata, never a public timestamp.
+  std::optional<std::int64_t> acceptedPublicationNs() const noexcept;
 
  private:
   UpperBodyObservationSlot(const UpperBodySchedulePolicy& policy,
@@ -295,6 +305,9 @@ class UpperBodyObservationSlot {
   LaneTerminalOutcome terminalOutcome_ = LaneTerminalOutcome::None;
   bool closed_ = false;
   std::optional<UpperBodyObservation> record_;
+  // Meaningful only while record_ holds a value; set only by a successful
+  // replacement.
+  std::int64_t acceptedPublicationNs_ = 0;
   bool hasAcceptedSequence_ = false;
   std::uint64_t lastAcceptedSequence_ = 0;
 };

@@ -751,6 +751,173 @@ void testScheduling() {
 // ---------------------------------------------------------------------------
 // Time arithmetic and defensive boundaries.
 
+// E3-F01: a retained record cannot be consumed before its accepted
+// publication time. Times: capture read completion R, completion R + 10 ms,
+// publication R + 20 ms. Expected values are literal.
+void testConsumptionOrdering() {
+  constexpr std::int64_t kR = kBase;
+  constexpr std::int64_t kC = kBase + 10 * kMs;
+  constexpr std::int64_t kPub = kBase + 20 * kMs;
+
+  UpperBodyObservationSlot slot = availableSlot(1);
+  UpperBodyRegionCounters counters;
+  const UpperBodyObservation o = observed(1, 10, kR, kC);
+  check(slot.publish(o, kPub, counters) == PublishResult::Replaced &&
+            slot.acceptedPublicationNs() == std::optional<std::int64_t>(kPub),
+        "F01: accepted publication time recorded");
+
+  // 1-4. Before capture, between capture and completion, exactly at
+  // completion with a later publication, and 1 ns before publication.
+  struct EarlyCase {
+    std::int64_t at;
+    const char* label;
+  };
+  const EarlyCase early[] = {
+      {kR - 1, "before capture"},
+      {kR, "exactly at capture"},
+      {kR + 5 * kMs, "between capture and completion"},
+      {kC, "exactly at completion (publication later)"},
+      {kPub - 1, "1 ns before publication"},
+      {kInt64Min, "at INT64_MIN"},
+  };
+  for (const EarlyCase& c : early) {
+    const UpperBodyRegionCounters before = counters;
+    const lt::UpperBodyConsumption r = slot.consume(c.at, counters);
+    check(r.freshness == RegionFreshness::InconsistentTime && r.usablePartMask == 0 &&
+              r.ageNs == 0 && r.detection == RegionDetection::Observed &&
+              r.availability == RegionAvailability::Available,
+          std::string("F01: consumption ") + c.label + " is inconsistent and unusable");
+    check(counterDelta(before, counters).empty() &&
+              sameRecord(slot.record(), std::optional<UpperBodyObservation>(o)) &&
+              slot.acceptedPublicationNs() == std::optional<std::int64_t>(kPub) &&
+              slot.lastAcceptedCaptureSequence() == std::optional<std::uint64_t>(10),
+          std::string("F01: consumption ") + c.label +
+              " mutates no record, metadata, or counter");
+  }
+
+  // 5-6. At and after publication: age stays measured from capture, with
+  // the exact P and E boundaries.
+  struct LateCase {
+    std::int64_t at;
+    RegionFreshness freshness;
+    std::uint8_t mask;
+    const char* delta;
+    const char* label;
+  };
+  const LateCase late[] = {
+      {kPub, RegionFreshness::Fresh, kAll, "", "exactly at publication is Fresh"},
+      {kPub + 1, RegionFreshness::Fresh, kAll, "", "1 ns after publication is Fresh"},
+      {kR + kP, RegionFreshness::Fresh, kAll, "", "at capture + P is Fresh"},
+      {kR + kP + 1, RegionFreshness::Retained, kAll, "", "at capture + P + 1 ns is Retained"},
+      {kR + kE, RegionFreshness::Retained, kAll, "", "at capture + E is Retained"},
+      {kR + kE + 1, RegionFreshness::Stale, 0, "expiredAtConsumption+1",
+       "at capture + E + 1 ns is Stale"},
+  };
+  for (const LateCase& c : late) {
+    const UpperBodyRegionCounters before = counters;
+    const lt::UpperBodyConsumption r = slot.consume(c.at, counters);
+    check(r.freshness == c.freshness && r.usablePartMask == c.mask &&
+              r.ageNs == static_cast<std::uint64_t>(c.at - kR) &&
+              counterDelta(before, counters) == c.delta,
+          std::string("F01: consumption ") + c.label);
+  }
+
+  // 7. Rejected publications never change the accepted publication time.
+  {
+    const UpperBodyRegionCounters before = counters;
+    UpperBodyObservation invalid = observed(1, 20, kPub + kMs, kPub + kMs);
+    invalid.parts[0] = dir(-1.0, 0.0, 0.0);
+    const PublishResult rejected[] = {
+        slot.publish(observed(1, 10, kPub + kMs, kPub + kMs, setB()), kPub + 2 * kMs,
+                     counters),
+        slot.publish(observed(1, 9, kPub + kMs, kPub + kMs, setB()), kPub + 3 * kMs,
+                     counters),
+        slot.publish(observed(2, 21, kPub + kMs, kPub + kMs, setB()), kPub + 4 * kMs,
+                     counters),
+        slot.publish(observed(1, 22, kPub, kPub, setB()), kPub + kE + 1, counters),
+        slot.publish(invalid, kPub + 5 * kMs, counters),
+        slot.publish(observed(1, 23, kPub + 9 * kMs, kPub + 8 * kMs, setB()),
+                     kPub + 9 * kMs, counters),
+    };
+    check(rejected[0] == PublishResult::RejectedDuplicateOrOlder &&
+              rejected[1] == PublishResult::RejectedDuplicateOrOlder &&
+              rejected[2] == PublishResult::RejectedPreviousGeneration &&
+              rejected[3] == PublishResult::RejectedExpired &&
+              rejected[4] == PublishResult::RejectedInvalidContent &&
+              rejected[5] == PublishResult::RejectedInconsistentTime,
+          "F01: rejection fixtures are rejected for the expected reasons");
+    check(slot.acceptedPublicationNs() == std::optional<std::int64_t>(kPub) &&
+              sameRecord(slot.record(), std::optional<UpperBodyObservation>(o)) &&
+              slot.lastAcceptedCaptureSequence() == std::optional<std::uint64_t>(10) &&
+              counterDelta(before, counters) ==
+                  "expiredAtPublication+1,rejectedPreviousGeneration+1,"
+                  "rejectedDuplicateOrOlder+2",
+          "F01: rejected publications keep record, publication time, and sequence");
+    const UpperBodyRegionCounters beforeConsume = counters;
+    check(slot.consume(kPub + kMs, counters).freshness == RegionFreshness::Fresh &&
+              slot.consume(kPub - 1, counters).freshness ==
+                  RegionFreshness::InconsistentTime &&
+              counterDelta(beforeConsume, counters).empty(),
+          "F01: the ordering guard still uses the accepted publication time");
+  }
+
+  // 8. A successful replacement updates the publication metadata: a time
+  // after the old publication but before the new one is now inconsistent.
+  {
+    constexpr std::int64_t kR2 = kBase + 50 * kMs;
+    constexpr std::int64_t kPub2 = kBase + 100 * kMs;
+    const UpperBodyObservation o2 =
+        partial(kSL | kRUA, 1, 11, kR2, kBase + 60 * kMs);
+    check(slot.publish(o2, kPub2, counters) == PublishResult::Replaced &&
+              slot.acceptedPublicationNs() == std::optional<std::int64_t>(kPub2) &&
+              sameRecord(slot.record(), std::optional<UpperBodyObservation>(o2)),
+          "F01: replacement updates the accepted publication time");
+    const UpperBodyRegionCounters before = counters;
+    const lt::UpperBodyConsumption between = slot.consume(kPub2 - 1, counters);
+    const lt::UpperBodyConsumption afterOld = slot.consume(kPub + kMs, counters);
+    check(between.freshness == RegionFreshness::InconsistentTime &&
+              between.usablePartMask == 0 &&
+              afterOld.freshness == RegionFreshness::InconsistentTime &&
+              afterOld.usablePartMask == 0 && counterDelta(before, counters).empty(),
+          "F01: consumption before the new publication is inconsistent");
+    const lt::UpperBodyConsumption at = slot.consume(kPub2, counters);
+    check(at.freshness == RegionFreshness::Fresh && at.usablePartMask == (kSL | kRUA) &&
+              at.ageNs == static_cast<std::uint64_t>(kPub2 - kR2),
+          "F01: consumption at the new publication uses the new capture age");
+  }
+
+  // 9. Failure and stop clear the record and its publication metadata; no
+  // later publication or consumption time restores usable values.
+  {
+    UpperBodyObservationSlot failed = availableSlot(1);
+    UpperBodyObservationSlot stopped = availableSlot(1);
+    UpperBodyRegionCounters local;
+    (void)failed.publish(observed(1, 1, kR, kC), kPub, local);
+    (void)stopped.publish(observed(1, 1, kR, kC), kPub, local);
+    (void)failed.fail(LaneFailureKind::OrdinaryFailure, local);
+    (void)stopped.beginStopping();
+    const UpperBodyRegionCounters before = local;
+    bool cleared = !failed.acceptedPublicationNs().has_value() &&
+                   !stopped.acceptedPublicationNs().has_value();
+    const std::int64_t times[] = {kInt64Min, kR, kPub - 1, kPub, kR + kP, kInt64Max};
+    for (const std::int64_t t : times) {
+      const lt::UpperBodyConsumption f = failed.consume(t, local);
+      const lt::UpperBodyConsumption s = stopped.consume(t, local);
+      cleared = cleared && f.freshness == RegionFreshness::NoRecord &&
+                f.usablePartMask == 0 && !f.record.has_value() &&
+                s.freshness == RegionFreshness::NoRecord && s.usablePartMask == 0 &&
+                !s.record.has_value();
+    }
+    check(cleared && counterDelta(before, local).empty(),
+          "F01: failure and stop leave no publication metadata or usable values");
+    check(stopped.publish(observed(1, 2, kPub, kPub), kPub, local) ==
+                  PublishResult::RejectedAfterStop &&
+              !stopped.acceptedPublicationNs().has_value() &&
+              stopped.consume(kPub, local).usablePartMask == 0,
+          "F01: post-stop publication cannot restore publication metadata");
+  }
+}
+
 void testTime() {
   gGroup = kGroupTime;
   const UpperBodySchedulePolicy policy = policy5();
@@ -832,6 +999,11 @@ void testTime() {
     check(inverted.freshness == RegionFreshness::InconsistentTime &&
               inverted.usablePartMask == 0 && counterDelta(before, counters).empty(),
           "time: consumption before the capture time is inconsistent, unusable, uncounted");
+    const lt::UpperBodyConsumption justBefore = slot.consume(kInt64Max - 1, counters);
+    check(justBefore.freshness == RegionFreshness::InconsistentTime &&
+              justBefore.usablePartMask == 0 && counterDelta(before, counters).empty() &&
+              slot.acceptedPublicationNs() == std::optional<std::int64_t>(kInt64Max),
+          "time: consumption 1 ns before publication at INT64_MAX is inconsistent");
   }
 
   {
@@ -841,8 +1013,20 @@ void testTime() {
     check(slot.publish(observed(1, 1, kInt64Min, kInt64Min + 1), kInt64Min + 2,
                        counters) == PublishResult::Replaced,
           "time: publication near INT64_MIN is accepted");
-    check(slot.consume(kInt64Min, counters).freshness == RegionFreshness::Fresh,
-          "time: consumption at the capture time is Fresh (age 0)");
+    const UpperBodyRegionCounters beforeEarly = counters;
+    const lt::UpperBodyConsumption atCapture = slot.consume(kInt64Min, counters);
+    const lt::UpperBodyConsumption beforePublication =
+        slot.consume(kInt64Min + 1, counters);
+    check(atCapture.freshness == RegionFreshness::InconsistentTime &&
+              atCapture.usablePartMask == 0 && atCapture.ageNs == 0 &&
+              beforePublication.freshness == RegionFreshness::InconsistentTime &&
+              beforePublication.usablePartMask == 0 &&
+              counterDelta(beforeEarly, counters).empty(),
+          "time: consumption at INT64_MIN before publication is inconsistent");
+    const lt::UpperBodyConsumption atPublication = slot.consume(kInt64Min + 2, counters);
+    check(atPublication.freshness == RegionFreshness::Fresh &&
+              atPublication.ageNs == 2 && atPublication.usablePartMask == kAll,
+          "time: consumption at the publication time near INT64_MIN is Fresh");
     const UpperBodyRegionCounters before = counters;
     const lt::UpperBodyConsumption c = slot.consume(kInt64Max, counters);
     check(c.freshness == RegionFreshness::Stale && c.ageNs == kUint64Max &&
@@ -897,6 +1081,8 @@ void testTime() {
     check(unusable && counters.expiredAtConsumption == 5,
           "time: every stale consumption is unusable and counted");
   }
+
+  testConsumptionOrdering();
 }
 
 // ---------------------------------------------------------------------------
@@ -2054,6 +2240,7 @@ void testRetention() {
   const DirectionSet b = setB();
 
   std::optional<UpperBodyObservation> refRecord;
+  std::optional<std::int64_t> refPublication;  // of refRecord (E3-F01)
   std::optional<std::uint64_t> refLast;
   std::uint64_t nextSeq = 1000;
   std::int64_t now = kBase;
@@ -2075,6 +2262,7 @@ void testRetention() {
   std::uint64_t consumptions = 0;
   std::uint64_t stale = 0;
   std::uint64_t usableConsumptions = 0;
+  std::uint64_t prePublicationConsumptions = 0;
 
   for (int i = 0; i < kSteps; ++i) {
     now += static_cast<std::int64_t>(lcgNext(lcg) % static_cast<std::uint64_t>(40 * kMs));
@@ -2186,6 +2374,7 @@ void testRetention() {
             ++regressions;
           }
           refRecord = o;
+          refPublication = now;
           refLast = o.captureSequence;
           ++replaced;
           observedCount += o.detection == RegionDetection::Observed ? 1 : 0;
@@ -2217,13 +2406,23 @@ void testRetention() {
           break;
       }
     } else {
+      // One consumption in four looks back up to 40 ms, so some fall before
+      // the retained record's publication time (E3-F01).
+      const bool lookBack = lcgNext(lcg) % 4 == 0;
       const std::int64_t at =
-          now + static_cast<std::int64_t>(lcgNext(lcg) % static_cast<std::uint64_t>(kE));
+          lookBack
+              ? now - static_cast<std::int64_t>(lcgNext(lcg) %
+                                                static_cast<std::uint64_t>(40 * kMs))
+              : now + static_cast<std::int64_t>(lcgNext(lcg) %
+                                                static_cast<std::uint64_t>(kE));
       const lt::UpperBodyConsumption c = slot.consume(at, counters);
       ++consumptions;
       RegionFreshness expectedFreshness = RegionFreshness::NoRecord;
       std::uint8_t expectedMask = 0;
-      if (refRecord.has_value()) {
+      if (refRecord.has_value() && at < *refPublication) {
+        expectedFreshness = RegionFreshness::InconsistentTime;
+        ++prePublicationConsumptions;
+      } else if (refRecord.has_value()) {
         const std::int64_t age = at - refRecord->captureReadDoneNs;
         expectedFreshness = age <= kP   ? RegionFreshness::Fresh
                             : age <= kE ? RegionFreshness::Retained
@@ -2249,7 +2448,8 @@ void testRetention() {
     // Invariants after every step: the single retained record is exactly
     // the last accepted observation (no re-stamp, no merge, no regression).
     if (!sameRecord(slot.record(), refRecord) ||
-        slot.lastAcceptedCaptureSequence() != refLast) {
+        slot.lastAcceptedCaptureSequence() != refLast ||
+        slot.acceptedPublicationNs() != refPublication) {
       ++mismatches;
     }
     if (slot.record().has_value() && slot.record()->laneGeneration != kGeneration) {
@@ -2262,7 +2462,7 @@ void testRetention() {
   check(replaced > 0 && observedCount > 0 && partialCount > 0 && noDetectionCount > 0 &&
             onTime > 0 && late > 0 && expired > 0 && previousGeneration > 0 &&
             duplicateOrOlder > 0 && invalid > 0 && inconsistent > 0 && stale > 0 &&
-            usableConsumptions > 0 && consumptions > 0,
+            usableConsumptions > 0 && consumptions > 0 && prePublicationConsumptions > 0,
         "retention: every event class was exercised");
   check(counters.completedObserved == observedCount &&
             counters.completedPartial == partialCount &&
