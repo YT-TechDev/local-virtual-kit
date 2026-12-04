@@ -29,12 +29,24 @@ import {
   REJECTION_RESPONSES,
   createMotionBridge,
 } from "./motion-ws-bridge.mjs";
+import {
+  ALLOWED_COMBINATIONS,
+  ALLOWED_HOST_LINE,
+  ALLOWED_SYNTAX_VARIANTS,
+  DUPLICATE_CASES,
+  MALFORMED_CASES,
+  REJECTED_HOST_VALUES,
+  REJECTED_ORIGIN_VALUES,
+  SECRET_MARKER,
+  buildRequest,
+  hostLine,
+  originLine,
+} from "./motion-ws-origin-policy-cases.mjs";
 
 const HOST = "127.0.0.1";
 const PORT = 45731;
 const PATH = "/motion";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const SECRET_MARKER = "lvkPolicyMarker5c1e";
 
 const results = [];
 
@@ -116,36 +128,8 @@ const canonicalText = (frame) => {
   return JSON.stringify(result.frame);
 };
 
-// ---- request construction ---------------------------------------------------
-
-const ALLOWED_HOST_LINE = `Host: ${ALLOWED_HOSTS[0]}`;
-const UPGRADE_LINES = (key) => [
-  "Upgrade: websocket",
-  "Connection: Upgrade",
-  `Sec-WebSocket-Key: ${key}`,
-  "Sec-WebSocket-Version: 13",
-];
-
-/**
- * Builds a raw handshake. `policyLines` are emitted verbatim (in order)
- * before the standard upgrade lines; nothing is normalized.
- */
-const buildRequest = (
-  policyLines,
-  {
-    path = PATH,
-    upgrade = true,
-    key = crypto.randomBytes(16).toString("base64"),
-  } = {},
-) =>
-  `GET ${path} HTTP/1.1\r\n` +
-  [...policyLines, ...(upgrade ? UPGRADE_LINES(key) : [])]
-    .map((line) => `${line}\r\n`)
-    .join("") +
-  "\r\n";
-
-const hostLine = (value) => `Host: ${value}`;
-const originLine = (value) => `Origin: ${value}`;
+// ---- request construction and case tables -----------------------------------
+// Shared with the Electron P3-O checker: tools/motion-ws-origin-policy-cases.mjs.
 
 // ---- decoding -----------------------------------------------------------------
 
@@ -530,330 +514,7 @@ const assertRejectedReal = async (client, status, label) => {
   assertEqual(client.frames.length, 0, `${label}: no frame`);
 };
 
-// ===========================================================================
-// Case tables (synthetic)
-// ===========================================================================
-
-const ALLOWED_COMBINATIONS = ALLOWED_HOSTS.flatMap((host) => [
-  ...ALLOWED_ORIGINS.map((origin) => ({
-    name: `Host ${host} + Origin ${origin}`,
-    lines: [hostLine(host), originLine(origin)],
-  })),
-  { name: `Host ${host} + Origin absent`, lines: [hostLine(host)] },
-]);
-
-const ALLOWED_SYNTAX_VARIANTS = [
-  {
-    name: "upper-case header names",
-    lines: ["HOST: localhost:45731", "ORIGIN: http://localhost:5173"],
-  },
-  {
-    name: "mixed-case header names",
-    lines: ["hOsT: 127.0.0.1:45731", "oRiGiN: http://127.0.0.1:5173"],
-  },
-  {
-    name: "Origin before Host",
-    lines: ["Origin: http://localhost:5173", "Host: 127.0.0.1:45731"],
-  },
-  {
-    name: "no optional whitespace",
-    lines: ["Host:127.0.0.1:45731", "Origin:http://localhost:5173"],
-  },
-  {
-    name: "leading and trailing SP",
-    lines: ["Host:   localhost:45731   ", "Origin:   http://localhost:5173  "],
-  },
-  {
-    name: "leading and trailing HTAB",
-    lines: ["Host:\t127.0.0.1:45731\t", "Origin:\t\thttp://127.0.0.1:5173\t"],
-  },
-  {
-    name: "mixed SP/HTAB optional whitespace",
-    lines: [
-      "Host: \t localhost:45731 \t",
-      "Origin:\t http://localhost:5173 \t",
-    ],
-  },
-];
-
-// Values for the Host header that must be rejected with 400.
-const REJECTED_HOST_VALUES = [
-  ["empty", ""],
-  ["whitespace only", "  \t "],
-  ["external host", "example.com"],
-  ["external host with port", "example.com:45731"],
-  ["DNS-rebinding name", "rebind.attacker.example:45731"],
-  ["DNS-rebinding loopback alias", "127.0.0.1.nip.io:45731"],
-  ["wrong port 127.0.0.1", "127.0.0.1:45732"],
-  ["wrong port localhost", "localhost:80"],
-  ["Vite port", "localhost:5173"],
-  ["missing port 127.0.0.1", "127.0.0.1"],
-  ["missing port localhost", "localhost"],
-  ["empty port", "127.0.0.1:"],
-  ["port prefix lookalike", "127.0.0.1:457311"],
-  ["port truncation lookalike", "127.0.0.1:4573"],
-  ["leading-zero port", "localhost:045731"],
-  ["prefix lookalike", "x127.0.0.1:45731"],
-  ["suffix lookalike", "localhost:45731.attacker.example"],
-  ["subdomain of localhost", "evil.localhost:45731"],
-  ["trailing dot", "localhost.:45731"],
-  ["trailing slash", "localhost:45731/"],
-  ["userinfo", "user@127.0.0.1:45731"],
-  ["short loopback form", "127.1:45731"],
-  ["hex loopback form", "0x7f.0.0.1:45731"],
-  ["other loopback address", "127.0.0.2:45731"],
-  ["upper-case value", "LOCALHOST:45731"],
-  ["capitalized value", "Localhost:45731"],
-  ["IPv6 loopback", "[::1]:45731"],
-  ["IPv6 mapped loopback", "[::ffff:127.0.0.1]:45731"],
-  ["comma-separated allowed values", "127.0.0.1:45731, localhost:45731"],
-  ["comma-separated with external", "127.0.0.1:45731,example.com"],
-  ["interior space", "127.0.0.1 :45731"],
-  ["NBSP suffix", "127.0.0.1:45731 "],
-  ["NBSP prefix", " localhost:45731"],
-  ["ideographic space suffix", "localhost:45731　"],
-  ["BOM prefix", "﻿127.0.0.1:45731"],
-  ["line separator suffix", "127.0.0.1:45731 "],
-  ["NUL suffix", "127.0.0.1:45731\u0000"],
-  ["VT suffix", "127.0.0.1:45731\u000b"],
-  ["FF prefix", "\u000clocalhost:45731"],
-  ["DEL suffix", "localhost:45731\u007f"],
-  ["marker value", `${SECRET_MARKER}.example:45731`],
-];
-
-// Values for a present Origin header that must be rejected with 403.
-const REJECTED_ORIGIN_VALUES = [
-  ["empty", ""],
-  ["whitespace only", " \t "],
-  ["literal null", "null"],
-  ["external origin", "http://attacker.example"],
-  ["external https origin", "https://attacker.example"],
-  ["https localhost", "https://localhost:5173"],
-  ["https 127.0.0.1", "https://127.0.0.1:5173"],
-  ["vite preview port localhost", "http://localhost:4173"],
-  ["vite preview port 127.0.0.1", "http://127.0.0.1:4173"],
-  ["wrong port", "http://localhost:5174"],
-  ["bridge port", "http://127.0.0.1:45731"],
-  ["no port", "http://localhost"],
-  ["no port 127.0.0.1", "http://127.0.0.1"],
-  ["port prefix lookalike", "http://localhost:51730"],
-  ["port truncation lookalike", "http://localhost:517"],
-  ["leading-zero port", "http://localhost:05173"],
-  ["trailing slash", "http://localhost:5173/"],
-  ["path", "http://localhost:5173/motion"],
-  ["query", "http://localhost:5173?mode=obs"],
-  ["path and query", "http://localhost:5173/?mode=obs&source=native"],
-  ["fragment", "http://localhost:5173#x"],
-  ["subdomain", "http://sub.localhost:5173"],
-  ["deceptive suffix", "http://localhost.attacker.example:5173"],
-  ["deceptive port suffix", "http://localhost:5173.attacker.example"],
-  ["trailing dot", "http://localhost.:5173"],
-  ["embedded allowed origin", "http://attacker.example/http://localhost:5173"],
-  ["userinfo", "http://user@localhost:5173"],
-  ["userinfo with password", "http://user:pw@127.0.0.1:5173"],
-  [
-    "comma-separated with external",
-    "http://localhost:5173, http://attacker.example",
-  ],
-  [
-    "comma-separated allowed values",
-    "http://localhost:5173,http://127.0.0.1:5173",
-  ],
-  [
-    "space-separated allowed values",
-    "http://localhost:5173 http://127.0.0.1:5173",
-  ],
-  ["upper-case value", "HTTP://LOCALHOST:5173"],
-  ["upper-case host", "http://LOCALHOST:5173"],
-  ["upper-case scheme", "Http://localhost:5173"],
-  ["IPv6 loopback", "http://[::1]:5173"],
-  ["other loopback address", "http://127.0.0.2:5173"],
-  ["websocket scheme", "ws://localhost:5173"],
-  ["file origin", "file://"],
-  ["extension origin", "chrome-extension://abcdefghijklmnop"],
-  ["scheme-relative", "//localhost:5173"],
-  ["no scheme", "localhost:5173"],
-  ["NBSP suffix", "http://localhost:5173 "],
-  ["NBSP prefix", " http://localhost:5173"],
-  ["ideographic space suffix", "http://127.0.0.1:5173　"],
-  ["BOM prefix", "﻿http://localhost:5173"],
-  ["line separator suffix", "http://localhost:5173 "],
-  ["paragraph separator suffix", "http://localhost:5173 "],
-  ["NUL suffix", "http://localhost:5173\u0000"],
-  ["VT prefix", "\u000bhttp://localhost:5173"],
-  ["FF suffix", "http://localhost:5173\u000c"],
-  ["DEL suffix", "http://localhost:5173\u007f"],
-  ["marker value", `http://${SECRET_MARKER}.example`],
-];
-
-// Duplicate and ambiguous policy headers: always 400, never authorized.
-const DUPLICATE_CASES = [
-  {
-    name: "duplicate identical Host",
-    lines: [ALLOWED_HOST_LINE, ALLOWED_HOST_LINE],
-  },
-  {
-    name: "duplicate conflicting Host (allowed first)",
-    lines: [ALLOWED_HOST_LINE, "Host: attacker.example:45731"],
-  },
-  {
-    name: "duplicate conflicting Host (allowed last)",
-    lines: ["Host: attacker.example:45731", ALLOWED_HOST_LINE],
-  },
-  {
-    name: "duplicate Host with mixed-case names",
-    lines: ["Host: 127.0.0.1:45731", "hOST: localhost:45731"],
-  },
-  {
-    name: "duplicate Host with an allowed Origin",
-    lines: [
-      "Host: attacker.example",
-      "Host: localhost:45731",
-      "Origin: http://localhost:5173",
-    ],
-  },
-  {
-    name: "duplicate Host where the second is empty",
-    lines: [ALLOWED_HOST_LINE, "Host:"],
-  },
-  {
-    name: "duplicate identical Origin",
-    lines: [
-      ALLOWED_HOST_LINE,
-      "Origin: http://localhost:5173",
-      "Origin: http://localhost:5173",
-    ],
-  },
-  {
-    name: "duplicate conflicting Origin (allowed last)",
-    lines: [
-      ALLOWED_HOST_LINE,
-      "Origin: http://attacker.example",
-      "Origin: http://localhost:5173",
-    ],
-  },
-  {
-    name: "duplicate conflicting Origin (allowed first)",
-    lines: [
-      ALLOWED_HOST_LINE,
-      "Origin: http://localhost:5173",
-      "Origin: http://attacker.example",
-    ],
-  },
-  {
-    name: "duplicate Origin where the second is empty",
-    lines: [ALLOWED_HOST_LINE, "Origin: http://localhost:5173", "Origin:"],
-  },
-  {
-    name: "duplicate Origin with mixed-case names",
-    lines: [
-      ALLOWED_HOST_LINE,
-      "Origin: http://localhost:5173",
-      "ORIGIN: http://127.0.0.1:5173",
-    ],
-  },
-  {
-    name: "duplicate Origin with an allowed Host",
-    lines: [
-      "Host: localhost:45731",
-      "origin: http://127.0.0.1:5173",
-      "Origin: http://127.0.0.1:5173",
-    ],
-  },
-  {
-    name: "duplicate Origin without Host",
-    lines: ["Origin: http://localhost:5173", "Origin: http://localhost:5173"],
-  },
-  {
-    name: "duplicate Host and duplicate Origin",
-    lines: [
-      ALLOWED_HOST_LINE,
-      ALLOWED_HOST_LINE,
-      "Origin: http://localhost:5173",
-      "Origin: http://localhost:5173",
-    ],
-  },
-];
-
-// Malformed header syntax: rejected as unparseable (400); never skipped.
-const MALFORMED_CASES = [
-  {
-    name: "SP before colon on Host",
-    lines: ["Host : 127.0.0.1:45731"],
-  },
-  {
-    name: "HTAB before colon on Origin (disallowed value)",
-    lines: [ALLOWED_HOST_LINE, "Origin\t: http://attacker.example"],
-  },
-  {
-    name: "SP before colon on Origin (allowed value)",
-    lines: [ALLOWED_HOST_LINE, "Origin : http://localhost:5173"],
-  },
-  {
-    name: "leading SP on Host name",
-    lines: [" Host: 127.0.0.1:45731"],
-  },
-  {
-    name: "Origin line without colon",
-    lines: [ALLOWED_HOST_LINE, "Origin http://attacker.example"],
-  },
-  {
-    name: "unrelated line without colon",
-    lines: [ALLOWED_HOST_LINE, "garbage-line"],
-  },
-  {
-    name: "obs-fold continuation after allowed Origin (SP)",
-    lines: [
-      ALLOWED_HOST_LINE,
-      "Origin: http://localhost:5173",
-      " .attacker.example",
-    ],
-  },
-  {
-    name: "obs-fold continuation after allowed Origin (HTAB)",
-    lines: [
-      ALLOWED_HOST_LINE,
-      "Origin: http://localhost:5173",
-      "\t, http://attacker.example",
-    ],
-  },
-  {
-    name: "obs-fold continuation after allowed Host",
-    lines: ["Host: 127.0.0.1:45731", " attacker.example"],
-  },
-  {
-    name: "obs-fold line carrying a second Origin",
-    lines: [ALLOWED_HOST_LINE, "X-Note: a", " Origin: http://attacker.example"],
-  },
-  {
-    name: "bare LF smuggling an Origin line",
-    lines: [ALLOWED_HOST_LINE, "X-Note: a\nOrigin: http://attacker.example"],
-  },
-  {
-    name: "bare LF smuggling a Host line",
-    lines: ["X-Note: a\nHost: attacker.example", ALLOWED_HOST_LINE],
-  },
-  {
-    name: "bare CR inside Origin value",
-    lines: [ALLOWED_HOST_LINE, "Origin: http://localhost:5173\rX: y"],
-  },
-  {
-    name: "empty header name",
-    lines: [ALLOWED_HOST_LINE, ": http://attacker.example"],
-  },
-  {
-    name: "non-ASCII lookalike Origin name",
-    lines: [ALLOWED_HOST_LINE, "Orİgin: http://attacker.example"],
-  },
-  {
-    name: "NUL in header name",
-    lines: [ALLOWED_HOST_LINE, "Origin\u0000: http://attacker.example"],
-  },
-  {
-    name: "separator character in header name",
-    lines: [ALLOWED_HOST_LINE, "Origin/x: http://attacker.example"],
-  },
-];
+// Case tables (synthetic): see tools/motion-ws-origin-policy-cases.mjs.
 
 // ===========================================================================
 // A. Allowed connections (deterministic)
