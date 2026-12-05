@@ -506,7 +506,7 @@ Status: AL-0. E0a fixes a pre-existing POSIX defect (Phase C R7, OD-16). It is i
 
 Status: AL-0. E0b implements Phase C R5 (OD-13) and the bounded E0b part of R6 / C-R2 §5 (OD-11). No production route, CLI flag, environment variable, Electron setting, or public API selects containment, and `kMultiRegionQualifiedPlatforms` is neither introduced nor changed (it does not exist on the base). Platform qualification stays with E6-Q.
 
-E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership of a child whose launch-time transfer failed, conditional on completing the whole ownership lifecycle; §15.3), OD-E0b-R2-02 (an undelivered child notification stays `NoFailureReported`; §15.2), OD-E0b-R2-03 (native ELF only, on the containment-enabled path only; §15.2), and OD-E0b-R2-04 (explicit target-scoped immediate binding; §15.6).
+E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership of a child whose launch-time transfer failed, conditional on completing the whole ownership lifecycle; §15.3), OD-E0b-R2-02 (an undelivered child notification stays `NoFailureReported`; §15.2), OD-E0b-R2-03 (native ELF only, on the containment-enabled path only; §15.2), and OD-E0b-R2-04 (explicit target-scoped immediate binding; §15.6). E0b-R2-C closeout: OD-E0b-R2-C-01 (bounded residual-risk acceptance for four invariant-breaking ownership outcomes; §15.3).
 
 ### 15.1 Launch hardening (R5)
 
@@ -556,36 +556,100 @@ E0b-R2 ownership states of a created child:
 
 From "direct ownership remains", `stop()`, the emergency path, and the destructor run the existing bounded sequence: wait, force termination and reap, and otherwise a registry transfer. A confirmed reap gives `ConfirmedRelease` and a committed transfer gives `DeferredRegistryTransfer`. The real missing claim node is permanent: `activateClaim()` reports `NoPreparedNode` for this and every later transfer of the same child. The test seam `ClaimUnavailable` models only a temporary rejection with the prepared node intact. Production cannot produce that rejection, and it proves nothing about recoverability.
 
-Unresolved (E0b-R2, owner decision required). Suppose the claim node is missing and the bounded termination or reap also fails. Then `stop()` and the emergency path report `Unknown`, release the fallback reservation, clear `launched`, and mark cleanup complete while the pid is still recorded. Neither the session nor the registry will wait for that child again, and destruction drops the pid. Under the existing design, bounded destruction and durable ownership cannot both hold in this case:
+#### Accepted residual risk (OD-E0b-R2-C-01, adopted)
+
+OD-E0b-R2-C-01 replaces the owner decision that was pending in E0b-R2.
+
+**Decision.** The existing PID ownership architecture is retained (Alternative 1). The owner accepts the residual risk only when both of these hold:
+
+1. The prepared claim-node invariant is violated after a successful preparation.
+2. The existing bounded cleanup sequence does not conclusively terminate or reap the directly owned child.
+
+Under that invariant-breaking condition, the session's cleanup and destruction may complete without establishing another durable owner of the child.
+
+**Observed behavior (unchanged by the decision).** `stop()` and the emergency path report `Unknown`, release the fallback reservation, clear `launched`, and mark cleanup complete while the pid is still recorded. Neither the session nor the registry waits for that child again, and destruction drops the pid.
+
+**Why no other owner exists.** In this case the existing design cannot keep both bounded destruction and durable ownership:
 
 - The #592 contract runs `stop()` once, and later calls and destruction are inert.
 - Every step is bounded and `noexcept`.
-- No registry entry can be committed without an activated claim (the E0a exact-once `waitpid` invariant).
+- No registry entry is committed without an activated claim (the E0a exact-once `waitpid` invariant).
 
-R2 does not change these semantics. The `ownership-resolution` case reports the outcomes as `unresolved` lines (R2-O03, R2-O04, R2-O08); they are never counted as a pass.
+**Alternatives not adopted.**
 
-Reachability:
+- Session-lifetime retention would change the #592 lifecycle contract and still leave a residual at destruction.
+- A registry entry without a pid claim would change the E0a/E2 ownership invariant.
+- Terminating the process as a fallback is not authorized.
 
-- S20 anchors the invariant. The fallback entry is created and its node prepared strictly before fork, and a failed preparation fails the launch before any child.
+The E0a, E2, and #592 semantics are unchanged.
+
+The accepted outcomes are reproduced only with the `MissingClaimNode` test seam. Recorded by Native CI runs 47547460805 (`6508f46`) and 47547963518 (`b7d8bf5`), uninstrumented and with ASan/UBSan:
+
+| Outcome                      | Condition                                                                 | Recorded consequence                                                                                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `r2-o03-terminate-failed`    | Missing claim node, and the bounded termination request in `stop()` fails | `Unknown`. Reservation released, cleanup complete, pid still recorded. The child was still running after a second resolution, and no durable owner remains. |
+| `r2-o03-reap-timeout`        | Missing claim node; `SIGKILL` delivered, reap unconfirmed                 | `Unknown`. Reservation released, and the killed child stays unreaped. No durable owner remains.                                                             |
+| `r2-o04-emergency-permanent` | Missing claim node, and the emergency path's termination fails            | `Unknown`. Reservation released, the child is still running, and no durable owner remains.                                                                  |
+| `r2-o08-destructor`          | Missing claim node, and termination fails during destruction              | Reservation released, the child is still running after destruction, and no durable owner remains.                                                           |
+
+In every run the test fixture itself killed and reaped the child within a bound (`fixture=fixture-reaped`).
+
+These outcomes are **not**:
+
+- fixed defects;
+- recovered ownership;
+- passed ownership-resolution requirements;
+- a confirmed release or a confirmed transfer;
+- evidence of general cleanup safety.
+
+**Outside the acceptance.** Each of the following remains a defect:
+
+- claim-node loss on a reachable production path;
+- abandoning a child during an ordinary launch or shutdown failure;
+- reporting an unconfirmed transfer as confirmed;
+- duplicate pid ownership;
+- a registry entry without a pid claim;
+- weaker pre-fork preparation;
+- unbounded cleanup;
+- any general resource leak;
+- removing or weakening a regression test;
+- any other invariant violation.
+
+**Ownership with its invariants intact.** When the invariants hold, allocation failures, termination failures, reap timeouts, and registry transfers stay within the existing contract. Evidence:
+
+- R2-O01: confirmed release for both models.
+- R2-O02: durable transfer.
+- R2-O04: the emergency reap, and `stop()` throwing.
+- R2-O06: the committed-but-unconfirmed and retained cases are told apart.
+- R2-O07: accounting at each step.
+- R2-O08: bounded destruction.
+- MB20 and MB21 detect premature completion and an early reservation release.
+
+**Reachability.** This is a source-grounded assessment, not a formal proof:
+
+- The fallback entry is created and its node prepared strictly before fork. A failed preparation fails the launch before any child exists.
 - The node is assigned only by `prepareClaim()` and the duplicate-claim recovery.
 - The single production `activateClaim()` call is the registry transfer.
 - Only the `MissingClaimNode` test seam replaces the entry.
+- S20 anchors all four points.
+- No production path that loses the prepared node before its use was found.
 
-Production therefore reaches the case only through an invariant breach. That is a structural argument, not something a test proves.
+**Reassess the decision if any of these occur:**
 
-Smallest alternatives for the owner:
+- A reachable production path can lose or invalidate a prepared claim node.
+- An ordinary launch or cleanup failure abandons ownership.
+- A pid ownership duplication or reuse defect is found.
+- E5/E6 integration introduces new ownership transitions.
+- Runtime evidence contradicts the invariant assumptions.
+- A future change modifies registry ownership or session destruction.
 
-1. Accept the residual: abandonment only when the claim-node invariant is breached and bounded termination also fails. No code change.
-2. Session-lifetime retention: `stop()` and the emergency path do not complete while the pid remains, and later calls retry the bounded sequence. This changes the #592 contract (more than one `stop()`, non-inert destruction) and the tracking-backend owner boundary. The residual remains at destruction.
-3. Commit the preallocated entry without a claim. This is allocation-free and gives a durable owner, but it changes the E0a/E2 exact-once claim invariant and needs E0a and E2 requalification.
-
-Terminating the process as a fallback is not authorized.
+The intended follow-up is an evidence-driven reassessment during integrated lifecycle qualification and later stabilization. A speculative redesign is not intended.
 
 Unchanged: the meaning of every disposition, `ChildReportedFailure`, `Ambiguous`, the `TerminateFailed` versus confirmed-kill distinction, every timeout, registry accounting, E0a lifetime semantics, the Windows launch path, Python inference, public protocols, Electron, and Web Preview.
 
 ### 15.5 Qualification
 
-- `lvk-helper-posix-launch-smoke <helper> --case <name>` (seams compiled into this target only) runs one case per process under the watchdog of `tools/check-native-posix-launch.mjs`. Cases: `plan` (T-F03-3, A01), `concurrent-fd-inheritance` (T-F03-1: 200 barrier iterations, A02, A10), `concurrent-exit-isolation` (T-F03-2, F04), `allocator-contention` (T-F03-3 stress, 1000 launches, probabilistic), `concurrent-failure-isolation` (T-F03-5, A09, A13), `launch-serialization` (A07, A08), `descriptor-failure` (A03), `low-descriptors` (A03–A05), `termination-outcomes` (T-R2-03-7), `launch-disposition` (F01: before fork, post-fork release, confirmed and unconfirmed transfer, retained child with the intact-node model, repeated resolution, destruction after a failed start), `ownership-resolution` (E0b-R2 R2-O01–O08 with a live blocking helper and both the missing-node and intact-node models: confirmed release, later durable transfer, repeated rejection, the emergency path, repeated resolution, committed-unconfirmed versus retained, reservation, claim, and lane accounting at each step, and destruction, with `unresolved` lines for the permanent outcomes), `deadline-boundary` (E0b-R2; every platform), `notification-delivery` (F02: complete, interrupted, short-then-complete, short-then-failure, permanent failure, interruption bound exhausted), `containment-setup-failure` (T-R2-03-1, A12), `containment-parent-mismatch` (T-R2-03-2, A12), `containment-thread-lifetime` (T-R2-03-3), `containment-credentials` (T-R2-03-4, F03, F07), `containment-parent-exit` (T-R2-03-5, F05), and `containment-policy` (A11, A16; also on Windows).
+- `lvk-helper-posix-launch-smoke <helper> --case <name>` (seams compiled into this target only) runs one case per process under the watchdog of `tools/check-native-posix-launch.mjs`. Cases: `plan` (T-F03-3, A01), `concurrent-fd-inheritance` (T-F03-1: 200 barrier iterations, A02, A10), `concurrent-exit-isolation` (T-F03-2, F04), `allocator-contention` (T-F03-3 stress, 1000 launches, probabilistic), `concurrent-failure-isolation` (T-F03-5, A09, A13), `launch-serialization` (A07, A08), `descriptor-failure` (A03), `low-descriptors` (A03–A05), `termination-outcomes` (T-R2-03-7), `launch-disposition` (F01: before fork, post-fork release, confirmed and unconfirmed transfer, retained child with the intact-node model, repeated resolution, destruction after a failed start), `ownership-resolution` (E0b-R2 R2-O01–O08 with a live blocking helper and both the missing-node and intact-node models: confirmed release, later durable transfer, repeated rejection, the emergency path, repeated resolution, committed-unconfirmed versus retained, reservation, claim, and lane accounting at each step, and destruction, with `unresolved` lines for the four accepted residual outcomes of §15.3), `deadline-boundary` (E0b-R2; every platform), `notification-delivery` (F02: complete, interrupted, short-then-complete, short-then-failure, permanent failure, interruption bound exhausted), `containment-setup-failure` (T-R2-03-1, A12), `containment-parent-mismatch` (T-R2-03-2, A12), `containment-thread-lifetime` (T-R2-03-3), `containment-credentials` (T-R2-03-4, F03, F07), `containment-parent-exit` (T-R2-03-5, F05), and `containment-policy` (A11, A16; also on Windows).
 - The synthetic helper gains three test-only session modes: `--session-expect-open-fds N` (POSIX; reports the count of open descriptors ≥ 3 on one `[helper] ` line and exits before ready on a mismatch), `--session-native-block` (after ready it ignores stop and stdin EOF, bounded to 20 s), and `--session-kill-on-request` (terminates itself with `SIGKILL` on the first request; `TerminateProcess` on Windows).
 - Structural checks S01–S20 cover atomic close-on-exec creation, relocation, the child-path signature and call allow-list (A06), the child order, the critical-section scope, the single mutex, the pre-fork plan, executable eligibility (S09), the closed policy, dormancy (A17), helper sources (T-R2-03-6), E0a anchors (A14), the runtime-smoke exclusion (T-F03-6), termination semantics, timeouts, the launch-failure disposition (S17), the checked child notification (S18), the immediate-binding scope (S19), and the claim-node invariant (S20). `--tracker` adds the T-F03-6 CLI run against every helper-session backend.
 - T-F03-2 observes EOF directly (F04). In 20 exit-on-request and 20 kill-on-request iterations of an `UpperBody`-lane helper beside a healthy Face lane, each iteration must show the request written, a zero-byte stdout EOF (not a read error) on the result read path, and `ChildExit` within the 2000 ms result timeout. A negative control keeps a duplicate of the child's stdout writer open, and the same assertion must reject it.
@@ -594,7 +658,8 @@ Unchanged: the meaning of every disposition, `ChildReportedFailure`, `Ambiguous`
   - The time points at which the parent's and the helper's reaps were observed are each compared with it (`completedByDeadline`: at or before). Whole milliseconds are only reported.
   - The parent's termination by `SIGKILL`, and the helper's termination by `SIGKILL` and its reap, must all meet it. A control that starts observing 2300 ms late must fail the same decision.
   - `deadline-boundary` applies the same function to synthetic time points, with no scheduling dependence: 1 ns before and exactly at the deadline are accepted, and 1 ns, 1 µs, and 999 µs after are rejected. A truncated millisecond comparison would accept those later points (MB19). A missing observation never meets the deadline.
-  - An intermediate parent that was not observed terminating is killed and reaped with a bounded `WNOHANG` poll (5 s), never a blocking wait. The uncontained control must find the helper still alive at the deadline (`waitpid` `WNOHANG` and `kill(pid, 0)`, observation errors reported separately). This is a fixture qualification on the CI runner, not an operating-system termination bound.
+  - An intermediate parent that was not observed terminating is killed and reaped with a bounded `WNOHANG` poll (5 s), never a blocking wait.
+  - The uncontained control must find the helper still alive at the deadline (`waitpid` `WNOHANG` and `kill(pid, 0)`, observation errors reported separately). This is a fixture qualification on the CI runner, not an operating-system termination bound.
 - Comparison (F08): `--compare-baseline <baseline-tracker> <baseline-helper> <candidate-tracker> <candidate-helper>` runs six Face (MotionFrame v1) and helper-failure cases for baseline+baseline (the reference), candidate+candidate, and both cross combinations. Termination (exit status or signal) is compared exactly. Stdout (public MotionFrame) and stderr (private diagnostics) are compared as the original bytes; `raw-equal` means byte equality only. The single approved normalization is the integer value of `timestampMs` in a stdout line that starts `{"schemaVersion":1,`, reported as `equal-after-normalization(timestampMs)`; stderr is never normalized. Each helper is staged in turn at one private path, so argv bytes match without substitution. `--compare-self-test` (12 fixtures, including CRLF, a trailing empty line, field order, numbers other than `timestampMs`, and exit and signal differences) and `--g-l1-self-test` (10 fixtures) check the checker itself.
 - The Linux Native CI job `linux-posix-launch` records the G-L1 platform evidence and the caller binding (§15.6), runs every case uninstrumented and with ASan/UBSan, runs the comparison against baseline `8f5d10e`, and runs mutations MB01–MB22 on isolated copies of the committed tree with controls before and after. E0b-R2 adds:
   - MB19, deadline truncation.
@@ -602,7 +667,22 @@ Unchanged: the meaning of every disposition, `ChildReportedFailure`, `Ambiguous`
   - MB21, release of the reservation that retained ownership needs.
   - MB22, lazy binding (structural S19, plus an isolated ELF build whose link command must lack the option).
 
-  The declared number of `unresolved` outcomes (`--declared-unresolved`, 4) must match exactly. The run then ends `NOT-QUALIFIED`, never `OK`. Each mutation names its category and intended assertion. It counts as detected only when that assertion fails with no signal and no sanitizer report. A watchdog expiry, an unrelated assertion, a missing binary, a build failure, or an environment block is never a detection. An environment-blocked case is never a pass.
+  Reporting categories:
+  - PASS: `OK` and `cases-passed`.
+  - FAIL: exit 1 with the reason.
+  - ACCEPTED RESIDUAL RISK: `ACCEPTED-RESIDUAL-RISK` and `cases-with-accepted-residual`. Such a case is never counted as passed, and the run never ends `OK`.
+  - ENVIRONMENT-BLOCKED: `environment-blocked`, never a pass.
+  - NOT RUN: `cases-skipped`, for cases limited to another platform.
+
+  The residual outcomes are matched against OD-E0b-R2-C-01 (`--accepted-residual OD-E0b-R2-C-01`): exactly the four ids of `ownership-resolution`, each with every recorded observation (`reason`, `disposition`, reservation, child state, `durable-owner=none`, `fixture=fixture-reaped`).
+  - An unexpected, missing, duplicate, or differently observed outcome fails the run.
+  - A run without the flag fails on any such outcome.
+  - Ordinary failures (exit, signal, assertion, sanitizer, survivor, watchdog) stay blocking.
+  - `--accepted-residual-self-test` checks the matcher and the case gate.
+
+  The E0b-R2 runs before the decision (47547460805 and 47547963518) used the count-only `--declared-unresolved 4` and ended `NOT-QUALIFIED`. That record stands as evidence of the reproduced condition and is not relabeled.
+
+  Each mutation names its category and intended assertion. It counts as detected only when that assertion fails with no signal and no sanitizer report. A watchdog expiry, an unrelated assertion, a missing binary, a build failure, or an environment block is never a detection. An environment-blocked case is never a pass.
 
 - T-F03-4 belongs to E0c-W and is not part of E0b.
 
@@ -641,7 +721,8 @@ Recorded by Native CI `linux-posix-launch` (run 47519432054, commit `bf6bbda`; t
 ### 15.7 Limits
 
 - A real `security.capability` fixture needs privilege. Unprivileged `setxattr` failing with `EPERM` is reported as `environment-blocked` (`insufficient-permission`), and `ENOTSUP` as `fs-unsupported`. Any other error fails the case, and a blocked fixture is never a pass. The rejection of a real attribute is therefore not demonstrated end to end. It remains an outstanding E0b-R requirement. It is neither a pass nor evidence that the file system lacks support.
-- The launch-failure ownership contradiction in §15.3 is unresolved and needs an owner decision (E0b-R2). The real classifier is exercised with injected inspection results (a size, `EIO`, `EACCES`, `ENODATA`, `ENOTSUP`). Set-user-ID, set-group-ID, script, non-ELF, foreign ELF, truncated ELF, symbolic link, directory, and missing-path fixtures are real. A set-user-ID or set-group-ID fixture that cannot be created fails the case.
+- The real classifier is exercised with injected inspection results (a size, `EIO`, `EACCES`, `ENODATA`, `ENOTSUP`). Set-user-ID, set-group-ID, script, non-ELF, foreign ELF, truncated ELF, symbolic link, directory, and missing-path fixtures are real. A set-user-ID or set-group-ID fixture that cannot be created fails the case.
+- Accepted residual risk (OD-E0b-R2-C-01, §15.3): four ownership outcomes occur under a broken claim-node invariant combined with a failed bounded termination or reap. They remain reproduced, visible, and not passed. Reassess the decision on any trigger listed in §15.3.
 - T-F03-2 and T-R2-03-3 use an `UpperBody`-lane synthetic helper as the Pose stand-in. T-R2-03-5 uses a Face-lane helper launched by a separate intermediate process; the lane does not affect parent-death delivery. Integration with the E5 lane worker and the E6 coordinator is deferred to those units.
 - The allocator-contention stress (1000 launches, zero `Ambiguous`) is probabilistic evidence, not proof. Removing the launch mutex (MB05) is detected by the critical-section counters; with atomic `O_CLOEXEC` no inheritance difference was observed in 200 iterations.
 - Containment covers the direct helper only. Descendants, third-party native libraries (R2-R4), an `execv` of a file changed after the eligibility check (R2-R3), `binfmt_misc` registrations that claim native ELF, and LSM exec transitions are accepted residuals.

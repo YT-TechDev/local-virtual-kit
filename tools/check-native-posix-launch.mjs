@@ -4,7 +4,7 @@
 //
 // Usage:
 //   node tools/check-native-posix-launch.mjs --static [--root <tree>] [--expect-detected <MBxx>]
-//   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--declared-unresolved <n>]
+//   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--accepted-residual OD-E0b-R2-C-01]
 //   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> --expect-detected <MBxx>
 //   node tools/check-native-posix-launch.mjs --apply-mutation <MBxx> <isolated-tree-root>
 //   node tools/check-native-posix-launch.mjs --g-l1 <libc-source-root> <prctl-disassembly.txt>
@@ -14,6 +14,7 @@
 //   node tools/check-native-posix-launch.mjs --compare-self-test
 //   node tools/check-native-posix-launch.mjs --immediate-binding <cmake-build-dir> [--expect-detected MB22]
 //   node tools/check-native-posix-launch.mjs --immediate-binding-self-test
+//   node tools/check-native-posix-launch.mjs --accepted-residual-self-test
 //
 // --static runs the structural checks (S01-S20) on this checkout or on
 // --root. Each runtime case of lvk-helper-posix-launch-smoke runs in its own
@@ -28,9 +29,15 @@
 // wrapper or syscalls.list template) and checks it with the disassembly.
 //
 // E0b-R2: a smoke line "[posix-launch] unresolved=..." is an outcome the
-// existing ownership architecture cannot resolve (an owner decision is
-// pending). It is never a pass: the run fails unless the total equals
-// --declared-unresolved, and then ends with NOT-QUALIFIED instead of OK.
+// existing ownership architecture does not resolve. It is never a pass.
+// Without --accepted-residual any such line fails the run. With
+// --accepted-residual OD-E0b-R2-C-01 (the adopted owner decision) the lines
+// must be exactly the four accepted outcomes of ownership-resolution, each
+// with its exact recorded observations; an unexpected, missing, duplicate,
+// or different outcome fails the run. Accepted outcomes are reported in
+// their own ACCEPTED-RESIDUAL-RISK category, a case that produced them is
+// not counted as passed, and the run never ends OK. Ordinary failures (exit,
+// signal, assertion, sanitizer, survivor, watchdog) stay blocking.
 // --immediate-binding verifies OD-E0b-R2-04 on a Unix Makefiles build tree:
 // every configured child-path executable (each executable compiling
 // helper_process_session.cpp) is linked with -Wl,-z,now in its actual link
@@ -106,6 +113,255 @@ const CASES = [
   ["containment-credentials", "T-R2-03-4 F03 F07", 120000, "linux"],
   ["containment-parent-exit", "T-R2-03-5 F05", 120000, "linux"],
 ];
+
+// OD-E0b-R2-C-01 (adopted): bounded residual-risk acceptance. The owner
+// accepts exactly these four reproduced outcomes, each only under its
+// recorded condition: the prepared claim node was invalidated after a
+// successful preparation (an internal invariant breach, reproduced only by
+// the MissingClaimNode test seam) AND the existing bounded cleanup did not
+// conclusively terminate or reap the directly owned child. Every key and
+// value of the smoke's line must match.
+const ACCEPTED_RESIDUAL_DECISION = "OD-E0b-R2-C-01";
+const ACCEPTED_RESIDUAL_CASE = "ownership-resolution";
+const ACCEPTED_RESIDUAL_REASON =
+  "missing-claim-node-and-failed-bounded-termination";
+const ACCEPTED_RESIDUAL_OUTCOMES = {
+  "r2-o03-terminate-failed": {
+    reason: ACCEPTED_RESIDUAL_REASON,
+    disposition: "unknown",
+    "pid-recorded": "yes",
+    "reservation-released": "yes",
+    "later-resolution-performed-work": "no",
+    "child-after-second-resolution": "running",
+    "durable-owner": "none",
+    fixture: "fixture-reaped",
+  },
+  "r2-o03-reap-timeout": {
+    reason: ACCEPTED_RESIDUAL_REASON,
+    disposition: "unknown",
+    "pid-recorded": "yes",
+    "reservation-released": "yes",
+    "later-resolution-performed-work": "no",
+    "child-after-second-resolution": "killed-sigkill",
+    "durable-owner": "none",
+    fixture: "fixture-reaped",
+  },
+  "r2-o04-emergency-permanent": {
+    reason: ACCEPTED_RESIDUAL_REASON,
+    disposition: "unknown",
+    "reservation-released": "yes",
+    "later-resolution-performed-work": "no",
+    "child-after-resolution": "running",
+    "durable-owner": "none",
+    fixture: "fixture-reaped",
+  },
+  "r2-o08-destructor": {
+    reason: ACCEPTED_RESIDUAL_REASON,
+    "child-after-destruction": "running",
+    "reservation-released": "yes",
+    "durable-owner": "none",
+    fixture: "fixture-reaped",
+    "guarantee-scope": "confirmed-release-or-durable-commit-except-this-case",
+  },
+};
+
+// entries: [{ caseName, line }] with line = "unresolved=<id> key=value ...".
+// Returns the matched ids and every problem (fixed tokens only).
+function matchAcceptedResidual(entries) {
+  const problems = [];
+  const seen = new Set();
+  for (const { caseName, line } of entries) {
+    if (caseName !== ACCEPTED_RESIDUAL_CASE) {
+      problems.push(`unexpected-case ${caseName}`);
+      continue;
+    }
+    const fields = new Map();
+    let malformed = false;
+    for (const token of line.split(" ")) {
+      const eq = token.indexOf("=");
+      if (eq <= 0 || fields.has(token.slice(0, eq))) {
+        malformed = true;
+        break;
+      }
+      fields.set(token.slice(0, eq), token.slice(eq + 1));
+    }
+    const id = fields.get("unresolved");
+    if (malformed || !id) {
+      problems.push("malformed-outcome-line");
+      continue;
+    }
+    const expected = Object.hasOwn(ACCEPTED_RESIDUAL_OUTCOMES, id)
+      ? ACCEPTED_RESIDUAL_OUTCOMES[id]
+      : null;
+    if (!expected) {
+      problems.push(`unexpected-outcome ${id}`);
+      continue;
+    }
+    if (seen.has(id)) {
+      problems.push(`duplicate-outcome ${id}`);
+      continue;
+    }
+    seen.add(id);
+    fields.delete("unresolved");
+    for (const [key, value] of Object.entries(expected)) {
+      if (!fields.has(key)) {
+        problems.push(`missing-observation ${id} ${key}`);
+      } else if (fields.get(key) !== value) {
+        problems.push(`mismatched-observation ${id} ${key}`);
+      }
+    }
+    for (const key of fields.keys()) {
+      if (!Object.hasOwn(expected, key)) {
+        problems.push(`unexpected-observation ${id} ${key}`);
+      }
+    }
+  }
+  for (const id of Object.keys(ACCEPTED_RESIDUAL_OUTCOMES)) {
+    if (!seen.has(id)) problems.push(`missing-outcome ${id}`);
+  }
+  return { ok: problems.length === 0, problems, matched: [...seen] };
+}
+
+function acceptedResidualLine(id) {
+  return [
+    `unresolved=${id}`,
+    ...Object.entries(ACCEPTED_RESIDUAL_OUTCOMES[id]).map(
+      ([key, value]) => `${key}=${value}`,
+    ),
+  ].join(" ");
+}
+
+function runAcceptedResidualSelfTest() {
+  const ids = Object.keys(ACCEPTED_RESIDUAL_OUTCOMES);
+  const exact = ids.map((id) => ({
+    caseName: ACCEPTED_RESIDUAL_CASE,
+    line: acceptedResidualLine(id),
+  }));
+  const edit = (id, from, to) =>
+    exact.map((entry) =>
+      entry.line.startsWith(`unresolved=${id} `)
+        ? { ...entry, line: entry.line.replace(from, () => to) }
+        : entry,
+    );
+  const vectors = [
+    ["exact-four", exact, true],
+    ["exact-four-reordered", [...exact].reverse(), true],
+    ["missing-one", exact.slice(0, 3), false],
+    ["none", [], false],
+    [
+      "unexpected-id",
+      [
+        ...exact,
+        {
+          caseName: ACCEPTED_RESIDUAL_CASE,
+          line: "unresolved=r2-o09-other reason=x",
+        },
+      ],
+      false,
+    ],
+    ["duplicate", [...exact, exact[0]], false],
+    [
+      "other-case",
+      exact.map((entry, i) =>
+        i === 0 ? { ...entry, caseName: "launch-disposition" } : entry,
+      ),
+      false,
+    ],
+    [
+      "release-claimed",
+      edit(
+        "r2-o03-terminate-failed",
+        "disposition=unknown",
+        "disposition=confirmed-release",
+      ),
+      false,
+    ],
+    [
+      "transfer-claimed",
+      edit(
+        "r2-o04-emergency-permanent",
+        "durable-owner=none",
+        "durable-owner=registry",
+      ),
+      false,
+    ],
+    [
+      "fixture-failed",
+      edit(
+        "r2-o08-destructor",
+        "fixture=fixture-reaped",
+        "fixture=fixture-failed",
+      ),
+      false,
+    ],
+    [
+      "other-reason",
+      edit(
+        "r2-o03-reap-timeout",
+        ACCEPTED_RESIDUAL_REASON,
+        "claim-unavailable",
+      ),
+      false,
+    ],
+    [
+      "missing-key",
+      edit("r2-o03-reap-timeout", " durable-owner=none", ""),
+      false,
+    ],
+    [
+      "extra-key",
+      edit(
+        "r2-o08-destructor",
+        "durable-owner=none",
+        "durable-owner=none extra=yes",
+      ),
+      false,
+    ],
+    [
+      "malformed",
+      edit("r2-o04-emergency-permanent", "disposition=unknown", "disposition"),
+      false,
+    ],
+  ];
+  let passed = 0;
+  for (const [name, entries, expected] of vectors) {
+    if (matchAcceptedResidual(entries).ok !== expected) {
+      fail(`accepted-residual self-test ${name}`);
+    }
+    passed += 1;
+  }
+  // Ordinary failures stay blocking whatever residual lines a case printed.
+  const clean = {
+    timedOut: false,
+    code: 0,
+    signal: null,
+    survivors: 0,
+  };
+  const analysis = { result: "ok", assertions: [], sanitizer: [] };
+  const gates = [
+    ["clean", clean, analysis, true],
+    [
+      "failed-assertion",
+      clean,
+      { ...analysis, result: "failed", assertions: ["FAILED: x"] },
+      false,
+    ],
+    ["nonzero-exit", { ...clean, code: 1 }, analysis, false],
+    ["signal", { ...clean, signal: "SIGSEGV" }, analysis, false],
+    ["watchdog", { ...clean, timedOut: true }, analysis, false],
+    ["survivor", { ...clean, survivors: 1 }, analysis, false],
+    ["sanitizer", clean, { ...analysis, sanitizer: ["asan:report"] }, false],
+  ];
+  for (const [name, result, caseAnalysis, expected] of gates) {
+    if (caseSucceeded(result, caseAnalysis) !== expected) {
+      fail(`accepted-residual self-test gate ${name}`);
+    }
+    passed += 1;
+  }
+  console.log(
+    `${PREFIX} OK accepted-residual self-test vectors=${passed} decision=${ACCEPTED_RESIDUAL_DECISION} outcomes=${ids.length}`,
+  );
+}
 
 const SRC = "native/tracker-core/src";
 const FILES = {
@@ -1861,11 +2117,26 @@ function requireInstrumentedSmoke(smoke) {
   );
 }
 
+// A case succeeded only with exit 0, its "result=ok" line, no failed
+// assertion, no sanitizer report, no signal, no watchdog, and no survivor.
+function caseSucceeded(result, analysis) {
+  return (
+    !result.timedOut &&
+    result.code === 0 &&
+    result.signal === null &&
+    result.survivors === 0 &&
+    analysis.result === "ok" &&
+    analysis.assertions.length === 0 &&
+    analysis.sanitizer.length === 0
+  );
+}
+
 async function runPositive(smoke, helper, env, selected) {
   let passed = 0;
   let skippedCases = 0;
   let environmentBlocked = 0;
-  let architectureUnresolved = 0;
+  let casesWithResidual = 0;
+  const residualEntries = [];
   for (const [name, covers, watchdogMs, platforms] of CASES) {
     if (selected && !selected.includes(name)) continue;
     if (!caseApplies(platforms)) {
@@ -1876,16 +2147,9 @@ async function runPositive(smoke, helper, env, selected) {
     const result = await runCase(smoke, helper, name, watchdogMs, env);
     if (result.error) fail(`${name}: the smoke could not be launched`);
     const analysis = analyze(name, result);
-    const ok =
-      !result.timedOut &&
-      result.code === 0 &&
-      result.signal === null &&
-      result.survivors === 0 &&
-      analysis.result === "ok" &&
-      analysis.assertions.length === 0 &&
-      analysis.sanitizer.length === 0;
-    if (!ok) fail(`${name} (${covers})`, outcomeDetails(result, analysis));
-    passed += 1;
+    if (!caseSucceeded(result, analysis)) {
+      fail(`${name} (${covers})`, outcomeDetails(result, analysis));
+    }
     if (analysis.skips.length > 0) {
       fail(`${name}: an unclassified skip is not allowed`, analysis.skips);
     }
@@ -1902,17 +2166,30 @@ async function runPositive(smoke, helper, env, selected) {
         );
       }
     }
-    architectureUnresolved += analysis.unresolved.length;
-    console.log(
-      `${PREFIX} ${name} (${covers}) ok elapsed-ms=${result.ms}${analysis.unresolved.length > 0 ? ` architecture-unresolved=${analysis.unresolved.length}` : ""}`,
-    );
-    for (const line of analysis.reports) console.log(`${PREFIX}   ${line}`);
-    for (const line of analysis.unresolved)
+    // A case that printed residual outcomes is never counted as passed.
+    if (analysis.unresolved.length > 0) {
+      casesWithResidual += 1;
       console.log(
-        `${PREFIX} UNRESOLVED ${name}: ${line.slice("[posix-launch] ".length)}`,
+        `${PREFIX} ${name} (${covers}) assertions-ok elapsed-ms=${result.ms} residual-outcomes=${analysis.unresolved.length} (not a pass)`,
       );
+    } else {
+      passed += 1;
+      console.log(`${PREFIX} ${name} (${covers}) ok elapsed-ms=${result.ms}`);
+    }
+    for (const line of analysis.reports) console.log(`${PREFIX}   ${line}`);
+    for (const line of analysis.unresolved) {
+      const outcome = line.slice("[posix-launch] ".length);
+      residualEntries.push({ caseName: name, line: outcome });
+      console.log(`${PREFIX} RESIDUAL ${name}: ${outcome}`);
+    }
   }
-  return { passed, skippedCases, environmentBlocked, architectureUnresolved };
+  return {
+    passed,
+    skippedCases,
+    environmentBlocked,
+    casesWithResidual,
+    residualEntries,
+  };
 }
 
 async function runDetection(smoke, helper, env, id) {
@@ -2791,6 +3068,10 @@ if (args[0] === "--compare-self-test") {
   runCompareSelfTest();
   process.exit(0);
 }
+if (args[0] === "--accepted-residual-self-test") {
+  runAcceptedResidualSelfTest();
+  process.exit(0);
+}
 if (args[0] === "--immediate-binding-self-test") {
   runImmediateBindingSelfTest();
   process.exit(0);
@@ -2851,7 +3132,7 @@ if (args[0] === "--static") {
 const [smokeArgument, helperArgument, ...flags] = args;
 if (!smokeArgument || !helperArgument) {
   fail(
-    "usage: <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--declared-unresolved <n>] [--expect-detected <MBxx>]",
+    "usage: <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--accepted-residual OD-E0b-R2-C-01] [--expect-detected <MBxx>]",
   );
 }
 const smoke = resolve(smokeArgument);
@@ -2863,11 +3144,12 @@ const sanitized = flags.includes("--sanitized");
 const detectIndex = flags.indexOf("--expect-detected");
 const trackerIndex = flags.indexOf("--tracker");
 const casesIndex = flags.indexOf("--cases");
-const declaredIndex = flags.indexOf("--declared-unresolved");
-const declaredUnresolved =
-  declaredIndex >= 0 ? Number(flags[declaredIndex + 1]) : 0;
-if (!Number.isInteger(declaredUnresolved) || declaredUnresolved < 0) {
-  fail("--declared-unresolved needs a non-negative integer");
+const acceptedIndex = flags.indexOf("--accepted-residual");
+const acceptedDecision = acceptedIndex >= 0 ? flags[acceptedIndex + 1] : null;
+if (acceptedIndex >= 0 && acceptedDecision !== ACCEPTED_RESIDUAL_DECISION) {
+  fail(
+    `--accepted-residual names no adopted decision (expected ${ACCEPTED_RESIDUAL_DECISION})`,
+  );
 }
 const selected = casesIndex >= 0 ? flags[casesIndex + 1].split(",") : null;
 const env = { ...process.env };
@@ -2890,15 +3172,27 @@ if (detectIndex >= 0) {
     if (!existsSync(tracker)) fail("the tracker does not exist");
     runCliExclusion(tracker, helper);
   }
-  const counts = `cases-passed=${summary.passed} cases-skipped=${summary.skippedCases} environment-blocked=${summary.environmentBlocked} architecture-unresolved=${summary.architectureUnresolved} sanitized=${sanitized ? "yes" : "no"} platform=${process.platform}`;
-  if (summary.architectureUnresolved !== declaredUnresolved) {
-    fail(
-      `architecture-unresolved=${summary.architectureUnresolved} differs from --declared-unresolved ${declaredUnresolved}`,
+  const residual = summary.residualEntries;
+  const counts = `cases-passed=${summary.passed} cases-with-accepted-residual=${summary.casesWithResidual} cases-skipped=${summary.skippedCases} environment-blocked=${summary.environmentBlocked} accepted-residual-risk=${residual.length} sanitized=${sanitized ? "yes" : "no"} platform=${process.platform}`;
+  if (acceptedDecision) {
+    // The decision covers exactly the four recorded outcomes; anything else,
+    // including their absence, fails.
+    const match = matchAcceptedResidual(residual);
+    if (!match.ok) {
+      fail(
+        `the residual outcomes do not match ${ACCEPTED_RESIDUAL_DECISION} exactly`,
+        match.problems,
+      );
+    }
+    console.log(
+      `${PREFIX} ACCEPTED-RESIDUAL-RISK decision=${ACCEPTED_RESIDUAL_DECISION} outcomes=${match.matched.length} ids=${match.matched.join(",")} (owner-accepted, not a pass)`,
     );
-  }
-  if (summary.architectureUnresolved > 0) {
-    // Declared, still never a pass: an owner decision is pending.
-    console.log(`${PREFIX} NOT-QUALIFIED ${counts}`);
+    console.log(`${PREFIX} ACCEPTED-RESIDUAL-RISK ${counts}`);
+  } else if (residual.length > 0) {
+    fail(
+      `${residual.length} unresolved outcome(s) without an adopted owner decision`,
+      residual.map((entry) => `${entry.caseName}: ${entry.line}`),
+    );
   } else {
     console.log(`${PREFIX} OK ${counts}`);
   }

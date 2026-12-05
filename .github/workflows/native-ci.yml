@@ -248,11 +248,12 @@ jobs:
       LVK_SANITIZER_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
       LVK_SANITIZER_LINK_FLAGS: -fsanitize=address,undefined
       LVK_MUTATION_CONTROL_CASES: plan,concurrent-fd-inheritance,launch-serialization,low-descriptors,containment-policy,deadline-boundary,containment-setup-failure,containment-parent-mismatch,containment-thread-lifetime,containment-credentials,launch-disposition,ownership-resolution,notification-delivery
-      # E0b-R2: the ownership-resolution outcomes the existing architecture
-      # cannot resolve (R2-O03 x2, R2-O04, R2-O08; owner decision pending).
-      # Declared so that any change in their number fails; the run then ends
-      # NOT-QUALIFIED, never OK.
-      LVK_DECLARED_UNRESOLVED: 4
+      # OD-E0b-R2-C-01 (adopted): the owner accepts exactly the four recorded
+      # ownership-resolution outcomes (R2-O03 x2, R2-O04, R2-O08) under a
+      # broken claim-node invariant plus failed bounded termination or reap.
+      # The checker matches each id and every recorded observation; any other
+      # or missing outcome fails. Reported as ACCEPTED-RESIDUAL-RISK, never OK.
+      LVK_ACCEPTED_RESIDUAL: OD-E0b-R2-C-01
     steps:
       - uses: actions/checkout@v4
       - name: Platform and toolchain record (G-L1)
@@ -283,6 +284,7 @@ jobs:
           node tools/check-native-posix-launch.mjs --g-l1-self-test
           node tools/check-native-posix-launch.mjs --compare-self-test
           node tools/check-native-posix-launch.mjs --immediate-binding-self-test
+          node tools/check-native-posix-launch.mjs --accepted-residual-self-test
       - name: Build fixture, smokes, and tracker (uninstrumented)
         run: |
           cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -383,7 +385,7 @@ jobs:
           node tools/check-native-posix-launch.mjs --g-l1-caller "$b/lvk-tracker-core" "$RUNNER_TEMP/bind-production.log" "$real" production
           node tools/check-native-posix-launch.mjs --g-l1-caller "$b/lvk-helper-posix-launch-smoke" "$RUNNER_TEMP/bind-instrumented.log" "$real" instrumented
       - name: Qualification cases (uninstrumented) and T-F03-6 CLI exclusion
-        run: node tools/check-native-posix-launch.mjs native/tracker-core/build/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --tracker native/tracker-core/build/lvk-tracker-core --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
+        run: node tools/check-native-posix-launch.mjs native/tracker-core/build/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --tracker native/tracker-core/build/lvk-tracker-core --accepted-residual "$LVK_ACCEPTED_RESIDUAL"
       - name: Baseline/candidate Face compatibility (MotionFrame v1)
         run: |
           set -euo pipefail
@@ -409,7 +411,7 @@ jobs:
           cat "$RUNNER_TEMP"/bind-sanitized.* > "$RUNNER_TEMP/bind-sanitized.log"
           node tools/check-native-posix-launch.mjs --g-l1-caller native/tracker-core/build-asan/lvk-helper-posix-launch-smoke "$RUNNER_TEMP/bind-sanitized.log" "$real" sanitized
       - name: Qualification cases (ASan/UBSan)
-        run: node tools/check-native-posix-launch.mjs native/tracker-core/build-asan/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
+        run: node tools/check-native-posix-launch.mjs native/tracker-core/build-asan/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized --accepted-residual "$LVK_ACCEPTED_RESIDUAL"
       - name: Mutation campaign (isolated copies)
         run: |
           set -euo pipefail
@@ -419,7 +421,7 @@ jobs:
           helper=native/tracker-core/build/lvk-synthetic-helper
           echo "control (before):"
           node tools/check-native-posix-launch.mjs --static > /dev/null
-          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES" --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
+          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES" --accepted-residual "$LVK_ACCEPTED_RESIDUAL"
           for mutation in MB01 MB02 MB03 MB04 MB05 MB06 MB07 MB08 MB09 MB10 MB11 MB12 MB13 MB14 MB15 MB16 MB17 MB18 MB19 MB20 MB21 MB22; do
             work="$RUNNER_TEMP/posix-launch-$mutation"
             mkdir -p "$work"
@@ -434,7 +436,7 @@ jobs:
           done
           echo "control (after):"
           node tools/check-native-posix-launch.mjs --static > /dev/null
-          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES" --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
+          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES" --accepted-residual "$LVK_ACCEPTED_RESIDUAL"
           after=$(sha256sum $candidate)
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
