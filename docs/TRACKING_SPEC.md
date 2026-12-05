@@ -631,6 +631,11 @@ Recorded by Native CI `linux-posix-launch` (run 47519432054, commit `bf6bbda`; t
   - Rationale. The child must never enter the lazy resolver, and that should not depend on a toolchain default.
   - Checks. S19 requires the list to equal the set of child-path executables and forbids global link flags. `--immediate-binding <build>` checks the actual link command (`CMakeFiles/<target>.dir/link.txt`, Unix Makefiles), the ELF dynamic flags, `GNU_RELRO`, and every GOT section inside `GNU_RELRO`, and reports the jump-slot relocation count. It also requires that no other target's link command carries the option.
   - Limits. The option alone does not establish G-L1. The startup binding to the identified libc is still `--g-l1-caller`. The sanitizer build stays report-only.
+  - Record (Native CI run 47547460805, commit `6508f46`; same loaded libc sha256 and build ID as above):
+    - `native` full build: 6 child-path targets configured, all 6 linked with `-Wl,-z,now`, and all 6 ELF files with `BIND_NOW`, `FLAGS_1 NOW`, and `GNU_RELRO` covering the only GOT section (`.got`). None of the 13 other targets carries the option.
+    - OpenCV build: 8 configured and linked with the option; the 3 that were built pass the ELF checks.
+    - `linux-posix-launch`: `lvk-tracker-core` (86 jump-slot relocations) and the smoke (96) pass. The caller binding (production and instrumented) is OK.
+    - MB22 negative control: the isolated copy's link command carried `-Wl,-z,lazy`, and both ELF files lost `BIND_NOW` and `FLAGS_1 NOW` and gained a `.got.plt` outside `GNU_RELRO`. An explicit link option overrides the toolchain default, so immediate binding now rests on the project's explicit option.
 - Not claimed: async-signal-safety of `prctl` in general (POSIX does not list it), or any property of another libc build. `tools/check-native-posix-launch.mjs --g-l1` re-derives the definition in sysdeps search order and re-checks the disassembly on every CI run.
 
 ### 15.7 Limits
