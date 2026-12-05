@@ -4,7 +4,9 @@
 // 1. Static dormancy checks (always run, no build required):
 //    - no lvk-tracker-core source or any target other than
 //      lvk-region-model-smoke compiles an E3 source,
-//    - E3 headers are included only by E3 files and the smoke,
+//    - E3 headers are included only by E3 files and the smoke (plus
+//      region_observation.h alone by the E4b Pose envelope parser and its
+//      smoke),
 //    - E3 production files include only an allowlisted set of standard
 //      headers and each other,
 //    - E3 production code contains no threads, locks, atomics, clock reads,
@@ -41,6 +43,15 @@ const e3Headers = [
 const e3ProductionFiles = [...e3Headers, "region_fusion.cpp"];
 const e3SmokeFile = "region_model_smoke.cpp";
 const e3Files = new Set([...e3ProductionFiles, e3SmokeFile]);
+
+// v0.16.0 Phase E / E4b: the private Pose envelope parser reuses the E3 value
+// types and V-DIR predicate. Only these files may include an E3 header, and
+// only region_observation.h (never the scheduling policy or fusion).
+const e3ObservationHeader = "region_observation.h";
+const e3ObservationConsumers = new Set([
+  "helper_message.h",
+  "helper_pose_envelope_smoke.cpp",
+]);
 
 const allowedStandardHeaders = new Set([
   "array",
@@ -165,10 +176,13 @@ function checkIncludeBoundary() {
       continue;
     }
     const includes = includesOf(readFileSync(join(srcRoot, name), "utf8"));
-    const usesE3 = includes.some(
+    const e3Includes = includes.filter(
       (include) => include.quoted && e3Headers.includes(include.name),
     );
-    if (usesE3 && !e3Files.has(name)) {
+    const observationOnly =
+      e3ObservationConsumers.has(name) &&
+      e3Includes.every((include) => include.name === e3ObservationHeader);
+    if (e3Includes.length > 0 && !e3Files.has(name) && !observationOnly) {
       fail(`${name} includes an E3 header; E3 is dormant`);
     }
   }

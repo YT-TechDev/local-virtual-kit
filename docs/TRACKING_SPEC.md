@@ -401,3 +401,51 @@ The envelope is Phase D-R1 §5.3, Option A. Directions use 6 fixed decimals and 
 - Fake-runtime unit and process tests: `test_pose_landmarker_result_json.py`, `test_pose_landmarker_direction_mapping.py`, `test_pose_landmarker_runtime.py`, `test_pose_landmarker_helper_session.py`.
 - Native CI runs the session test with `--native-library`. That run sends the actual `lvk-fnv1a32` library through the real reader on a real pipe and through the RGB stage. Any skip fails the step.
 - No real-model execution, physical accuracy, latency, memory bound, Native Core parsing (E4b), route factory (E4c), lane worker (E5), or activation is claimed. The helper is AL-0.
+
+## 12. Private Pose envelope and session identity (v0.16.0 E4b, dormant)
+
+Status: AL-0. Native Core can parse a `poseResult` line and run a Pose frame exchange, but no production route, CLI flag, Electron setting, or renderer path selects the Pose result kind. E4c adds the route factory. Sources: `native/tracker-core/src/helper_message.h/.cpp` (`parsePoseResultEnvelope`, `correlatePoseResult`) and `helper_process_session.h/.cpp` (`HelperResultKind`, `trackPoseWithFrame`).
+
+### 12.1 Identity and result kind
+
+- The supported ready identities are exactly `synthetic-helper`, `mediapipe-face-landmarker`, and `mediapipe-pose-landmarker` (exact, case-sensitive). The ready-line grammar is unchanged.
+- `HelperResultKind` is closed: `FaceV1` (the default) or `Pose`. It is fixed in the session configuration for the session's lifetime and is never inferred from child output.
+- `start()` validates the configuration before launch. `FaceV1` requires a non-Pose identity. `Pose` requires the Pose identity and frame transport. Any other selector value or combination fails with `MalformedMessage`, and no process is launched.
+- A call for the wrong kind returns not-ok immediately. It sends no request, consumes no request id, and does not change state. This covers `track()` and `trackWithFrame()` on a Pose session, and `trackPoseWithFrame()` on a FaceV1 or non-frame session.
+
+### 12.2 Parser (Phase D-R1 §5.3, Option A)
+
+Rules are checked in this order. A rejection reports only the first failing rule as a fixed reason, and the reason never contains input text.
+
+| Rule  | Requirement                                                                                                                                                                              |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PV-1  | The line is at most 2048 bytes (`scanBoundedLine` counts a trailing CR before stripping it)                                                                                              |
+| PV-2  | The existing strict grammar: objects, strings, and numbers only. No arrays, `null`, booleans, or `\u` escapes; duplicate keys rejected. Leading-zero integers are inherited, not changed |
+| PV-3  | A top-level object with exactly the required keys `type`, `schemaVersion`, `requestId`, `frameTimestampMs`, `outcome`, `frameAck`, plus optional `parts` and `diag`                      |
+| PV-4  | `type` is `poseResult`; `schemaVersion` is the integer 1                                                                                                                                 |
+| PV-5  | `requestId` is an integer in [1, 2^63-1]                                                                                                                                                 |
+| PV-6  | `frameTimestampMs` is a signed 64-bit integer                                                                                                                                            |
+| PV-7  | `outcome` is `observed`, `partialObserved`, or `noDetection`                                                                                                                             |
+| PV-8  | `noDetection` has no `parts`. Otherwise `parts` is an object of known part names: 5 for `observed`, 1-4 for `partialObserved`                                                            |
+| PV-9  | Each part is an object with exactly `x`, `y`, `z`, all finite numbers, satisfying the E3 V-DIR predicate (`isValidUnitDirection`)                                                        |
+| PV-10 | V-HEMI: `shoulderLine.x > 0` (strict, so -0.0 fails). V-DEP: a forearm requires its same-side upper arm                                                                                  |
+| PV-11 | `frameAck` is an object with exactly `sequence`, `payloadBytes`, `checksum`: non-negative 64-bit integers, with `checksum` at most 2^32-1                                                |
+| PV-12 | `diag`, if present, is an object whose only allowed key is `inferenceMs`, a finite number                                                                                                |
+
+Values are never clamped, normalized, or repaired. The output is assigned only after every rule passes, and a rejection resets it to the default, so no partial or earlier value is observable. The parser reuses the E3 value types (`RegionDetection`, `UnitDirection3`, `UpperBodyPart`) but constructs no E3 observation.
+
+### 12.3 Exchange and correlation
+
+- The exchange is the Face frame exchange unchanged: the Ready to Running transition, the next request id, the control line, the LVKF v1 frame, and the bounded result wait.
+- Before anything is sent, a session whose next request id would exceed 2^63-1 fails closed with `MalformedMessage`.
+- `requestId` and `frameTimestampMs` must equal the outstanding request; otherwise the result is `MalformedMessage`. A structurally valid `frameAck` must then match the sent frame exactly (`sequence == requestId`, `payloadBytes`, `checksum`); otherwise the result is `FrameAckMismatch`. Every rejection is terminal.
+- The #616 timing aggregates update only after a complete, correlated success. An absent `diag.inferenceMs` counts as 0, as for Face.
+- `HelperPoseTrackOutcome.result` is complete only when `ok` is true; otherwise it is the default value. The Face `HelperTrackOutcome` contract and Face line classification are unchanged, so a `poseResult` line on a FaceV1 session is still `MalformedMessage`.
+
+### 12.4 Qualification and limits
+
+- `lvk-helper-pose-envelope-smoke` covers PP1-PP3 and PN0-PN19 (each with its exact first failing rule), PV boundary tables, line framing at 2047/2048/2049 bytes, and agreement with `isWellFormedUpperBodyContent`. It also checks a 45-line Face corpus pinned from the pre-E4b parser.
+- `lvk-helper-pose-session-smoke` runs S01-S19 against a synthetic self-exec child, and S20 against the real E4a helper (fake NumPy/MediaPipe, real `lvk-fnv1a32`).
+- Ten lines from the real E4a composer parse field-for-field against an independent C++ table, including the 563-byte composable maximum. The PP1, PP2, and 563-byte texts are byte-identical to the fixtures, and the composer refuses PP3.
+- `tools/check-native-pose-envelope.mjs` runs all of the above in Linux and Windows Native CI, plus static checks that no production route references the Pose kind.
+- Not claimed: real-model execution, the route factory (E4c), the lane worker (E5), the coordinator (E6), MotionFrame v2 serialization (E7), or activation.

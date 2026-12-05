@@ -742,3 +742,53 @@ if(LVK_HAS_OPENCV_CAMERA)
     target_compile_options(lvk-captured-frame-opencv-smoke PRIVATE -Wall -Wextra -Wpedantic)
   endif()
 endif()
+
+# v0.16.0 Phase E / E4b (dormant): private Pose result envelope parser
+# qualification. Drives the production parsePoseResultEnvelope() /
+# correlatePoseResult() (helper_message.cpp) on hand-built lines: the Phase
+# D-R1 PP/PN fixtures, PV-1 to PV-12 boundary tables, an E3 content
+# cross-check, a pinned Face parser corpus, and a test-only parity mode fed by
+# the real E4a Python composer. No process spawning, camera, OpenCV,
+# MediaPipe, network, or MotionFrame. Not wired into lvk-tracker-core. See
+# docs/TRACKING_SPEC.md section 12.
+add_executable(lvk-helper-pose-envelope-smoke
+  src/helper_message.cpp
+  src/helper_pose_envelope_smoke.cpp
+)
+
+target_compile_features(lvk-helper-pose-envelope-smoke PRIVATE cxx_std_17)
+
+if(MSVC)
+  target_compile_options(lvk-helper-pose-envelope-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-helper-pose-envelope-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# v0.16.0 Phase E / E4b (dormant): HelperProcessSession Pose result-kind
+# qualification. Drives the real session against a self-exec, synthetic-only
+# test child (ExactArguments + frame transport) and, when a Python interpreter
+# and the test-only fixture are supplied, against the real E4a Pose helper
+# session with faked NumPy/MediaPipe and the real lvk-fnv1a32 library. No
+# camera, OpenCV, model, or network. LVK_HELPER_LIFECYCLE_TEST_SEAM is
+# target-local and never defined on lvk-tracker-core.
+add_executable(lvk-helper-pose-session-smoke
+  src/helper_frame_packet.cpp
+  src/helper_message.cpp
+  src/helper_pose_session_smoke.cpp
+  src/helper_process_cleanup_registry.cpp
+  src/helper_process_session.cpp
+  src/mediapipe_helper_route_config.cpp
+)
+
+target_compile_features(lvk-helper-pose-session-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-helper-pose-session-smoke PRIVATE Threads::Threads)
+target_compile_definitions(lvk-helper-pose-session-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+# Runtime-only dependency: the S20 case loads lvk-fnv1a32 from this smoke's
+# own directory (never linked).
+add_dependencies(lvk-helper-pose-session-smoke lvk-fnv1a32)
+
+if(MSVC)
+  target_compile_options(lvk-helper-pose-session-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-helper-pose-session-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
