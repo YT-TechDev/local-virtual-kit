@@ -284,7 +284,7 @@ jobs:
           echo "prctl symbol: value=0x$value size=$size"
           readelf -W --dyn-syms "$real" | awk '$2 == "'"$value"'" {print "alias:", $8}'
           objdump -d --no-show-raw-insn --start-address="$start" --stop-address="$((start + size))" "$real" | tee "$RUNNER_TEMP/prctl.dis"
-      - name: G-L1 distribution prctl source
+      - name: G-L1 distribution prctl definition
         run: |
           set -euo pipefail
           ver=$(dpkg-query -W -f='${Version}' libc6)
@@ -300,20 +300,31 @@ jobs:
           cd "$work"
           apt-get source --download-only "$pkg=$ver"
           ls -1
-          orig=$(ls "${pkg}"_*.orig.tar.* | head -n 1)
-          tar -xf "$orig" --wildcards '*/sysdeps/unix/sysv/linux/prctl.c'
-          src=$(find . -path '*/sysdeps/unix/sysv/linux/prctl.c' | head -n 1)
-          echo "source package: $pkg $ver"
-          echo "upstream file: ${src#./}"
-          sha256sum "$orig" "$src"
+          orig=$(ls "${pkg}"_*.orig.tar.* | grep -v '\.asc$' | head -n 1)
+          echo "source package: $pkg $ver ($orig)"
+          sha256sum "$orig"
+          tar -tf "$orig" > "$work/orig.list"
+          root=$(head -n 1 "$work/orig.list" | cut -d/ -f1)
+          echo "files named *prctl* in the upstream tree:"
+          grep -E '/[^/]*prctl[^/]*$' "$work/orig.list" | sed 's#^[^/]*/##' || echo none
+          # The x86_64-linux-gnu sysdeps candidates: an explicit wrapper or a
+          # syscalls.list entry, the syscall template, and the error handler.
+          grep -E '^[^/]+/sysdeps/unix/(sysv/(linux/((x86_64/64|x86_64|x86|wordsize-64)/)?)?)?(syscalls\.list|prctl\.[cS])$|^[^/]+/sysdeps/unix/syscall-template\.S$|^[^/]+/sysdeps/unix/sysv/linux/x86_64/sysdep\.h$' "$work/orig.list" > "$work/extract.list"
+          tar -xf "$orig" -T "$work/extract.list"
+          echo "extracted files (sha256):"
+          (cd "$root" && sha256sum $(sed "s#^$root/##" "$work/extract.list"))
+          echo "prctl entries in syscalls.list files:"
+          (cd "$root" && grep -nE '^prctl[[:space:]]' $(sed "s#^$root/##" "$work/extract.list" | grep 'syscalls\.list$')) || echo none
+          echo "syscall template body:"
+          grep -nE 'T_PSEUDO|^[[:space:]]*ret[[:space:]]*$' "$root/sysdeps/unix/syscall-template.S"
+          echo "x86_64 error handler (TLS errno):"
+          grep -n -B3 -A4 'GOTTPOFF' "$root/sysdeps/unix/sysv/linux/x86_64/sysdep.h" | head -n 24
           deb=$(ls "${pkg}"_*.debian.tar.* | head -n 1)
           tar -xf "$deb" debian/patches
-          patching=$(grep -rl 'sysdeps/unix/sysv/linux/prctl.c' debian/patches || true)
-          echo "distribution patches touching prctl.c: ${patching:-none}"
+          patching=$(grep -rlE '^[+-]prctl[[:space:]]|/prctl\.[cS]\b' debian/patches || true)
+          echo "distribution patches touching the prctl definition: ${patching:-none}"
           test -z "$patching"
-          echo "--- prctl.c ---"
-          cat "$src"
-          node "$GITHUB_WORKSPACE/tools/check-native-posix-launch.mjs" --g-l1 "$src" "$RUNNER_TEMP/prctl.dis"
+          node "$GITHUB_WORKSPACE/tools/check-native-posix-launch.mjs" --g-l1 "$work/$root" "$RUNNER_TEMP/prctl.dis"
       - name: Qualification cases (uninstrumented) and T-F03-6 CLI exclusion
         run: node tools/check-native-posix-launch.mjs native/tracker-core/build/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --tracker native/tracker-core/build/lvk-tracker-core
       - name: Build ASan/UBSan smoke (isolated build directory)

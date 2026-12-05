@@ -7,7 +7,7 @@
 //   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b]
 //   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> --expect-detected <MBxx>
 //   node tools/check-native-posix-launch.mjs --apply-mutation <MBxx> <isolated-tree-root>
-//   node tools/check-native-posix-launch.mjs --g-l1 <prctl.c> <prctl-disassembly.txt>
+//   node tools/check-native-posix-launch.mjs --g-l1 <libc-source-root> <prctl-disassembly.txt>
 //
 // --static runs the structural checks (S01-S16) on this checkout or on
 // --root. Each runtime case of lvk-helper-posix-launch-smoke runs in its own
@@ -18,7 +18,8 @@
 // the mutation's intended assertion must fail (a watchdog expiry is
 // inconclusive, never a detection). --apply-mutation edits an isolated copy
 // (never this checkout) with exact single-occurrence replacements. --g-l1
-// checks the libc prctl source and disassembly collected by Native CI.
+// resolves the x86_64 prctl definition in the libc source tree (explicit
+// wrapper or syscalls.list template) and checks it with the disassembly.
 //
 // Output holds fixed tokens and counts only: no pid, descriptor number,
 // path, errno, or raw helper output. Runtime cases other than
@@ -1276,28 +1277,99 @@ function runCliExclusion(tracker, helper) {
 // ---------------------------------------------------------------------------
 // G-L1: libc prctl source and disassembly (collected by Native CI).
 // ---------------------------------------------------------------------------
-function runGl1(sourcePath, disassemblyPath) {
-  if (!existsSync(sourcePath) || !existsSync(disassemblyPath)) {
-    fail("g-l1: the prctl source or disassembly file is missing");
+
+// The x86_64-linux-gnu sysdeps directories in search order (first match
+// wins): an explicit prctl.c/prctl.S wrapper there, else a syscalls.list
+// entry generated from sysdeps/unix/syscall-template.S.
+const X86_64_LINUX_SYSDIRS = [
+  "sysdeps/unix/sysv/linux/x86_64/64",
+  "sysdeps/unix/sysv/linux/x86_64",
+  "sysdeps/unix/sysv/linux/x86",
+  "sysdeps/unix/sysv/linux/wordsize-64",
+  "sysdeps/unix/sysv/linux",
+  "sysdeps/unix/sysv",
+  "sysdeps/unix",
+];
+
+function resolvePrctlDefinition(root) {
+  for (const dir of X86_64_LINUX_SYSDIRS) {
+    for (const name of ["prctl.c", "prctl.S"]) {
+      if (existsSync(join(root, dir, name))) {
+        return { kind: "wrapper", file: `${dir}/${name}` };
+      }
+    }
+    const list = join(root, dir, "syscalls.list");
+    if (existsSync(list)) {
+      const line = readFileSync(list, "utf8")
+        .split(/\r?\n/)
+        .find((entry) => /^prctl\s/.test(entry));
+      if (line) {
+        return {
+          kind: "syscall-template",
+          file: `${dir}/syscalls.list`,
+          fields: line.trim().split(/\s+/),
+        };
+      }
+    }
   }
-  const source = stripCppComments(readFileSync(sourcePath, "utf8"));
-  const body =
-    bodyAfter(source, source.indexOf("__prctl (int option, ...)")) ?? "";
-  const sourceChecks = {
-    "variadic-wrapper": /__prctl \(int option, \.\.\.\)/.test(source),
-    "single-inline-syscall":
+  return null;
+}
+
+function runGl1(sourceRoot, disassemblyPath) {
+  if (!existsSync(sourceRoot) || !existsSync(disassemblyPath)) {
+    fail("g-l1: the libc source root or the disassembly file is missing");
+  }
+  const definition = resolvePrctlDefinition(sourceRoot);
+  if (!definition) {
+    fail("g-l1: no prctl definition found on the x86_64 sysdeps path");
+  }
+  console.log(
+    `${PREFIX} g-l1 definition=${definition.kind} file=${definition.file}`,
+  );
+  const sourceChecks = {};
+  if (definition.kind === "syscall-template") {
+    console.log(
+      `${PREFIX} g-l1 syscalls.list entry: ${definition.fields.join(" ")}`,
+    );
+    const [name, , syscall, , strong = "", weak = ""] = definition.fields;
+    const template = stripCppComments(
+      readFileSync(join(sourceRoot, "sysdeps/unix/syscall-template.S"), "utf8"),
+    );
+    const sysdep = readFileSync(
+      join(sourceRoot, "sysdeps/unix/sysv/linux/x86_64/sysdep.h"),
+      "utf8",
+    );
+    sourceChecks["entry-names-prctl"] =
+      name === "prctl" &&
+      syscall === "prctl" &&
+      [strong, ...weak.split(",")].includes("prctl");
+    sourceChecks["template-pseudo-ret-only"] =
+      /T_PSEUDO \(SYSCALL_SYMBOL, SYSCALL_NAME, SYSCALL_NARGS/.test(template) &&
+      /^\s*ret\s*$/m.test(template) &&
+      /T_PSEUDO_END \(SYSCALL_SYMBOL\)/.test(template) &&
+      !/\bcall\b|malloc|\block\b/i.test(template);
+    sourceChecks["x86_64-error-handler-tls-errno"] =
+      /define SYSCALL_ERROR_HANDLER/.test(sysdep) && /GOTTPOFF/.test(sysdep);
+  } else {
+    const source = stripCppComments(
+      readFileSync(join(sourceRoot, definition.file), "utf8"),
+    );
+    const body =
+      bodyAfter(source, source.indexOf("__prctl (int option, ...)")) ?? "";
+    sourceChecks["single-inline-syscall"] =
       count(body, "INLINE_SYSCALL_CALL (prctl,") === 1 &&
-      count(source, "INLINE_SYSCALL_CALL") === 1,
-    "no-allocation":
-      !/\b(malloc|calloc|realloc|free|alloca|__libc_malloc)\b/.test(source),
-    "no-lock": !/lock|mutex|__libc_once|atomic/i.test(source),
-    "no-call-to-other-function": [...body.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)]
+      count(source, "INLINE_SYSCALL_CALL") === 1;
+    sourceChecks["no-allocation"] =
+      !/\b(malloc|calloc|realloc|free|alloca|__libc_malloc)\b/.test(source);
+    sourceChecks["no-lock"] = !/lock|mutex|__libc_once|atomic/i.test(source);
+    sourceChecks["no-call-to-other-function"] = [
+      ...body.matchAll(/\b([A-Za-z_]\w*)\s*\(/g),
+    ]
       .map((match) => match[1])
-      .every((name) =>
-        ["va_start", "va_arg", "va_end", "INLINE_SYSCALL_CALL"].includes(name),
-      ),
-    "weak-alias-prctl": /weak_alias \(__prctl, prctl\)/.test(source),
-  };
+      .every((fn) =>
+        ["va_start", "va_arg", "va_end", "INLINE_SYSCALL_CALL"].includes(fn),
+      );
+  }
   const instructions = readFileSync(disassemblyPath, "utf8")
     .split(/\r?\n/)
     .map((line) =>
@@ -1307,20 +1379,22 @@ function runGl1(sourcePath, disassemblyPath) {
     )
     .filter(Boolean)
     .map((match) => ({ op: match[1], args: match[2] ?? "" }));
+  const text = (i) => `${i.op} ${i.args}`;
   const disassemblyChecks = {
     "instructions-present": instructions.length > 0,
+    "syscall-number-prctl-157": instructions.some(
+      (i) => i.op === "mov" && /^\$0x9d,%eax/.test(i.args),
+    ),
     "exactly-one-syscall":
       instructions.filter((i) => i.op === "syscall").length === 1,
-    "no-call": !instructions.some((i) => /^call/.test(i.op)),
-    "no-lock-prefix": !instructions.some(
-      (i) => i.op === "lock" || /^lock/.test(i.op),
-    ),
+    "no-call": !instructions.some((i) => /\bcall/.test(text(i))),
+    "no-lock-prefix": !instructions.some((i) => /\block\b/.test(text(i))),
     "no-indirect-jump": !instructions.some(
-      (i) => /^jmp/.test(i.op) && /\*/.test(i.args),
+      (i) => /\bjmp\b/.test(text(i)) && /\*/.test(i.args),
     ),
-    "errno-via-tls-only": instructions
-      .filter((i) => /^mov/.test(i.op) && /%fs:/.test(i.args))
-      .every((i) => /%fs:\(%r[a-z0-9]+\)|%fs:0x/.test(i.args)),
+    "errno-store-via-tls-only": instructions
+      .filter((i) => /%fs:/.test(i.args))
+      .every((i) => /^mov/.test(i.op) && /%fs:\(%r[a-z0-9]+\)$/.test(i.args)),
   };
   let ok = true;
   for (const [label, passed] of Object.entries({
@@ -1331,8 +1405,9 @@ function runGl1(sourcePath, disassemblyPath) {
     ok &&= passed;
   }
   console.log(`${PREFIX} g-l1 instructions=${instructions.length}`);
-  if (!ok)
+  if (!ok) {
     fail("g-l1: the libc prctl wrapper is not a single direct system call");
+  }
   console.log(`${PREFIX} OK g-l1 source and disassembly checks`);
 }
 
