@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// MediaPipe helper route configuration checker (v0.13.0, #570).
+// MediaPipe helper route configuration checker (v0.13.0, #570; v0.16.0
+// Phase E / E4c adds the dormant Pose route factory under Phase C R4).
 //
 // Two responsibilities:
 //   A. Static source guard (always runs): confirms the new configuration
@@ -52,7 +53,8 @@ const cmakePath = join(repoRoot, "native", "tracker-core", "CMakeLists.txt");
 
 // v0.13.0 (#580): the closed stderr-policy selector lives in the shared helper
 // session header; the two generic production entry points must never select
-// the opaque policy (that ownership belongs solely to the route factory).
+// the opaque policy (that ownership belongs solely to the two route
+// factories, see A1c).
 const sessionHeaderPath = join(
   repoRoot,
   "native",
@@ -113,6 +115,8 @@ const requiredInHeader = [
   '"liblvk-fnv1a32.so"',
   "deriveMediaPipeHelperNativeFnvLibraryPath",
   "resolveMediaPipeHelperNativeFnvLibraryPath",
+  // E4c: the dormant Pose route factory (Phase C R4).
+  "createMediaPipePoseHelperRouteConfig",
 ];
 for (const marker of requiredInHeader) {
   if (!headerStripped.includes(marker)) {
@@ -127,11 +131,10 @@ const requiredInSource = [
   '"--model-asset-path"',
   "kMediaPipeFaceLandmarkerReadySource",
   "enableFrameTransport = true",
-  // v0.13.0 (#580): the MediaPipe route is the sole selector of the bounded
-  // opaque discard stderr policy.
+  // v0.13.0 (#580) / E4c (R4): the two MediaPipe route factories are the
+  // only selectors of the bounded opaque discard stderr policy (A1c).
   "stderrPolicy = HelperStderrPolicy::BoundedOpaqueDiscard",
-  // v0.13.0 (#582): the MediaPipe route is the sole selector of the fixed,
-  // bounded ready timeout.
+  // v0.13.0 (#582) / E4c (R4): and of the fixed, bounded ready timeout.
   "readyTimeoutMs = kMediaPipeHelperRouteReadyTimeoutMs",
   // P2-C: private startup argument, executable-relative resolution only
   // (never argv[0]/cwd/PATH/environment), lossless ANSI-code-page handoff
@@ -146,6 +149,137 @@ const requiredInSource = [
 for (const marker of requiredInSource) {
   if (!sourceStripped.includes(marker)) {
     fail("missing required production source contract marker");
+  }
+}
+
+// --- A1c: exactly two R4 factories (E4c) -------------------------------------
+//
+// The two overrides (opaque stderr policy, fixed ready timeout) are selected
+// exactly once each inside the Face factory and the Pose factory, and nowhere
+// else in the route source. Each factory keeps its own identity, and the Pose
+// factory leaves every setting it does not own at its default.
+
+function functionBody(text, signature) {
+  const start = text.indexOf(signature);
+  if (start < 0 || text.indexOf(signature, start + 1) >= 0) {
+    fail("route factory definition missing or duplicated");
+  }
+  const open = text.indexOf("{", start);
+  let depth = 0;
+  for (let index = open; index < text.length; index += 1) {
+    if (text[index] === "{") {
+      depth += 1;
+    } else if (text[index] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(open, index + 1);
+      }
+    }
+  }
+  fail("unterminated route factory definition");
+  return "";
+}
+
+function countOccurrences(text, needle) {
+  return text.split(needle).length - 1;
+}
+
+const faceFactoryBody = functionBody(
+  sourceStripped,
+  "std::optional<HelperSessionConfig> createMediaPipeHelperRouteConfig(",
+);
+const poseFactoryBody = functionBody(
+  sourceStripped,
+  "std::optional<HelperSessionConfig> createMediaPipePoseHelperRouteConfig(",
+);
+for (const override of [
+  "stderrPolicy = HelperStderrPolicy::BoundedOpaqueDiscard",
+  "readyTimeoutMs = kMediaPipeHelperRouteReadyTimeoutMs",
+]) {
+  if (
+    countOccurrences(sourceStripped, override) !== 2 ||
+    countOccurrences(faceFactoryBody, override) !== 1 ||
+    countOccurrences(poseFactoryBody, override) !== 1
+  ) {
+    fail("an R4 override is not owned by exactly the two route factories");
+  }
+}
+for (const marker of [
+  "kMediaPipeFaceLandmarkerReadySource",
+  "isValidHelperRoutePath(input.pythonInterpreterPath)",
+  "isValidNativeFnvLibraryPath(input.nativeFnvLibraryPath)",
+]) {
+  if (!faceFactoryBody.includes(marker)) {
+    fail("Face route factory lost a required marker");
+  }
+}
+for (const forbidden of [
+  "Pose",
+  "HelperResultKind",
+  "CleanupLane",
+  "resultKind",
+  "transportLane",
+]) {
+  if (faceFactoryBody.includes(forbidden)) {
+    fail("Face route factory selects a Pose-owned setting");
+  }
+}
+for (const marker of [
+  "isValidPoseRoutePath(input.pythonInterpreterPath)",
+  "isValidPoseRoutePath(input.helperScriptPath)",
+  "isValidPoseRoutePath(input.modelAssetPath)",
+  "isValidPoseNativeFnvLibraryPath(input.nativeFnvLibraryPath)",
+  "HelperInvocationMode::ExactArguments",
+  '"-B"',
+  '"--model-asset-path"',
+  '"--native-fnv-library-path"',
+  "expectedReadySource = kMediaPipePoseLandmarkerReadySource",
+  "resultKind = HelperResultKind::Pose",
+  "transportLane = CleanupLane::UpperBody",
+  "enableFrameTransport = true",
+]) {
+  if (!poseFactoryBody.includes(marker)) {
+    fail("Pose route factory lost a required marker");
+  }
+}
+for (const forbidden of [
+  "kMediaPipeFaceLandmarkerReadySource",
+  "extraArgs",
+  "resultTimeoutMs",
+  "stopTimeoutMs",
+  "frameTimeoutMs",
+  "frameCancelTimeoutMs",
+  "launchTimeoutMs",
+  "StrictPrefixedDiagnostics",
+]) {
+  if (poseFactoryBody.includes(forbidden)) {
+    fail("Pose route factory selects a setting it does not own");
+  }
+}
+// Not a generic configurable factory: the shared input carries exactly the
+// four paths, never a result kind, lane, identity, or policy.
+{
+  const inputMatch = headerStripped.match(
+    /struct MediaPipeHelperRouteConfigInput\s*\{([^}]*)\}/,
+  );
+  if (!inputMatch) {
+    fail("route input type missing");
+  }
+  const members = inputMatch[1]
+    .split(";")
+    .map((member) => member.trim().replace(/\s+/g, " "))
+    .filter(Boolean);
+  const expectedMembers = [
+    "std::string pythonInterpreterPath",
+    "std::string helperScriptPath",
+    "std::string modelAssetPath",
+    "std::string nativeFnvLibraryPath",
+  ];
+  if (
+    members.length !== expectedMembers.length ||
+    members.some((member, index) => member !== expectedMembers[index])
+  ) {
+    fail("route input type must carry exactly the four path fields");
   }
 }
 
@@ -204,6 +338,16 @@ const requiredInSmoke = [
   // real source, not a comment.
   "checkGenericReadyTimeoutDefault",
   "defaults.readyTimeoutMs == 2000",
+  // E4c: the Pose factory cases and the Face/default compatibility locks.
+  "createMediaPipePoseHelperRouteConfig",
+  "checkPoseConfiguration()",
+  "checkPoseOtherSettingsAndR4Parity()",
+  "checkPoseNonLocalForms()",
+  "checkPoseNativeLibraryRule()",
+  "checkPoseAgreesWithE4aR1()",
+  "checkFaceFactoryFieldForField()",
+  "checkGenericSessionDefaultsLiteral()",
+  "checkFacePathSetUnchanged()",
 ];
 for (const marker of requiredInSmoke) {
   if (!smokeStripped.includes(marker)) {

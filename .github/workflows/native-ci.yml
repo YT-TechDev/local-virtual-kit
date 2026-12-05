@@ -118,3 +118,8 @@ jobs:
       # including S20 through the real lvk-fnv1a32.dll.
       - run: cmake --build native/tracker-core/build --config Release --target lvk-helper-pose-envelope-smoke lvk-helper-pose-session-smoke lvk-fnv1a32
       - run: node tools/check-native-pose-envelope.mjs native/tracker-core/build/Release/lvk-helper-pose-envelope-smoke.exe native/tracker-core/build/Release/lvk-helper-pose-session-smoke.exe python
+      # v0.16.0 Phase E / E4c (AL-0, dormant): route factory qualification on
+      # Windows (the Face factory unchanged; the Pose factory's Windows path
+      # rules), with the smoke binary passed explicitly so it cannot be skipped.
+      - run: cmake --build native/tracker-core/build --config Release --target lvk-mediapipe-helper-route-config-smoke
+      - run: node tools/check-native-mediapipe-helper-route-config.mjs native/tracker-core/build/Release/lvk-mediapipe-helper-route-config-smoke.exe

@@ -8,19 +8,26 @@
 //
 // 1. Static checks (always run, no build required):
 //    - AL-0 dormancy: no production source outside the private parser and
-//      session (helper_message.*, helper_process_session.*) references the
-//      Pose result kind, the Pose ready identity, or the Pose parse/track
-//      entry points; lvk-tracker-core compiles no E4b smoke source;
+//      session (helper_message.*, helper_process_session.*) and the E4c Pose
+//      route factory (mediapipe_helper_route_config.cpp) references the Pose
+//      result kind, the Pose ready identity, or the Pose parse/track entry
+//      points; the Pose route factory has no caller outside its own
+//      qualification smokes (no native production entry point, Electron,
+//      Web Preview, or public protocol package); lvk-tracker-core compiles
+//      no E4b smoke source;
 //    - the test-only fixture reuses the E4a production entry points, never
 //      replaces the native FNV loader, and uses no file, process, network,
 //      thread, or environment facility.
 // 2. Runs the parser smoke (PP1-PP3, PN0-PN19, PV tables, framing, E3
 //    agreement, pinned Face corpus): exit 0, empty stderr, exact summary with
 //    per-group floors.
-// 3. Runs the session smoke (S01-S19): exit 0, empty stderr, exact summary.
+// 3. Runs the session smoke (S01-S19, plus E4c S21: the R4 ready timeout and
+//    opaque stderr policy through the actual Pose route factory): exit 0,
+//    empty stderr, exact summary.
 // 4. With a Python interpreter: Python-to-C++ parity through the real E4a
-//    composer, then S20 (the real E4a helper with fake NumPy/MediaPipe and
-//    the real lvk-fnv1a32 library). An explicit interpreter (argument or
+//    composer, then S20 (the real E4a helper, configured by the actual Pose
+//    route factory, with fake NumPy/MediaPipe and the real lvk-fnv1a32
+//    library). An explicit interpreter (argument or
 //    LVK_TEST_PYTHON) is strict; otherwise python3/python are tried and the
 //    Python stages are skipped only when neither command exists.
 //
@@ -73,16 +80,91 @@ const privatePoseOwners = new Set([
   "helper_process_session.cpp",
   "helper_pose_envelope_smoke.cpp",
   "helper_pose_session_smoke.cpp",
+  // E4c (Phase C R4): the dormant Pose route factory and its smoke.
+  "mediapipe_helper_route_config.cpp",
+  "mediapipe_helper_route_config_smoke.cpp",
 ]);
 // Production files that must stay Pose-free at AL-0 even if the owner set
-// above ever grows.
+// above ever grows. The route-config header only declares the Pose factory;
+// it never selects or consumes the Pose result kind.
 const mustStayPoseFree = [
   "main.cpp",
   "tracking_backend.cpp",
   "tracking_backend.h",
-  "mediapipe_helper_route_config.cpp",
   "mediapipe_helper_route_config.h",
 ];
+// E4c: the Pose route factory may be named only where it is declared,
+// defined, and qualified. Any other native source (main.cpp, the tracking
+// backends, any future entry point) would be a production caller (AL-0).
+const poseFactoryToken = "createMediaPipePoseHelperRouteConfig";
+const poseFactoryOwners = new Set([
+  "mediapipe_helper_route_config.h",
+  "mediapipe_helper_route_config.cpp",
+  "mediapipe_helper_route_config_smoke.cpp",
+  "helper_pose_session_smoke.cpp",
+]);
+// Electron, Web Preview, and the public protocol package must never name the
+// Pose route factory or the private Pose ready identity.
+const nonNativeRoots = [join(repoRoot, "apps"), join(repoRoot, "packages")];
+const nonNativeSkippedDirectories = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "release",
+  ".turbo",
+]);
+const nonNativePoseTokens = [poseFactoryToken, "mediapipe-pose-landmarker"];
+
+function listNonNativeSources(directory, found = []) {
+  if (!existsSync(directory)) {
+    return found;
+  }
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!nonNativeSkippedDirectories.has(entry.name)) {
+        listNonNativeSources(join(directory, entry.name), found);
+      }
+    } else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) {
+      found.push(join(directory, entry.name));
+    }
+  }
+  return found;
+}
+
+function checkPoseFactoryCallers() {
+  let ownersNamingFactory = 0;
+  for (const name of readdirSync(srcRoot)) {
+    if (!/\.(?:h|hpp|cpp|cc)$/.test(name)) {
+      continue;
+    }
+    const code = stripCppComments(readFileSync(join(srcRoot, name), "utf8"));
+    if (!code.includes(poseFactoryToken)) {
+      continue;
+    }
+    if (!poseFactoryOwners.has(name)) {
+      fail(`${name} calls the Pose route factory (AL-0)`);
+    }
+    ownersNamingFactory += 1;
+  }
+  if (ownersNamingFactory !== poseFactoryOwners.size) {
+    fail(
+      "the Pose route factory or one of its qualification smokes is missing",
+    );
+  }
+  const sources = nonNativeRoots.flatMap((root) => listNonNativeSources(root));
+  if (sources.length === 0) {
+    fail("no Electron, Web Preview, or protocol sources found to scan");
+  }
+  for (const path of sources) {
+    const text = readFileSync(path, "utf8");
+    for (const token of nonNativePoseTokens) {
+      if (text.includes(token)) {
+        fail(`a non-native source names private Pose surface "${token}"`);
+      }
+    }
+  }
+}
 
 function checkDormancy() {
   for (const name of readdirSync(srcRoot)) {
@@ -210,6 +292,7 @@ function checkFixture() {
 }
 
 checkDormancy();
+checkPoseFactoryCallers();
 checkFixture();
 console.log("Pose envelope dormancy checks passed.");
 
@@ -218,6 +301,10 @@ console.log("Pose envelope dormancy checks passed.");
 const forbiddenOutput = [
   "LVK_E4B_SENTINEL_7f3a",
   "LVK_E4B_SESSION_SENTINEL_5d81",
+  // E4c S21: opaque native-style stderr content and its synthetic markers.
+  "LVK_E4C_R4_SENTINEL_9c27",
+  "native_stub.cc",
+  "lvk-e4c-synthetic",
   "poseResult",
   '"type"',
   "--model-asset-path",
@@ -314,8 +401,8 @@ function runEnvelopeSmoke(executable) {
   return total;
 }
 
-const sessionChecksFloor = 263;
-const sessionPattern = /^\[pose-session-smoke\] ok cases=19 checks=(\d+)\r?\n$/;
+const sessionChecksFloor = 289;
+const sessionPattern = /^\[pose-session-smoke\] ok cases=20 checks=(\d+)\r?\n$/;
 
 function runSessionSmoke(executable) {
   const result = run(executable, [], "session smoke");
@@ -441,7 +528,7 @@ function runS20(python, sessionSmoke) {
   expectClean(result, "S20");
   checkOutputHygiene(result, [python]);
   if (
-    !/^\[pose-session-smoke\] s20 ok exchanges=3\r?\n$/.test(
+    !/^\[pose-session-smoke\] s20 ok route=factory exchanges=3 strict-continuity=ok\r?\n$/.test(
       result.stdout ?? "",
     )
   ) {
@@ -469,7 +556,9 @@ if (!envelopeSmoke || !sessionSmoke) {
 const envelopeChecks = runEnvelopeSmoke(envelopeSmoke);
 console.log(`Pose envelope parser smoke passed (${envelopeChecks} checks).`);
 const sessionChecks = runSessionSmoke(sessionSmoke);
-console.log(`Pose session smoke passed (S01-S19, ${sessionChecks} checks).`);
+console.log(
+  `Pose session smoke passed (S01-S19, S21, ${sessionChecks} checks).`,
+);
 
 const python = resolvePython(process.argv[4]);
 if (!python) {
@@ -484,4 +573,6 @@ console.log(
   `Pose composer/parser parity passed (${parityCases.length} cases).`,
 );
 runS20(python, sessionSmoke);
-console.log("Pose session S20 (real E4a helper) passed.");
+console.log(
+  "Pose session S20 (real E4a helper through the Pose route factory) passed.",
+);

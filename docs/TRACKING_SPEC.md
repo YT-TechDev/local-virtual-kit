@@ -449,3 +449,33 @@ Values are never clamped, normalized, or repaired. The output is assigned only a
 - Ten lines from the real E4a composer parse field-for-field against an independent C++ table, including the 563-byte composable maximum. The PP1, PP2, and 563-byte texts are byte-identical to the fixtures, and the composer refuses PP3.
 - `tools/check-native-pose-envelope.mjs` runs all of the above in Linux and Windows Native CI, plus static checks that no production route references the Pose kind.
 - Not claimed: real-model execution, the route factory (E4c), the lane worker (E5), the coordinator (E6), MotionFrame v2 serialization (E7), or activation.
+
+## 13. Pose route factory (v0.16.0 E4c, dormant)
+
+Status: AL-0. `createMediaPipePoseHelperRouteConfig()` in `native/tracker-core/src/mediapipe_helper_route_config.h/.cpp` builds the complete trusted session configuration for the E4a Pose helper. No production caller, CLI flag, Electron setting, or coordinator invokes it; only deterministic qualification does.
+
+### 13.1 Configuration (Phase C R4)
+
+- Input: the existing `MediaPipeHelperRouteConfigInput` (interpreter, helper script, model asset, and native FNV library paths). It is not a configurable factory: result kind, lane, identity, and policies are fixed.
+- Output: `executablePath` is the interpreter. `ExactArguments` passes `-B <script> --model-asset-path <model> --native-fnv-library-path <library>` verbatim, with no shell and empty `extraArgs`. The ready identity is `mediapipe-pose-landmarker`, the result kind `Pose`, the cleanup lane `UpperBody`, and frame transport is on.
+- R4 gives the Pose factory the two overrides the Face factory already selects, with the same constants: `readyTimeoutMs` 10000 (`kMediaPipeHelperRouteReadyTimeoutMs`) and `BoundedOpaqueDiscard` (the existing 64 KiB per-session cap). Exactly these two factories select them. The generic defaults (ready 2000 ms, `StrictPrefixedDiagnostics`), every other timeout, and the opaque stderr handling itself are unchanged.
+- The factory launches nothing, creates no thread or frame, reads no model, loads no library, and makes no filesystem or network query.
+
+### 13.2 Path rules
+
+- All four paths: non-empty, at most 4096 bytes, and no byte 0x00-0x1F or 0x7F (the Face rules), plus the E4a-R1 lexical local-absolute form.
+- Windows: an ASCII drive letter, `:`, then `\` or `/`. UNC, `\?\`, `\.\`, `\??\`, root-relative, and drive-relative forms are rejected.
+- Linux: exactly one leading `/`. A leading `//` is rejected.
+- The library path also keeps the stricter native-loader rule: on Windows `X:\` and backslash-only, and on both platforms the exact filename (`lvk-fnv1a32.dll` or `liblvk-fnv1a32.so`). Native Core derives it only through the unchanged `resolveMediaPipeHelperNativeFnvLibraryPath()`; no CLI or configuration surface can supply it. The factory validates the value but does not authenticate the adjacent binary.
+- Deliberately stricter than E4a-R1: any control byte is rejected (E4a-R1 rejects only NUL, CR, and LF), and so is a path over 4096 bytes.
+- Lexical only: no normalization, canonicalization, symbolic-link resolution, or existence check. It cannot show that a mapped drive, symbolic link, reparse point, or mounted filesystem is physically local; those stay inside the trusted owner and environment boundary.
+- An unsupported platform always gets `std::nullopt`.
+- The Face factory's path acceptance set is unchanged. It still accepts what `std::filesystem::is_absolute` accepts, including UNC paths on Windows and `//` on Linux.
+
+### 13.3 Qualification and limits
+
+- `lvk-mediapipe-helper-route-config-smoke` adds the configuration, per-path rejection tables, E4a-R1 agreement, Face field-for-field and generic-default locks, the Face/Pose path divergence, and acceptance of the resolved library path. Windows Native CI now runs it as well as Linux.
+- `lvk-helper-pose-session-smoke` S21 runs the unmodified factory configuration against the synthetic self-exec child. READY after 2500 ms (between the 2000 ms generic and 10000 ms R4 budgets), preceded by unprefixed native-style stderr, is accepted. With exactly 65536 cumulative opaque bytes, exchanges succeed and STOP is clean, and a withheld result ends as `ResultTimeout`. With 65537 bytes the exchange fails closed with `MalformedMessage`. The sentinel inside those bytes never reaches any output.
+- S20 takes its configuration, unmodified, from the factory and runs the real E4a helper (fake NumPy/MediaPipe, real `lvk-fnv1a32`). A derived run with the strict stderr policy keeps E4b's evidence that the helper itself writes only prefixed diagnostics.
+- Static checks: `check-native-mediapipe-helper-route-config.mjs` requires each R4 override exactly once in each of the two factory bodies and nowhere else in the route source. `check-native-pose-envelope.mjs` allows the factory name only in its own sources and the two smokes, and rejects it, and the Pose ready identity, in Electron, Web Preview, and protocol sources.
+- Not claimed: production activation, containment (E0), the lane worker (E5), coordination (E6), MotionFrame v2 output (E7), Pose recovery, or real-model execution.
