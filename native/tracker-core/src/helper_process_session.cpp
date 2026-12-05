@@ -1456,6 +1456,17 @@ void releasePidOwnershipForTest(long long) {}
 // pid-reuse serialization to exercise.
 void setForceNextPidClaimPreparationFailure(bool) {}
 bool exercisePidClaimReuseForTest(long long) { return true; }
+// v0.16.0 E0b: the POSIX launch hardening has no Windows counterpart (no
+// launch mutex, fork, or Linux containment here), so these are inert.
+void setNextExecStatusInjectionForLane(ExecStatusInjection, CleanupLane) {}
+void setForceNextPidClaimPreparationFailureForLane(CleanupLane) {}
+void setNextChildSetupFault(ChildSetupFault, CleanupLane) {}
+void setNextPreExecStall(int, CleanupLane) {}
+void setNextLaunchDescriptorFailure(LaunchDescriptorFailure) {}
+void setNextExecutableInspectionFault(ExecutableInspectionFault) {}
+void setForceNextChildTerminateFailure(bool) {}
+PosixLaunchCounters posixLaunchCountersForTest() { return {}; }
+bool posixLaunchMutexHeldByThisThreadForTest() { return false; }
 long long durableChildProcessHandleCountForTest() {
   return g_durableChildProcessHandleCount.load(std::memory_order_acquire);
 }
@@ -1514,8 +1525,14 @@ bool exerciseWriterTeardownForTest() {
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#include <sys/xattr.h>
+#endif
 
 #include "helper_pid_claim_state.h"
 
@@ -1565,9 +1582,12 @@ void sleepMs(int milliseconds) {
   nanosleep(&request, nullptr);
 }
 
-// Checked close-on-exec setup. Returns false on any F_GETFD/F_SETFD failure
-// so the caller can abort launch before fork() rather than continue with a
-// partially-configured (and possibly exec-leaked) descriptor.
+#if !defined(__linux__)
+// Checked close-on-exec setup for the non-Linux POSIX fallback, which has no
+// atomic pipe2(O_CLOEXEC) and therefore runs inside the launch critical
+// section. Returns false on any F_GETFD/F_SETFD failure so the caller can
+// abort launch before fork() rather than continue with a partially-configured
+// (and possibly exec-leaked) descriptor.
 bool setCloexecChecked(int fd) {
   const int flags = fcntl(fd, F_GETFD, 0);
   if (flags < 0) {
@@ -1578,6 +1598,7 @@ bool setCloexecChecked(int fd) {
   }
   return fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0;
 }
+#endif
 
 void closeFdOnce(int& fd) {
   if (fd >= 0) {
@@ -1586,12 +1607,320 @@ void closeFdOnce(int& fd) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v0.16.0 Phase E / E0b (Phase C R5, OD-13; Phase C-R2 §5.1-§5.4, OD-11):
+// POSIX launch hardening.
+//
+//   - Every session pipe is created close-on-exec atomically on Linux
+//     (pipe2(O_CLOEXEC)); a failed pipe2 fails the launch, never falling back.
+//     Other POSIX platforms keep the checked pipe() + FD_CLOEXEC fallback,
+//     which is safe only because it runs inside the launch critical section.
+//   - Every session pipe descriptor is kept above the child's fixed
+//     descriptors (0, 1, 2 and the frame fd 3). No dup2 source can then be
+//     overwritten by an earlier dup2, and the private exec-status write end
+//     can never be overwritten by stdio or frame setup, whatever descriptors
+//     were closed when the launch began.
+//   - The complete argv and every value the child needs are prepared in the
+//     parent before fork (PosixLaunchPlan). The child runs only the bounded,
+//     noexcept runPosixLaunchChild(), which allocates nothing, constructs no
+//     container, logs nothing, throws nothing, and takes no lock.
+//   - One process-wide POSIX launch mutex is held from pipe creation until the
+//     parent has closed its child-side ends after fork(). It is released
+//     before the exec-status wait, the READY wait, helper I/O, bounded child
+//     cleanup, and any registry transfer. No registry or pid-claim lock is
+//     taken inside it, so it adds no lock-order edge. Windows has no launch
+//     mutex (every CreateProcess there passes a HANDLE_LIST).
+//
+// Residual (accepted, Phase C R1 §5.3): a concurrent child may transiently
+// hold this launch's close-on-exec parent-side descriptors between its own
+// fork and exec. They close at that child's exec. No fairness, lock-freedom,
+// or wall-clock bound is claimed for the mutex.
+// ---------------------------------------------------------------------------
+
+// Lowest descriptor number a session pipe may occupy in the parent at fork.
+constexpr int kMinLaunchPipeFd = kFrameTransportChildFd + 1;
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+// Test-only E0b state. Lane-scoped one-shots are indexed by CleanupLane.
+constexpr std::size_t kSeamLaneCount = 2;
+std::size_t seamLaneIndex(CleanupLane lane) {
+  return lane == CleanupLane::UpperBody ? 1 : 0;
+}
+std::atomic<int> g_nextExecStatusInjectionForLane[kSeamLaneCount] = {};
+std::atomic<bool> g_forceNextPidClaimPrepFailureForLane[kSeamLaneCount] = {};
+std::atomic<int> g_nextChildSetupFaultForLane[kSeamLaneCount] = {};
+std::atomic<int> g_nextPreExecStallMsForLane[kSeamLaneCount] = {};
+std::atomic<int> g_nextLaunchDescriptorFailure{0};
+std::atomic<int> g_nextExecutableInspectionFault{0};
+std::atomic<bool> g_forceNextChildTerminateFailure{false};
+std::atomic<long long> g_launchForkAttempts{0};
+std::atomic<long long> g_launchForksInsideCriticalSection{0};
+std::atomic<long long> g_launchDescriptorSetupsOutside{0};
+std::atomic<long long> g_launchDescriptorsWithoutCloexec{0};
+std::atomic<long long> g_launchRelocatedDescriptors{0};
+std::atomic<long long> g_launchLowDescriptorsAfterSetup{0};
+std::atomic<long long> g_launchExecWaitsEntered{0};
+std::atomic<long long> g_launchExecWaitsInside{0};
+std::atomic<long long> g_launchFailureCleanupsInside{0};
+std::atomic<long long> g_launchExecSuccess{0};
+std::atomic<long long> g_launchExecChildReported{0};
+std::atomic<long long> g_launchExecAmbiguous{0};
+std::atomic<long long> g_launchContained{0};
+std::atomic<long long> g_launchCredentialRejections{0};
+std::atomic<long long> g_durableKillRetries{0};
+// True while the calling thread holds the POSIX launch mutex.
+thread_local bool t_holdsPosixLaunchMutex = false;
+// Mirrors test_seam::ChildSetupFault in the plan the child reads.
+constexpr int kChildFaultParentDeathSignal = 1;
+constexpr int kChildFaultParentIdentity = 2;
+#endif
+
+// The process-wide POSIX launch mutex. std::mutex has a constexpr
+// constructor, so this is constant-initialized and usable from any launch.
+std::mutex g_posixLaunchMutex;
+
+// Scoped ownership of the launch mutex. acquire() never throws; release() is
+// idempotent and is also run by the destructor, so every early return after
+// acquire() leaves the critical section.
+class PosixLaunchCriticalSection {
+ public:
+  PosixLaunchCriticalSection() noexcept = default;
+  PosixLaunchCriticalSection(const PosixLaunchCriticalSection&) = delete;
+  PosixLaunchCriticalSection& operator=(const PosixLaunchCriticalSection&) =
+      delete;
+  ~PosixLaunchCriticalSection() { release(); }
+
+  bool acquire() noexcept {
+    try {
+      lock_.lock();
+    } catch (...) {
+      return false;
+    }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    t_holdsPosixLaunchMutex = lock_.owns_lock();
+#endif
+    return true;
+  }
+
+  void release() noexcept {
+    if (lock_.owns_lock()) {
+      lock_.unlock();
+    }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    t_holdsPosixLaunchMutex = false;
+#endif
+  }
+
+ private:
+  std::unique_lock<std::mutex> lock_{g_posixLaunchMutex, std::defer_lock};
+};
+
+// The session pipes, in creation order. The values mirror
+// test_seam::LaunchDescriptorFailure, whose Relocation stage follows them.
+enum class LaunchPipe : int {
+  Stdin = 1,
+  Stdout = 2,
+  Stderr = 3,
+  ExecStatus = 4,
+  Frame = 5,
+};
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+constexpr int kLaunchDescriptorRelocationFailure = 6;
+#endif
+
+#if defined(__linux__) && !defined(F_DUPFD_CLOEXEC)
+#error "E0b requires F_DUPFD_CLOEXEC on Linux (no weaker relocation path)"
+#endif
+
+// Moves `fd` to the lowest free descriptor >= kMinLaunchPipeFd, keeping it
+// close-on-exec, and closes the original.
+bool relocateAboveChildDescriptors(int& fd) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  int expected = kLaunchDescriptorRelocationFailure;
+  if (g_nextLaunchDescriptorFailure.compare_exchange_strong(expected, 0)) {
+    errno = EMFILE;
+    return false;
+  }
+#endif
+#if defined(F_DUPFD_CLOEXEC)
+  const int moved = fcntl(fd, F_DUPFD_CLOEXEC, kMinLaunchPipeFd);
+  if (moved < 0) {
+    return false;
+  }
+#else
+  const int moved = fcntl(fd, F_DUPFD, kMinLaunchPipeFd);
+  if (moved < 0) {
+    return false;
+  }
+  if (!setCloexecChecked(moved)) {
+    close(moved);
+    return false;
+  }
+#endif
+  close(fd);
+  fd = moved;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  g_launchRelocatedDescriptors.fetch_add(1);
+#endif
+  return true;
+}
+
+// Creates one session pipe inside the launch critical section. On success
+// both ends are close-on-exec and above the child's fixed descriptors. On
+// failure nothing is left open and both entries are -1.
+bool createLaunchPipe(int (&fds)[2], [[maybe_unused]] LaunchPipe which) {
+  fds[0] = -1;
+  fds[1] = -1;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (!t_holdsPosixLaunchMutex) {
+    g_launchDescriptorSetupsOutside.fetch_add(1);
+  }
+  int expected = static_cast<int>(which);
+  if (g_nextLaunchDescriptorFailure.compare_exchange_strong(expected, 0)) {
+    errno = EMFILE;
+    return false;
+  }
+#endif
+#if defined(__linux__)
+  // Atomic close-on-exec creation. No fallback on failure.
+  if (pipe2(fds, O_CLOEXEC) != 0) {
+    fds[0] = -1;
+    fds[1] = -1;
+    return false;
+  }
+#else
+  if (pipe(fds) != 0) {
+    fds[0] = -1;
+    fds[1] = -1;
+    return false;
+  }
+  if (!setCloexecChecked(fds[0]) || !setCloexecChecked(fds[1])) {
+    closeFdOnce(fds[0]);
+    closeFdOnce(fds[1]);
+    return false;
+  }
+#endif
+  for (int& fd : fds) {
+    if (fd < kMinLaunchPipeFd && !relocateAboveChildDescriptors(fd)) {
+      closeFdOnce(fds[0]);
+      closeFdOnce(fds[1]);
+      return false;
+    }
+  }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  for (const int fd : fds) {
+    const int flags = fcntl(fd, F_GETFD, 0);
+    if (flags < 0 || (flags & FD_CLOEXEC) == 0) {
+      g_launchDescriptorsWithoutCloexec.fetch_add(1);
+    }
+    if (fd < kMinLaunchPipeFd) {
+      g_launchLowDescriptorsAfterSetup.fetch_add(1);
+    }
+  }
+#endif
+  return true;
+}
+
+// Builds the child's argv in the parent: argv[0] is the executable path,
+// followed by `arguments` in order, then the null terminator. The pointers
+// refer to strings the caller keeps alive and unmodified until after fork().
+// Allocation failure is reported (never thrown) so the launch fails closed
+// before any descriptor or child exists.
+bool preparePosixLaunchArgv(
+    const std::string& executablePath,
+    const std::vector<std::string>& arguments,
+    std::vector<char*>& argvOut) noexcept {
+  try {
+    argvOut.clear();
+    argvOut.reserve(arguments.size() + 2);
+    argvOut.push_back(const_cast<char*>(executablePath.c_str()));
+    for (const std::string& argument : arguments) {
+      argvOut.push_back(const_cast<char*>(argument.c_str()));
+    }
+    argvOut.push_back(nullptr);
+  } catch (...) {
+    argvOut.clear();
+    return false;
+  }
+  return true;
+}
+
+// The single derivation of the plan's containment flag from the closed policy.
+bool launchRequestsParentDeathSignal(const HelperSessionConfig& config) {
+  return config.launchContainment ==
+         HelperLaunchContainment::LinuxParentDeathSignal;
+}
+
+#if defined(__linux__)
+// Phase C-R2 §5.2: PR_SET_PDEATHSIG is cleared on exec of a set-user-ID /
+// set-group-ID executable or one with file capabilities. Returns true only
+// when `path` is affirmatively free of S_ISUID, S_ISGID, and a
+// security.capability attribute. Any unexpected inspection failure is
+// treated as ineligible, never as proof of eligibility. Both calls follow
+// symbolic links, exactly as execv() does. Accepted residual (R2-R3): the
+// file can change between this check and exec; paths are local and
+// owner-supplied.
+bool executableEligibleForParentDeathSignal(const char* path) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  const int fault = g_nextExecutableInspectionFault.exchange(0);
+  if (fault != 0) {
+    return false;  // CapabilityPresent or InspectionError
+  }
+#endif
+  struct stat info{};
+  if (stat(path, &info) != 0) {
+    return false;
+  }
+  if ((info.st_mode & (S_ISUID | S_ISGID)) != 0) {
+    return false;
+  }
+  const ssize_t capabilityBytes =
+      getxattr(path, "security.capability", nullptr, 0);
+  if (capabilityBytes >= 0) {
+    return false;  // a capability attribute is present
+  }
+  // No attribute, or a file system without extended attributes, on which no
+  // file capability can exist. Anything else is unknown.
+  return errno == ENODATA || errno == ENOTSUP;
+}
+#endif
+
+// Everything the forked child reads. Prepared in the parent before fork() and
+// never modified afterwards; the child receives it only by const reference.
+struct PosixLaunchPlan {
+  char* const* argv = nullptr;  // argv[0] is the executable; null-terminated
+  int stdinFd = -1;             // child-side read end of the stdin pipe
+  int stdoutFd = -1;            // child-side write end of the stdout pipe
+  int stderrFd = -1;            // child-side write end of the stderr pipe
+  int frameFd = -1;             // child-side frame read end, or -1
+  int execStatusFd = -1;        // private exec-status write end (CLOEXEC)
+  bool parentDeathSignal = false;  // Linux containment requested
+  pid_t parentPid = -1;            // getpid() of the launching process
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  int testChildSetupFault = 0;
+  int testPreExecStallMs = 0;
+#endif
+};
+
+// LVK-E0B-CHILD-PATH-BEGIN
+// The forked child's only code before exec. Every call here is
+// async-signal-safe (dup2, fcntl, getppid, execv, write, _exit, and the
+// test-only poll) except Linux prctl(), on which this relies as a
+// Linux-specific direct system-call wrapper (Phase C-R2 §5.3, gate G-L1).
+// No allocation, container, logging, exception, or lock.
+
+// Reports `error` through the private exec-status pipe, then exits.
+[[noreturn]] void reportChildLaunchFailure(int execStatusFd, int error) noexcept {
+  const ssize_t ignored = write(execStatusFd, &error, sizeof(error));
+  (void)ignored;
+  _exit(127);
+}
+
 // Checked, EINTR-safe dup2. On success, also explicitly clears FD_CLOEXEC on
 // the destination: POSIX leaves FD_CLOEXEC untouched (a real dup2 would
-// clear it) when oldFd == newFd, which can otherwise leave a low-numbered
-// stdio/frame fd incorrectly closed across exec if a source pipe fd ever
-// aliases its destination.
-bool dup2Checked(int oldFd, int newFd) {
+// clear it) when oldFd == newFd. Session pipes are kept above the fixed child
+// descriptors, so that case does not arise; the check stays as a backstop.
+bool dup2Checked(int oldFd, int newFd) noexcept {
   while (true) {
     if (dup2(oldFd, newFd) == newFd) {
       const int flags = fcntl(newFd, F_GETFD, 0);
@@ -1610,6 +1939,55 @@ bool dup2Checked(int oldFd, int newFd) {
     return false;
   }
 }
+
+[[noreturn]] void runPosixLaunchChild(const PosixLaunchPlan& plan) noexcept {
+#if defined(__linux__)
+  if (plan.parentDeathSignal) {
+    // 1. Checked PR_SET_PDEATHSIG(SIGKILL). A failure is reported, never
+    //    ignored, so containment is never silently absent.
+    int armed = prctl(PR_SET_PDEATHSIG, static_cast<unsigned long>(SIGKILL),
+                      0UL, 0UL, 0UL);
+    int armError = errno;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (plan.testChildSetupFault == kChildFaultParentDeathSignal) {
+      armed = -1;
+      armError = EINVAL;
+    }
+#endif
+    if (armed != 0) {
+      reportChildLaunchFailure(plan.execStatusFd, armError);
+    }
+    // 2. The launching process may have died before step 1 armed the signal.
+    pid_t parent = getppid();
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (plan.testChildSetupFault == kChildFaultParentIdentity) {
+      parent = -1;
+    }
+#endif
+    if (parent != plan.parentPid) {
+      reportChildLaunchFailure(plan.execStatusFd, ESRCH);
+    }
+  }
+#endif
+  // 3. The three stdio ends, and the fixed frame fd when enabled.
+  if (!dup2Checked(plan.stdinFd, STDIN_FILENO) ||
+      !dup2Checked(plan.stdoutFd, STDOUT_FILENO) ||
+      !dup2Checked(plan.stderrFd, STDERR_FILENO) ||
+      (plan.frameFd >= 0 &&
+       !dup2Checked(plan.frameFd, kFrameTransportChildFd))) {
+    reportChildLaunchFailure(plan.execStatusFd, errno);
+  }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (plan.testPreExecStallMs > 0) {
+    poll(nullptr, 0, plan.testPreExecStallMs);
+  }
+#endif
+  // 4. Exec. On success the CLOEXEC exec-status pipe closes, which the parent
+  //    observes as EOF; on failure errno is reported.
+  execv(plan.argv[0], plan.argv);
+  reportChildLaunchFailure(plan.execStatusFd, errno);
+}
+// LVK-E0B-CHILD-PATH-END
 
 // Reads exactly `length` bytes from `fd`, accumulating across multiple
 // read() calls (a single read() is not guaranteed to deliver the full count
@@ -1715,6 +2093,15 @@ ChildCleanupOutcome killAndReapBounded(pid_t& pid, int deadlineMs) {
   if (pid < 0) {
     return ChildCleanupOutcome::NoChild;
   }
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // E0b test-only: model a failed termination request. No kill is issued and
+  // nothing is reaped; the caller keeps ownership exactly as for a real
+  // kill() failure.
+  if (g_forceNextChildTerminateFailure.exchange(false)) {
+    return ChildCleanupOutcome::TerminateFailed;
+  }
+#endif
 
   bool killDelivered = false;
   while (true) {
@@ -1938,6 +2325,9 @@ class PidCleanup : public PendingCleanup {
       // reap below is the sole release confirmation. Issued OUTSIDE
       // ownedPidMutex(): the child is still owned (unreaped, so the OS cannot
       // have recycled its pid), so signalling it needs no set serialization.
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_durableKillRetries.fetch_add(1);
+#endif
       if (kill(pid_, SIGKILL) == 0) {
         killDelivered_ = true;
       }
@@ -2096,9 +2486,44 @@ LaunchResult platformLaunch(
   // to claim pid ownership, so an unresolved shutdown's transfer never
   // allocates after the child exists. Any allocation failure here is still
   // strictly before fork(). The local reservation rolls back.
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // E0b test-only: the lane-scoped equivalent of a failed prepareClaim().
+  if (g_forceNextPidClaimPrepFailureForLane[seamLaneIndex(config.transportLane)]
+          .exchange(false)) {
+    return LaunchResult::FailedBeforeChild;
+  }
+#endif
   if (!fallback.entry->prepareClaim()) {
     return LaunchResult::FailedBeforeChild;
   }
+
+  // v0.16.0 E0b: the child's argv storage, built before fork(). It points
+  // into config.executablePath and `arguments`, which stay alive and
+  // unmodified for the whole launch. Allocation failure fails closed here.
+  std::vector<char*> argv;
+  if (!preparePosixLaunchArgv(config.executablePath, arguments, argv)) {
+    return LaunchResult::FailedBeforeChild;
+  }
+
+  // v0.16.0 E0b: the closed containment policy. start() has already rejected
+  // an unsupported value and any policy unavailable on this platform, so on
+  // non-Linux POSIX this is always false.
+  const bool parentDeathSignal = launchRequestsParentDeathSignal(config);
+#if defined(__linux__)
+  // Credential-changing executables are rejected before fork, outside the
+  // launch critical section (the inspection may touch the file system).
+  if (parentDeathSignal &&
+      !executableEligibleForParentDeathSignal(config.executablePath.c_str())) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_launchCredentialRejections.fetch_add(1);
+#endif
+    return LaunchResult::FailedBeforeChild;
+  }
+#else
+  if (parentDeathSignal) {
+    return LaunchResult::FailedBeforeChild;  // never downgraded
+  }
+#endif
 
   int stdinPipe[2] = {-1, -1};
   int stdoutPipe[2] = {-1, -1};
@@ -2119,42 +2544,55 @@ LaunchResult platformLaunch(
     closeFdOnce(framePipe[1]);
   };
 
-  if (pipe(stdinPipe) != 0) {
+  // v0.16.0 E0b: the launch critical section. It covers descriptor creation,
+  // fork(), and the parent's closing of the child-side ends, so no concurrent
+  // launch can fork while this launch's child-side ends exist. Every return
+  // below releases it (destructor); the parent releases it explicitly before
+  // any wait. Taken after every registry and pid-claim lock has been released.
+  PosixLaunchCriticalSection critical;
+  if (!critical.acquire()) {
     return LaunchResult::FailedBeforeChild;
   }
-  if (pipe(stdoutPipe) != 0 || pipe(stderrPipe) != 0 ||
-      pipe(execErrPipe) != 0) {
-    closeAll();
-    return LaunchResult::FailedBeforeChild;
-  }
-  if (enableFrameTransport && pipe(framePipe) != 0) {
+
+  // Every session pipe is close-on-exec from creation (atomically on Linux)
+  // and above the child's fixed descriptors, so only the three stdio
+  // descriptors (and the fixed frame fd, when enabled), re-established by the
+  // child's dup2, survive exec. The exec-status write end in particular must
+  // close on a successful exec, or the parent would wait for EOF instead of
+  // observing it promptly. Any failure aborts the launch before fork().
+  if (!createLaunchPipe(stdinPipe, LaunchPipe::Stdin) ||
+      !createLaunchPipe(stdoutPipe, LaunchPipe::Stdout) ||
+      !createLaunchPipe(stderrPipe, LaunchPipe::Stderr) ||
+      !createLaunchPipe(execErrPipe, LaunchPipe::ExecStatus) ||
+      (enableFrameTransport &&
+       !createLaunchPipe(framePipe, LaunchPipe::Frame))) {
     closeAll();
     return LaunchResult::FailedBeforeChild;
   }
 
-  // All pipe fds must be CLOEXEC so none leak across exec except the three
-  // stdio descriptors (and the fixed frame fd, when enabled), which are
-  // re-established via dup2Checked. This is checked and aborts launch before
-  // fork() on any failure: the exec-error pipe's write end is especially
-  // important here -- if it were not reliably close-on-exec, a successful
-  // exec would leave it open in the child and the parent would wait
-  // indefinitely for EOF instead of observing it promptly.
-  bool cloexecOk = true;
-  for (int fd : {stdinPipe[0], stdinPipe[1], stdoutPipe[0], stdoutPipe[1],
-                 stderrPipe[0], stderrPipe[1], execErrPipe[0], execErrPipe[1]}) {
-    if (!setCloexecChecked(fd)) {
-      cloexecOk = false;
-      break;
+  PosixLaunchPlan plan;
+  plan.argv = argv.data();
+  plan.stdinFd = stdinPipe[0];
+  plan.stdoutFd = stdoutPipe[1];
+  plan.stderrFd = stderrPipe[1];
+  plan.frameFd = enableFrameTransport ? framePipe[0] : -1;
+  plan.execStatusFd = execErrPipe[1];
+  plan.parentDeathSignal = parentDeathSignal;
+  plan.parentPid = getpid();
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  {
+    const std::size_t lane = seamLaneIndex(config.transportLane);
+    plan.testChildSetupFault = g_nextChildSetupFaultForLane[lane].exchange(0);
+    plan.testPreExecStallMs = g_nextPreExecStallMsForLane[lane].exchange(0);
+    if (plan.parentDeathSignal) {
+      g_launchContained.fetch_add(1);
+    }
+    g_launchForkAttempts.fetch_add(1);
+    if (t_holdsPosixLaunchMutex) {
+      g_launchForksInsideCriticalSection.fetch_add(1);
     }
   }
-  if (cloexecOk && enableFrameTransport) {
-    cloexecOk =
-        setCloexecChecked(framePipe[0]) && setCloexecChecked(framePipe[1]);
-  }
-  if (!cloexecOk) {
-    closeAll();
-    return LaunchResult::FailedBeforeChild;
-  }
+#endif
 
   const pid_t pid = fork();
   if (pid < 0) {
@@ -2163,43 +2601,11 @@ LaunchResult platformLaunch(
   }
 
   if (pid == 0) {
-    // Child: wire the three stdio ends (and the fixed frame fd, when
-    // enabled), then exec. Every dup2 is checked; on any failure, report the
-    // failure through the existing private exec-error pipe (mirroring the
-    // exec-failure path below) and terminate without ever calling execv or
-    // writing raw diagnostics to a public stream.
-    bool dupOk = dup2Checked(stdinPipe[0], STDIN_FILENO) &&
-                 dup2Checked(stdoutPipe[1], STDOUT_FILENO) &&
-                 dup2Checked(stderrPipe[1], STDERR_FILENO);
-    if (dupOk && enableFrameTransport) {
-      dupOk = dup2Checked(framePipe[0], kFrameTransportChildFd);
-    }
-    if (!dupOk) {
-      const int dupErrno = errno;
-      ssize_t ignored = write(execErrPipe[1], &dupErrno, sizeof(dupErrno));
-      (void)ignored;
-      _exit(127);
-    }
-
-    std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(config.executablePath.c_str()));
-    for (const std::string& argument : arguments) {
-      argv.push_back(const_cast<char*>(argument.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    execv(config.executablePath.c_str(), argv.data());
-
-    // exec failed: report errno to the parent through the CLOEXEC error pipe,
-    // then exit. On success this write never happens and the pipe closes on
-    // exec, which the parent observes as EOF.
-    const int execErrno = errno;
-    ssize_t ignored = write(execErrPipe[1], &execErrno, sizeof(execErrno));
-    (void)ignored;
-    _exit(127);
+    runPosixLaunchChild(plan);  // never returns
   }
 
-  // Parent: close the child-side ends and the write end of the error pipe.
+  // Parent: close the child-side ends and the write end of the error pipe,
+  // then leave the critical section before any wait.
   closeFdOnce(stdinPipe[0]);
   closeFdOnce(stdoutPipe[1]);
   closeFdOnce(stderrPipe[1]);
@@ -2207,6 +2613,14 @@ LaunchResult platformLaunch(
   if (enableFrameTransport) {
     closeFdOnce(framePipe[0]);
   }
+  critical.release();
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  g_launchExecWaitsEntered.fetch_add(1);
+  if (t_holdsPosixLaunchMutex) {
+    g_launchExecWaitsInside.fetch_add(1);
+  }
+#endif
 
   // Determine whether exec (and the child's dup2 setup) succeeded, bounded by
   // launchTimeoutMs. Clean EOF (readExactBounded == 0) => success. A full
@@ -2242,6 +2656,28 @@ LaunchResult platformLaunch(
     default:
       break;
   }
+  // E0b: the lane-scoped variant, consumed only by a launch on its lane.
+  switch (g_nextExecStatusInjectionForLane[seamLaneIndex(config.transportLane)]
+              .exchange(0)) {
+    case 1:  // Timeout
+    case 2:  // PartialEof
+    case 3:  // HardError
+      execOutcome = ExecOutcome::Ambiguous;
+      break;
+    default:
+      break;
+  }
+  switch (execOutcome) {
+    case ExecOutcome::Success:
+      g_launchExecSuccess.fetch_add(1);
+      break;
+    case ExecOutcome::ChildReportedFailure:
+      g_launchExecChildReported.fetch_add(1);
+      break;
+    case ExecOutcome::Ambiguous:
+      g_launchExecAmbiguous.fetch_add(1);
+      break;
+  }
 #endif
 
   // Shared post-fork failure cleanup: never begin the ready handshake unless
@@ -2256,6 +2692,11 @@ LaunchResult platformLaunch(
   // session-retained outcome left to represent: every path here is either
   // FailedChildReleased or FailedOwnershipTransferred.
   const auto failAfterChild = [&]() -> LaunchResult {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (t_holdsPosixLaunchMutex) {
+      g_launchFailureCleanupsInside.fetch_add(1);
+    }
+#endif
     pid_t deadChild = pid;
     const ChildCleanupOutcome outcome =
         killAndReapBounded(deadChild, kDefaultChildCleanupDeadlineMs);
@@ -2501,6 +2942,68 @@ void setNextExecStatusInjection(ExecStatusInjection injection) {
   g_nextExecStatusInjection.store(
       static_cast<int>(injection), std::memory_order_release);
 }
+// v0.16.0 E0b qualification seams (see the header).
+void setNextExecStatusInjectionForLane(
+    ExecStatusInjection injection, CleanupLane lane) {
+  g_nextExecStatusInjectionForLane[seamLaneIndex(lane)].store(
+      static_cast<int>(injection));
+}
+void setForceNextPidClaimPreparationFailureForLane(CleanupLane lane) {
+  g_forceNextPidClaimPrepFailureForLane[seamLaneIndex(lane)].store(true);
+}
+void setNextChildSetupFault(ChildSetupFault fault, CleanupLane lane) {
+  int value = 0;
+  switch (fault) {
+    case ChildSetupFault::None:
+      value = 0;
+      break;
+    case ChildSetupFault::ParentDeathSignalFailure:
+      value = kChildFaultParentDeathSignal;
+      break;
+    case ChildSetupFault::ParentIdentityMismatch:
+      value = kChildFaultParentIdentity;
+      break;
+  }
+  g_nextChildSetupFaultForLane[seamLaneIndex(lane)].store(value);
+}
+void setNextPreExecStall(int stallMs, CleanupLane lane) {
+  g_nextPreExecStallMsForLane[seamLaneIndex(lane)].store(
+      stallMs < 0 ? 0 : stallMs);
+}
+void setNextLaunchDescriptorFailure(LaunchDescriptorFailure stage) {
+  g_nextLaunchDescriptorFailure.store(static_cast<int>(stage));
+}
+void setNextExecutableInspectionFault(ExecutableInspectionFault fault) {
+  g_nextExecutableInspectionFault.store(static_cast<int>(fault));
+}
+void setForceNextChildTerminateFailure(bool enabled) {
+  g_forceNextChildTerminateFailure.store(enabled);
+}
+PosixLaunchCounters posixLaunchCountersForTest() {
+  PosixLaunchCounters counters;
+  counters.forkAttempts = g_launchForkAttempts.load();
+  counters.forksInsideCriticalSection =
+      g_launchForksInsideCriticalSection.load();
+  counters.descriptorSetupsOutsideCriticalSection =
+      g_launchDescriptorSetupsOutside.load();
+  counters.descriptorsWithoutCloexec = g_launchDescriptorsWithoutCloexec.load();
+  counters.relocatedDescriptors = g_launchRelocatedDescriptors.load();
+  counters.lowDescriptorsAfterSetup = g_launchLowDescriptorsAfterSetup.load();
+  counters.execWaitsEntered = g_launchExecWaitsEntered.load();
+  counters.execWaitsInsideCriticalSection = g_launchExecWaitsInside.load();
+  counters.failureCleanupsInsideCriticalSection =
+      g_launchFailureCleanupsInside.load();
+  counters.execSuccess = g_launchExecSuccess.load();
+  counters.execChildReportedFailure = g_launchExecChildReported.load();
+  counters.execAmbiguous = g_launchExecAmbiguous.load();
+  counters.containedLaunches = g_launchContained.load();
+  counters.credentialRejections = g_launchCredentialRejections.load();
+  counters.durableKillRetries = g_durableKillRetries.load();
+  return counters;
+}
+bool posixLaunchMutexHeldByThisThreadForTest() {
+  return t_holdsPosixLaunchMutex;
+}
 bool claimPidOwnershipForTest(long long pid) {
   return claimPidOwnership(static_cast<pid_t>(pid));
 }
@@ -2720,6 +3223,33 @@ void HelperProcessSession::testOnlySetLastRequestId(
 }
 
 namespace test_seam {
+// v0.16.0 E0b: the same argument selection and pre-fork argv preparation
+// platformLaunch() uses, without creating any descriptor or child.
+PosixLaunchPlanProbe inspectPosixLaunchPlanForTest(
+    const HelperSessionConfig& config) {
+  PosixLaunchPlanProbe probe;
+#ifndef _WIN32
+  std::vector<std::string> arguments;
+  std::vector<char*> argv;
+  if (!buildHelperChildArguments(config, arguments) ||
+      !preparePosixLaunchArgv(config.executablePath, arguments, argv)) {
+    return probe;
+  }
+  probe.built = true;
+  std::size_t index = 0;
+  while (index < argv.size() && argv[index] != nullptr) {
+    probe.argv.emplace_back(argv[index]);
+    ++index;
+  }
+  probe.terminated = index + 1 == argv.size();
+  probe.executableIsArgvZero =
+      !argv.empty() && argv[0] == config.executablePath.c_str();
+  probe.parentDeathSignal = launchRequestsParentDeathSignal(config);
+#else
+  (void)config;
+#endif
+  return probe;
+}
 // Shared (platform-independent) flag and throw site both live in this TU, so a
 // single definition here covers both platforms.
 void setForceNextGracefulStopThrow(bool enabled) {
@@ -2914,6 +3444,30 @@ bool isConsistentHelperResultConfiguration(const HelperSessionConfig& config) {
              config.enableFrameTransport;
   }
   return false;  // Unsupported enum value: reject before platformLaunch().
+}
+
+// v0.16.0 Phase E / E0b: closed launch-containment validity, checked before
+// child launch. Any value outside the closed set fails closed.
+bool isSupportedHelperLaunchContainment(HelperLaunchContainment containment) {
+  return containment == HelperLaunchContainment::None ||
+         containment == HelperLaunchContainment::LinuxParentDeathSignal;
+}
+
+// v0.16.0 Phase E / E0b: whether this platform can honor a supported policy.
+// LinuxParentDeathSignal exists only on Linux; elsewhere the request fails the
+// launch closed instead of silently launching without containment.
+bool isAvailableHelperLaunchContainment(HelperLaunchContainment containment) {
+  switch (containment) {
+    case HelperLaunchContainment::None:
+      return true;
+    case HelperLaunchContainment::LinuxParentDeathSignal:
+#if defined(__linux__)
+      return true;
+#else
+      return false;
+#endif
+  }
+  return false;
 }
 
 // The largest request id whose decimal text round-trips through the parser's
@@ -3206,6 +3760,22 @@ bool HelperProcessSession::start() {
   // as the checks above: MalformedMessage, no launch attempt).
   if (!isConsistentHelperResultConfiguration(config_)) {
     lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
+    state_ = HelperSessionState::Failed;
+    return false;
+  }
+
+  // v0.16.0 Phase E / E0b: validate the closed containment policy before
+  // launching a child. An out-of-range value is a malformed configuration
+  // (same shape as the checks above). A supported policy this platform cannot
+  // honor is a launch failure: the session fails closed with no launch
+  // attempt, and is never started without the requested containment.
+  if (!isSupportedHelperLaunchContainment(config_.launchContainment)) {
+    lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
+    state_ = HelperSessionState::Failed;
+    return false;
+  }
+  if (!isAvailableHelperLaunchContainment(config_.launchContainment)) {
+    lastDiagnostic_ = HelperDiagnosticCategory::LaunchFailure;
     state_ = HelperSessionState::Failed;
     return false;
   }

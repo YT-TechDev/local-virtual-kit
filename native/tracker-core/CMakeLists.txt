@@ -428,6 +428,29 @@ else()
   target_compile_options(lvk-helper-frame-transport-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# v0.16.0 Phase E / E0b: POSIX launch hardening and Linux child-contract
+# qualification (one case per process, driven by
+# tools/check-native-posix-launch.mjs). Seams are compiled into this target
+# only; no production target changes behavior.
+add_executable(lvk-helper-posix-launch-smoke
+  src/helper_frame_packet.cpp
+  src/helper_message.cpp
+  src/helper_posix_launch_smoke.cpp
+  src/helper_process_cleanup_registry.cpp
+  src/helper_process_session.cpp
+  src/mediapipe_helper_route_config.cpp
+)
+
+target_compile_features(lvk-helper-posix-launch-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-helper-posix-launch-smoke PRIVATE Threads::Threads)
+target_compile_definitions(lvk-helper-posix-launch-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+
+if(MSVC)
+  target_compile_options(lvk-helper-posix-launch-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-helper-posix-launch-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # E2: exercise the production registry with deterministic cleanup owners.
 add_executable(lvk-helper-cleanup-lane-smoke
   src/helper_cleanup_lane_smoke.cpp
