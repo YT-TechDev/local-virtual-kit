@@ -31,6 +31,8 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -151,7 +153,22 @@ struct HelperOptions {
   // exit or the pipe's block-buffer filling. 0 (default) preserves existing
   // near-instant session result behavior.
   int sessionResultDelayMs = kDefaultSessionResultDelayMs;
+  // v0.16.0 Phase E / E0b (T-F03-1): POSIX-only, session-mode-only inherited
+  // descriptor check. When >= 0, the helper counts its open descriptors >= 3
+  // before ready, reports the count on one fixed "[helper] " line (a number
+  // only: no path or descriptor identity), and exits 3 without ready when the
+  // count differs. -1 (default) disables it.
+  int sessionExpectOpenFds = -1;
+  // v0.16.0 Phase E / E0b (T-R2-03-3/5): session-mode-only. After ready, the
+  // helper stops reading control input and blocks (modelling a helper stuck
+  // in native code), so neither a stop line nor stdin EOF ends it. Bounded by
+  // kSessionNativeBlockMaxMs so the fixture can never outlive its test.
+  bool sessionNativeBlock = false;
 };
+
+// v0.16.0 Phase E / E0b: bounds of the two test-only modes above.
+constexpr int kMaxSessionExpectOpenFds = 64;
+constexpr int kSessionNativeBlockMaxMs = 20000;
 
 // v0.13.0 (#580): upper bound for the deterministic opaque-stderr fault mode.
 // Large enough to exceed the 64 KiB session policy bound (and typical OS pipe
@@ -428,6 +445,16 @@ void printUsage(std::ostream &output) {
          << kMaxSessionResultDelayMs << " (default "
          << kDefaultSessionResultDelayMs
          << "). It stays synthetic only and is not a MotionFrame.\n";
+  output << "--session-expect-open-fds N (v0.16.0 E0b) is a POSIX-only "
+            "test-only session-mode flag: before ready the helper counts its "
+            "open descriptors >= 3, reports the count on one \"[helper] \" "
+            "line, and exits 3 without ready unless it equals N (0 to "
+         << kMaxSessionExpectOpenFds << ").\n";
+  output << "--session-native-block (v0.16.0 E0b) is a test-only "
+            "session-mode flag: after ready the helper stops reading control "
+            "input and blocks, so neither a stop line nor stdin EOF ends it, "
+            "for at most "
+         << kSessionNativeBlockMaxMs << " ms.\n";
   output << "--session-ready-source-mediapipe (v0.13.0, #556) is a "
             "deterministic test-only session-mode flag that changes only the "
             "\"source\" value emitted on the session's \"ready\" line from "
@@ -678,6 +705,29 @@ bool parseHelperOptions(int argc, char *argv[], HelperOptions &options) {
     }
     if (argument == "--session-oversized-stderr") {
       options.sessionOversizedStderr = true;
+      continue;
+    }
+    if (argument == "--session-expect-open-fds") {
+      if (argIndex + 1 >= argc) {
+        std::cerr << "Missing value for --session-expect-open-fds.\n";
+        printUsage(std::cerr);
+        return false;
+      }
+      int expectedOpenFds = 0;
+      if (!parseIntInRange(
+              argv[argIndex + 1], 0, kMaxSessionExpectOpenFds,
+              expectedOpenFds)) {
+        std::cerr << "Invalid value for --session-expect-open-fds: "
+                  << argv[argIndex + 1] << "\n";
+        printUsage(std::cerr);
+        return false;
+      }
+      options.sessionExpectOpenFds = expectedOpenFds;
+      ++argIndex;
+      continue;
+    }
+    if (argument == "--session-native-block") {
+      options.sessionNativeBlock = true;
       continue;
     }
 
@@ -1090,8 +1140,61 @@ void emitOversizedStderrLine() {
 // request, until a parent stop request or stdin EOF. stdout is flushed after
 // every protocol line so the parent's bounded reads observe them promptly. All
 // stderr uses the safe "[helper] " diagnostic prefix.
+#ifndef _WIN32
+// v0.16.0 Phase E / E0b: the number of open descriptors >= 3 in this process,
+// or -1 if it cannot be determined. Linux lists /proc/self/fd (excluding the
+// listing's own descriptor); elsewhere a bounded F_GETFD scan is used.
+int countOpenDescriptorsAboveStdio() {
+  if (DIR *directory = opendir("/proc/self/fd")) {
+    const int ownFd = dirfd(directory);
+    int count = 0;
+    while (const dirent *entry = readdir(directory)) {
+      char *end = nullptr;
+      const long value = std::strtol(entry->d_name, &end, 10);
+      if (end == entry->d_name || *end != '\0') {
+        continue;  // "." and ".."
+      }
+      if (value >= 3 && value != ownFd) {
+        ++count;
+      }
+    }
+    closedir(directory);
+    return count;
+  }
+  const long limit = sysconf(_SC_OPEN_MAX);
+  const int scanLimit =
+      limit <= 0 ? 4096 : (limit > 65536 ? 65536 : static_cast<int>(limit));
+  int count = 0;
+  for (int fd = 3; fd < scanLimit; ++fd) {
+    if (fcntl(fd, F_GETFD) != -1) {
+      ++count;
+    }
+  }
+  return count;
+}
+#endif
+
 int runSyntheticHelperSession(const HelperOptions &options) {
   std::cerr << "[helper] session: starting (source=synthetic-helper)\n";
+
+  // v0.16.0 Phase E / E0b (T-F03-1): inherited-descriptor check, before any
+  // other session work could open a descriptor.
+  if (options.sessionExpectOpenFds >= 0) {
+#ifdef _WIN32
+    std::cerr << "[helper] session: descriptor check is POSIX-only "
+                 "(reason=synthetic-session-open-fds-unsupported)\n";
+    return 1;
+#else
+    const int openFds = countOpenDescriptorsAboveStdio();
+    std::cerr << "[helper] session: open-fds=" << openFds
+              << " expected=" << options.sessionExpectOpenFds << "\n";
+    if (openFds != options.sessionExpectOpenFds) {
+      std::cerr << "[helper] session: inherited descriptor mismatch "
+                   "(reason=synthetic-session-open-fds-mismatch)\n";
+      return 3;
+    }
+#endif
+  }
 
   // v0.13.0 (#534): resolve the private frame endpoint once, before any
   // ready/request handling, when frame mode was requested. The numeric
@@ -1135,6 +1238,21 @@ int runSyntheticHelperSession(const HelperOptions &options) {
     // write; the parent must stay alive and fail closed.
     std::cerr << "[helper] session: exiting after ready "
                  "(reason=synthetic-session-exit-after-ready)\n";
+    return 0;
+  }
+
+  if (options.sessionNativeBlock) {
+    // v0.16.0 Phase E / E0b: never read control input again, so neither a
+    // stop line nor stdin EOF ends this process; only a signal or the fixed
+    // bound does.
+    std::cerr << "[helper] session: blocking without control input "
+                 "(reason=synthetic-session-native-block)\n";
+    std::cerr.flush();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(kSessionNativeBlockMaxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     return 0;
   }
 
