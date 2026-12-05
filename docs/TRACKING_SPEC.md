@@ -506,7 +506,7 @@ Status: AL-0. E0a fixes a pre-existing POSIX defect (Phase C R7, OD-16). It is i
 
 Status: AL-0. E0b implements Phase C R5 (OD-13) and the bounded E0b part of R6 / C-R2 §5 (OD-11). No production route, CLI flag, environment variable, Electron setting, or public API selects containment, and `kMultiRegionQualifiedPlatforms` is neither introduced nor changed (it does not exist on the base). Platform qualification stays with E6-Q.
 
-E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership of a child whose launch-time transfer failed, conditional on completing the whole ownership lifecycle; §15.3), OD-E0b-R2-02 (an undelivered child notification stays `NoFailureReported`; §15.2), OD-E0b-R2-03 (native ELF only, on the containment-enabled path only; §15.2), and OD-E0b-R2-04 (explicit target-scoped immediate binding; §15.6). E0b-R2-C closeout: OD-E0b-R2-C-01 (bounded residual-risk acceptance for four invariant-breaking ownership outcomes; §15.3).
+E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership of a child whose launch-time transfer failed, conditional on completing the whole ownership lifecycle; §15.3), OD-E0b-R2-02 (an undelivered child notification stays `NoFailureReported`; §15.2), OD-E0b-R2-03 (native ELF only, on the containment-enabled path only; §15.2), and OD-E0b-R2-04 (explicit target-scoped immediate binding; §15.6). E0b-R2-C closeout: OD-E0b-R2-C-01 (bounded residual-risk acceptance for four invariant-breaking ownership outcomes; §15.3). E0b-R closeout: OD-E0b-R-01 (combined G-L1 evidence accepted for the reference libc, for the current E0b merge gate only; §15.6). The independent runtime qualification is recorded in §15.8.
 
 ### 15.1 Launch hardening (R5)
 
@@ -716,14 +716,83 @@ Recorded by Native CI `linux-posix-launch` (run 47519432054, commit `bf6bbda`; t
     - OpenCV build: 8 configured and linked with the option; the 3 that were built pass the ELF checks.
     - `linux-posix-launch`: `lvk-tracker-core` (86 jump-slot relocations) and the smoke (96) pass. The caller binding (production and instrumented) is OK.
     - MB22 negative control: the isolated copy's link command carried `-Wl,-z,lazy`, and both ELF files lost `BIND_NOW` and `FLAGS_1 NOW` and gained a `.got.plt` outside `GNU_RELRO`. An explicit link option overrides the toolchain default, so immediate binding now rests on the project's explicit option.
+- Owner decision OD-E0b-R-01 (adopted, E0b-R closeout):
+  - The owner accepts combined G-L1 evidence for the exact reference libc above (Ubuntu 26.04.1, GCC 15.2, glibc `2.43-2ubuntu2.7`, x86-64-v3 variant, sha256 `883d187b…191126`, build ID `86304dcc…b3ccc64a`). It replaces an additional independent runtime execution against that libc, for the current E0b merge gate only.
+  - The combined evidence consists of five parts:
+    1. GitHub-hosted Linux CI qualification of the reference libc: source, disassembly, explicit immediate binding, and actual caller binding. Candidate `a2c2241`, Native CI run 47550823759, observed the exact libc identity, the G-L1 source and disassembly checks, the production and uninstrumented test-seam caller binding, and explicit immediate binding all OK.
+    2. Independent verification that the reference libc binary and its distribution source are identical, retrieved through signed archive metadata.
+    3. Independent reproduction of the static G-L1 checker result for the reference libc (the unmodified checker exited 0).
+    4. Independent caller-binding qualification in a separate Cloud Linux environment.
+    5. Independent execution of the remaining Linux runtime requirements (§15.8).
+  - The reference libc was not loaded or executed in the independent environment. Independent end-to-end runtime qualification of the reference libc was not performed.
+  - The decision does not establish G-L1 for glibc 2.39 or for any other unqualified libc. It does not establish general POSIX async-signal-safety, and it does not authorize production containment. AL-0 remains mandatory.
+- Independent environment, G-L1 NOT ESTABLISHED (E0b-R):
+  - Environment: Ubuntu 24.04.5 LTS, x86_64, kernel `6.18.44-fc-v1252`, GCC 13.3.0, GNU ld 2.42, CMake 3.28.3, Node.js v22.23.5, glibc `2.39-0ubuntu8.12` (build ID `8cebda42d140fc2b09639f8b13a5d5f2e617ef09`).
+  - Its loaded `prctl` is a different wrapper from the reference syscall-template implementation, and it includes a stack-protector failure call path.
+  - The unmodified `--g-l1` exited 1, with `no-call` and `errno-single-tls-store-present` both FAILED. This is recorded as G-L1 NOT ESTABLISHED, not as a pass.
+  - The failure alone does not show that the wrapper is unsafe. Equally, passing caller binding and runtime smoke tests does not qualify it.
+  - No production defect was established.
 - Not claimed: async-signal-safety of `prctl` in general (POSIX does not list it), or any property of another libc build. `tools/check-native-posix-launch.mjs --g-l1` re-derives the definition in sysdeps search order and re-checks the disassembly on every CI run.
 
 ### 15.7 Limits
 
-- A real `security.capability` fixture needs privilege. Unprivileged `setxattr` failing with `EPERM` is reported as `environment-blocked` (`insufficient-permission`), and `ENOTSUP` as `fs-unsupported`. Any other error fails the case, and a blocked fixture is never a pass. The rejection of a real attribute is therefore not demonstrated end to end. It remains an outstanding E0b-R requirement. It is neither a pass nor evidence that the file system lacks support.
+- A real `security.capability` fixture needs privilege. Unprivileged `setxattr` failing with `EPERM` is reported as `environment-blocked` (`insufficient-permission`), and `ENOTSUP` as `fs-unsupported`. Any other error fails the case, and a blocked fixture is never a pass.
+  - On GitHub-hosted CI the case stays ENVIRONMENT-BLOCKED (`EPERM`). That record is not relabeled.
+  - The E0b-R requirement for real-attribute rejection is closed as PASS by the independent Cloud execution (§15.8).
 - The real classifier is exercised with injected inspection results (a size, `EIO`, `EACCES`, `ENODATA`, `ENOTSUP`). Set-user-ID, set-group-ID, script, non-ELF, foreign ELF, truncated ELF, symbolic link, directory, and missing-path fixtures are real. A set-user-ID or set-group-ID fixture that cannot be created fails the case.
 - Accepted residual risk (OD-E0b-R2-C-01, §15.3): four ownership outcomes occur under a broken claim-node invariant combined with a failed bounded termination or reap. They remain reproduced, visible, and not passed. Reassess the decision on any trigger listed in §15.3.
 - T-F03-2 and T-R2-03-3 use an `UpperBody`-lane synthetic helper as the Pose stand-in. T-R2-03-5 uses a Face-lane helper launched by a separate intermediate process; the lane does not affect parent-death delivery. Integration with the E5 lane worker and the E6 coordinator is deferred to those units.
 - The allocator-contention stress (1000 launches, zero `Ambiguous`) is probabilistic evidence, not proof. Removing the launch mutex (MB05) is detected by the critical-section counters; with atomic `O_CLOEXEC` no inheritance difference was observed in 200 iterations.
 - Containment covers the direct helper only. Descendants, third-party native libraries (R2-R4), an `execv` of a file changed after the eligibility check (R2-R3), `binfmt_misc` registrations that claim native ELF, and LSM exec transitions are accepted residuals.
-- Linux qualification is CI-only (GitHub-hosted runner). No local or independent Linux runtime was used; independent E0b-R runtime qualification remains outstanding.
+- Linux evidence comes from two sources: GitHub-hosted CI, and the independent E0b-R Cloud execution (§15.8). No local Linux runtime was used. The only G-L1 records are the reference libc under OD-E0b-R-01 and glibc 2.39, which is NOT ESTABLISHED (§15.6).
+- Platform qualification is deferred to E6-Q. The owner's sequence is:
+  1. Establish the necessary safety invariants.
+  2. Complete the component implementation.
+  3. Integrate the complete system.
+  4. Reassess the guarantee boundaries against actual integrated behavior.
+  5. Complete the applicable platform qualification before production activation and stable release.
+- Before the production containment path is enabled, E6-Q requires:
+  - identification of the actual supported libc and platform;
+  - matching libc source and binary evidence;
+  - actual caller-binding qualification;
+  - integrated lifecycle and ownership evidence;
+  - resolution of any newly identified production defects.
+- No distribution or platform support commitment is made here. This deferral does not apply to known ordinary-path safety defects.
+
+### 15.8 Independent runtime qualification (E0b-R)
+
+The results below were reported by the independent E0b-R Cloud Linux session (environment in §15.6) for candidate `a2c2241`. They are not GitHub-hosted CI records, and the implementing session did not execute them. Candidate source integrity was reported unchanged.
+
+- Structure and build:
+  - S01–S20: 20/20.
+  - Self-tests: G-L1 10/10, compatibility 12/12, immediate binding 13/13, accepted residual 21/21.
+  - The uninstrumented build passed, with the production test seams absent.
+  - Explicit immediate binding and the relevant ELF protections: PASS.
+- Runtime:
+  - Concurrent launch 400/400.
+  - Direct stdout EOF 40/40.
+  - Concurrent failure isolation 80/80.
+  - Allocator contention: 1000 launches, 0 `Ambiguous`.
+  - Deadline boundary: 6 cases correct.
+  - Containment parent exit: within the 2000 ms deadline. The retained-writer and delayed-observation negative controls were detected.
+  - CLI exclusion: 3/3.
+  - No owned fixture process or directory remained.
+- Sanitizers:
+  - The ASan and UBSan positive controls were detected.
+  - The uninstrumented and ASan/UBSan suites each gave 18 cases passed, 1 accepted-residual case, and 0 environment-blocked, with 0 sanitizer reports.
+  - The four accepted outcomes of OD-E0b-R2-C-01 (`r2-o03-terminate-failed`, `r2-o03-reap-timeout`, `r2-o04-emergency-permanent`, `r2-o08-destructor`) matched their ids and observations exactly. They remain ACCEPTED RESIDUAL RISK, never PASS. The decision and its reassessment triggers are unchanged.
+- Compatibility: 6 cases × 3 combinations, 18/18 `raw-equal`, 0 normalized, termination equal.
+- Mutation and regression:
+  - MB01–MB22: 22/22 detected, with the controls passing before and after.
+  - E0a: 10/10, and 10/10 sanitized; M01–M03 detected.
+  - E2: 1206 checks in each of the uninstrumented and sanitized runs.
+  - The existing helper-lifecycle and Face focused checks: 10/10, exit 0.
+- Real `security.capability` (PASS):
+  - The environment already had the fixture capability; no privilege escalation was performed. A disposable synthetic fixture received the real attribute (`setxattr` returned 0; 20 bytes, empty capability set).
+  - The real eligibility inspection returned `fgetxattr` = 20, and the classifier reported `Present`. Syscall tracing distinguished this from an inspection error.
+  - The launch was rejected before fork:
+    - the fork count was unchanged;
+    - `credentialRejections` increased by 1;
+    - the cleanup disposition stayed `NotApplicable`.
+  - The normal control returned `ENODATA` and launched. Fixture cleanup was confirmed.
+- G-L1 is limited as described in §15.6. Any qualification outside OD-E0b-R-01 needs E6-Q.
