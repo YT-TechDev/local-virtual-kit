@@ -327,6 +327,20 @@ jobs:
           node "$GITHUB_WORKSPACE/tools/check-native-posix-launch.mjs" --g-l1 "$work/$root" "$RUNNER_TEMP/prctl.dis"
       - name: Qualification cases (uninstrumented) and T-F03-6 CLI exclusion
         run: node tools/check-native-posix-launch.mjs native/tracker-core/build/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --tracker native/tracker-core/build/lvk-tracker-core
+      - name: Baseline/candidate Face compatibility (MotionFrame v1)
+        run: |
+          set -euo pipefail
+          base=8f5d10ef5b983b6f1db61e6677ab1f96fdae9e22
+          git fetch --no-tags --depth=1 origin "$base"
+          work="$RUNNER_TEMP/baseline"
+          mkdir -p "$work"
+          git archive "$base" native/tracker-core | tar -x -C "$work"
+          cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+          cmake --build "$work/build" --target lvk-tracker-core lvk-synthetic-helper -j 4 > /dev/null
+          echo "candidate synthetic helper:"
+          node tools/check-native-posix-launch.mjs --compare-baseline "$work/build/lvk-tracker-core" native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
+          echo "baseline synthetic helper:"
+          node tools/check-native-posix-launch.mjs --compare-baseline "$work/build/lvk-tracker-core" native/tracker-core/build/lvk-tracker-core "$work/build/lvk-synthetic-helper"
       - name: Build ASan/UBSan smoke (isolated build directory)
         run: |
           set -euo pipefail

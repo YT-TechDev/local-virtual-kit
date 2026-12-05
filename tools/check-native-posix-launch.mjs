@@ -8,6 +8,7 @@
 //   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> --expect-detected <MBxx>
 //   node tools/check-native-posix-launch.mjs --apply-mutation <MBxx> <isolated-tree-root>
 //   node tools/check-native-posix-launch.mjs --g-l1 <libc-source-root> <prctl-disassembly.txt>
+//   node tools/check-native-posix-launch.mjs --compare-baseline <baseline-tracker> <candidate-tracker> <synthetic-helper>
 //
 // --static runs the structural checks (S01-S16) on this checkout or on
 // --root. Each runtime case of lvk-helper-posix-launch-smoke runs in its own
@@ -1412,6 +1413,116 @@ function runGl1(sourceRoot, disassemblyPath) {
 }
 
 // ---------------------------------------------------------------------------
+// Baseline/candidate Face compatibility (MotionFrame v1). Runs the same
+// arguments through both trackers and compares exit codes, MotionFrame
+// stdout, and stderr diagnostics. Raw equality is reported first; only if it
+// fails are timing fields normalized (timestampMs values, and numbers on
+// stderr lines that carry a millisecond unit), and that is reported
+// explicitly. Raw output is never printed.
+// ---------------------------------------------------------------------------
+function compareBaseline(baseline, candidate, helper) {
+  const missing = `${helper}.lvk-e0b-missing`;
+  const helperArgs = (extra) => [
+    "--tracking-backend",
+    "synthetic-helper",
+    "--helper-executable",
+    helper,
+    ...extra,
+  ];
+  const cases = [
+    ["default-face-pipeline", ["--frames", "5"]],
+    ["synthetic-helper-face", helperArgs(["--frames", "5"])],
+    [
+      "synthetic-helper-extra-arg",
+      helperArgs([
+        "--helper-arg",
+        "--session-result-delay-ms",
+        "--helper-arg",
+        "1",
+        "--frames",
+        "3",
+      ]),
+    ],
+    [
+      "synthetic-helper-ready-mismatch",
+      helperArgs([
+        "--helper-arg",
+        "--session-ready-source-mediapipe",
+        "--frames",
+        "3",
+      ]),
+    ],
+    [
+      "synthetic-helper-launch-failure",
+      [
+        "--tracking-backend",
+        "synthetic-helper",
+        "--helper-executable",
+        missing,
+        "--frames",
+        "3",
+      ],
+    ],
+    [
+      "helper-runtime-smoke",
+      ["--helper-runtime-smoke", helper, "--frames", "3"],
+    ],
+  ];
+  const runTracker = (tracker, argv) =>
+    spawnSync(tracker, argv, {
+      encoding: "utf8",
+      timeout: 60000,
+      windowsHide: true,
+    });
+  const scrub = (text) =>
+    (text ?? "")
+      .replaceAll(missing, "<missing-helper>")
+      .replaceAll(helper, "<helper>")
+      .split(/\r?\n/)
+      .filter((line) => line !== "");
+  const normalizeStdout = (lines) =>
+    lines.map((line) => line.replace(/"timestampMs":\d+/g, '"timestampMs":N'));
+  const normalizeStderr = (lines) =>
+    lines.map((line) =>
+      /\d+(\.\d+)?\s*ms\b|Ms=\d/.test(line)
+        ? line.replace(/\d+(\.\d+)?/g, "N")
+        : line,
+    );
+  const same = (a, b) =>
+    a.length === b.length && a.every((line, index) => line === b[index]);
+  let allEqual = true;
+  for (const [label, argv] of cases) {
+    const base = runTracker(baseline, argv);
+    const cand = runTracker(candidate, argv);
+    if (base.error || cand.error) {
+      fail(`compat ${label}: a tracker could not be run`);
+    }
+    const baseOut = scrub(base.stdout);
+    const candOut = scrub(cand.stdout);
+    const baseErr = scrub(base.stderr);
+    const candErr = scrub(cand.stderr);
+    const stdoutRaw = same(baseOut, candOut);
+    const stderrRaw = same(baseErr, candErr);
+    const stdoutNorm =
+      stdoutRaw || same(normalizeStdout(baseOut), normalizeStdout(candOut));
+    const stderrNorm =
+      stderrRaw || same(normalizeStderr(baseErr), normalizeStderr(candErr));
+    const exitEqual =
+      base.status === cand.status && base.signal === cand.signal;
+    const ok = exitEqual && stdoutNorm && stderrNorm;
+    allEqual &&= ok;
+    const frames = candOut.filter((line) =>
+      line.startsWith('{"schemaVersion":1,'),
+    ).length;
+    console.log(
+      `${PREFIX} compat ${label} exit-equal=${exitEqual ? "yes" : "no"} exit=${cand.status ?? cand.signal} motionframe-v1-lines=${frames} stdout=${stdoutRaw ? "raw-equal" : stdoutNorm ? "equal-after-timestampMs-normalization" : "DIFFERENT"} stderr=${stderrRaw ? "raw-equal" : stderrNorm ? "equal-after-ms-normalization" : "DIFFERENT"} stderr-lines=${candErr.length}`,
+    );
+  }
+  if (!allEqual) fail("baseline/candidate Face compatibility differs");
+  console.log(`${PREFIX} OK compat cases=${cases.length}`);
+}
+
+// ---------------------------------------------------------------------------
 // Entry.
 // ---------------------------------------------------------------------------
 const args = process.argv.slice(2);
@@ -1421,6 +1532,16 @@ if (args[0] === "--apply-mutation") {
 }
 if (args[0] === "--g-l1") {
   runGl1(args[1], args[2]);
+  process.exit(0);
+}
+if (args[0] === "--compare-baseline") {
+  const [baseline, candidate, helper] = args.slice(1).map((p) => resolve(p));
+  if (![baseline, candidate, helper].every((p) => p && existsSync(p))) {
+    fail(
+      "usage: --compare-baseline <baseline-tracker> <candidate-tracker> <synthetic-helper>",
+    );
+  }
+  compareBaseline(baseline, candidate, helper);
   process.exit(0);
 }
 if (args[0] === "--static") {
