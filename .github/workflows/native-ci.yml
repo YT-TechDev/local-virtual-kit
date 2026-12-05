@@ -123,3 +123,97 @@ jobs:
       # rules), with the smoke binary passed explicitly so it cannot be skipped.
       - run: cmake --build native/tracker-core/build --config Release --target lvk-mediapipe-helper-route-config-smoke
       - run: node tools/check-native-mediapipe-helper-route-config.mjs native/tracker-core/build/Release/lvk-mediapipe-helper-route-config-smoke.exe
+
+  # v0.16.0 Phase E / E0a (Phase C R7, T-F01-4): the POSIX pid-claim state must
+  # outlive the cleanup registry singleton. Every exit case runs in a fresh
+  # process that returns normally from main(); the deterministic lifetime
+  # witness and ASan/UBSan both observe the real static destruction. The
+  # synthetic helper is an uninstrumented fixture. Mutation controls run on
+  # isolated copies of the committed tree and must be detected.
+  linux-pid-claim-lifetime:
+    runs-on: ubuntu-latest
+    env:
+      LVK_SANITIZER_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+      LVK_SANITIZER_LINK_FLAGS: -fsanitize=address,undefined
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          uname -m
+          g++ --version | head -n 1
+          ldd --version | head -n 1
+          cmake --version | head -n 1
+          node --version
+          echo "compile flags: $LVK_SANITIZER_FLAGS"
+          echo "link flags: $LVK_SANITIZER_LINK_FLAGS"
+      - name: Build fixture and uninstrumented smokes
+        run: |
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --target lvk-synthetic-helper lvk-helper-frame-transport-smoke
+      - name: Exit cases (uninstrumented)
+        run: node tools/check-native-pid-claim-lifetime.mjs native/tracker-core/build/lvk-helper-frame-transport-smoke native/tracker-core/build/lvk-synthetic-helper
+      - name: Sanitizer runtime controls
+        run: |
+          set -euo pipefail
+          ctl="$RUNNER_TEMP/sanitizer-controls"
+          mkdir -p "$ctl"
+          cat > "$ctl/asan_use_after_free.cpp" <<'EOF'
+          int main() {
+            int* values = new int[4]{1, 2, 3, 4};
+            volatile int* alias = values;
+            delete[] values;
+            return alias[1];
+          }
+          EOF
+          cat > "$ctl/ubsan_signed_overflow.cpp" <<'EOF'
+          #include <climits>
+          int main(int argc, char**) {
+            int value = INT_MAX;
+            value += argc;
+            return value == 0;
+          }
+          EOF
+          g++ -std=c++17 $LVK_SANITIZER_FLAGS $LVK_SANITIZER_LINK_FLAGS -o "$ctl/asan_use_after_free" "$ctl/asan_use_after_free.cpp"
+          g++ -std=c++17 $LVK_SANITIZER_FLAGS $LVK_SANITIZER_LINK_FLAGS -o "$ctl/ubsan_signed_overflow" "$ctl/ubsan_signed_overflow.cpp"
+          export ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1
+          if "$ctl/asan_use_after_free" 2> "$ctl/asan.log"; then echo "ASan control was not detected"; exit 1; fi
+          grep -q 'ERROR: AddressSanitizer: heap-use-after-free' "$ctl/asan.log"
+          if "$ctl/ubsan_signed_overflow" 2> "$ctl/ubsan.log"; then echo "UBSan control was not detected"; exit 1; fi
+          grep -q 'runtime error: signed integer overflow' "$ctl/ubsan.log"
+          echo "sanitizer runtime controls: asan=heap-use-after-free-detected ubsan=signed-overflow-detected"
+      - name: Build ASan/UBSan smokes (isolated build directory)
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build-asan -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON "-DCMAKE_CXX_FLAGS=$LVK_SANITIZER_FLAGS" "-DCMAKE_EXE_LINKER_FLAGS=$LVK_SANITIZER_LINK_FLAGS"
+          cmake --build native/tracker-core/build-asan --target lvk-helper-frame-transport-smoke lvk-helper-cleanup-lane-smoke
+          for smoke in lvk-helper-frame-transport-smoke lvk-helper-cleanup-lane-smoke; do
+            nm native/tracker-core/build-asan/$smoke | grep -q '__asan_init'
+            nm native/tracker-core/build-asan/$smoke | grep -q '__ubsan_handle_'
+          done
+          echo "instrumentation present: asan + ubsan symbols in both smokes"
+      - name: Exit cases (ASan/UBSan)
+        run: node tools/check-native-pid-claim-lifetime.mjs native/tracker-core/build-asan/lvk-helper-frame-transport-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+      - name: Registry-only scoped smoke (ASan/UBSan)
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: native/tracker-core/build-asan/lvk-helper-cleanup-lane-smoke
+      - name: Mutation controls (isolated copies)
+        run: |
+          set -euo pipefail
+          production="native/tracker-core/src/helper_pid_claim_state.h native/tracker-core/src/helper_process_cleanup_registry.h native/tracker-core/src/helper_process_cleanup_registry.cpp native/tracker-core/src/helper_process_session.cpp"
+          before=$(sha256sum $production)
+          for mutation in M01 M02 M03; do
+            work="$RUNNER_TEMP/pid-claim-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-native-pid-claim-lifetime.mjs --apply-mutation "$mutation" "$work"
+            cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON "-DCMAKE_CXX_FLAGS=$LVK_SANITIZER_FLAGS" "-DCMAKE_EXE_LINKER_FLAGS=$LVK_SANITIZER_LINK_FLAGS" > /dev/null
+            cmake --build "$work/build" --target lvk-helper-frame-transport-smoke > /dev/null
+            node tools/check-native-pid-claim-lifetime.mjs "$work/build/lvk-helper-frame-transport-smoke" native/tracker-core/build/lvk-synthetic-helper --sanitized --expect-detected "$mutation"
+          done
+          after=$(sha256sum $production)
+          test "$before" = "$after"
+          git diff --exit-code -- native/tracker-core
+          echo "$after"
+          echo "production sources unchanged by the mutation controls"

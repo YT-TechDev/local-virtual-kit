@@ -479,3 +479,25 @@ Status: AL-0. `createMediaPipePoseHelperRouteConfig()` in `native/tracker-core/s
 - S20 takes its configuration, unmodified, from the factory and runs the real E4a helper (fake NumPy/MediaPipe, real `lvk-fnv1a32`). A derived run with the strict stderr policy keeps E4b's evidence that the helper itself writes only prefixed diagnostics.
 - Static checks: `check-native-mediapipe-helper-route-config.mjs` requires each R4 override exactly once in each of the two factory bodies and nowhere else in the route source. `check-native-pose-envelope.mjs` allows the factory name only in its own sources and the two smokes, and rejects it, and the Pose ready identity, in Electron, Web Preview, and protocol sources.
 - Not claimed: production activation, containment (E0), the lane worker (E5), coordination (E6), MotionFrame v2 output (E7), Pose recovery, or real-model execution.
+
+## 14. POSIX pid-claim static lifetime (v0.16.0 E0a)
+
+Status: AL-0. E0a fixes a pre-existing POSIX defect (Phase C R7, OD-16). It is independent of E0b–E0d, E5, and E6.
+
+### 14.1 Defect
+
+`PidCleanup` serializes pid claims, its claim-aware reap, and claim release on a process-wide mutex and set. Before E0a, both were function-local statics that were first constructed by `PidCleanup::prepareClaim()`. `platformLaunch()` obtains the registry singleton before that call, so the registry completed construction first. At normal exit the mutex and set could therefore be destroyed before the registry. The registry destructor's final drain (`PidCleanup::poll()` → `reapAndReleaseLocked()`) and the destruction of residual entries (`~PidCleanup()` → `releasePidOwnership()`) could then use the destroyed set.
+
+### 14.2 Correction
+
+- `native/tracker-core/src/helper_pid_claim_state.h` (private, POSIX-only) holds the single `PidClaimState`, one mutex and one set, behind the inline accessor `pid_claim_state::state()`. The session's `ownedPidMutex()` and `ownedPidSet()` resolve to it, so every claim operation uses the same objects.
+- On POSIX, the `HelperProcessCleanupRegistry` constructor calls `state()` before it completes. This applies to every registry, not just one launch call site. The state therefore finishes construction first, and its destruction begins only after the registry's destruction has completed: worker join, final drain, and residual entries ([basic.start.term]/3).
+- First-use initialization stays thread-safe under C++17. The state never calls into the registry, so there is no recursive initialization and no new lock-order edge (the registry mutex is still taken before the pid mutex). Nothing is leaked, no `atexit` handler is registered, and the constructor keeps its `noexcept` specification.
+- Unchanged: pre-fork claim-node allocation, allocation-free activation and commit, atomic reap-and-erase, duplicate and reuse protection, EINTR and ECHILD handling, kill delivery, E2 lane accounting, worker behavior, the final non-blocking drain, residual destruction, and every timeout. Windows behavior and the Windows class layout are unchanged. The registry-only smoke still links without the session translation unit.
+
+### 14.3 Qualification
+
+- The transport smoke's exit cases (`<helper> --exit-case <name>`) each run in a fresh process and return normally from `main()`, with no drain, `_exit`, or `abort`. `check-native-pid-claim-lifetime.mjs` runs them under a watchdog, each in its own process group. Cases: registry first (A01), pid state first (A02), identity (A03), concurrent first access (A04), empty registry (A05), T-F01-4 (A06), mixed Face/UpperBody entries (A07), a final poll that releases the claim (A08), residual destruction (A09), and a live worker joined at exit (A10).
+- A test-only lifetime witness, compiled into seam targets only, records construction of the pid state, construction completion and teardown steps of the registry, final-drain polls, residual destruction, registry destruction completion, and the start of pid-state destruction. Its storage is constant-initialized and trivially destructible. It reports fixed tokens and counts only.
+- The Linux Native CI job `linux-pid-claim-lifetime` runs the cases uninstrumented and with ASan/UBSan (fail-fast, LeakSanitizer enabled), after sanitizer runtime controls. It then builds isolated copies of the committed tree with three mutations, which must be detected: no initialization (M01), distinct session claim state (M02), and initialization only after registry construction (M03).
+- Not claimed: E0b–E0d, AG-CN01, G-L1, C-N04, AG-C, containment, termination of an unresolved child at parent exit, or any activation level above AL-0.

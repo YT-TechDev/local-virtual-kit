@@ -1517,6 +1517,8 @@ bool exerciseWriterTeardownForTest() {
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "helper_pid_claim_state.h"
+
 namespace lvk::tracker {
 
 namespace {
@@ -1758,14 +1760,13 @@ ChildCleanupOutcome killAndReapBounded(pid_t& pid, int deadlineMs) {
 // recycled by the OS, a second owner could otherwise reap an unrelated (or
 // a newly-launched) child. A pid's ownership is claimed exactly once at
 // transfer and released when its PidCleanup entry is destroyed.
-std::mutex& ownedPidMutex() {
-  static std::mutex m;
-  return m;
-}
-std::set<pid_t>& ownedPidSet() {
-  static std::set<pid_t> s;
-  return s;
-}
+//
+// v0.16.0 E0a (R7): the mutex and set are the single process-wide state in
+// helper_pid_claim_state.h, shared with HelperProcessCleanupRegistry. Its
+// constructor completes their construction first, so they outlive the
+// registry's final drain and residual entry destruction.
+using pid_claim_state::ownedPidMutex;
+using pid_claim_state::ownedPidSet;
 // Transient placeholder key used only to force one std::set node allocation
 // inside prepareClaim(): inserted and immediately extracted under the lock so
 // the resulting node's memory can be reused, post-fork, for the real pid
@@ -1902,6 +1903,9 @@ class PidCleanup : public PendingCleanup {
   }
 
   ~PidCleanup() override {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    pid_claim_state::witness::notePidCleanupDestroyed(pid_ >= 0);
+#endif
     if (pid_ >= 0) {
       releasePidOwnership(pid_);
     }
@@ -1912,6 +1916,18 @@ class PidCleanup : public PendingCleanup {
   }
 
   bool poll() override {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    const bool heldClaim = pid_ >= 0;
+    const bool resolved = pollOwnedPid();
+    pid_claim_state::witness::notePidCleanupPoll(heldClaim && resolved);
+    return resolved;
+#else
+    return pollOwnedPid();
+#endif
+  }
+
+ private:
+  bool pollOwnedPid() {
     if (pid_ < 0) {
       return true;
     }
@@ -1929,7 +1945,6 @@ class PidCleanup : public PendingCleanup {
     return reapAndReleaseLocked();
   }
 
- private:
   // Claim-aware reap: performs the confirming WNOHANG waitpid AND the matching
   // ownedPidSet() erase atomically inside ONE ownedPidMutex() critical section,
   // so no concurrent activateClaim() can ever observe this pid reaped-but-still-
@@ -2491,6 +2506,10 @@ bool claimPidOwnershipForTest(long long pid) {
 }
 void releasePidOwnershipForTest(long long pid) {
   releasePidOwnership(static_cast<pid_t>(pid));
+}
+// E0a: resolved exactly as PidCleanup resolves ownedPidSet() in this TU.
+const void* sessionPidClaimSetForTest() {
+  return &ownedPidSet();
 }
 void setForceNextPidClaimPreparationFailure(bool enabled) {
   g_forceNextPidClaimPrepFailure.store(enabled, std::memory_order_release);
