@@ -11,9 +11,17 @@
 // according to the parent-chosen frameTimestampMs only. It touches no
 // camera, file, model, or network.
 //
+// E4c (Phase C R4) adds S21 to the default mode: the same self-exec child,
+// launched with the unmodified configuration returned by the actual
+// createMediaPipePoseHelperRouteConfig() (this executable as the
+// "interpreter", a synthetic script marker selecting the R4 behavior). It
+// witnesses the approved ready timeout and bounded opaque stderr policy at
+// runtime.
+//
 // "--s20 <python> <fixture> <model-marker>" runs S20: the actual E4a Pose
-// helper session (pose_landmarker_helper_session.py) launched through the
-// existing ExactArguments route with fake NumPy/MediaPipe (test fixture
+// helper session (pose_landmarker_helper_session.py) launched with the
+// unmodified configuration returned by createMediaPipePoseHelperRouteConfig()
+// (E4c), with fake NumPy/MediaPipe (test fixture
 // pose_helper_session_fixture.py) and the real compiled lvk-fnv1a32 library
 // resolved exactly like lvk-tracker-core resolves it.
 //
@@ -31,6 +39,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -41,6 +50,8 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -52,6 +63,9 @@
 namespace {
 
 using lvk::tracker::CleanupLane;
+using lvk::tracker::createMediaPipePoseHelperRouteConfig;
+using lvk::tracker::kHelperOpaqueStderrMaxBytes;
+using lvk::tracker::MediaPipeHelperRouteConfigInput;
 using lvk::tracker::FramePixelView;
 using lvk::tracker::HelperDiagnosticCategory;
 using lvk::tracker::HelperInvocationMode;
@@ -429,6 +443,167 @@ int runChild(const std::string& ready) {
             requestId, ts, "observed", kObservedParts, ack,
             ordinalInference(requestId)));
         break;
+    }
+  }
+  writeLine(
+      "{\"type\":\"stopped\",\"schemaVersion\":1,\"reason\":\"session-eof\"}");
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// S21 child: launched through the actual Pose route factory (E4c, R4).
+// ---------------------------------------------------------------------------
+//
+// createMediaPipePoseHelperRouteConfig() yields the argv
+//   <interpreter> -B <script> --model-asset-path <model>
+//       --native-fnv-library-path <library>
+// S21 passes this executable as the interpreter and a synthetic script marker
+// that selects the behavior below. The marker, model, and library paths are
+// compared as text only; nothing is ever opened or loaded.
+
+// Strictly between the generic 2000 ms ready budget and the R4 10000 ms one.
+constexpr int kR4DelayedReadyMs = 2500;
+constexpr std::size_t kR4PreReadyOpaqueBytes = 16384;
+constexpr std::size_t kR4OpaqueMaxBytes =
+    static_cast<std::size_t>(kHelperOpaqueStderrMaxBytes);
+// Sensitive sentinel inside the child's opaque stderr bytes. It must never
+// reach any parent-visible diagnostic or this smoke's output.
+constexpr const char* kR4Sentinel = "LVK_E4C_R4_SENTINEL_9c27";
+constexpr long long kTsR4First = 450001;
+constexpr long long kTsR4Second = 450002;
+
+#ifdef _WIN32
+constexpr const char* kR4AcceptScript = "C:\\lvk-e4c-synthetic\\r4-accept.py";
+constexpr const char* kR4BoundaryScript =
+    "C:\\lvk-e4c-synthetic\\r4-boundary.py";
+constexpr const char* kR4OverflowScript =
+    "C:\\lvk-e4c-synthetic\\r4-overflow.py";
+constexpr const char* kR4ModelMarker = "C:\\lvk-e4c-synthetic\\pose.task";
+#else
+constexpr const char* kR4AcceptScript = "/lvk-e4c-synthetic/r4-accept.py";
+constexpr const char* kR4BoundaryScript = "/lvk-e4c-synthetic/r4-boundary.py";
+constexpr const char* kR4OverflowScript = "/lvk-e4c-synthetic/r4-overflow.py";
+constexpr const char* kR4ModelMarker = "/lvk-e4c-synthetic/pose.task";
+#endif
+
+// Unprefixed, native-library-style diagnostic bytes (no "[helper] " prefix),
+// exactly byteCount of them. stderr is in binary mode, so the count is exact.
+void emitR4OpaqueStderr(std::size_t byteCount) {
+  const std::string chunk =
+      std::string("W1205 00:00:00.000000 4242 native_stub.cc:17] ") +
+      kR4Sentinel + " opaque native diagnostic\n";
+  std::size_t remaining = byteCount;
+  while (remaining > 0) {
+    const std::size_t take =
+        remaining < chunk.size() ? remaining : chunk.size();
+    if (std::fwrite(chunk.data(), 1, take, stderr) != take) {
+      return;
+    }
+    remaining -= take;
+  }
+  std::fflush(stderr);
+}
+
+bool endsWithText(const std::string& value, const std::string& suffix) {
+  return value.size() >= suffix.size() &&
+      value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// accept:   16384 opaque bytes, READY after 2500 ms, then 49152 more bytes
+//           (65536 cumulative) and an observed result; later requests get
+//           noDetection.
+// boundary: 16384 bytes, READY, then 49152 more (65536 cumulative) and the
+//           result is withheld.
+// overflow: as boundary, with one additional byte (65537 cumulative).
+int runR4RouteChild(char** argv) {
+  if (std::string(argv[3]) != "--model-asset-path" ||
+      std::string(argv[4]) != kR4ModelMarker ||
+      std::string(argv[5]) != "--native-fnv-library-path" ||
+      !endsWithText(
+          argv[6], lvk::tracker::kMediaPipeHelperNativeFnvLibraryFileName)) {
+    return 1;
+  }
+  const std::string script = argv[2];
+  std::size_t requestOpaqueBytes = kR4OpaqueMaxBytes - kR4PreReadyOpaqueBytes;
+  bool delayReady = false;
+  bool withholdResult = true;
+  if (script == kR4AcceptScript) {
+    delayReady = true;
+    withholdResult = false;
+  } else if (script == kR4OverflowScript) {
+    requestOpaqueBytes += 1;
+  } else if (script != kR4BoundaryScript) {
+    return 1;
+  }
+#ifdef _WIN32
+  _setmode(_fileno(stderr), _O_BINARY);
+#endif
+  const FrameHandle frameHandle = resolveFrameHandle();
+  if (frameHandle == kInvalidFrameHandle) {
+    return 1;
+  }
+  emitR4OpaqueStderr(kR4PreReadyOpaqueBytes);
+  if (delayReady) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(kR4DelayedReadyMs));
+  }
+  writeLine(
+      std::string("{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\"") +
+      kMediaPipePoseLandmarkerReadySource + "\"}");
+
+  long long served = 0;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line.find("\"type\":\"stop\"") != std::string::npos) {
+      writeLine(
+          "{\"type\":\"stopping\",\"schemaVersion\":1,\"reason\":"
+          "\"session-stop\"}");
+      writeLine(
+          "{\"type\":\"stopped\",\"schemaVersion\":1,\"reason\":"
+          "\"session-stop\"}");
+      return 0;
+    }
+    if (line.find("\"type\":\"request\"") == std::string::npos) {
+      continue;
+    }
+    long long requestId = 0;
+    long long ts = 0;
+    if (!extractSignedField(line, "requestId", requestId) ||
+        !extractSignedField(line, "frameTimestampMs", ts)) {
+      return 1;
+    }
+    std::uint8_t headerBytes[lvk::tracker::kFramePacketHeaderBytes];
+    if (!readExactFrameBytes(frameHandle, headerBytes, sizeof(headerBytes))) {
+      return 1;
+    }
+    lvk::tracker::FramePacketHeader header;
+    if (lvk::tracker::decodeFramePacketHeader(
+            headerBytes, sizeof(headerBytes), header) !=
+        lvk::tracker::FramePacketDecodeStatus::Ok) {
+      return 1;
+    }
+    std::vector<std::uint8_t> payload(
+        static_cast<std::size_t>(header.payloadBytes));
+    if (!payload.empty() &&
+        !readExactFrameBytes(frameHandle, payload.data(), payload.size())) {
+      return 1;
+    }
+    const std::string ack = ackJson(
+        requestId, payload.size(),
+        lvk::tracker::fnv1a32(payload.data(), payload.size()));
+    ++served;
+    if (served == 1) {
+      emitR4OpaqueStderr(requestOpaqueBytes);
+      if (withholdResult) {
+        continue;  // never answered; wait for STOP or EOF
+      }
+      writeLine(poseLine(
+          requestId, ts, "observed", kObservedParts, ack,
+          ordinalInference(requestId)));
+    } else {
+      writeLine(poseLine(requestId, ts, "noDetection", "", ack, ""));
     }
   }
   writeLine(
@@ -1072,6 +1247,124 @@ void s19SentinelHygiene(const std::string& selfPath) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// S21: R4 policy through the actual Pose route factory (E4c).
+// ---------------------------------------------------------------------------
+
+// The unmodified factory configuration for this executable as the route's
+// "interpreter", with the real Native Core-resolved library path.
+std::optional<HelperSessionConfig> r4RouteConfig(
+    const std::string& selfPath, const char* scriptMarker) {
+  const std::optional<std::string> library =
+      lvk::tracker::resolveMediaPipeHelperNativeFnvLibraryPath();
+  if (!library) {
+    return std::nullopt;
+  }
+  MediaPipeHelperRouteConfigInput input;
+  input.pythonInterpreterPath = selfPath;
+  input.helperScriptPath = scriptMarker;
+  input.modelAssetPath = kR4ModelMarker;
+  input.nativeFnvLibraryPath = *library;
+  return createMediaPipePoseHelperRouteConfig(input);
+}
+
+// One withheld-result session: `expected` is ResultTimeout when the
+// cumulative opaque total stays within the bound, MalformedMessage when it
+// exceeds it.
+void expectR4WithheldResult(
+    const std::string& selfPath, const char* scriptMarker,
+    HelperDiagnosticCategory expected, const std::string& label) {
+  const std::optional<HelperSessionConfig> config =
+      r4RouteConfig(selfPath, scriptMarker);
+  expect(config.has_value(), label + ": factory configuration");
+  if (!config) {
+    return;
+  }
+  const TestFrame frame = makeFrame(4, 3);
+  HelperProcessSession session(*config);
+  bool started = false;
+  HelperPoseTrackOutcome outcome;
+  std::string outText;
+  std::string errText;
+  {
+    StreamCapture out(std::cout);
+    StreamCapture err(std::cerr);
+    started = session.start();
+    if (started) {
+      outcome = session.trackPoseWithFrame(kTsR4First, frame.view);
+    }
+    outText = out.str();
+    errText = err.str();
+  }
+  expect(started, label + ": starts after 16384 opaque bytes");
+  expect(!outcome.ok && isDefaultPoseResult(outcome.result),
+         label + ": nothing exposed");
+  expect(session.lastDiagnostic() == expected, label + ": category");
+  expect(session.state() == HelperSessionState::Failed, label + ": terminal");
+  expect(session.timingSnapshot().exchanges == 0, label + ": no timing");
+  expect(outText.empty() && errText.empty(), label + ": no parent output");
+  stopAfterFailure(session, label);
+}
+
+void s21FactoryR4Policy(const std::string& selfPath) {
+  HelperSessionConfig generic;
+  {
+    const std::optional<HelperSessionConfig> config =
+        r4RouteConfig(selfPath, kR4AcceptScript);
+    expect(config.has_value(), "S21: factory accepts the route paths");
+    if (config) {
+      // The delayed READY separates the two budgets at runtime.
+      expect(generic.readyTimeoutMs < kR4DelayedReadyMs &&
+                 kR4DelayedReadyMs < config->readyTimeoutMs,
+             "S21: delayed READY lies between the generic and R4 budgets");
+      const TestFrame frame = makeFrame(4, 3);
+      HelperProcessSession session(*config);
+      bool started = false;
+      HelperPoseTrackOutcome first;
+      HelperPoseTrackOutcome second;
+      std::string outText;
+      std::string errText;
+      {
+        StreamCapture out(std::cout);
+        StreamCapture err(std::cerr);
+        started = session.start();
+        if (started) {
+          first = session.trackPoseWithFrame(kTsR4First, frame.view);
+          second = session.trackPoseWithFrame(kTsR4Second, frame.view);
+        }
+        outText = out.str();
+        errText = err.str();
+      }
+      expect(started && session.lastDiagnostic() == HelperDiagnosticCategory::None,
+             "S21: READY after 2500 ms and 16384 opaque bytes is accepted");
+      expect(
+          first.ok && first.result.requestId == 1 &&
+              first.result.frameTimestampMs == kTsR4First &&
+              isObservedFixture(first.result) &&
+              first.result.frameAck.sequence == 1 &&
+              first.result.frameAck.checksum == frame.checksum,
+          "S21: exchange after 65536 cumulative opaque bytes");
+      expect(
+          second.ok && second.result.requestId == 2 &&
+              second.result.detection == RegionDetection::NoDetection &&
+              hasNoParts(second.result),
+          "S21: later exchange after reaching the bound");
+      expect(session.timingSnapshot().exchanges == 2, "S21: two successes");
+      expect(outText.empty() && errText.empty(), "S21: no parent output");
+      stopAndExpectClean(session, "S21 accept");
+    }
+  }
+  // The same 65536 cumulative bytes with the result withheld: the parent
+  // drains everything for the whole result wait and still never exceeds the
+  // bound, so the exchange ends as ResultTimeout. One more byte fails closed.
+  expectR4WithheldResult(
+      selfPath, kR4BoundaryScript, HelperDiagnosticCategory::ResultTimeout,
+      "S21 boundary 65536");
+  expectR4WithheldResult(
+      selfPath, kR4OverflowScript, HelperDiagnosticCategory::MalformedMessage,
+      "S21 overflow 65537");
+}
+
 int runSessionCases(const std::string& selfPath) {
   if (selfPath.empty()) {
     std::cerr << "[pose-session-smoke] could not resolve its own executable\n";
@@ -1096,18 +1389,97 @@ int runSessionCases(const std::string& selfPath) {
   s17WrongKindInvocation(selfPath);
   s18RequestIdExhaustion(selfPath);
   s19SentinelHygiene(selfPath);
+  s21FactoryR4Policy(selfPath);
   if (gFailures != 0) {
     std::cerr << "[pose-session-smoke] " << gFailures
               << " assertion(s) failed.\n";
     return 1;
   }
-  std::cout << "[pose-session-smoke] ok cases=19 checks=" << gChecks << "\n";
+  std::cout << "[pose-session-smoke] ok cases=20 checks=" << gChecks << "\n";
   return 0;
 }
 
 // ---------------------------------------------------------------------------
 // S20: actual E4a helper (fake NumPy/MediaPipe, real native FNV library).
 // ---------------------------------------------------------------------------
+
+bool correlatedWithFrame(
+    const HelperPoseTrackOutcome& outcome, std::uint64_t requestId,
+    long long frameTimestampMs, const TestFrame& frame) {
+  return outcome.ok && outcome.result.requestId == requestId &&
+      outcome.result.frameTimestampMs == frameTimestampMs &&
+      outcome.result.frameAck.sequence == requestId &&
+      outcome.result.frameAck.payloadBytes == frame.bytes.size() &&
+      outcome.result.frameAck.checksum == frame.checksum;
+}
+
+// One full S20 session (observed, partialObserved, noDetection, STOP) with
+// the given configuration.
+void runS20Session(const HelperSessionConfig& config, const std::string& label) {
+  const TestFrame frame = makeFrame(8, 6);
+  HelperProcessSession session(config);
+  expect(session.start() && session.state() == HelperSessionState::Ready,
+         label + ": real Pose helper reaches READY");
+  const auto observed = session.trackPoseWithFrame(1000, frame.view);
+  expect(
+      observed.ok && observed.result.detection == RegionDetection::Observed &&
+          sameDirection(observed.result.parts[0], 1.0, 0.0, 0.0) &&
+          sameDirection(observed.result.parts[1], 0.0, -1.0, 0.0) &&
+          sameDirection(observed.result.parts[2], 0.0, -1.0, 0.0) &&
+          sameDirection(observed.result.parts[3], 0.0, -1.0, 0.0) &&
+          sameDirection(observed.result.parts[4], 0.0, -1.0, 0.0),
+      label + ": observed exchange");
+  expect(
+      correlatedWithFrame(observed, 1, 1000, frame) &&
+          observed.result.frameAck.payloadBytes == 144 &&
+          observed.result.inferenceMs.has_value(),
+      label + ": observed correlation (real native checksum)");
+  const auto partial = session.trackPoseWithFrame(1033, frame.view);
+  expect(
+      partial.ok &&
+          partial.result.detection == RegionDetection::PartialObserved &&
+          sameDirection(partial.result.parts[0], 1.0, 0.0, 0.0) &&
+          !partial.result.parts[1] && !partial.result.parts[2] &&
+          sameDirection(partial.result.parts[3], 0.0, -1.0, 0.0) &&
+          sameDirection(partial.result.parts[4], 0.0, -1.0, 0.0),
+      label + ": partialObserved exchange (no retained parts)");
+  expect(correlatedWithFrame(partial, 2, 1033, frame),
+         label + ": partialObserved correlation");
+  const auto none = session.trackPoseWithFrame(1066, frame.view);
+  expect(
+      none.ok && none.result.detection == RegionDetection::NoDetection &&
+          hasNoParts(none.result),
+      label + ": noDetection exchange (no retained parts)");
+  expect(correlatedWithFrame(none, 3, 1066, frame),
+         label + ": noDetection correlation");
+
+  const auto timing = session.timingSnapshot();
+  const auto saturated = [](const HelperPoseTrackOutcome& outcome) {
+    return lvk::tracker::saturateHelperTimingDouble(
+        outcome.result.inferenceMs.value_or(0.0));
+  };
+  unsigned long long maxInference = saturated(observed);
+  if (saturated(partial) > maxInference) {
+    maxInference = saturated(partial);
+  }
+  if (saturated(none) > maxInference) {
+    maxInference = saturated(none);
+  }
+  expect(
+      timing.exchanges == 3 && !timing.hasResultTimeout &&
+          timing.lastInferenceMs == saturated(none) &&
+          timing.maxInferenceMs == maxInference &&
+          timing.lastWaitMs <= timing.maxWaitMs,
+      label + ": timing accounting");
+  expect(session.lastDiagnostic() == HelperDiagnosticCategory::None,
+         label + ": no diagnostic");
+  session.stop();
+  expect(
+      session.state() == HelperSessionState::Stopped &&
+          session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+      label + ": graceful STOP");
+  expect(!session.testOnlyDirectlyOwnsChild(), label + ": child released");
+}
 
 int runS20(
     const std::string& python, const std::string& fixture,
@@ -1118,67 +1490,45 @@ int runS20(
     std::cerr << "[pose-session-smoke] S20: native library path unresolved\n";
     return 1;
   }
-  HelperSessionConfig config;
-  config.executablePath = python;
-  config.invocationMode = HelperInvocationMode::ExactArguments;
-  config.exactArguments = {
-      "-B", fixture, "--model-asset-path", modelMarker,
-      "--native-fnv-library-path", *library};
-  config.expectedReadySource = kMediaPipePoseLandmarkerReadySource;
-  config.resultKind = HelperResultKind::Pose;
-  config.enableFrameTransport = true;
-  config.transportLane = CleanupLane::UpperBody;
-  config.stderrPolicy = HelperStderrPolicy::StrictPrefixedDiagnostics;
-  config.readyTimeoutMs = 10000;
-  config.resultTimeoutMs = 5000;
-  config.stopTimeoutMs = 5000;
+  // E4c: the configuration comes only from the actual Pose route factory.
+  MediaPipeHelperRouteConfigInput input;
+  input.pythonInterpreterPath = python;
+  input.helperScriptPath = fixture;
+  input.modelAssetPath = modelMarker;
+  input.nativeFnvLibraryPath = *library;
+  const std::optional<HelperSessionConfig> config =
+      createMediaPipePoseHelperRouteConfig(input);
+  if (!config) {
+    std::cerr << "[pose-session-smoke] S20: Pose route factory rejected the "
+                 "qualification paths\n";
+    return 1;
+  }
+  expect(
+      config->resultKind == HelperResultKind::Pose &&
+          config->transportLane == CleanupLane::UpperBody &&
+          config->expectedReadySource == kMediaPipePoseLandmarkerReadySource &&
+          config->stderrPolicy == HelperStderrPolicy::BoundedOpaqueDiscard &&
+          config->readyTimeoutMs == 10000 &&
+          config->invocationMode == HelperInvocationMode::ExactArguments,
+      "S20: factory selected the Pose route policy");
 
-  const TestFrame frame = makeFrame(8, 6);
-  HelperProcessSession session(config);
-  expect(session.start(), "S20: real Pose helper reaches READY");
-  const auto observed = session.trackPoseWithFrame(1000, frame.view);
-  expect(
-      observed.ok && observed.result.requestId == 1 &&
-          observed.result.frameTimestampMs == 1000 &&
-          observed.result.detection == RegionDetection::Observed &&
-          sameDirection(observed.result.parts[0], 1.0, 0.0, 0.0) &&
-          sameDirection(observed.result.parts[1], 0.0, -1.0, 0.0) &&
-          sameDirection(observed.result.parts[2], 0.0, -1.0, 0.0) &&
-          sameDirection(observed.result.parts[3], 0.0, -1.0, 0.0) &&
-          sameDirection(observed.result.parts[4], 0.0, -1.0, 0.0),
-      "S20: observed exchange");
-  expect(
-      observed.ok && observed.result.frameAck.payloadBytes == 144 &&
-          observed.result.frameAck.checksum == frame.checksum &&
-          observed.result.inferenceMs.has_value(),
-      "S20: real native checksum correlated");
-  const auto partial = session.trackPoseWithFrame(1033, frame.view);
-  expect(
-      partial.ok && partial.result.requestId == 2 &&
-          partial.result.detection == RegionDetection::PartialObserved &&
-          sameDirection(partial.result.parts[0], 1.0, 0.0, 0.0) &&
-          !partial.result.parts[1] && !partial.result.parts[2] &&
-          sameDirection(partial.result.parts[3], 0.0, -1.0, 0.0) &&
-          sameDirection(partial.result.parts[4], 0.0, -1.0, 0.0),
-      "S20: partialObserved exchange");
-  const auto none = session.trackPoseWithFrame(1066, frame.view);
-  expect(
-      none.ok && none.result.requestId == 3 &&
-          none.result.detection == RegionDetection::NoDetection &&
-          hasNoParts(none.result),
-      "S20: noDetection exchange");
-  expect(session.timingSnapshot().exchanges == 3, "S20: three successes");
-  session.stop();
-  expect(
-      session.state() == HelperSessionState::Stopped &&
-          session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
-      "S20: graceful STOP");
+  // Primary witness: the factory configuration, unmodified.
+  runS20Session(*config, "S20 factory");
+
+  // Continuity with E4b's S20, derived from the factory result: the strict
+  // stderr policy shows that the E4a helper itself still writes only
+  // "[helper] "-prefixed diagnostics on this path. Not the primary witness.
+  HelperSessionConfig strictContinuity = *config;
+  strictContinuity.stderrPolicy = HelperStderrPolicy::StrictPrefixedDiagnostics;
+  runS20Session(strictContinuity, "S20 strict continuity");
+
   if (gFailures != 0) {
     std::cerr << "[pose-session-smoke] S20: " << gFailures
               << " assertion(s) failed.\n";
     return 1;
   }
-  std::cout << "[pose-session-smoke] s20 ok exchanges=3\n";
+  std::cout << "[pose-session-smoke] s20 ok route=factory exchanges=3 "
+               "strict-continuity=ok\n";
   return 0;
 }
 
@@ -1190,6 +1540,10 @@ int main(int argc, char** argv) {
   }
   if (argc == 5 && std::string(argv[1]) == kS20Arg) {
     return runS20(argv[2], argv[3], argv[4]);
+  }
+  // S21 child: the exact argv shape the Pose route factory produces.
+  if (argc == 7 && std::string(argv[1]) == "-B") {
+    return runR4RouteChild(argv);
   }
   if (argc != 1) {
     std::cerr << "[pose-session-smoke] unknown arguments\n";

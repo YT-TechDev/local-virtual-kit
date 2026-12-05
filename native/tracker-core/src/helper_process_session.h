@@ -47,11 +47,13 @@ namespace lvk::tracker {
 // unsafe, malformed, oversized, or unterminated unprefixed content fails the
 // session closed, and only a count -- never raw content -- is ever retained.
 //
-// BoundedOpaqueDiscard is selected ONLY by createMediaPipeHelperRouteConfig()
-// for the explicit MediaPipe Face Landmarker development route, whose child
-// inherits a compiled third-party native library that writes its own
-// unprefixed diagnostic lines directly to the stderr file descriptor, outside
-// any Python-level logging. Under it, child stderr bytes are treated as
+// BoundedOpaqueDiscard is selected ONLY by the two MediaPipe route factories:
+// createMediaPipeHelperRouteConfig() for the explicit MediaPipe Face
+// Landmarker development route and, under Phase C R4, the dormant
+// createMediaPipePoseHelperRouteConfig() (no production caller at AL-0).
+// Their children inherit a compiled third-party native library that writes
+// its own unprefixed diagnostic lines directly to the stderr file descriptor,
+// outside any Python-level logging. Under it, child stderr bytes are treated as
 // untrusted and opaque: never parsed, classified, echoed, forwarded,
 // reserialized, logged, or persisted. Only a numeric running total of bytes is
 // maintained, bounded to exactly kHelperOpaqueStderrMaxBytes per session, with
@@ -170,7 +172,8 @@ enum class HelperInvocationMode {
 //     kMediaPipePoseLandmarkerReadySource or without enableFrameTransport;
 //   - FaceV1 is selected with expectedReadySource ==
 //     kMediaPipePoseLandmarkerReadySource.
-// No production route selects Pose (AL-0).
+// Only the dormant E4c factory createMediaPipePoseHelperRouteConfig()
+// selects Pose, and no production caller invokes it (AL-0).
 enum class HelperResultKind {
   FaceV1,
   Pose,
@@ -205,8 +208,10 @@ struct HelperSessionConfig {
   std::string expectedReadySource = kSyntheticHelperReadySource;
   // v0.13.0 (#580): the closed stderr handling policy for this session.
   // Defaults to StrictPrefixedDiagnostics so every existing caller is source-
-  // and behavior-compatible. Only createMediaPipeHelperRouteConfig() sets
-  // BoundedOpaqueDiscard; start() validates this before launching the child and
+  // and behavior-compatible. Only the two MediaPipe route factories
+  // (createMediaPipeHelperRouteConfig() and the R4 Pose factory
+  // createMediaPipePoseHelperRouteConfig()) set BoundedOpaqueDiscard; start()
+  // validates this before launching the child and
   // fails closed (Failed / MalformedMessage, no launch) on an out-of-range
   // value, without ever printing the invalid numeric value.
   HelperStderrPolicy stderrPolicy = HelperStderrPolicy::StrictPrefixedDiagnostics;

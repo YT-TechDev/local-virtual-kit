@@ -24,9 +24,10 @@ inline constexpr std::size_t kMediaPipeHelperRoutePathMaxBytes = 4096;
 // ~1.2-1.7s; prior sanitized cold-start evidence observed ~5s. This fixed
 // value is set to roughly 2x that prior cold observation for a genuine
 // cross-machine safety margin, while staying a bounded, fail-closed
-// constant -- never adaptive, retried, or unbounded. Only
-// createMediaPipeHelperRouteConfig() selects this value; every other route
-// keeps the generic default unchanged.
+// constant -- never adaptive, retried, or unbounded. Exactly two route
+// factories select this value: createMediaPipeHelperRouteConfig() and, under
+// Phase C contract revision R4, createMediaPipePoseHelperRouteConfig(). Every
+// other route keeps the generic default unchanged.
 inline constexpr int kMediaPipeHelperRouteReadyTimeoutMs = 10000;
 
 // P2-C: the platform-fixed filename of the lvk-fnv1a32 shared library (see
@@ -47,9 +48,10 @@ inline constexpr char kMediaPipeHelperNativeFnvLibraryFileName[] =
 #define LVK_MEDIAPIPE_HELPER_NATIVE_FNV_SUPPORTED 0
 #endif
 
-// The local paths this route validates independently before composing a
-// HelperSessionConfig for the MediaPipe Face Landmarker Python helper. The
-// first three are caller-supplied. nativeFnvLibraryPath is NOT a caller
+// The local paths a MediaPipe route factory validates independently before
+// composing a HelperSessionConfig for a MediaPipe Python helper (the Face
+// Landmarker route below, or the dormant Pose Landmarker route). The first
+// three are caller-supplied. nativeFnvLibraryPath is NOT a caller
 // value: Native Core derives it from its own running executable location
 // (resolveMediaPipeHelperNativeFnvLibraryPath() below); no CLI flag,
 // environment variable, or Electron setting can supply or override it.
@@ -74,6 +76,41 @@ struct MediaPipeHelperRouteConfigInput {
 // a process, touches the filesystem beyond a lexical path parse, reads a
 // model, or loads the library.
 std::optional<HelperSessionConfig> createMediaPipeHelperRouteConfig(
+    const MediaPipeHelperRouteConfigInput& input);
+
+// v0.16.0 Phase E / E4c (Phase C R4; AL-0, dormant): the trusted session
+// configuration for the private MediaPipe Pose Landmarker Python helper
+// (pose_landmarker_helper_session.py). No production caller invokes it; only
+// deterministic qualification does.
+//
+// On success the configuration selects exactly: the validated interpreter as
+// executablePath; HelperInvocationMode::ExactArguments with the same six
+// ordered arguments as the Face route (-B <helper-script> --model-asset-path
+// <model> --native-fnv-library-path <library>), passed verbatim with no shell
+// and no extraArgs; the Pose ready identity; HelperResultKind::Pose;
+// CleanupLane::UpperBody; frame transport; and the two R4 overrides shared
+// with the Face route -- kMediaPipeHelperRouteReadyTimeoutMs and
+// HelperStderrPolicy::BoundedOpaqueDiscard. Every other setting keeps its
+// HelperSessionConfig default. It is not a configurable factory: result
+// kind, lane, identity, and policies are fixed.
+//
+// Validation: every path gets the Face route's empty, length, and
+// control-byte rules plus the E4a-R1 lexical local-absolute form that the
+// Pose helper applies to its own startup paths. Windows: an ASCII drive
+// letter, ':' and '\' or '/' (UNC, device, NT namespace, root-relative, and
+// drive-relative forms fail). Linux: exactly one leading '/' (a leading "//"
+// fails). nativeFnvLibraryPath additionally keeps the Face route's stricter
+// native rule (Windows: "X:\" and backslash-only; both platforms: exactly
+// kMediaPipeHelperNativeFnvLibraryFileName). Returns std::nullopt on any
+// failure and always on an unsupported platform.
+//
+// The check is lexical only. It never normalizes, resolves, or inspects a
+// path, and cannot show that a mapped drive, symbolic link, reparse point, or
+// mounted filesystem is physically local; those stay inside the trusted
+// owner/environment boundary. Like the Face route it never launches a
+// process, creates a thread, allocates a frame, reads a model, or loads the
+// library.
+std::optional<HelperSessionConfig> createMediaPipePoseHelperRouteConfig(
     const MediaPipeHelperRouteConfigInput& input);
 
 // P2-C: pure, lexical derivation of the native FNV-1a32 library path from an

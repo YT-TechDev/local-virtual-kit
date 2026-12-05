@@ -103,6 +103,42 @@ bool isValidNativeFnvLibraryPath(const std::string& value) {
 #endif
 }
 
+// v0.16.0 Phase E / E4c: the E4a-R1 lexical local-absolute form that the Pose
+// helper (pose_landmarker_helper_session.py) applies to its own startup
+// paths, applied by the Pose route to all four of its paths on top of the
+// Face route rules above. Windows: "[A-Za-z]:" followed by '\' or '/', which
+// excludes UNC, device and NT namespace prefixes, root-relative, and
+// drive-relative forms that std::filesystem::is_absolute() would accept or
+// that the helper would reject. Linux: exactly one leading '/'. Lexical only;
+// fails closed on an unsupported platform.
+bool isLocalAbsolutePosePathForm(const std::string& value) {
+#if defined(_WIN32)
+  if (value.size() < 3) {
+    return false;
+  }
+  const unsigned char drive = static_cast<unsigned char>(value[0]);
+  const bool driveIsLetter =
+      (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+  return driveIsLetter && value[1] == ':' &&
+         (value[2] == '\\' || value[2] == '/');
+#elif defined(__linux__)
+  return !value.empty() && value[0] == '/' &&
+         (value.size() < 2 || value[1] != '/');
+#else
+  (void)value;
+  return false;
+#endif
+}
+
+bool isValidPoseRoutePath(const std::string& value) {
+  return isValidHelperRoutePath(value) && isLocalAbsolutePosePathForm(value);
+}
+
+bool isValidPoseNativeFnvLibraryPath(const std::string& value) {
+  return isValidNativeFnvLibraryPath(value) &&
+         isLocalAbsolutePosePathForm(value);
+}
+
 #if defined(_WIN32)
 
 // The Windows maximum path length in UTF-16 code units (UNICODE_STRING
@@ -338,18 +374,68 @@ std::optional<HelperSessionConfig> createMediaPipeHelperRouteConfig(
   config.enableFrameTransport = true;
   // v0.13.0 (#582): the MediaPipe Face Landmarker child imports MediaPipe and
   // constructs the Face Landmarker runtime/model before emitting ready; the
-  // generic 2000ms default is not sized for that cold-start cost. This is the
-  // sole route factory allowed to override readyTimeoutMs -- every generic
-  // helper session keeps the 2000ms default. See kMediaPipeHelperRouteReadyTimeoutMs
-  // for the evidence-based rationale.
+  // generic 2000ms default is not sized for that cold-start cost. This is one
+  // of exactly two route factories allowed to override readyTimeoutMs (the
+  // other is the R4 Pose factory below) -- every generic helper session keeps
+  // the 2000ms default. See kMediaPipeHelperRouteReadyTimeoutMs for the
+  // evidence-based rationale.
   config.readyTimeoutMs = kMediaPipeHelperRouteReadyTimeoutMs;
   // v0.13.0 (#580): the MediaPipe Face Landmarker child inherits a compiled
   // third-party native library that writes its own unprefixed diagnostic lines
   // directly to the stderr file descriptor. Select the bounded opaque discard
   // policy so those genuine diagnostics do not fail the session closed, while
-  // still never being parsed, forwarded, or persisted. This is the sole route
-  // factory allowed to select the non-default policy; every generic helper
-  // session keeps the strict prefixed-diagnostics default.
+  // still never being parsed, forwarded, or persisted. This is one of exactly
+  // two route factories allowed to select the non-default policy (the other is
+  // the R4 Pose factory below); every generic helper session keeps the strict
+  // prefixed-diagnostics default.
+  config.stderrPolicy = HelperStderrPolicy::BoundedOpaqueDiscard;
+
+  return config;
+}
+
+std::optional<HelperSessionConfig> createMediaPipePoseHelperRouteConfig(
+    const MediaPipeHelperRouteConfigInput& input) {
+  // On an unsupported platform isLocalAbsolutePosePathForm() and
+  // isValidNativeFnvLibraryPath() both fail closed, so this always returns
+  // std::nullopt there.
+  if (!isValidPoseRoutePath(input.pythonInterpreterPath)) {
+    return std::nullopt;
+  }
+  if (!isValidPoseRoutePath(input.helperScriptPath)) {
+    return std::nullopt;
+  }
+  if (!isValidPoseRoutePath(input.modelAssetPath)) {
+    return std::nullopt;
+  }
+  if (!isValidPoseNativeFnvLibraryPath(input.nativeFnvLibraryPath)) {
+    return std::nullopt;
+  }
+
+  HelperSessionConfig config;
+  config.executablePath = input.pythonInterpreterPath;
+  config.invocationMode = HelperInvocationMode::ExactArguments;
+  config.exactArguments = {
+      "-B",
+      input.helperScriptPath,
+      "--model-asset-path",
+      input.modelAssetPath,
+      // Private, Native Core-derived; see
+      // resolveMediaPipeHelperNativeFnvLibraryPath().
+      "--native-fnv-library-path",
+      input.nativeFnvLibraryPath,
+  };
+  config.expectedReadySource = kMediaPipePoseLandmarkerReadySource;
+  config.resultKind = HelperResultKind::Pose;
+  config.transportLane = CleanupLane::UpperBody;
+  config.enableFrameTransport = true;
+  // Phase C R4: the Pose child also imports MediaPipe and builds its
+  // landmarker before ready, so it gets the same fixed, bounded cold-start
+  // budget as the Face route. Never adaptive or retried.
+  config.readyTimeoutMs = kMediaPipeHelperRouteReadyTimeoutMs;
+  // Phase C R4: the Pose child inherits the same compiled native library and
+  // its unprefixed stderr diagnostics. The existing bounded opaque policy
+  // (kHelperOpaqueStderrMaxBytes per session) is selected unchanged: the
+  // bytes are never parsed, echoed, persisted, or forwarded.
   config.stderrPolicy = HelperStderrPolicy::BoundedOpaqueDiscard;
 
   return config;
