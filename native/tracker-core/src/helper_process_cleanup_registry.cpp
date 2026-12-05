@@ -7,6 +7,17 @@
 #include <type_traits>
 #include <utility>
 
+#ifndef _WIN32
+#include "helper_pid_claim_state.h"
+#endif
+
+// Test-only E0a lifetime witness hooks (POSIX qualification targets only).
+#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && !defined(_WIN32)
+#define LVK_PID_CLAIM_WITNESS(call) ::lvk::tracker::pid_claim_state::witness::call
+#else
+#define LVK_PID_CLAIM_WITNESS(call) static_cast<void>(0)
+#endif
+
 namespace lvk::tracker {
 
 namespace {
@@ -57,6 +68,19 @@ void RegistryReservation::commit(std::unique_ptr<PendingCleanup> cleanup) noexce
     std::terminate();
   }
   registry_->commit(*this, std::move(cleanup));
+}
+
+HelperProcessCleanupRegistry::HelperProcessCleanupRegistry() noexcept {
+#ifndef _WIN32
+  // E0a (R7, OD-16): complete construction of the process-wide pid-claim
+  // state before this registry completes construction, so the state is
+  // destroyed after it. The final drain and residual PidCleanup destruction
+  // in ~HelperProcessCleanupRegistry() then always reach a live mutex and
+  // set. Windows entries use no such state.
+  [[maybe_unused]] auto& pidClaimState = pid_claim_state::state();
+  LVK_PID_CLAIM_WITNESS(noteRegistryInitializedState(pidClaimState));
+#endif
+  LVK_PID_CLAIM_WITNESS(noteRegistryConstructed());
 }
 
 HelperProcessCleanupRegistry& HelperProcessCleanupRegistry::instance() {
@@ -318,19 +342,29 @@ std::size_t HelperProcessCleanupRegistry::childFallbackReservationCountForTest()
 }
 #endif
 
+#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && !defined(_WIN32)
+HelperProcessCleanupRegistry::DestructionWitness::~DestructionWitness() {
+  pid_claim_state::witness::noteRegistryDestroyed();
+}
+#endif
+
 HelperProcessCleanupRegistry::~HelperProcessCleanupRegistry() {
+  LVK_PID_CLAIM_WITNESS(noteRegistryTeardownStarted());
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
   }
   cv_.notify_all();
-  if (worker_.joinable()) {
+  const bool joinWorker = worker_.joinable();
+  if (joinWorker) {
     worker_.join();
   }
+  LVK_PID_CLAIM_WITNESS(noteRegistryWorkerJoined(joinWorker));
   // Final non-blocking drain. Residual owners run their last-resort
   // destructors when the vector is destroyed, after this lock is released.
   std::lock_guard<std::mutex> lock(mutex_);
   pumpLocked();
+  LVK_PID_CLAIM_WITNESS(noteRegistryFinalDrainCompleted());
 }
 
 }  // namespace lvk::tracker

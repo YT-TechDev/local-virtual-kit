@@ -22,6 +22,8 @@
 #include "helper_process_cleanup_registry.h"
 #include "helper_process_session.h"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -33,8 +35,11 @@
 
 #ifndef _WIN32
 #include <cerrno>
+#include <csignal>
 #include <sys/types.h>
 #include <sys/wait.h>
+
+#include "helper_pid_claim_state.h"
 #endif
 
 namespace {
@@ -2635,6 +2640,326 @@ void testOpaqueInvalidPolicyFailsBeforeLaunch(const std::string& helperPath) {
   session.stop();  // idempotent no-op on a never-launched session
 }
 
+#ifndef _WIN32
+// ---------------------------------------------------------------------------
+// v0.16.0 Phase E / E0a (Phase C R7, T-F01-4): exit cases. Each case runs in
+// a fresh process (`<helper> --exit-case <name>`, driven with a watchdog by
+// tools/check-native-pid-claim-lifetime.mjs). It arms the lifetime witness
+// first and then returns normally from main(), so ordinary C++ static
+// destruction tears down the registry singleton and then the pid-claim
+// state. The witness reports the observed order when the state's
+// destruction begins. No case drains the registry, calls _exit or abort,
+// signals a pid itself, or prints a pid.
+// ---------------------------------------------------------------------------
+namespace pid_witness = lvk::tracker::pid_claim_state::witness;
+using PidWitnessEvent = pid_witness::Event;
+
+constexpr std::uint32_t kExitCaseGeneration = 41;
+
+HelperSessionConfig exitCaseConfig(const std::string& helperPath) {
+  HelperSessionConfig config;
+  config.executablePath = helperPath;
+  return config;
+}
+
+// Observes, without reaping, that a direct child has exited. WNOWAIT leaves
+// it waitable, so the registry's own later poll still confirms and reaps it.
+bool helperExitedWithoutReap(long long pidValue, int deadlineMs) {
+  if (pidValue <= 0) {
+    return false;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(deadlineMs);
+  while (true) {
+    siginfo_t info{};
+    const int result = waitid(P_PID, static_cast<id_t>(pidValue), &info,
+                              WEXITED | WNOHANG | WNOWAIT);
+    if (result == 0 && info.si_pid == static_cast<pid_t>(pidValue)) {
+      return true;
+    }
+    if (result != 0 && errno != EINTR) {
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// Launch, one result exchange, graceful stop: confirmed release, no entry.
+void runCleanSession(const std::string& helperPath, const std::string& label) {
+  HelperProcessSession session(exitCaseConfig(helperPath), kExitCaseGeneration);
+  expect(session.start(), label + ": clean session starts");
+  if (session.state() == HelperSessionState::Ready) {
+    expect(session.track(1).ok, label + ": clean session exchanges a result");
+  }
+  session.stop();
+  expect(session.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+         label + ": clean session stops cleanly");
+  expect(registryCount() == 0, label + ": clean stop leaves the registry empty");
+}
+
+// T-F01-4 steps 3-10: a real synthetic helper that ignores STOP, its real
+// direct child pid captured through the test-only accessor, the existing
+// seam (SIGKILL issued, synchronous reap confirmation withheld), and the
+// real durable ownership transfer by stop(). Returns the captured pid,
+// which is never printed.
+long long leavePendingChild(const std::string& helperPath, CleanupLane lane,
+                            std::size_t pendingAfter, const std::string& label) {
+  auto& registry = HelperProcessCleanupRegistry::instance();
+  long long pid = -1;
+  {
+    HelperSessionConfig config = exitCaseConfig(helperPath);
+    config.extraArgs = {"--session-ignore-stop"};
+    config.stopTimeoutMs = 300;
+    config.transportLane = lane;
+    HelperProcessSession session(config, kExitCaseGeneration);
+    expect(session.start(), label + ": synthetic helper starts");
+    if (session.state() != HelperSessionState::Ready) {
+      return -1;
+    }
+    pid = session.testOnlyRetainedChildPid();
+    expect(pid > 0 && session.testOnlyDirectlyOwnsChild(),
+           label + ": the session directly owns the real child");
+    test_seam::setForceNextChildCleanupTimeout(true);
+    session.stop();
+    expect(!session.testOnlyDirectlyOwnsChild(),
+           label + ": direct session ownership is gone after stop()");
+    expect(session.shutdownDiagnostic() == HelperDiagnosticCategory::ShutdownTimeout,
+           label + ": the unresolved shutdown is reported");
+    expect(registry.pendingCountForTest(lane, CleanupKind::ChildProcess,
+                                        kExitCaseGeneration) == 1 &&
+               registryCount() == pendingAfter,
+           label + ": exactly one ChildProcess entry is pending for the session");
+  }
+  expect(registry.pendingCountForTest(lane, CleanupKind::ChildProcess,
+                                      kExitCaseGeneration) == 1 &&
+             registryCount() == pendingAfter,
+         label + ": the entry stays pending after the session is destroyed");
+  return pid;
+}
+
+int finishExitCase(const std::string& name) {
+  expect(test_seam::sessionPidClaimSetForTest() == pid_witness::constructedSet.load(),
+         name + ": session pid claims use the one constructed pid-claim state");
+  std::cout << "[pid-claim-lifetime] case=" << name
+            << " pre-exit=" << (gFailures == 0 ? "ok" : "failed") << std::endl;
+  return gFailures == 0 ? 0 : 1;
+}
+
+int runExitCase(const std::string& helperPath, const std::string& name) {
+  using Expectation = pid_witness::Expectation;
+  Expectation idle;  // nothing pending at exit
+  idle.finalPolls = 0;
+  idle.finalResolved = 0;
+  idle.residual = 0;
+  idle.residualClaims = 0;
+  idle.releasedClaims = 0;
+  idle.workerJoins = 0;
+
+  if (name == "registry-first") {  // A01
+    pid_witness::arm(idle);
+    auto& registry = HelperProcessCleanupRegistry::instance();
+    expect(pid_witness::count(PidWitnessEvent::PidStateConstructed) == 1 &&
+               pid_witness::stamp(PidWitnessEvent::PidStateConstructed) <
+                   pid_witness::stamp(PidWitnessEvent::RegistryConstructed),
+           name + ": the registry completed construction after the pid-claim state");
+    expect(registry.pendingCount() == 0, name + ": the registry starts empty");
+    runCleanSession(helperPath, name);
+    return finishExitCase(name);
+  }
+
+  if (name == "pid-state-first") {  // A02
+    pid_witness::arm(idle);
+    const void* claims = test_seam::sessionPidClaimSetForTest();
+    expect(pid_witness::count(PidWitnessEvent::PidStateConstructed) == 1 &&
+               pid_witness::count(PidWitnessEvent::RegistryConstructed) == 0,
+           name + ": the pid-claim state exists before any registry");
+    HelperProcessCleanupRegistry::instance();
+    expect(pid_witness::registryInitializedSet.load() == claims,
+           name + ": the registry reuses the existing pid-claim state");
+    runCleanSession(helperPath, name);
+    return finishExitCase(name);
+  }
+
+  if (name == "identity") {  // A03
+    pid_witness::arm(idle);
+    const auto* registry = &HelperProcessCleanupRegistry::instance();
+    const void* claims = test_seam::sessionPidClaimSetForTest();
+    bool stable = true;
+    for (int i = 0; i < 16; ++i) {
+      stable = stable && &HelperProcessCleanupRegistry::instance() == registry &&
+               test_seam::sessionPidClaimSetForTest() == claims;
+    }
+    expect(stable, name + ": repeated access returns the same registry and state");
+    expect(pid_witness::registryInitializedSet.load() == claims &&
+               pid_witness::constructedSet.load() == claims,
+           name + ": the registry and the session share one pid-claim set");
+    runCleanSession(helperPath, name);
+    expect(test_seam::sessionPidClaimSetForTest() == claims &&
+               pid_witness::count(PidWitnessEvent::PidStateConstructed) == 1 &&
+               pid_witness::count(PidWitnessEvent::RegistryConstructed) == 1,
+           name + ": a session lifecycle keeps the same single state");
+    return finishExitCase(name);
+  }
+
+  if (name == "concurrent-first-access") {  // A04
+    pid_witness::arm(idle);
+    constexpr std::size_t kThreads = 8;
+    std::array<const void*, kThreads> seen{};
+    std::atomic<std::size_t> waiting{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&seen, &waiting, &go, i]() {
+        waiting.fetch_add(1);
+        while (!go.load()) {
+          std::this_thread::yield();
+        }
+        seen[i] = i % 2 == 0
+            ? static_cast<const void*>(&HelperProcessCleanupRegistry::instance())
+            : test_seam::sessionPidClaimSetForTest();
+      });
+    }
+    while (waiting.load() != kThreads) {
+      std::this_thread::yield();
+    }
+    go.store(true);
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    bool same = true;
+    for (std::size_t i = 2; i < kThreads; ++i) {
+      same = same && seen[i] == seen[i - 2];
+    }
+    expect(same && seen[0] == &HelperProcessCleanupRegistry::instance() &&
+               seen[1] == pid_witness::constructedSet.load() &&
+               seen[1] == pid_witness::registryInitializedSet.load(),
+           name + ": racing first accesses observe one registry and one state");
+    expect(pid_witness::count(PidWitnessEvent::PidStateConstructed) == 1 &&
+               pid_witness::count(PidWitnessEvent::RegistryConstructed) == 1,
+           name + ": racing first accesses construct each object exactly once");
+    return finishExitCase(name);
+  }
+
+  if (name == "empty-exit") {  // A05
+    pid_witness::arm(idle);
+    expect(HelperProcessCleanupRegistry::instance().pendingCount() == 0,
+           name + ": the registry is empty at exit");
+    return finishExitCase(name);
+  }
+
+  if (name == "pending-child-exit") {  // A06 = T-F01-4
+    // The final drain polls the entry once. It either confirms the reap and
+    // releases the claim, or leaves the entry for residual destruction, which
+    // releases the claim. Either way exactly one claim is released.
+    Expectation expected;
+    expected.finalPolls = 1;
+    expected.releasedClaims = 1;
+    expected.workerJoins = 0;
+    pid_witness::arm(expected);
+    auto& registry = HelperProcessCleanupRegistry::instance();  // step 1
+    registry.disableAutoWorkerForTest();                        // step 2
+    leavePendingChild(helperPath, CleanupLane::Face, 1, name);  // steps 3-10
+    return finishExitCase(name);  // step 11: return without draining
+  }
+
+  if (name == "mixed-lanes-exit") {  // A07
+    Expectation expected;
+    expected.finalPolls = 2;
+    expected.finalResolved = 2;
+    expected.residual = 0;
+    expected.residualClaims = 0;
+    expected.releasedClaims = 2;
+    expected.workerJoins = 0;
+    pid_witness::arm(expected);
+    auto& registry = HelperProcessCleanupRegistry::instance();
+    registry.disableAutoWorkerForTest();
+    const long long face =
+        leavePendingChild(helperPath, CleanupLane::Face, 1, name + " face");
+    const long long upper = leavePendingChild(
+        helperPath, CleanupLane::UpperBody, 2, name + " upper-body");
+    const auto snapshot = registry.snapshotForTest();
+    expect(snapshot.valid && snapshot.lanes[0].pendingChildren == 1 &&
+               snapshot.lanes[1].pendingChildren == 1,
+           name + ": one pending child in each lane");
+    expect(helperExitedWithoutReap(face, 5000) && helperExitedWithoutReap(upper, 5000),
+           name + ": both killed helpers have exited (observed without reaping)");
+    return finishExitCase(name);
+  }
+
+  if (name == "final-poll-resolves") {  // A08
+    Expectation expected;
+    expected.finalPolls = 1;
+    expected.finalResolved = 1;
+    expected.residual = 0;
+    expected.residualClaims = 0;
+    expected.releasedClaims = 1;
+    expected.workerJoins = 0;
+    pid_witness::arm(expected);
+    auto& registry = HelperProcessCleanupRegistry::instance();
+    registry.disableAutoWorkerForTest();
+    const long long pid = leavePendingChild(helperPath, CleanupLane::Face, 1, name);
+    expect(helperExitedWithoutReap(pid, 5000),
+           name + ": the killed helper has exited (observed without reaping)");
+    expect(registryCount() == 1, name + ": observing the exit left the entry pending");
+    return finishExitCase(name);
+  }
+
+  if (name == "residual-destruction") {  // A09
+    Expectation expected;
+    expected.finalPolls = 0;
+    expected.finalResolved = 0;
+    expected.residual = 1;
+    expected.residualClaims = 1;
+    expected.releasedClaims = 1;
+    expected.workerJoins = 0;
+    pid_witness::arm(expected);
+    auto& registry = HelperProcessCleanupRegistry::instance();
+    registry.disableAutoWorkerForTest();
+    // The final drain skips a held lane, so the entry reaches residual
+    // destruction with its claim still held.
+    registry.holdCleanupForTest(CleanupLane::Face, true);
+    const long long pid = leavePendingChild(helperPath, CleanupLane::Face, 1, name);
+    expect(helperExitedWithoutReap(pid, 5000),
+           name + ": the killed helper has exited (observed without reaping)");
+    return finishExitCase(name);
+  }
+
+  if (name == "worker-live-exit") {  // A10
+    Expectation expected;
+    expected.finalPolls = 0;
+    expected.finalResolved = 0;
+    expected.residual = 1;
+    expected.residualClaims = 1;
+    expected.releasedClaims = 1;
+    expected.workerJoins = 1;
+    pid_witness::arm(expected);
+    auto& registry = HelperProcessCleanupRegistry::instance();
+    // The automatic worker stays enabled. The commit starts it, and the held
+    // lane keeps it running until the registry's destructor stops and joins
+    // it.
+    registry.holdCleanupForTest(CleanupLane::Face, true);
+    const long long pid = leavePendingChild(helperPath, CleanupLane::Face, 1, name);
+    expect(registry.snapshotForTest().workerActive,
+           name + ": the registry worker is running at exit");
+    expect(helperExitedWithoutReap(pid, 5000),
+           name + ": the killed helper has exited (observed without reaping)");
+    return finishExitCase(name);
+  }
+
+  std::cerr << "[pid-claim-lifetime] unknown exit case\n";
+  return 2;
+}
+#else
+int runExitCase(const std::string&, const std::string&) {
+  std::cerr << "[pid-claim-lifetime] exit cases are POSIX-only\n";
+  return 2;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2645,6 +2970,12 @@ int main(int argc, char** argv) {
     return 1;
   }
   const std::string helperPath = argv[1];
+
+  // v0.16.0 E0a: one isolated exit case per process (see runExitCase). It
+  // runs before anything below touches the registry singleton.
+  if (argc == 4 && std::string(argv[2]) == "--exit-case") {
+    return runExitCase(helperPath, argv[3]);
+  }
 
   // Deterministic lifecycle tests drive the durable registry through explicit
   // pump() calls, so disable its background worker for this process and start

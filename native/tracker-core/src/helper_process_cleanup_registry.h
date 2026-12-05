@@ -79,14 +79,16 @@ class HelperProcessCleanupRegistry {
   std::size_t pump();  // Poll all lanes and return the remaining entry count.
   std::size_t pendingCount();
 
+  // On POSIX the constructor first completes construction of the process-wide
+  // pid-claim state, so that state outlives every registry (E0a, R7).
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  HelperProcessCleanupRegistry() = default;  // Also allow scoped test instances.
+  HelperProcessCleanupRegistry() noexcept;  // Also allow scoped test instances.
 #endif
 
  private:
   friend class RegistryReservation;
 #ifndef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  HelperProcessCleanupRegistry() = default;
+  HelperProcessCleanupRegistry() noexcept;
 #endif
 
   struct RegistryEntry {
@@ -114,6 +116,16 @@ class HelperProcessCleanupRegistry {
   void startWorkerLocked() noexcept;
   void workerMain();
 
+#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && !defined(_WIN32)
+  // Test-only E0a lifetime witness. Declared first, so it is destroyed last:
+  // its destructor marks the completion of the registry's destruction,
+  // including that of every remaining entry in pending_.
+  struct DestructionWitness {
+    DestructionWitness() = default;
+    ~DestructionWitness();
+  };
+  DestructionWitness destructionWitness_;
+#endif
   std::mutex mutex_;
   std::condition_variable cv_;
   std::vector<RegistryEntry> pending_;
