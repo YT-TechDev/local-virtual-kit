@@ -26,7 +26,8 @@
 // wrapper or syscalls.list template) and checks it with the disassembly.
 //
 // Output holds fixed tokens and counts only: no pid, descriptor number,
-// path, errno, or raw helper output. Runtime cases other than
+// path, numeric errno value, or raw helper output (a blocked fixture names
+// its errno symbolically, e.g. EPERM). Runtime cases other than
 // containment-policy are POSIX-only and are reported as skipped elsewhere.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
