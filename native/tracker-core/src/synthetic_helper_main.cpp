@@ -31,6 +31,7 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <csignal>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -164,6 +165,11 @@ struct HelperOptions {
   // in native code), so neither a stop line nor stdin EOF ends it. Bounded by
   // kSessionNativeBlockMaxMs so the fixture can never outlive its test.
   bool sessionNativeBlock = false;
+  // v0.16.0 Phase E / E0b-R1 (F04): session-mode-only. After reading one
+  // request line the helper terminates itself abruptly (POSIX: SIGKILL;
+  // Windows: TerminateProcess), writing nothing to stdout, so the parent is
+  // already waiting for the result when stdout reaches EOF.
+  bool sessionKillOnRequest = false;
 };
 
 // v0.16.0 Phase E / E0b: bounds of the two test-only modes above.
@@ -455,6 +461,10 @@ void printUsage(std::ostream &output) {
             "input and blocks, so neither a stop line nor stdin EOF ends it, "
             "for at most "
          << kSessionNativeBlockMaxMs << " ms.\n";
+  output << "--session-kill-on-request (v0.16.0 E0b-R1) is a test-only "
+            "session-mode flag: after reading one request line the helper "
+            "terminates itself abruptly (POSIX SIGKILL) without writing a "
+            "result.\n";
   output << "--session-ready-source-mediapipe (v0.13.0, #556) is a "
             "deterministic test-only session-mode flag that changes only the "
             "\"source\" value emitted on the session's \"ready\" line from "
@@ -728,6 +738,10 @@ bool parseHelperOptions(int argc, char *argv[], HelperOptions &options) {
     }
     if (argument == "--session-native-block") {
       options.sessionNativeBlock = true;
+      continue;
+    }
+    if (argument == "--session-kill-on-request") {
+      options.sessionKillOnRequest = true;
       continue;
     }
 
@@ -1333,6 +1347,14 @@ int runSyntheticHelperSession(const HelperOptions &options) {
                      "modeled-policy-violation";
         std::cerr.flush();
         return 0;
+      }
+      if (options.sessionKillOnRequest) {
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 9);
+#else
+        raise(SIGKILL);
+#endif
+        return 9;  // not reached
       }
       if (options.sessionExitOnRequest) {
         std::cerr << "[helper] session: exiting on request "

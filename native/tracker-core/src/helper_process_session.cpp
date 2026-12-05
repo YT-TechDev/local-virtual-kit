@@ -97,14 +97,20 @@ constexpr int kDefaultChildCleanupDeadlineMs = 2000;
 // terminal non-reusable state, but the ownership distinction here governs
 // whether any cleanup remains and who owns it.
 //
-// v0.13.0 (#534 final-ownership hardening): there is no longer an
-// "ambiguous" outcome. The durable-registry capacity and the platform
-// cleanup entry are both reserved/allocated BEFORE any child is created (see
-// platformLaunch), so an unresolved child after launch failure can always be
-// committed to the durable registry -- no allocation, cannot fail. Every
-// post-child-creation failure is therefore always exactly one of
-// FailedChildReleased or FailedOwnershipTransferred; there is no third,
-// session-retained outcome.
+// v0.13.0 (#534 final-ownership hardening): the durable-registry capacity
+// and the platform cleanup entry are both reserved/allocated BEFORE any child
+// is created (see platformLaunch), so the commit itself never allocates.
+//
+// v0.16.0 E0b-R1 (F01): the transfer's own result is no longer discarded. A
+// post-child failure is FailedChildReleased (reap confirmed),
+// FailedOwnershipTransferred (commit confirmed by transferPidToRegistry), or
+// FailedOwnershipUnconfirmed (the transfer did not confirm a commit). In the
+// last case, a child whose claim could not be activated stays with the
+// session as its sole owner (handles.pid, launched), and the session's
+// existing stop()/resolveChildCleanup() sequence resolves it; a child the
+// transfer dropped as a duplicate of an active durable owner is not owned by
+// the session. start() records the matching disposition (see
+// launchFailureDisposition).
 enum class LaunchResult {
   Launched,                    // child running; handles populated
   FailedBeforeChild,           // failed before fork()/CreateProcess: no child
@@ -112,11 +118,34 @@ enum class LaunchResult {
                                // conclusively reaped/released
   FailedOwnershipTransferred,  // failed after child creation; the unresolved
                                // child was committed to the durable registry
+                               // and the transfer confirmed the commit
+  FailedOwnershipUnconfirmed,  // failed after child creation; the transfer
+                               // did not confirm a commit
 };
 
 // True iff `result` is any failure (i.e. the child is not running).
 inline bool launchFailed(LaunchResult result) {
   return result != LaunchResult::Launched;
+}
+
+// v0.16.0 E0b-R1 (F01): the cleanup disposition a launch failure resolved.
+// ConfirmedRelease only for a confirmed reap; DeferredRegistryTransfer only
+// for a commit the transfer confirmed; Unknown when the transfer did not
+// confirm one. NotApplicable when no child was ever created.
+inline HelperChildCleanupDisposition launchFailureDisposition(
+    LaunchResult result) {
+  switch (result) {
+    case LaunchResult::FailedChildReleased:
+      return HelperChildCleanupDisposition::ConfirmedRelease;
+    case LaunchResult::FailedOwnershipTransferred:
+      return HelperChildCleanupDisposition::DeferredRegistryTransfer;
+    case LaunchResult::FailedOwnershipUnconfirmed:
+      return HelperChildCleanupDisposition::Unknown;
+    case LaunchResult::Launched:
+    case LaunchResult::FailedBeforeChild:
+      break;
+  }
+  return HelperChildCleanupDisposition::NotApplicable;
 }
 
 // Prepared before launch. A partial preparation or failed launch destroys
@@ -1465,6 +1494,12 @@ void setNextPreExecStall(int, CleanupLane) {}
 void setNextLaunchDescriptorFailure(LaunchDescriptorFailure) {}
 void setNextExecutableInspectionFault(ExecutableInspectionFault) {}
 void setForceNextChildTerminateFailure(bool) {}
+// E0b-R1: Windows never fails after CreateProcess, has no exec-status pipe,
+// and is not covered by the POSIX EOF observation; these are inert.
+void setNextRegistryTransferFault(RegistryTransferFault) {}
+void setNextChildNotificationFault(ChildNotificationFault, CleanupLane) {}
+void setRetainNextChildStdoutWriter(CleanupLane) {}
+bool releaseRetainedChildStdoutWriter() { return false; }
 PosixLaunchCounters posixLaunchCountersForTest() { return {}; }
 bool posixLaunchMutexHeldByThisThreadForTest() { return false; }
 long long durableChildProcessHandleCountForTest() {
@@ -1530,6 +1565,7 @@ bool exerciseWriterTeardownForTest() {
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <elf.h>
 #include <sys/prctl.h>
 #include <sys/xattr.h>
 #endif
@@ -1653,6 +1689,11 @@ std::atomic<int> g_nextPreExecStallMsForLane[kSeamLaneCount] = {};
 std::atomic<int> g_nextLaunchDescriptorFailure{0};
 std::atomic<int> g_nextExecutableInspectionFault{0};
 std::atomic<bool> g_forceNextChildTerminateFailure{false};
+// E0b-R1 seams (see the header).
+std::atomic<int> g_nextRegistryTransferFault{0};
+std::atomic<int> g_nextChildNotificationFaultForLane[kSeamLaneCount] = {};
+std::atomic<bool> g_retainNextStdoutWriterForLane[kSeamLaneCount] = {};
+std::atomic<int> g_retainedStdoutWriter{-1};
 std::atomic<long long> g_launchForkAttempts{0};
 std::atomic<long long> g_launchForksInsideCriticalSection{0};
 std::atomic<long long> g_launchDescriptorSetupsOutside{0};
@@ -1662,17 +1703,36 @@ std::atomic<long long> g_launchLowDescriptorsAfterSetup{0};
 std::atomic<long long> g_launchExecWaitsEntered{0};
 std::atomic<long long> g_launchExecWaitsInside{0};
 std::atomic<long long> g_launchFailureCleanupsInside{0};
-std::atomic<long long> g_launchExecSuccess{0};
+std::atomic<long long> g_launchExecNoFailureReported{0};
 std::atomic<long long> g_launchExecChildReported{0};
 std::atomic<long long> g_launchExecAmbiguous{0};
 std::atomic<long long> g_launchContained{0};
 std::atomic<long long> g_launchCredentialRejections{0};
 std::atomic<long long> g_durableKillRetries{0};
+std::atomic<long long> g_launchFailuresReleased{0};
+std::atomic<long long> g_launchFailuresTransferred{0};
+std::atomic<long long> g_launchFailuresUnconfirmed{0};
+std::atomic<long long> g_launchFailuresRetained{0};
+std::atomic<long long> g_executableFormatRejections{0};
+std::atomic<long long> g_capabilityPresent{0};
+std::atomic<long long> g_capabilityAbsent{0};
+std::atomic<long long> g_capabilityUnsupported{0};
+std::atomic<long long> g_capabilityInspectionErrors{0};
+std::atomic<long long> g_stdoutZeroByteEof{0};
+std::atomic<long long> g_stdoutReadErrorEof{0};
+std::atomic<long long> g_requestWriteFailures{0};
+std::atomic<long long> g_readPathChildExits{0};
 // True while the calling thread holds the POSIX launch mutex.
 thread_local bool t_holdsPosixLaunchMutex = false;
 // Mirrors test_seam::ChildSetupFault in the plan the child reads.
 constexpr int kChildFaultParentDeathSignal = 1;
 constexpr int kChildFaultParentIdentity = 2;
+// Mirrors test_seam::ChildNotificationFault in the plan the child reads.
+constexpr int kNotifyFaultInterruptFirst = 1;
+constexpr int kNotifyFaultShortFirst = 2;
+constexpr int kNotifyFaultShortThenFailure = 3;
+constexpr int kNotifyFaultPermanent = 4;
+constexpr int kNotifyFaultInterruptEvery = 5;
 #endif
 
 // The process-wide POSIX launch mutex. std::mutex has a constexpr
@@ -1853,35 +1913,182 @@ bool launchRequestsParentDeathSignal(const HelperSessionConfig& config) {
 
 #if defined(__linux__)
 // Phase C-R2 §5.2: PR_SET_PDEATHSIG is cleared on exec of a set-user-ID /
-// set-group-ID executable or one with file capabilities. Returns true only
-// when `path` is affirmatively free of S_ISUID, S_ISGID, and a
-// security.capability attribute. Any unexpected inspection failure is
-// treated as ineligible, never as proof of eligibility. Both calls follow
-// symbolic links, exactly as execv() does. Accepted residual (R2-R3): the
-// file can change between this check and exec; paths are local and
-// owner-supplied.
-bool executableEligibleForParentDeathSignal(const char* path) {
-#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  const int fault = g_nextExecutableInspectionFault.exchange(0);
-  if (fault != 0) {
-    return false;  // CapabilityPresent or InspectionError
-  }
+// set-group-ID executable or one with file capabilities.
+//
+// E0b-R1 (F03): the credentials that exec applies are those of the image the
+// kernel actually loads. For a "#!" script or a binfmt_misc format that image
+// is an interpreter named elsewhere, not `path`, so inspecting `path` alone
+// would not cover the executed image. The contained launch therefore accepts
+// only one executable form: a regular file whose ELF header identifies a
+// native executable for this build (class, byte order, version, type
+// ET_EXEC/ET_DYN, and machine). Such a file is loaded by the kernel's ELF
+// handler with the file's own credentials; its PT_INTERP loader does not
+// confer credentials. Every other form (scripts, foreign ELF, non-ELF,
+// non-regular files) is rejected before fork. Python remains supported in
+// the usual way: the interpreter (a native ELF executable) is the
+// executable and the helper script is an argument.
+//
+// Inspection uses one descriptor: stat(path) must name a regular file (so a
+// FIFO or device is never opened), open() follows symbolic links exactly as
+// execv() does, and fstat() must report the same file; the mode bits, the
+// header, and the security.capability attribute are all read from that
+// descriptor. Any unexpected failure is ineligible, never proof of
+// eligibility.
+//
+// Accepted residuals (R2-R3): the path can be replaced, or the file
+// modified, between this check and execv(); paths are local and
+// owner-supplied. System binfmt_misc registrations that claim native ELF
+// images, and LSM domain transitions, are outside this check.
+#if defined(__x86_64__) && defined(__LP64__)
+constexpr unsigned kNativeElfMachine = EM_X86_64;
+#define LVK_E0B_NATIVE_ELF_DEFINED 1
+#elif defined(__aarch64__) && defined(__LP64__) && \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+constexpr unsigned kNativeElfMachine = EM_AARCH64;
+#define LVK_E0B_NATIVE_ELF_DEFINED 1
 #endif
+
+// True only for a complete ELF header naming a native executable for this
+// build. Architectures without a definition above accept no form at all.
+bool isNativeElfExecutableHeader(const unsigned char* header,
+                                 std::size_t length) {
+#if defined(LVK_E0B_NATIVE_ELF_DEFINED)
+  Elf64_Ehdr elf{};
+  if (length < sizeof(elf)) {
+    return false;
+  }
+  std::memcpy(&elf, header, sizeof(elf));
+  return elf.e_ident[EI_MAG0] == ELFMAG0 && elf.e_ident[EI_MAG1] == ELFMAG1 &&
+         elf.e_ident[EI_MAG2] == ELFMAG2 && elf.e_ident[EI_MAG3] == ELFMAG3 &&
+         elf.e_ident[EI_CLASS] == ELFCLASS64 &&
+         elf.e_ident[EI_DATA] == ELFDATA2LSB &&
+         elf.e_ident[EI_VERSION] == EV_CURRENT &&
+         (elf.e_type == ET_EXEC || elf.e_type == ET_DYN) &&
+         elf.e_machine == kNativeElfMachine;
+#else
+  (void)header;
+  (void)length;
+  return false;
+#endif
+}
+
+// E0b-R1 (F07): the classification of one security.capability inspection.
+// Present and Error are ineligible. Absent (ENODATA) is eligible. Unsupported
+// (ENOTSUP / EOPNOTSUPP: the file system has no extended attributes, so no
+// file capability can exist on it) is eligible. Every other errno, including
+// EACCES and EPERM, is an Error.
+enum class CapabilityInspection { Present, Absent, Unsupported, Error };
+
+CapabilityInspection classifyCapabilityInspection(ssize_t result, int error) {
+  if (result >= 0) {
+    return CapabilityInspection::Present;
+  }
+  if (error == ENODATA) {
+    return CapabilityInspection::Absent;
+  }
+  if (error == ENOTSUP || error == EOPNOTSUPP) {
+    return CapabilityInspection::Unsupported;
+  }
+  return CapabilityInspection::Error;
+}
+
+bool readExecutableHeader(int fd, unsigned char* header, std::size_t length,
+                          std::size_t& got) {
+  got = 0;
+  while (got < length) {
+    const ssize_t result =
+        pread(fd, header + got, length - got, static_cast<off_t>(got));
+    if (result < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (result == 0) {
+      return true;  // short file: the header check rejects it
+    }
+    got += static_cast<std::size_t>(result);
+  }
+  return true;
+}
+
+bool executableEligibleForParentDeathSignal(const char* path) {
+  struct stat named{};
+  if (stat(path, &named) != 0 || !S_ISREG(named.st_mode)) {
+    return false;
+  }
+  const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0) {
+    return false;
+  }
   struct stat info{};
-  if (stat(path, &info) != 0) {
-    return false;
+  bool eligible = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+                  info.st_dev == named.st_dev && info.st_ino == named.st_ino &&
+                  (info.st_mode & (S_ISUID | S_ISGID)) == 0;
+  if (eligible) {
+    unsigned char header[64] = {};
+    std::size_t headerBytes = 0;
+    eligible = readExecutableHeader(fd, header, sizeof(header), headerBytes) &&
+               isNativeElfExecutableHeader(header, headerBytes);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (!eligible) {
+      g_executableFormatRejections.fetch_add(1);
+    }
+#endif
   }
-  if ((info.st_mode & (S_ISUID | S_ISGID)) != 0) {
-    return false;
+  if (eligible) {
+    ssize_t capabilityBytes =
+        fgetxattr(fd, "security.capability", nullptr, 0);
+    int capabilityError = capabilityBytes >= 0 ? 0 : errno;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    switch (g_nextExecutableInspectionFault.exchange(0)) {
+      case 1:  // CapabilityPresent
+        capabilityBytes = 20;
+        capabilityError = 0;
+        break;
+      case 2:  // InspectionError
+        capabilityBytes = -1;
+        capabilityError = EIO;
+        break;
+      case 3:  // CapabilityAbsent
+        capabilityBytes = -1;
+        capabilityError = ENODATA;
+        break;
+      case 4:  // AttributesUnsupported
+        capabilityBytes = -1;
+        capabilityError = ENOTSUP;
+        break;
+      case 5:  // PermissionDenied
+        capabilityBytes = -1;
+        capabilityError = EACCES;
+        break;
+      default:
+        break;
+    }
+#endif
+    const CapabilityInspection inspection =
+        classifyCapabilityInspection(capabilityBytes, capabilityError);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    switch (inspection) {
+      case CapabilityInspection::Present:
+        g_capabilityPresent.fetch_add(1);
+        break;
+      case CapabilityInspection::Absent:
+        g_capabilityAbsent.fetch_add(1);
+        break;
+      case CapabilityInspection::Unsupported:
+        g_capabilityUnsupported.fetch_add(1);
+        break;
+      case CapabilityInspection::Error:
+        g_capabilityInspectionErrors.fetch_add(1);
+        break;
+    }
+#endif
+    eligible = inspection == CapabilityInspection::Absent ||
+               inspection == CapabilityInspection::Unsupported;
   }
-  const ssize_t capabilityBytes =
-      getxattr(path, "security.capability", nullptr, 0);
-  if (capabilityBytes >= 0) {
-    return false;  // a capability attribute is present
-  }
-  // No attribute, or a file system without extended attributes, on which no
-  // file capability can exist. Anything else is unknown.
-  return errno == ENODATA || errno == ENOTSUP;
+  close(fd);
+  return eligible;
 }
 #endif
 
@@ -1899,6 +2106,7 @@ struct PosixLaunchPlan {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   int testChildSetupFault = 0;
   int testPreExecStallMs = 0;
+  int testNotificationFault = 0;
 #endif
 };
 
@@ -1909,11 +2117,68 @@ struct PosixLaunchPlan {
 // Linux-specific direct system-call wrapper (Phase C-R2 §5.3, gate G-L1).
 // No allocation, container, logging, exception, or lock.
 
-// Reports `error` through the private exec-status pipe, then exits.
-[[noreturn]] void reportChildLaunchFailure(int execStatusFd, int error) noexcept {
-  const ssize_t ignored = write(execStatusFd, &error, sizeof(error));
-  (void)ignored;
-  _exit(127);
+// E0b-R1 (F02): bound on write() calls for one failure notification.
+constexpr int kChildReportWriteAttempts = 8;
+// Exit status of a child whose failure notification was delivered in full,
+// and of one whose notification was not delivered (or only partly).
+constexpr int kChildReportDeliveredExit = 127;
+constexpr int kChildReportUndeliveredExit = 126;
+
+// Writes the sizeof(int) failure value to the private exec-status pipe.
+// The value is captured before the first attempt and never re-read. EINTR
+// and a short count continue with the remaining bytes; any other error (or a
+// zero count) stops. At most kChildReportWriteAttempts write() calls.
+// Returns true only when every byte was written. A pipe write of at most
+// PIPE_BUF bytes is atomic, so a short count is not expected; it is handled
+// rather than assumed away. A true result does not prove the parent read it.
+bool deliverChildLaunchFailure(const PosixLaunchPlan& plan, int error) noexcept {
+  const char* bytes = reinterpret_cast<const char*>(&error);
+  size_t written = 0;
+  for (int attempt = 0;
+       attempt < kChildReportWriteAttempts && written < sizeof(error);
+       ++attempt) {
+    size_t length = sizeof(error) - written;
+    ssize_t result = 0;
+    bool injected = false;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    const int fault = plan.testNotificationFault;
+    if ((fault == kNotifyFaultInterruptFirst && attempt == 0) ||
+        fault == kNotifyFaultInterruptEvery) {
+      result = -1;
+      errno = EINTR;
+      injected = true;
+    } else if (fault == kNotifyFaultPermanent ||
+               (fault == kNotifyFaultShortThenFailure && attempt > 0)) {
+      result = -1;
+      errno = EPIPE;
+      injected = true;
+    } else if ((fault == kNotifyFaultShortFirst ||
+                fault == kNotifyFaultShortThenFailure) &&
+               attempt == 0) {
+      length = 1;
+    }
+#endif
+    if (!injected) {
+      result = write(plan.execStatusFd, bytes + written, length);
+    }
+    if (result > 0) {
+      written += static_cast<size_t>(result);
+      continue;
+    }
+    if (result < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return written == sizeof(error);
+}
+
+// Reports `error` through the private exec-status pipe, then exits. The exit
+// status records whether the notification was delivered in full.
+[[noreturn]] void reportChildLaunchFailure(const PosixLaunchPlan& plan,
+                                           int error) noexcept {
+  const bool delivered = deliverChildLaunchFailure(plan, error);
+  _exit(delivered ? kChildReportDeliveredExit : kChildReportUndeliveredExit);
 }
 
 // Checked, EINTR-safe dup2. On success, also explicitly clears FD_CLOEXEC on
@@ -1955,7 +2220,7 @@ bool dup2Checked(int oldFd, int newFd) noexcept {
     }
 #endif
     if (armed != 0) {
-      reportChildLaunchFailure(plan.execStatusFd, armError);
+      reportChildLaunchFailure(plan, armError);
     }
     // 2. The launching process may have died before step 1 armed the signal.
     pid_t parent = getppid();
@@ -1965,7 +2230,7 @@ bool dup2Checked(int oldFd, int newFd) noexcept {
     }
 #endif
     if (parent != plan.parentPid) {
-      reportChildLaunchFailure(plan.execStatusFd, ESRCH);
+      reportChildLaunchFailure(plan, ESRCH);
     }
   }
 #endif
@@ -1975,7 +2240,7 @@ bool dup2Checked(int oldFd, int newFd) noexcept {
       !dup2Checked(plan.stderrFd, STDERR_FILENO) ||
       (plan.frameFd >= 0 &&
        !dup2Checked(plan.frameFd, kFrameTransportChildFd))) {
-    reportChildLaunchFailure(plan.execStatusFd, errno);
+    reportChildLaunchFailure(plan, errno);
   }
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   if (plan.testPreExecStallMs > 0) {
@@ -1985,7 +2250,7 @@ bool dup2Checked(int oldFd, int newFd) noexcept {
   // 4. Exec. On success the CLOEXEC exec-status pipe closes, which the parent
   //    observes as EOF; on failure errno is reported.
   execv(plan.argv[0], plan.argv);
-  reportChildLaunchFailure(plan.execStatusFd, errno);
+  reportChildLaunchFailure(plan, errno);
 }
 // LVK-E0B-CHILD-PATH-END
 
@@ -1999,8 +2264,10 @@ bool dup2Checked(int oldFd, int newFd) noexcept {
 // hard read error. EINTR is retried without affecting the result.
 // Deadline-bounded exec-status read: waits at most `deadlineMs` (one absolute
 // deadline, via poll) to accumulate up to `length` bytes. Returns:
-//   0                  -> clean EOF before any byte (exec succeeded: the
-//                         CLOEXEC exec-error pipe closed on a successful exec)
+//   0                  -> clean EOF before any byte: no failure was
+//                         reported (exec succeeded and the CLOEXEC pipe
+//                         closed, or the child's notification was not
+//                         delivered; E0b-R1 F02 -- READY is the proof)
 //   length             -> full payload (child reported a setup/exec failure)
 //   1..length-1        -> partial EOF (ambiguous)
 //   -1                 -> deadline expired, hard poll/read error, or EOF
@@ -2409,6 +2676,15 @@ bool transferPidToRegistry(
   if (pid < 0 || !fallback.entry) {
     return false;  // nothing to transfer
   }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // E0b-R1 test-only: ClaimUnavailable models activateClaim() ==
+  // NoPreparedNode (nothing committed; the caller keeps the pid and the
+  // fallback); CommitUnconfirmed commits normally but reports false.
+  const int transferFault = g_nextRegistryTransferFault.exchange(0);
+  if (transferFault == 2) {
+    return false;
+  }
+#endif
   switch (fallback.entry->activateClaim(pid)) {
     case PidClaimResult::Claimed:
       break;  // sole owner established; adopt + commit below
@@ -2438,6 +2714,11 @@ bool transferPidToRegistry(
   fallback.entry->adopt(pid, terminationDelivered);
   fallback.reservation.commit(std::move(fallback.entry));
   pid = -1;  // ownership moved to the registry entry
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (transferFault == 1) {
+    return false;
+  }
+#endif
   return true;
 }
 
@@ -2584,6 +2865,8 @@ LaunchResult platformLaunch(
     const std::size_t lane = seamLaneIndex(config.transportLane);
     plan.testChildSetupFault = g_nextChildSetupFaultForLane[lane].exchange(0);
     plan.testPreExecStallMs = g_nextPreExecStallMsForLane[lane].exchange(0);
+    plan.testNotificationFault =
+        g_nextChildNotificationFaultForLane[lane].exchange(0);
     if (plan.parentDeathSignal) {
       g_launchContained.fetch_add(1);
     }
@@ -2606,6 +2889,18 @@ LaunchResult platformLaunch(
 
   // Parent: close the child-side ends and the write end of the error pipe,
   // then leave the critical section before any wait.
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // E0b-R1 (F04) negative control only: keep a close-on-exec duplicate of the
+  // child's stdout write end, so the helper's exit cannot produce EOF.
+  if (g_retainNextStdoutWriterForLane[seamLaneIndex(config.transportLane)]
+          .exchange(false)) {
+    const int retained = fcntl(stdoutPipe[1], F_DUPFD_CLOEXEC, kMinLaunchPipeFd);
+    const int previous = g_retainedStdoutWriter.exchange(retained);
+    if (previous >= 0) {
+      close(previous);
+    }
+  }
+#endif
   closeFdOnce(stdinPipe[0]);
   closeFdOnce(stdoutPipe[1]);
   closeFdOnce(stderrPipe[1]);
@@ -2622,13 +2917,18 @@ LaunchResult platformLaunch(
   }
 #endif
 
-  // Determine whether exec (and the child's dup2 setup) succeeded, bounded by
-  // launchTimeoutMs. Clean EOF (readExactBounded == 0) => success. A full
-  // errno payload (== sizeof) => child-reported failure. Anything else --
-  // partial EOF, poll/read error, or deadline expiry (all return -1 or a
-  // partial count) -- leaves launch success unproven and is an ambiguous
-  // failure that fails closed, never assumed to be success.
-  enum class ExecOutcome { Success, ChildReportedFailure, Ambiguous };
+  // Classify the child's setup/exec report, bounded by launchTimeoutMs. A
+  // full errno payload (== sizeof) => child-reported failure. Partial EOF,
+  // poll/read error, or deadline expiry => ambiguous; fails closed. Clean EOF
+  // (readExactBounded == 0) => NoFailureReported: exec succeeded, OR the
+  // child's notification was not delivered (E0b-R1 F02: the child retries
+  // EINTR and short writes within a bound, and exits with
+  // kChildReportUndeliveredExit when delivery still fails). Zero-byte EOF is
+  // therefore not proof of exec. It only permits the READY handshake, which
+  // is the startup proof: a child that did not exec runs no helper code and
+  // cannot emit READY, so it fails the session at READY (ChildExit or
+  // ReadyTimeout) and is resolved like any launched child.
+  enum class ExecOutcome { NoFailureReported, ChildReportedFailure, Ambiguous };
   int childErrno = 0;
   const ssize_t reported = readExactBounded(
       execErrPipe[0], &childErrno, sizeof(childErrno), config.launchTimeoutMs);
@@ -2636,7 +2936,7 @@ LaunchResult platformLaunch(
 
   ExecOutcome execOutcome;
   if (reported == 0) {
-    execOutcome = ExecOutcome::Success;
+    execOutcome = ExecOutcome::NoFailureReported;
   } else if (reported == static_cast<ssize_t>(sizeof(childErrno))) {
     execOutcome = ExecOutcome::ChildReportedFailure;
   } else {
@@ -2668,8 +2968,8 @@ LaunchResult platformLaunch(
       break;
   }
   switch (execOutcome) {
-    case ExecOutcome::Success:
-      g_launchExecSuccess.fetch_add(1);
+    case ExecOutcome::NoFailureReported:
+      g_launchExecNoFailureReported.fetch_add(1);
       break;
     case ExecOutcome::ChildReportedFailure:
       g_launchExecChildReported.fetch_add(1);
@@ -2681,16 +2981,20 @@ LaunchResult platformLaunch(
 #endif
 
   // Shared post-fork failure cleanup: never begin the ready handshake unless
-  // exec success was proven. The child was created, so ownership must be
-  // conclusively released or committed to the durable registry -- never
-  // dropped from a local variable. `pid` here was never published into
-  // handles.pid.
+  // the child reported no failure. The child was created, so ownership must
+  // be conclusively released, committed to the durable registry, or (E0b-R1)
+  // kept by this session -- never dropped from a local variable.
   //
-  // v0.13.0 (#534 final-ownership hardening): commit is now infallible (the
-  // fallback and its registry capacity were reserved before this child ever
-  // existed -- see the top of this function), so there is no third,
-  // session-retained outcome left to represent: every path here is either
-  // FailedChildReleased or FailedOwnershipTransferred.
+  // v0.13.0 (#534 final-ownership hardening): the commit never allocates
+  // (the fallback and its registry capacity were reserved before this child
+  // ever existed -- see the top of this function).
+  //
+  // v0.16.0 E0b-R1 (F01): the transfer's result decides the outcome. Only a
+  // confirmed commit is FailedOwnershipTransferred. If the transfer did not
+  // confirm a commit and the pid is still with this launch (the claim could
+  // not be activated), the session becomes its sole owner (handles.pid,
+  // launched) so stop()/resolveChildCleanup() resolves it with the existing
+  // bounded sequence; the child is never dropped from a local variable.
   const auto failAfterChild = [&]() -> LaunchResult {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     if (t_holdsPosixLaunchMutex) {
@@ -2705,14 +3009,33 @@ LaunchResult platformLaunch(
     closeFdOnce(stderrPipe[0]);
     closeFdOnce(framePipe[1]);
     if (childOwnershipReleased(outcome)) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_launchFailuresReleased.fetch_add(1);
+#endif
       return LaunchResult::FailedChildReleased;
     }
-    transferPidToRegistry(
-        fallback, deadChild, terminationConfirmedDelivered(outcome));
-    return LaunchResult::FailedOwnershipTransferred;
+    if (transferPidToRegistry(
+            fallback, deadChild, terminationConfirmedDelivered(outcome))) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_launchFailuresTransferred.fetch_add(1);
+#endif
+      return LaunchResult::FailedOwnershipTransferred;
+    }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_launchFailuresUnconfirmed.fetch_add(1);
+#endif
+    if (deadChild >= 0) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_launchFailuresRetained.fetch_add(1);
+#endif
+      handles.pid = deadChild;
+      handles.childFallback = std::move(fallback);
+      handles.launched = true;
+    }
+    return LaunchResult::FailedOwnershipUnconfirmed;
   };
 
-  if (execOutcome != ExecOutcome::Success) {
+  if (execOutcome != ExecOutcome::NoFailureReported) {
     return failAfterChild();
   }
 
@@ -2811,8 +3134,18 @@ void platformPump(
       target.append(buffer, static_cast<std::size_t>(readBytes));
     } else if (readBytes == 0) {
       eof = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      if (slot[index] == 0) {
+        g_stdoutZeroByteEof.fetch_add(1);
+      }
+#endif
     } else if (errno != EINTR && errno != EAGAIN) {
       eof = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      if (slot[index] == 0) {
+        g_stdoutReadErrorEof.fetch_add(1);
+      }
+#endif
     }
   }
 }
@@ -2979,6 +3312,45 @@ void setNextExecutableInspectionFault(ExecutableInspectionFault fault) {
 void setForceNextChildTerminateFailure(bool enabled) {
   g_forceNextChildTerminateFailure.store(enabled);
 }
+void setNextRegistryTransferFault(RegistryTransferFault fault) {
+  g_nextRegistryTransferFault.store(static_cast<int>(fault));
+}
+void setNextChildNotificationFault(
+    ChildNotificationFault fault, CleanupLane lane) {
+  int value = 0;
+  switch (fault) {
+    case ChildNotificationFault::None:
+      value = 0;
+      break;
+    case ChildNotificationFault::InterruptFirstAttempt:
+      value = kNotifyFaultInterruptFirst;
+      break;
+    case ChildNotificationFault::ShortFirstWrite:
+      value = kNotifyFaultShortFirst;
+      break;
+    case ChildNotificationFault::ShortWriteThenFailure:
+      value = kNotifyFaultShortThenFailure;
+      break;
+    case ChildNotificationFault::PermanentFailure:
+      value = kNotifyFaultPermanent;
+      break;
+    case ChildNotificationFault::InterruptEveryAttempt:
+      value = kNotifyFaultInterruptEvery;
+      break;
+  }
+  g_nextChildNotificationFaultForLane[seamLaneIndex(lane)].store(value);
+}
+void setRetainNextChildStdoutWriter(CleanupLane lane) {
+  g_retainNextStdoutWriterForLane[seamLaneIndex(lane)].store(true);
+}
+bool releaseRetainedChildStdoutWriter() {
+  const int retained = g_retainedStdoutWriter.exchange(-1);
+  if (retained < 0) {
+    return false;
+  }
+  close(retained);
+  return true;
+}
 PosixLaunchCounters posixLaunchCountersForTest() {
   PosixLaunchCounters counters;
   counters.forkAttempts = g_launchForkAttempts.load();
@@ -2993,12 +3365,25 @@ PosixLaunchCounters posixLaunchCountersForTest() {
   counters.execWaitsInsideCriticalSection = g_launchExecWaitsInside.load();
   counters.failureCleanupsInsideCriticalSection =
       g_launchFailureCleanupsInside.load();
-  counters.execSuccess = g_launchExecSuccess.load();
+  counters.execNoFailureReported = g_launchExecNoFailureReported.load();
   counters.execChildReportedFailure = g_launchExecChildReported.load();
   counters.execAmbiguous = g_launchExecAmbiguous.load();
   counters.containedLaunches = g_launchContained.load();
   counters.credentialRejections = g_launchCredentialRejections.load();
   counters.durableKillRetries = g_durableKillRetries.load();
+  counters.launchFailuresReleased = g_launchFailuresReleased.load();
+  counters.launchFailuresTransferred = g_launchFailuresTransferred.load();
+  counters.launchFailuresUnconfirmed = g_launchFailuresUnconfirmed.load();
+  counters.launchFailuresRetained = g_launchFailuresRetained.load();
+  counters.executableFormatRejections = g_executableFormatRejections.load();
+  counters.capabilityPresent = g_capabilityPresent.load();
+  counters.capabilityAbsent = g_capabilityAbsent.load();
+  counters.capabilityUnsupported = g_capabilityUnsupported.load();
+  counters.capabilityInspectionErrors = g_capabilityInspectionErrors.load();
+  counters.stdoutZeroByteEof = g_stdoutZeroByteEof.load();
+  counters.stdoutReadErrorEof = g_stdoutReadErrorEof.load();
+  counters.requestWriteFailures = g_requestWriteFailures.load();
+  counters.readPathChildExits = g_readPathChildExits.load();
   return counters;
 }
 bool posixLaunchMutexHeldByThisThreadForTest() {
@@ -3582,6 +3967,9 @@ bool HelperProcessSession::nextStdoutLine(
       // EOF with an unterminated partial stdout line is malformed framing; a
       // clean exit with no pending line is a child exit. Either way, reject the
       // read (fail closed) without emitting the residual.
+#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && !defined(_WIN32)
+      g_readPathChildExits.fetch_add(1);
+#endif
       lastDiagnostic_ = HelperDiagnosticCategory::ChildExit;
       return false;
     }
@@ -3810,12 +4198,19 @@ bool HelperProcessSession::start() {
   const LaunchResult launchResult =
       platformLaunch(*handles_, config_, arguments, generation_);
   if (launchFailed(launchResult)) {
+    // E0b-R1 (F01): record how a launch failure resolved the child, so
+    // resolveChildCleanup() reports it (stop() is inert for an unlaunched
+    // session). FailedBeforeChild created no child: NotApplicable stays. A
+    // retained child (handles_->launched) is resolved again by stop(), which
+    // then records its own disposition. The public diagnostic is unchanged.
+    childCleanupDisposition_ = launchFailureDisposition(launchResult);
     lastDiagnostic_ = HelperDiagnosticCategory::LaunchFailure;
     state_ = HelperSessionState::Failed;
     return false;
   }
-  // Only reached on LaunchResult::Launched -- exec success was proven, so it
-  // is now safe to begin the ready handshake.
+  // Only reached on LaunchResult::Launched: the child reported no setup or
+  // exec failure. E0b-R1 (F02): that alone does not prove exec; the READY
+  // line below does, because a child that did not exec cannot emit it.
 
   std::string line;
   if (!nextStdoutLine(
@@ -3890,6 +4285,9 @@ bool HelperProcessSession::beginExchange(
   // besides the wait's successful-line sample.
   const long long writeStartMs = nowMs();
   if (!writeControlLine(buildRequestLine(exchange.requestId, frameTimestampMs))) {
+#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && !defined(_WIN32)
+    g_requestWriteFailures.fetch_add(1);
+#endif
     lastDiagnostic_ = HelperDiagnosticCategory::ChildExit;
     state_ = HelperSessionState::Failed;
     return false;

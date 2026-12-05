@@ -306,6 +306,54 @@ ChildState observeChild(long long pidValue, int waitMs) {
   }
 }
 
+// Observes a direct child's exit without reaping it (WNOWAIT). code is the
+// exit status for a normal exit, -1 otherwise.
+struct ExitObservation {
+  bool exited = false;
+  bool error = false;
+  int code = -1;
+};
+
+ExitObservation observeExit(long long pidValue, int waitMs) {
+  ExitObservation observation;
+  if (pidValue <= 0) {
+    observation.error = true;
+    return observation;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+  while (true) {
+    siginfo_t info{};
+    const int result = waitid(P_PID, static_cast<id_t>(pidValue), &info,
+                              WEXITED | WNOHANG | WNOWAIT);
+    if (result == 0 && info.si_pid == static_cast<pid_t>(pidValue)) {
+      observation.exited = true;
+      observation.code = info.si_code == CLD_EXITED ? info.si_status : -1;
+      return observation;
+    }
+    if (result != 0 && errno != EINTR) {
+      observation.error = true;
+      return observation;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return observation;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+const char* dispositionLabel(HelperChildCleanupDisposition disposition) {
+  return lvk::tracker::helperChildCleanupDispositionLabel(disposition);
+}
+
+// A missing executable: fork succeeds, execv() fails in the child, and the
+// child reports ENOENT through the exec-status pipe (a post-fork failure).
+HelperSessionConfig missingExecutableConfig() {
+  HelperSessionConfig config = helperConfig(CleanupLane::UpperBody, false);
+  config.executablePath = gHelperPath + ".lvk-e0b-r1-missing";
+  return config;
+}
+
 // ---------------------------------------------------------------------------
 // plan: T-F03-3 plan unit and A01 exact argv compatibility.
 // ---------------------------------------------------------------------------
@@ -503,25 +551,72 @@ void caseConcurrentFdInheritance() {
 }
 
 // ---------------------------------------------------------------------------
-// concurrent-exit-isolation: T-F03-2.
+// concurrent-exit-isolation: T-F03-2 (E0b-R1 F04). The exiting helper reads
+// the request and then exits (normally, or by SIGKILL), so the parent is
+// already in the result wait. One interval starts at the request (the exit
+// trigger) and must end, within resultTimeoutMs, with ChildExit decided in
+// the stdout read path after a zero-byte read -- not after a read error and
+// not after a failed request write. A negative control retains a copy of the
+// helper's stdout writer and must be rejected by the same detector.
 // ---------------------------------------------------------------------------
 constexpr int kExitIsolationIterations = 20;
 
+struct EofObservation {
+  bool requestWritten = false;    // no request-write failure
+  bool readPathChildExit = false; // ChildExit decided at stdout EOF
+  bool zeroByteEof = false;       // stdout ended with read() == 0
+  bool readError = false;         // stdout ended with a read error
+  long long observedMs = 0;       // from the request to the outcome
+  HelperDiagnosticCategory diagnostic = HelperDiagnosticCategory::None;
+  bool accepted(int resultTimeoutMs) const {
+    return requestWritten && readPathChildExit && zeroByteEof && !readError &&
+           diagnostic == HelperDiagnosticCategory::ChildExit &&
+           observedMs < resultTimeoutMs;
+  }
+};
+
+EofObservation observeExitDuringResultWait(HelperProcessSession& session,
+                                           long long ts) {
+  EofObservation observation;
+  const Counters before = counters();
+  const auto trigger = std::chrono::steady_clock::now();
+  const bool ok = session.track(ts).ok;
+  observation.observedMs = elapsedMs(trigger);
+  const Counters after = counters();
+  observation.diagnostic = ok ? HelperDiagnosticCategory::None
+                              : session.lastDiagnostic();
+  observation.requestWritten =
+      after.requestWriteFailures == before.requestWriteFailures;
+  observation.readPathChildExit =
+      !ok && after.readPathChildExits - before.readPathChildExits == 1;
+  observation.zeroByteEof =
+      after.stdoutZeroByteEof - before.stdoutZeroByteEof == 1;
+  observation.readError = after.stdoutReadErrorEof != before.stdoutReadErrorEof;
+  return observation;
+}
+
 void caseConcurrentExitIsolation() {
-  int childExitObserved = 0;
-  int withinTimeout = 0;
-  int healthyLaneOk = 0;
-  long long maxObservedMs = 0;
   const int resultTimeoutMs = 2000;
+  int accepted = 0;
+  int zeroByte = 0;
+  int readErrors = 0;
+  int writeFailures = 0;
+  int healthyLaneOk = 0;
+  int released = 0;
+  long long maxObservedMs = 0;
+
+  const auto exitingConfig = [&](bool killVariant) {
+    HelperSessionConfig config = helperConfig(
+        CleanupLane::UpperBody, false,
+        {killVariant ? "--session-kill-on-request"
+                     : "--session-exit-on-request"});
+    config.resultTimeoutMs = resultTimeoutMs;
+    return config;
+  };
 
   for (int iteration = 0; iteration < 2 * kExitIsolationIterations; ++iteration) {
     const bool killVariant = iteration >= kExitIsolationIterations;
-    HelperSessionConfig exiting = helperConfig(
-        CleanupLane::UpperBody, false,
-        killVariant ? std::vector<std::string>{}
-                    : std::vector<std::string>{"--session-exit-on-request"});
-    exiting.resultTimeoutMs = resultTimeoutMs;
-    HelperProcessSession pose(exiting);
+    HelperProcessSession pose(exitingConfig(killVariant));
     HelperProcessSession face(helperConfig(CleanupLane::Face, true));
     bool poseStarted = false;
     bool faceStarted = false;
@@ -532,41 +627,80 @@ void caseConcurrentExitIsolation() {
     if (!poseStarted || !faceStarted) {
       continue;
     }
-    if (killVariant) {
-      const long long pid = pose.testOnlyRetainedChildPid();
-      if (pid > 0) {
-        kill(static_cast<pid_t>(pid), SIGKILL);  // owned fixture
-      }
-      expect(observeChild(pid, 2000) == ChildState::KilledBySigkill,
-             "t-f03-2: the killed helper has exited");
-    }
-    const auto start = std::chrono::steady_clock::now();
-    const bool ok = pose.track(iteration + 1).ok;
-    const long long observedMs = elapsedMs(start);
-    const bool childExit =
-        !ok && pose.lastDiagnostic() == HelperDiagnosticCategory::ChildExit;
-    childExitObserved += childExit ? 1 : 0;
-    withinTimeout += observedMs < resultTimeoutMs ? 1 : 0;
-    maxObservedMs = observedMs > maxObservedMs ? observedMs : maxObservedMs;
-    expect(childExit,
-           "t-f03-2: the exited helper is observed as ChildExit, not a timeout");
-    expect(observedMs < resultTimeoutMs,
-           "t-f03-2: the exit is observed within resultTimeoutMs");
+    const EofObservation observation =
+        observeExitDuringResultWait(pose, iteration + 1);
+    accepted += observation.accepted(resultTimeoutMs) ? 1 : 0;
+    zeroByte += observation.zeroByteEof ? 1 : 0;
+    readErrors += observation.readError ? 1 : 0;
+    writeFailures += observation.requestWritten ? 0 : 1;
+    maxObservedMs = observation.observedMs > maxObservedMs
+                        ? observation.observedMs
+                        : maxObservedMs;
+    expect(observation.requestWritten,
+           "t-f03-2: the request was written (no stdin write failure)");
+    expect(observation.zeroByteEof && !observation.readError,
+           "t-f03-2: stdout ended with a zero-byte read, not a read error");
+    expect(observation.readPathChildExit &&
+               observation.diagnostic == HelperDiagnosticCategory::ChildExit,
+           "t-f03-2: ChildExit was decided in the stdout read path");
+    expect(observation.observedMs < resultTimeoutMs,
+           "t-f03-2: EOF was observed within resultTimeoutMs of the request");
     const bool faceOk = exchangeOnce(face, true, iteration + 1);
     healthyLaneOk += faceOk ? 1 : 0;
     expect(faceOk, "t-f03-2: the other lane's helper is unaffected");
-    pose.stop();
+    const auto disposition = pose.resolveChildCleanup();
+    released += disposition == HelperChildCleanupDisposition::ConfirmedRelease
+                    ? 1
+                    : 0;
+    expect(disposition == HelperChildCleanupDisposition::ConfirmedRelease,
+           "t-f03-2: the exited helper is reaped (ConfirmedRelease)");
     face.stop();
+    expect(face.shutdownDiagnostic() == HelperDiagnosticCategory::None,
+           "t-f03-2: the healthy helper stops cleanly");
   }
-  expect(pumpUntilEmpty(3000) == 0 && childReservations() == 0,
-         "t-f03-2: no registry entry or reservation remains");
+
+  // Negative control: a retained stdout writer prevents EOF; the detector
+  // above must reject the observation.
+  bool controlDetected = false;
+  bool controlReleased = false;
+  HelperDiagnosticCategory controlDiagnostic = HelperDiagnosticCategory::None;
+  {
+    HelperProcessSession pose(exitingConfig(false));
+    test_seam::setRetainNextChildStdoutWriter(CleanupLane::UpperBody);
+    expect(pose.start(), "t-f03-2 control: the helper starts");
+    const EofObservation control = observeExitDuringResultWait(pose, 1);
+    controlDiagnostic = control.diagnostic;
+    controlDetected = !control.accepted(resultTimeoutMs) && !control.zeroByteEof;
+    expect(controlDetected,
+           "t-f03-2 control: a retained stdout writer is rejected by the EOF "
+           "detector");
+    controlReleased = test_seam::releaseRetainedChildStdoutWriter();
+    expect(controlReleased,
+           "t-f03-2 control: the retained writer existed and was closed");
+    expect(pose.resolveChildCleanup() ==
+               HelperChildCleanupDisposition::ConfirmedRelease,
+           "t-f03-2 control: the helper is reaped");
+  }
+
+  expect(pumpUntilEmpty(3000) == 0 && childReservations() == 0 &&
+             pidClaimCount() == 0,
+         "t-f03-2: no registry entry, reservation, or pid claim remains");
   const int total = 2 * kExitIsolationIterations;
   report("t-f03-2 iterations=" + std::to_string(total) +
-         " child-exit=" + std::to_string(childExitObserved) +
-         " within-result-timeout=" + std::to_string(withinTimeout) +
+         " exit-on-request=" + std::to_string(kExitIsolationIterations) +
+         " sigkill-on-request=" + std::to_string(kExitIsolationIterations) +
+         " accepted=" + std::to_string(accepted) +
+         " zero-byte-eof=" + std::to_string(zeroByte) +
+         " read-errors=" + std::to_string(readErrors) +
+         " request-write-failures=" + std::to_string(writeFailures) +
          " healthy-lane-ok=" + std::to_string(healthyLaneOk) +
+         " confirmed-release=" + std::to_string(released) +
          " result-timeout-ms=" + std::to_string(resultTimeoutMs) +
          " max-observed-ms=" + std::to_string(maxObservedMs));
+  report(std::string("t-f03-2 retained-writer-control control-detected=") +
+         yesNo(controlDetected) + " diagnostic=" +
+         lvk::tracker::helperDiagnosticCategoryLabel(controlDiagnostic) +
+         " writer-released=" + yesNo(controlReleased));
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1122,242 @@ void caseLowDescriptors() {
 // ---------------------------------------------------------------------------
 // termination-outcomes: T-R2-03-7 (and the same outcomes without containment).
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// launch-disposition: E0b-R1 F01. How a failed start resolves its child, as
+// reported by resolveChildCleanup(), before fork and after fork.
+// ---------------------------------------------------------------------------
+void caseLaunchDisposition() {
+  const auto clean = [](const std::string& id) {
+    expect(pumpUntilEmpty(3000) == 0 && childReservations() == 0 &&
+               pidClaimCount() == 0,
+           "f01 " + id + ": no registry entry, reservation, or pid claim remains");
+  };
+  std::string line = "f01";
+
+  // (a) Failure before fork: no child, NotApplicable.
+  {
+    const Counters before = counters();
+    test_seam::setForceNextPidClaimPreparationFailureForLane(CleanupLane::UpperBody);
+    HelperProcessSession session(helperConfig(CleanupLane::UpperBody, false));
+    const bool started = session.start();
+    const Counters after = counters();
+    const auto first = session.resolveChildCleanup();
+    const auto second = session.resolveChildCleanup();
+    expect(!started && session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+           "f01 before-fork: fails with LaunchFailure");
+    expect(after.forkAttempts == before.forkAttempts, "f01 before-fork: no fork");
+    expect(first == HelperChildCleanupDisposition::NotApplicable && second == first,
+           "f01 before-fork: NotApplicable (no child was created), stable");
+    clean("before-fork");
+    line += std::string(" before-fork=") + dispositionLabel(first);
+  }
+
+  // (b) Post-fork failure, confirmed reap: ConfirmedRelease.
+  {
+    const Counters before = counters();
+    HelperProcessSession session(missingExecutableConfig());
+    const bool started = session.start();
+    const Counters after = counters();
+    const bool owns = session.testOnlyDirectlyOwnsChild();
+    const auto first = session.resolveChildCleanup();
+    const auto second = session.resolveChildCleanup();
+    expect(!started && session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+           "f01 released: fails with LaunchFailure");
+    expect(after.execChildReportedFailure - before.execChildReportedFailure == 1,
+           "f01 released: the child reported its exec failure");
+    expect(after.launchFailuresReleased - before.launchFailuresReleased == 1 && !owns,
+           "f01 released: the reap was confirmed and nothing is retained");
+    expect(first == HelperChildCleanupDisposition::ConfirmedRelease && second == first,
+           "f01 released: ConfirmedRelease, stable across repeated resolution");
+    clean("released");
+    line += std::string(" released=") + dispositionLabel(first);
+  }
+
+  // (c) Post-fork failure, confirmed registry transfer.
+  {
+    const Counters before = counters();
+    test_seam::setForceNextChildCleanupTimeout(true);
+    HelperProcessSession session(missingExecutableConfig());
+    const bool started = session.start();
+    const Counters after = counters();
+    const auto first = session.resolveChildCleanup();
+    const auto second = session.resolveChildCleanup();
+    expect(!started && session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+           "f01 transferred: fails with LaunchFailure");
+    expect(after.launchFailuresTransferred - before.launchFailuresTransferred == 1 &&
+               pendingCount() == 1 && !session.testOnlyDirectlyOwnsChild(),
+           "f01 transferred: the commit was confirmed and the registry owns the child");
+    expect(first == HelperChildCleanupDisposition::DeferredRegistryTransfer &&
+               second == first,
+           "f01 transferred: DeferredRegistryTransfer, stable");
+    clean("transferred");
+    line += std::string(" transferred=") + dispositionLabel(first);
+  }
+
+  // (d) Post-fork failure, commit not confirmed: Unknown.
+  {
+    const Counters before = counters();
+    test_seam::setForceNextChildCleanupTimeout(true);
+    test_seam::setNextRegistryTransferFault(test_seam::RegistryTransferFault::CommitUnconfirmed);
+    HelperProcessSession session(missingExecutableConfig());
+    const bool started = session.start();
+    const Counters after = counters();
+    const auto first = session.resolveChildCleanup();
+    const auto second = session.resolveChildCleanup();
+    expect(!started && session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+           "f01 unconfirmed: fails with LaunchFailure");
+    expect(after.launchFailuresUnconfirmed - before.launchFailuresUnconfirmed == 1 &&
+               after.launchFailuresTransferred == before.launchFailuresTransferred,
+           "f01 unconfirmed: an unconfirmed transfer is not counted as committed");
+    expect(first == HelperChildCleanupDisposition::Unknown && second == first,
+           "f01 unconfirmed: Unknown, never DeferredRegistryTransfer or ConfirmedRelease");
+    clean("unconfirmed");
+    line += std::string(" unconfirmed=") + dispositionLabel(first);
+  }
+
+  // (e) Post-fork failure, claim unavailable: the session stays sole owner
+  // and its own stop() resolves the (already signalled) child.
+  {
+    const Counters before = counters();
+    test_seam::setForceNextChildCleanupTimeout(true);
+    test_seam::setNextRegistryTransferFault(test_seam::RegistryTransferFault::ClaimUnavailable);
+    HelperProcessSession session(missingExecutableConfig());
+    const bool started = session.start();
+    const Counters after = counters();
+    const bool owns = session.testOnlyDirectlyOwnsChild();
+    const bool committed = pendingCount() != 0;
+    const auto first = session.resolveChildCleanup();
+    const auto second = session.resolveChildCleanup();
+    expect(!started && session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+           "f01 retained: fails with LaunchFailure");
+    expect(after.launchFailuresRetained - before.launchFailuresRetained == 1 && owns &&
+               !committed,
+           "f01 retained: the session is the child's sole owner; nothing committed");
+    expect(first == HelperChildCleanupDisposition::ConfirmedRelease && second == first &&
+               !session.testOnlyDirectlyOwnsChild(),
+           "f01 retained: stop() confirmed the release, stable");
+    clean("retained");
+    line += std::string(" retained=") + dispositionLabel(first);
+  }
+
+  // (f) Destruction after a failed start, with no explicit resolution.
+  {
+    {
+      test_seam::setForceNextChildCleanupTimeout(true);
+      test_seam::setNextRegistryTransferFault(test_seam::RegistryTransferFault::ClaimUnavailable);
+      HelperProcessSession session(missingExecutableConfig());
+      expect(!session.start() && session.testOnlyDirectlyOwnsChild(),
+             "f01 destruction: a retained child before destruction");
+    }
+    expect(pendingCount() == 0 && childReservations() == 0 && pidClaimCount() == 0,
+           "f01 destruction: the destructor resolved the retained child");
+    {
+      test_seam::setForceNextChildCleanupTimeout(true);
+      HelperProcessSession session(missingExecutableConfig());
+      expect(!session.start() && pendingCount() == 1,
+             "f01 destruction: a transferred child before destruction");
+    }
+    clean("destruction");
+    line += " destruction-resolved=yes";
+  }
+  report(line);
+}
+
+// ---------------------------------------------------------------------------
+// notification-delivery: E0b-R1 F02. The child's failure notification under
+// interruption, short writes, and permanent failure. A missing executable
+// makes execv() fail in the child (ENOENT).
+// ---------------------------------------------------------------------------
+struct NotificationRun {
+  bool started = false;
+  bool failedState = false;
+  HelperDiagnosticCategory diagnostic = HelperDiagnosticCategory::None;
+  long long reported = 0;
+  long long ambiguous = 0;
+  long long noFailureReported = 0;
+  bool retained = false;
+  ExitObservation exit;
+  HelperChildCleanupDisposition disposition =
+      HelperChildCleanupDisposition::NotApplicable;
+};
+
+NotificationRun runNotification(test_seam::ChildNotificationFault fault) {
+  NotificationRun run;
+  const Counters before = counters();
+  test_seam::setNextChildNotificationFault(fault, CleanupLane::UpperBody);
+  HelperProcessSession session(missingExecutableConfig());
+  run.started = session.start();
+  const Counters after = counters();
+  run.failedState = session.state() == HelperSessionState::Failed;
+  run.diagnostic = session.lastDiagnostic();
+  run.reported = after.execChildReportedFailure - before.execChildReportedFailure;
+  run.ambiguous = after.execAmbiguous - before.execAmbiguous;
+  run.noFailureReported = after.execNoFailureReported - before.execNoFailureReported;
+  run.retained = session.testOnlyDirectlyOwnsChild();
+  if (run.retained) {
+    run.exit = observeExit(session.testOnlyRetainedChildPid(), 2000);
+  }
+  run.disposition = session.resolveChildCleanup();
+  return run;
+}
+
+void caseNotificationDelivery() {
+  using Fault = test_seam::ChildNotificationFault;
+  struct Expected {
+    Fault fault;
+    const char* id;
+    enum { Reported, Ambiguous, Undelivered } kind;
+  };
+  const Expected cases[] = {
+      {Fault::None, "complete", Expected::Reported},
+      {Fault::InterruptFirstAttempt, "interrupted-then-complete", Expected::Reported},
+      {Fault::ShortFirstWrite, "short-then-complete", Expected::Reported},
+      {Fault::ShortWriteThenFailure, "short-then-failure", Expected::Ambiguous},
+      {Fault::PermanentFailure, "permanent-failure", Expected::Undelivered},
+      {Fault::InterruptEveryAttempt, "interrupt-bound-exhausted", Expected::Undelivered},
+  };
+  for (const Expected& entry : cases) {
+    const std::string id = std::string("f02 ") + entry.id;
+    const NotificationRun run = runNotification(entry.fault);
+    expect(!run.started && run.failedState,
+           id + ": the launch never becomes a started session");
+    expect(run.disposition == HelperChildCleanupDisposition::ConfirmedRelease,
+           id + ": the child is reaped (ConfirmedRelease)");
+    switch (entry.kind) {
+      case Expected::Reported:
+        expect(run.reported == 1 && run.ambiguous == 0 && run.noFailureReported == 0,
+               id + ": the complete notification is classified ChildReportedFailure");
+        expect(run.diagnostic == HelperDiagnosticCategory::LaunchFailure,
+               id + ": LaunchFailure");
+        break;
+      case Expected::Ambiguous:
+        expect(run.ambiguous == 1 && run.reported == 0 && run.noFailureReported == 0,
+               id + ": an incomplete notification is Ambiguous");
+        expect(run.diagnostic == HelperDiagnosticCategory::LaunchFailure,
+               id + ": LaunchFailure");
+        break;
+      case Expected::Undelivered:
+        expect(run.noFailureReported == 1 && run.reported == 0 && run.ambiguous == 0,
+               id + ": an undelivered notification is only NoFailureReported");
+        expect(run.diagnostic == HelperDiagnosticCategory::ChildExit,
+               id + ": the READY handshake fails it (ChildExit), never Ready");
+        expect(run.retained && run.exit.exited && run.exit.code == 126,
+               id + ": the child recorded the undelivered notification (exit 126)");
+        break;
+    }
+    report(id + " started=" + yesNo(run.started) +
+           " child-reported=" + std::to_string(run.reported) +
+           " ambiguous=" + std::to_string(run.ambiguous) +
+           " no-failure-reported=" + std::to_string(run.noFailureReported) +
+           " diagnostic=" + lvk::tracker::helperDiagnosticCategoryLabel(run.diagnostic) +
+           " child-exit-code=" + (run.retained && run.exit.exited ? std::to_string(run.exit.code) : std::string("not-observed")) +
+           " disposition=" + dispositionLabel(run.disposition));
+  }
+  expect(pumpUntilEmpty(3000) == 0 && childReservations() == 0 &&
+             pidClaimCount() == 0,
+         "f02: no registry entry, reservation, or pid claim remains");
+}
+
 HelperSessionConfig blockingConfig(CleanupLane lane, bool contained) {
   HelperSessionConfig config =
       helperConfig(lane, false, {"--session-native-block"});
@@ -1106,7 +1476,9 @@ void runChildSetupFailure(test_seam::ChildSetupFault fault, const std::string& i
     expect(!session.testOnlyDirectlyOwnsChild() && pendingCount() == 0 &&
                childReservations() == 0,
            id + ": the child was reaped and nothing is retained");
-    session.stop();
+    expect(session.resolveChildCleanup() ==
+               HelperChildCleanupDisposition::ConfirmedRelease,
+           id + ": the disposition is ConfirmedRelease");
   }
 
   // Unresolved cleanup: the failed child is committed, then released.
@@ -1117,7 +1489,9 @@ void runChildSetupFailure(test_seam::ChildSetupFault fault, const std::string& i
     expect(!session.start(), id + " transfer: fails closed");
     expect(pendingCount() == 1 && !session.testOnlyDirectlyOwnsChild(),
            id + " transfer: the unresolved child is committed to the registry");
-    session.stop();
+    expect(session.resolveChildCleanup() ==
+               HelperChildCleanupDisposition::DeferredRegistryTransfer,
+           id + " transfer: the disposition is DeferredRegistryTransfer");
   }
   expect(pumpUntilEmpty(3000) == 0 && pidClaimCount() == 0,
          id + " transfer: the registry reaps it and releases its claim");
@@ -1243,8 +1617,48 @@ bool copyFile(const std::string& from, const std::string& to) {
   return close(out) == 0 && ok;
 }
 
+bool writeFixture(const std::string& path, const std::string& bytes,
+                  mode_t mode) {
+  const int out = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+  if (out < 0) {
+    return false;
+  }
+  std::size_t written = 0;
+  bool ok = true;
+  while (written < bytes.size()) {
+    const ssize_t put = write(out, bytes.data() + written, bytes.size() - written);
+    if (put < 0 && errno == EINTR) {
+      continue;
+    }
+    if (put <= 0) {
+      ok = false;
+      break;
+    }
+    written += static_cast<std::size_t>(put);
+  }
+  return close(out) == 0 && ok && chmod(path.c_str(), mode) == 0;
+}
+
+std::string readPrefix(const std::string& path, std::size_t length) {
+  std::string bytes(length, '\0');
+  const int in = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (in < 0) {
+    return {};
+  }
+  const ssize_t got = read(in, bytes.data(), length);
+  close(in);
+  if (got < 0) {
+    return {};
+  }
+  bytes.resize(static_cast<std::size_t>(got));
+  return bytes;
+}
+
+// A contained launch of `path` that must be rejected before fork. `format`
+// is whether the executable-form check (not the mode bits) rejected it.
 struct RejectionOutcome {
   bool rejectedBeforeFork = false;
+  bool format = false;
 };
 
 RejectionOutcome launchContainedExpectingRejection(const std::string& path) {
@@ -1261,9 +1675,50 @@ RejectionOutcome launchContainedExpectingRejection(const std::string& path) {
       session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure &&
       after.forkAttempts == before.forkAttempts &&
       after.credentialRejections - before.credentialRejections == 1 &&
+      session.resolveChildCleanup() == HelperChildCleanupDisposition::NotApplicable &&
       childReservations() == 0 && pendingCount() == 0;
-  session.stop();
+  outcome.format =
+      after.executableFormatRejections - before.executableFormatRejections == 1;
   return outcome;
+}
+
+// One injected capability-inspection result through the production
+// classifier, on an eligible fixture. Returns which classification counter
+// moved and whether the contained launch then started.
+struct InjectedInspection {
+  bool started = false;
+  bool rejectedBeforeFork = false;
+  long long present = 0;
+  long long absent = 0;
+  long long unsupported = 0;
+  long long errors = 0;
+};
+
+InjectedInspection injectInspection(const std::string& path,
+                                    test_seam::ExecutableInspectionFault fault) {
+  HelperSessionConfig config = helperConfig(CleanupLane::UpperBody, false);
+  config.executablePath = path;
+  config.launchContainment = HelperLaunchContainment::LinuxParentDeathSignal;
+  InjectedInspection result;
+  const Counters before = counters();
+  test_seam::setNextExecutableInspectionFault(fault);
+  {
+    HelperProcessSession session(config);
+    result.started = session.start();
+    if (result.started) {
+      exchangeOnce(session, false, 1);
+    }
+    session.stop();
+  }
+  const Counters after = counters();
+  result.rejectedBeforeFork =
+      !result.started && after.forkAttempts == before.forkAttempts &&
+      after.credentialRejections - before.credentialRejections == 1;
+  result.present = after.capabilityPresent - before.capabilityPresent;
+  result.absent = after.capabilityAbsent - before.capabilityAbsent;
+  result.unsupported = after.capabilityUnsupported - before.capabilityUnsupported;
+  result.errors = after.capabilityInspectionErrors - before.capabilityInspectionErrors;
+  return result;
 }
 
 void caseContainmentCredentials() {
@@ -1281,105 +1736,184 @@ void caseContainmentCredentials() {
   const std::string setuid = directory + "/setuid-helper";
   const std::string setgid = directory + "/setgid-helper";
   const std::string capability = directory + "/capability-helper";
-  bool copies = copyFile(gHelperPath, clean) && copyFile(gHelperPath, setuid) &&
-                copyFile(gHelperPath, setgid) && copyFile(gHelperPath, capability);
-  expect(copies, "t-r2-03-4: fixture copies were created");
+  const std::string script = directory + "/script-helper";
+  const std::string notElf = directory + "/not-elf-helper";
+  const std::string foreignElf = directory + "/foreign-elf-helper";
+  const std::string truncatedElf = directory + "/truncated-elf-helper";
+  const std::string link = directory + "/link-helper";
+  const std::string subdirectory = directory + "/directory-helper";
 
-  // Eligible executable: contained launch works.
+  // Mandatory fixtures: any failure here is a test failure, never a skip.
+  const bool copies = copyFile(gHelperPath, clean) && copyFile(gHelperPath, setuid) &&
+                      copyFile(gHelperPath, setgid) && copyFile(gHelperPath, capability);
+  expect(copies, "t-r2-03-4 fixture: the executable copies were created");
+  const std::string header = readPrefix(gHelperPath, 64);
+  std::string foreign = header;
+  if (foreign.size() == 64) {
+    foreign[18] = static_cast<char>(foreign[18] ^ 0x01);  // e_machine changed
+  }
+  const bool formFixtures =
+      header.size() == 64 &&
+      writeFixture(script, "#!" + clean + "\n", 0755) &&
+      writeFixture(notElf, "not an executable image\n", 0755) &&
+      writeFixture(foreignElf, foreign + std::string(4096, '\0'), 0755) &&
+      writeFixture(truncatedElf, header.substr(0, 40), 0755) &&
+      symlink(clean.c_str(), link.c_str()) == 0 &&
+      mkdir(subdirectory.c_str(), 0755) == 0;
+  expect(formFixtures, "t-r2-03-4 fixture: the executable-form fixtures were created");
+
+  // Eligible native executable: contained launch works, and the real
+  // capability inspection is classified (absent, or no xattr support).
+  Counters before = counters();
   HelperSessionConfig cleanConfig = helperConfig(CleanupLane::UpperBody, false);
   cleanConfig.executablePath = clean;
   cleanConfig.launchContainment = HelperLaunchContainment::LinuxParentDeathSignal;
   const auto cleanResult = runLifecycle(cleanConfig, 1);
+  Counters after = counters();
+  const long long realAbsent = after.capabilityAbsent - before.capabilityAbsent;
+  const long long realUnsupported =
+      after.capabilityUnsupported - before.capabilityUnsupported;
   expect(cleanResult.started && cleanResult.exchanged,
-         "t-r2-03-4: an eligible executable launches with containment");
+         "t-r2-03-4: an eligible native executable launches with containment");
+  expect(realAbsent + realUnsupported == 1,
+         "t-r2-03-4: the real inspection of an eligible file is absent/unsupported");
 
-  // Set-user-ID.
+  // A symbolic link to it is followed, exactly as execv() does.
+  HelperSessionConfig linkConfig = cleanConfig;
+  linkConfig.executablePath = link;
+  const auto linkResult = runLifecycle(linkConfig, 1);
+  expect(linkResult.started && linkResult.exchanged,
+         "t-r2-03-4: a symbolic link to an eligible executable is followed");
+
+  // Set-user-ID / set-group-ID (mandatory fixtures).
   struct stat info{};
   const bool setuidApplied = chmod(setuid.c_str(), 04755) == 0 &&
                              stat(setuid.c_str(), &info) == 0 &&
                              (info.st_mode & S_ISUID) != 0;
-  bool setuidRejected = false;
+  expect(setuidApplied, "t-r2-03-4 fixture: the set-user-ID bit was applied");
+  const bool setuidRejected =
+      setuidApplied && launchContainedExpectingRejection(setuid).rejectedBeforeFork;
+  expect(setuidRejected, "t-r2-03-4: a set-user-ID executable is rejected before fork");
   bool setuidLegacyOk = false;
   if (setuidApplied) {
-    setuidRejected = launchContainedExpectingRejection(setuid).rejectedBeforeFork;
-    expect(setuidRejected, "t-r2-03-4: a set-user-ID executable is rejected before fork");
     HelperSessionConfig legacy = helperConfig(CleanupLane::Face, false);
     legacy.executablePath = setuid;
     const auto legacyResult = runLifecycle(legacy, 1);
     setuidLegacyOk = legacyResult.started && legacyResult.exchanged;
-    expect(setuidLegacyOk,
-           "t-r2-03-4: the default policy keeps its existing behavior (no credential check)");
-  } else {
-    report("skip=t-r2-03-4-setuid reason=setuid-bit-not-settable");
   }
-
-  // Set-group-ID.
+  expect(setuidLegacyOk,
+         "t-r2-03-4: the default policy keeps its existing behavior (no inspection)");
   const bool setgidApplied = chmod(setgid.c_str(), 02755) == 0 &&
                              stat(setgid.c_str(), &info) == 0 &&
                              (info.st_mode & S_ISGID) != 0;
-  bool setgidRejected = false;
-  if (setgidApplied) {
-    setgidRejected = launchContainedExpectingRejection(setgid).rejectedBeforeFork;
-    expect(setgidRejected, "t-r2-03-4: a set-group-ID executable is rejected before fork");
-  } else {
-    report("skip=t-r2-03-4-setgid reason=setgid-bit-not-settable");
-  }
+  expect(setgidApplied, "t-r2-03-4 fixture: the set-group-ID bit was applied");
+  const bool setgidRejected =
+      setgidApplied && launchContainedExpectingRejection(setgid).rejectedBeforeFork;
+  expect(setgidRejected, "t-r2-03-4: a set-group-ID executable is rejected before fork");
 
-  // security.capability: setting it needs CAP_SETFCAP. The attempt is
-  // expected to fail unprivileged; that is reported as a skip, never a pass.
+  // Executable form (F03): only a native ELF executable is eligible.
+  const auto scriptOutcome = launchContainedExpectingRejection(script);
+  const auto notElfOutcome = launchContainedExpectingRejection(notElf);
+  const auto foreignOutcome = launchContainedExpectingRejection(foreignElf);
+  const auto truncatedOutcome = launchContainedExpectingRejection(truncatedElf);
+  const auto directoryOutcome = launchContainedExpectingRejection(subdirectory);
+  const auto missingOutcome =
+      launchContainedExpectingRejection(directory + "/missing-helper");
+  expect(scriptOutcome.rejectedBeforeFork && scriptOutcome.format,
+         "f03: a #! script is rejected before fork (its interpreter is not inspected)");
+  expect(notElfOutcome.rejectedBeforeFork && notElfOutcome.format,
+         "f03: a non-ELF file is rejected before fork");
+  expect(foreignOutcome.rejectedBeforeFork && foreignOutcome.format,
+         "f03: an ELF image for another machine is rejected before fork");
+  expect(truncatedOutcome.rejectedBeforeFork && truncatedOutcome.format,
+         "f03: a truncated ELF header is rejected before fork");
+  expect(directoryOutcome.rejectedBeforeFork,
+         "f03: a non-regular file is rejected before fork");
+  expect(missingOutcome.rejectedBeforeFork,
+         "t-r2-03-4: an executable that cannot be inspected is rejected before fork");
+
+  // Real security.capability fixture. Setting it needs CAP_SETFCAP; when the
+  // environment cannot establish it, that is environment-blocked (never a
+  // pass), classified by errno; any other error is a failure.
   unsigned char capabilityValue[20] = {};
   capabilityValue[3] = 0x02;  // VFS_CAP_REVISION_2, little-endian, no caps
   const int capabilitySet =
       setxattr(capability.c_str(), "security.capability", capabilityValue,
                sizeof(capabilityValue), 0);
   const int capabilityErrno = capabilitySet == 0 ? 0 : errno;
-  bool capabilityRejected = false;
+  // Does the fixture file system store extended attributes at all?
+  const int userSet = setxattr(clean.c_str(), "user.lvk-e0b-probe", "1", 1, 0);
+  const int userErrno = userSet == 0 ? 0 : errno;
+  if (userSet == 0) {
+    removexattr(clean.c_str(), "user.lvk-e0b-probe");
+  }
+  const char* userXattr =
+      userSet == 0 ? "supported"
+                   : (userErrno == ENOTSUP || userErrno == EOPNOTSUPP ? "unsupported"
+                                                                      : "unknown");
+  std::string capabilityStatus;
   if (capabilitySet == 0) {
-    capabilityRejected =
+    const bool rejected =
         launchContainedExpectingRejection(capability).rejectedBeforeFork;
-    expect(capabilityRejected,
+    expect(rejected,
            "t-r2-03-4: an executable with security.capability is rejected before fork");
+    capabilityStatus = rejected ? "rejected" : "NOT-REJECTED";
+  } else if (capabilityErrno == EPERM) {
+    report(std::string("blocked=t-r2-03-4-capability-xattr reason=insufficient-permission errno=EPERM fs-user-xattr=") +
+           userXattr);
+    capabilityStatus = "environment-blocked";
+  } else if (capabilityErrno == ENOTSUP || capabilityErrno == EOPNOTSUPP) {
+    report(std::string("blocked=t-r2-03-4-capability-xattr reason=fs-unsupported errno=ENOTSUP fs-user-xattr=") +
+           userXattr);
+    capabilityStatus = "environment-blocked";
   } else {
-    report(std::string("skip=t-r2-03-4-capability-xattr reason=") +
-           (capabilityErrno == EPERM
-                ? "unprivileged-eperm"
-                : (capabilityErrno == ENOTSUP ? "fs-unsupported" : "setxattr-failed")));
+    expect(false, "t-r2-03-4 fixture: setxattr(security.capability) failed unexpectedly");
+    capabilityStatus = "unexpected-error";
   }
 
-  // The parent's classification of an attribute present / an inspection
-  // error, through the seam (substitute evidence for the decision only).
-  test_seam::setNextExecutableInspectionFault(
-      test_seam::ExecutableInspectionFault::CapabilityPresent);
-  const bool injectedCapability =
-      launchContainedExpectingRejection(clean).rejectedBeforeFork;
-  test_seam::setNextExecutableInspectionFault(
-      test_seam::ExecutableInspectionFault::InspectionError);
-  const bool injectedError =
-      launchContainedExpectingRejection(clean).rejectedBeforeFork;
-  expect(injectedCapability,
-         "t-r2-03-4: a reported capability attribute is rejected before fork");
-  expect(injectedError,
-         "t-r2-03-4: an unexpected inspection failure is never treated as eligible");
-  const bool missingRejected =
-      launchContainedExpectingRejection(directory + "/missing-helper")
-          .rejectedBeforeFork;
-  expect(missingRejected,
-         "t-r2-03-4: an executable that cannot be inspected is rejected before fork");
+  // Controlled inspection results through the production classifier (F07).
+  using Fault = test_seam::ExecutableInspectionFault;
+  const auto present = injectInspection(clean, Fault::CapabilityPresent);
+  const auto absent = injectInspection(clean, Fault::CapabilityAbsent);
+  const auto unsupported = injectInspection(clean, Fault::AttributesUnsupported);
+  const auto ioError = injectInspection(clean, Fault::InspectionError);
+  const auto denied = injectInspection(clean, Fault::PermissionDenied);
+  expect(present.rejectedBeforeFork && present.present == 1,
+         "f07: an attribute reported present is classified Present and rejected");
+  expect(absent.started && absent.absent == 1,
+         "f07: ENODATA is classified Absent and the launch proceeds");
+  expect(unsupported.started && unsupported.unsupported == 1,
+         "f07: ENOTSUP is classified Unsupported and the launch proceeds");
+  expect(ioError.rejectedBeforeFork && ioError.errors == 1,
+         "f07: an unexpected error (EIO) is classified Error and rejected");
+  expect(denied.rejectedBeforeFork && denied.errors == 1,
+         "f07: EACCES is classified Error and rejected (never eligible)");
 
-  for (const std::string& file : {clean, setuid, setgid, capability}) {
-    unlink(file.c_str());
+  for (const std::string& path :
+       {clean, setuid, setgid, capability, script, notElf, foreignElf, truncatedElf, link}) {
+    unlink(path.c_str());
   }
+  rmdir(subdirectory.c_str());
   rmdir(directory.c_str());
   report(std::string("t-r2-03-4 eligible-contained-ok=") +
          yesNo(cleanResult.started && cleanResult.exchanged) +
-         " setuid-rejected=" + (setuidApplied ? yesNo(setuidRejected) : "skipped") +
-         " setuid-legacy-unchanged=" + (setuidApplied ? yesNo(setuidLegacyOk) : "skipped") +
-         " setgid-rejected=" + (setgidApplied ? yesNo(setgidRejected) : "skipped") +
-         " capability-xattr-rejected=" +
-         (capabilitySet == 0 ? yesNo(capabilityRejected) : "skipped") +
-         " injected-capability-rejected=" + yesNo(injectedCapability) +
-         " injected-inspection-error-rejected=" + yesNo(injectedError) +
-         " uninspectable-rejected=" + yesNo(missingRejected));
+         " real-inspection=" + (realAbsent == 1 ? "absent" : (realUnsupported == 1 ? "unsupported" : "other")) +
+         " symlink-followed=" + yesNo(linkResult.started) +
+         " setuid-rejected=" + yesNo(setuidRejected) +
+         " setuid-legacy-unchanged=" + yesNo(setuidLegacyOk) +
+         " setgid-rejected=" + yesNo(setgidRejected) +
+         " capability-xattr=" + capabilityStatus +
+         " uninspectable-rejected=" + yesNo(missingOutcome.rejectedBeforeFork));
+  report(std::string("f03 script-rejected=") + yesNo(scriptOutcome.rejectedBeforeFork) +
+         " non-elf-rejected=" + yesNo(notElfOutcome.rejectedBeforeFork) +
+         " foreign-elf-rejected=" + yesNo(foreignOutcome.rejectedBeforeFork) +
+         " truncated-elf-rejected=" + yesNo(truncatedOutcome.rejectedBeforeFork) +
+         " non-regular-rejected=" + yesNo(directoryOutcome.rejectedBeforeFork));
+  report(std::string("f07 present=") + (present.rejectedBeforeFork ? "rejected" : "NOT-REJECTED") +
+         " absent=" + (absent.started ? "launched" : "NOT-LAUNCHED") +
+         " unsupported=" + (unsupported.started ? "launched" : "NOT-LAUNCHED") +
+         " eio=" + (ioError.rejectedBeforeFork ? "rejected" : "NOT-REJECTED") +
+         " eacces=" + (denied.rejectedBeforeFork ? "rejected" : "NOT-REJECTED"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,101 +1965,216 @@ ReapResult tryReapOrphan(pid_t pid, int& status) {
   return ReapResult::Error;
 }
 
-void caseContainmentParentExit() {
-  if (prctl(PR_SET_CHILD_SUBREAPER, 1UL, 0UL, 0UL, 0UL) != 0) {
-    expect(false, "t-r2-03-5: the harness could become a child subreaper");
-    return;
+// One run: the intermediate launches a blocked Face-lane helper; the harness
+// requests the intermediate's termination (SIGKILL) and, against ONE absolute
+// deadline that starts at that request, observes the intermediate's
+// termination and then the helper. observationDelayMs > 0 is the negative
+// control: the observation deliberately starts late, and the same deadline
+// assertion must reject it.
+constexpr int kParentExitDeadlineMs = 2000;
+
+struct ParentExitRun {
+  bool launched = false;
+  bool killRequested = false;
+  bool parentTerminated = false;
+  bool parentBySigkill = false;
+  bool helperReaped = false;
+  bool helperBySigkill = false;
+  bool observationError = false;
+  bool helperAliveAtDeadline = false;
+  bool cleanupReaped = true;
+  long long completionMs = -1;
+};
+
+ParentExitRun runParentExit(bool contained, int observationDelayMs) {
+  ParentExitRun run;
+  const std::string mode = contained ? "contained" : "uncontained";
+  int reportPipe[2] = {-1, -1};
+  if (pipe(reportPipe) != 0) {  // write end inherited by the intermediate
+    return run;
   }
-  for (const bool contained : {true, false}) {
-    const std::string mode = contained ? "contained" : "uncontained";
-    int reportPipe[2] = {-1, -1};
-    if (pipe(reportPipe) != 0) {  // write end inherited by the intermediate
-      expect(false, "t-r2-03-5: report pipe");
-      return;
+  fcntl(reportPipe[0], F_SETFD, FD_CLOEXEC);
+  const std::string fdText = std::to_string(reportPipe[1]);
+  std::vector<std::string> arguments = {"lvk-helper-posix-launch-smoke",
+                                        gHelperPath, "--containment-intermediate",
+                                        mode, fdText};
+  std::vector<char*> argv;
+  for (std::string& argument : arguments) {
+    argv.push_back(argument.data());
+  }
+  argv.push_back(nullptr);
+  const pid_t intermediate = fork();
+  if (intermediate == 0) {
+    execv("/proc/self/exe", argv.data());
+    _exit(127);
+  }
+  close(reportPipe[1]);
+  long long helperPid = -1;
+  if (intermediate > 0) {
+    struct pollfd pfd{};
+    pfd.fd = reportPipe[0];
+    pfd.events = POLLIN;
+    if (poll(&pfd, 1, 15000) == 1) {
+      run.launched = read(reportPipe[0], &helperPid, sizeof(helperPid)) ==
+                         static_cast<ssize_t>(sizeof(helperPid)) &&
+                     helperPid > 0;
     }
-    fcntl(reportPipe[0], F_SETFD, FD_CLOEXEC);
-    const std::string fdText = std::to_string(reportPipe[1]);
-    std::vector<std::string> arguments = {"lvk-helper-posix-launch-smoke",
-                                          gHelperPath, "--containment-intermediate",
-                                          mode, fdText};
-    std::vector<char*> argv;
-    for (std::string& argument : arguments) {
-      argv.push_back(argument.data());
+  }
+  close(reportPipe[0]);
+  if (intermediate <= 0) {
+    return run;
+  }
+
+  // The single absolute deadline starts at the termination request.
+  const auto requestedAt = std::chrono::steady_clock::now();
+  const auto deadline =
+      requestedAt + std::chrono::milliseconds(kParentExitDeadlineMs);
+  run.killRequested = kill(intermediate, SIGKILL) == 0;
+  int status = 0;
+  while (true) {
+    const pid_t result = waitpid(intermediate, &status, WNOHANG);
+    if (result == intermediate) {
+      run.parentTerminated = true;
+      run.parentBySigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+      break;
     }
-    argv.push_back(nullptr);
-    const pid_t intermediate = fork();
-    if (intermediate == 0) {
-      execv("/proc/self/exe", argv.data());
-      _exit(127);
+    if (result < 0 && errno != EINTR) {
+      run.observationError = true;
+      break;
     }
-    close(reportPipe[1]);
-    long long helperPid = -1;
-    bool reported = false;
-    if (intermediate > 0) {
-      struct pollfd pfd{};
-      pfd.fd = reportPipe[0];
-      pfd.events = POLLIN;
-      if (poll(&pfd, 1, 15000) == 1) {
-        reported = read(reportPipe[0], &helperPid, sizeof(helperPid)) ==
-                   static_cast<ssize_t>(sizeof(helperPid));
-      }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      break;
     }
-    close(reportPipe[0]);
-    expect(intermediate > 0 && reported && helperPid > 0,
-           "t-r2-03-5 " + mode + ": the intermediate launched the helper");
-    if (intermediate > 0) {
-      kill(intermediate, SIGKILL);
-      int status = 0;
-      const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
-      while (waitpid(intermediate, &status, WNOHANG) == 0 &&
-             std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (!run.parentTerminated) {
+    // Fixture cleanup only (the run already failed): bounded blocking reap.
+    kill(intermediate, SIGKILL);
+    waitpid(intermediate, &status, 0);
+  }
+  if (!run.launched) {
+    return run;
+  }
+  if (observationDelayMs > 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(observationDelayMs));
+  }
+
+  // The helper, against the same deadline (at least one observation).
+  const pid_t helper = static_cast<pid_t>(helperPid);
+  while (true) {
+    const ReapResult result = tryReapOrphan(helper, status);
+    if (result == ReapResult::Reaped) {
+      run.helperReaped = true;
+      run.helperBySigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+      run.completionMs = elapsedMs(requestedAt);
+      break;
     }
-    if (!reported || helperPid <= 0) {
-      continue;
+    if (result == ReapResult::Error) {
+      run.observationError = true;
+      break;
     }
-    const pid_t helper = static_cast<pid_t>(helperPid);
-    const auto killedAt = std::chrono::steady_clock::now();
-    bool reaped = false;
-    int status = 0;
-    while (elapsedMs(killedAt) < 2000) {
-      const ReapResult result = tryReapOrphan(helper, status);
-      if (result == ReapResult::Reaped) {
-        reaped = true;
-        break;
-      }
-      if (result == ReapResult::Error) {
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (std::chrono::steady_clock::now() >= deadline) {
+      break;
     }
-    const long long observedMs = elapsedMs(killedAt);
-    const bool bySigkill = reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
-    if (contained) {
-      expect(reaped && bySigkill,
-             "t-r2-03-5 contained: the helper is killed and reaped by the "
-             "harness within 2 s of the parent's SIGKILL");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  if (!run.helperReaped && !run.observationError) {
+    // The parent has been reaped, so the helper is this subreaper's child: a
+    // living helper is waitable with WNOHANG (0); anything else is an error.
+    const pid_t probe = waitpid(helper, &status, WNOHANG);
+    if (probe == 0 && kill(helper, 0) == 0) {
+      run.helperAliveAtDeadline = true;
+    } else if (probe == helper) {
+      run.helperReaped = true;  // exited between the two observations
+      run.completionMs = elapsedMs(requestedAt);
     } else {
-      expect(!reaped,
-             "t-r2-03-5 uncontained: a default helper outlives its parent "
-             "(control)");
-      // Fixture cleanup: the orphan is now this harness's child.
-      kill(helper, SIGKILL);
+      run.observationError = true;
+    }
+  }
+  if (!run.helperReaped) {
+    // Fixture cleanup: SIGKILL the owned orphan and reap it (bounded).
+    run.cleanupReaped = false;
+    if (kill(helper, SIGKILL) == 0) {
       const auto cleanupDeadline =
           std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
       while (std::chrono::steady_clock::now() < cleanupDeadline) {
-        if (tryReapOrphan(helper, status) != ReapResult::NotYet) {
+        const ReapResult result = tryReapOrphan(helper, status);
+        if (result == ReapResult::Reaped) {
+          run.cleanupReaped = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+          break;
+        }
+        if (result == ReapResult::Error) {
           break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       }
     }
-    report("t-r2-03-5 " + mode + " helper-reaped-within-2000ms=" + yesNo(reaped) +
-           " by-sigkill=" + yesNo(bySigkill) + " observed-ms=" +
-           std::to_string(observedMs));
   }
+  return run;
+}
+
+void caseContainmentParentExit() {
+  if (prctl(PR_SET_CHILD_SUBREAPER, 1UL, 0UL, 0UL, 0UL) != 0) {
+    expect(false, "t-r2-03-5: the harness could become a child subreaper");
+    return;
+  }
+  const auto withinDeadline = [](const ParentExitRun& run) {
+    return run.helperReaped && run.completionMs >= 0 &&
+           run.completionMs <= kParentExitDeadlineMs;
+  };
+
+  // Positive: contained helper, observed continuously from the request.
+  const ParentExitRun contained = runParentExit(true, 0);
+  expect(contained.launched, "t-r2-03-5 contained: the intermediate launched the helper");
+  expect(contained.killRequested && contained.parentTerminated &&
+             contained.parentBySigkill,
+         "t-r2-03-5 contained: the parent's SIGKILL was requested and it terminated");
+  expect(withinDeadline(contained) && contained.helperBySigkill &&
+             !contained.observationError,
+         "t-r2-03-5 contained: the helper was killed (SIGKILL) and reaped within "
+         "2000 ms of the parent's termination request");
+  report("t-r2-03-5 contained kill-requested=" + std::string(yesNo(contained.killRequested)) +
+         " parent-terminated=" + yesNo(contained.parentTerminated) +
+         " parent-by-sigkill=" + yesNo(contained.parentBySigkill) +
+         " helper-reaped=" + yesNo(contained.helperReaped) +
+         " helper-by-sigkill=" + yesNo(contained.helperBySigkill) +
+         " completion-ms=" + std::to_string(contained.completionMs) +
+         " deadline-ms=" + std::to_string(kParentExitDeadlineMs) +
+         " within-deadline=" + yesNo(withinDeadline(contained)));
+
+  // Negative control: the same contained run, observed only after the
+  // deadline has passed. The deadline assertion must reject it.
+  const int delayMs = kParentExitDeadlineMs + 300;
+  const ParentExitRun delayed = runParentExit(true, delayMs);
+  const bool controlDetected =
+      delayed.launched && delayed.helperReaped && !withinDeadline(delayed);
+  expect(controlDetected,
+         "t-r2-03-5 control: a delayed observation fails the deadline assertion");
+  report("t-r2-03-5 delayed-observation-control observation-delay-ms=" +
+         std::to_string(delayMs) + " helper-reaped=" + yesNo(delayed.helperReaped) +
+         " completion-ms=" + std::to_string(delayed.completionMs) +
+         " within-deadline=" + yesNo(withinDeadline(delayed)) +
+         " control-detected=" + yesNo(controlDetected));
+
+  // Negative control: an uncontained helper is alive at the deadline (an
+  // observation error is not counted as alive).
+  const ParentExitRun uncontained = runParentExit(false, 0);
+  expect(uncontained.launched && uncontained.parentTerminated,
+         "t-r2-03-5 uncontained: launched, and the parent terminated");
+  expect(uncontained.helperAliveAtDeadline && !uncontained.helperReaped &&
+             !uncontained.observationError,
+         "t-r2-03-5 uncontained: a default helper outlives its parent (control)");
+  expect(uncontained.cleanupReaped,
+         "t-r2-03-5 uncontained: the fixture was killed and reaped afterwards");
+  report("t-r2-03-5 uncontained alive-at-deadline=" +
+         std::string(yesNo(uncontained.helperAliveAtDeadline)) +
+         " observation-error=" + yesNo(uncontained.observationError) +
+         " cleanup-reaped=" + yesNo(uncontained.cleanupReaped));
+
+  // Every owned fixture process has been reaped.
+  int status = 0;
+  const bool noChildren = waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD;
+  expect(noChildren, "t-r2-03-5: no owned fixture process remains");
   prctl(PR_SET_CHILD_SUBREAPER, 0UL, 0UL, 0UL, 0UL);
 }
 #endif  // __linux__
@@ -1607,6 +2256,8 @@ const CaseEntry kCases[] = {
     {"descriptor-failure", caseDescriptorFailure},
     {"low-descriptors", caseLowDescriptors},
     {"termination-outcomes", caseTerminationOutcomes},
+    {"launch-disposition", caseLaunchDisposition},
+    {"notification-delivery", caseNotificationDelivery},
 #if defined(__linux__)
     {"containment-setup-failure", caseContainmentSetupFailure},
     {"containment-parent-mismatch", caseContainmentParentMismatch},

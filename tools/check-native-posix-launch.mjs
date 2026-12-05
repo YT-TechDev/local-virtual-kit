@@ -8,9 +8,12 @@
 //   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> --expect-detected <MBxx>
 //   node tools/check-native-posix-launch.mjs --apply-mutation <MBxx> <isolated-tree-root>
 //   node tools/check-native-posix-launch.mjs --g-l1 <libc-source-root> <prctl-disassembly.txt>
-//   node tools/check-native-posix-launch.mjs --compare-baseline <baseline-tracker> <candidate-tracker> <synthetic-helper>
+//   node tools/check-native-posix-launch.mjs --g-l1-self-test
+//   node tools/check-native-posix-launch.mjs --g-l1-caller <elf> <ld-debug-bindings-log> <loaded-libc> <production|instrumented|sanitized>
+//   node tools/check-native-posix-launch.mjs --compare-baseline <baseline-tracker> <baseline-helper> <candidate-tracker> <candidate-helper>
+//   node tools/check-native-posix-launch.mjs --compare-self-test
 //
-// --static runs the structural checks (S01-S16) on this checkout or on
+// --static runs the structural checks (S01-S18) on this checkout or on
 // --root. Each runtime case of lvk-helper-posix-launch-smoke runs in its own
 // fresh process and process group under a finite watchdog; a case passes
 // only with exit 0, its "result=ok" line, no failed assertion, no sanitizer
@@ -26,15 +29,28 @@
 // path, errno, or raw helper output. Runtime cases other than
 // containment-policy are POSIX-only and are reported as skipped elsewhere.
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
+  copyFileSync,
   existsSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -59,18 +75,20 @@ const CASES = [
   ["containment-policy", "A11 A16", 60000, "all"],
   ["plan", "T-F03-3 A01", 30000, "posix"],
   ["concurrent-fd-inheritance", "T-F03-1 A02 A10", 240000, "posix"],
-  ["concurrent-exit-isolation", "T-F03-2", 120000, "posix"],
+  ["concurrent-exit-isolation", "T-F03-2 F04", 180000, "posix"],
   ["allocator-contention", "T-F03-3", 300000, "posix"],
   ["concurrent-failure-isolation", "T-F03-5 A09 A13", 180000, "posix"],
   ["launch-serialization", "A07 A08", 60000, "posix"],
   ["descriptor-failure", "A03", 60000, "posix"],
   ["low-descriptors", "A03 A04 A05", 60000, "posix"],
   ["termination-outcomes", "T-R2-03-7", 120000, "posix"],
+  ["launch-disposition", "F01 A13", 90000, "posix"],
+  ["notification-delivery", "F02", 90000, "posix"],
   ["containment-setup-failure", "T-R2-03-1 A12", 60000, "linux"],
   ["containment-parent-mismatch", "T-R2-03-2 A12", 60000, "linux"],
   ["containment-thread-lifetime", "T-R2-03-3 A11", 60000, "linux"],
-  ["containment-credentials", "T-R2-03-4", 60000, "linux"],
-  ["containment-parent-exit", "T-R2-03-5", 90000, "linux"],
+  ["containment-credentials", "T-R2-03-4 F03 F07", 120000, "linux"],
+  ["containment-parent-exit", "T-R2-03-5 F05", 120000, "linux"],
 ];
 
 const SRC = "native/tracker-core/src";
@@ -84,13 +102,18 @@ const FILES = {
 };
 
 // ---------------------------------------------------------------------------
-// Mutations (isolated copies only). Each targets one E0b property and names
-// the assertion intended to detect it.
+// Mutations (isolated copies only). Each targets one E0b property, belongs to
+// one of the seven violation categories of the original E0b instruction, and
+// names the assertion intended to detect it (`intended`, matched against the
+// smoke's FAILED lines) or the structural check (`static`). A detection by
+// any other assertion does not count. MB ids are implementation-defined.
 // ---------------------------------------------------------------------------
 const SESSION = FILES.session;
 const MUTATIONS = {
   // Pre-fork argument preparation: the argv terminator is dropped.
   MB01: {
+    category: "pre-fork argument preparation",
+    intended: /argv\[argc\] is the null terminator/,
     property: "pre-fork argument preparation",
     runtime: ["plan"],
     edits: [
@@ -104,6 +127,8 @@ const MUTATIONS = {
   },
   // Async-signal-safe child path: an allocation in the child.
   MB02: {
+    category: "checked required child setup",
+    intended: null,
     property: "no allocation in the child path",
     static: "S04",
     edits: [
@@ -117,6 +142,8 @@ const MUTATIONS = {
   },
   // Close-on-exec descriptor ownership: pipe2 without O_CLOEXEC.
   MB03: {
+    category: "close-on-exec descriptor ownership",
+    intended: /a02: every session pipe end is close-on-exec at creation/,
     property: "close-on-exec descriptor ownership",
     runtime: ["concurrent-fd-inheritance"],
     edits: [
@@ -129,6 +156,8 @@ const MUTATIONS = {
   },
   // Launch serialization scope: the mutex is held across the exec wait.
   MB04: {
+    category: "launch serialization scope",
+    intended: /a07: no exec-status wait ran inside the critical section/,
     property: "launch mutex released before the exec-status wait",
     runtime: ["launch-serialization"],
     edits: [
@@ -147,6 +176,8 @@ const MUTATIONS = {
   },
   // Launch serialization scope: the mutex is never taken.
   MB05: {
+    category: "launch serialization scope",
+    intended: /every fork ran inside the launch critical section/,
     property: "launch serialization",
     runtime: ["concurrent-fd-inheritance"],
     edits: [
@@ -159,19 +190,23 @@ const MUTATIONS = {
   },
   // Checked required child setup: a failed prctl is ignored.
   MB06: {
+    category: "checked required child setup",
+    intended: /t-r2-03-1: classified as ChildReportedFailure/,
     property: "checked PR_SET_PDEATHSIG",
     runtime: ["containment-setup-failure"],
     edits: [
       {
         file: SESSION,
-        find: "    if (armed != 0) {\n      reportChildLaunchFailure(plan.execStatusFd, armError);\n",
+        find: "    if (armed != 0) {\n      reportChildLaunchFailure(plan, armError);\n",
         replace:
-          "    if (false) {\n      reportChildLaunchFailure(plan.execStatusFd, armError);\n",
+          "    if (false) {\n      reportChildLaunchFailure(plan, armError);\n",
       },
     ],
   },
   // Parent identity validation: the getppid() recheck is skipped.
   MB07: {
+    category: "parent identity validation",
+    intended: /t-r2-03-2: classified as ChildReportedFailure/,
     property: "parent identity recheck",
     runtime: ["containment-parent-mismatch"],
     edits: [
@@ -184,6 +219,8 @@ const MUTATIONS = {
   },
   // Containment policy gating: a containment request is silently dropped.
   MB08: {
+    category: "containment policy gating",
+    intended: /t-r2-03-3 contained: the worker's exit SIGKILLs the helper/,
     property: "containment request honored (never downgraded)",
     runtime: ["containment-thread-lifetime"],
     edits: [
@@ -196,6 +233,8 @@ const MUTATIONS = {
   },
   // Containment policy gating: the default policy arms containment.
   MB09: {
+    category: "containment policy gating",
+    intended: /a11: a default session never arms containment/,
     property: "default policy never contained",
     runtime: ["containment-policy"],
     edits: [
@@ -208,18 +247,24 @@ const MUTATIONS = {
   },
   // Failure ownership preservation: an unresolved failed child is dropped.
   MB10: {
+    category: "failure ownership preservation",
+    intended:
+      /t-r2-03-1 transfer: the unresolved child is committed to the registry/,
     property: "post-fork failure ownership transfer",
     runtime: ["containment-setup-failure"],
     edits: [
       {
         file: SESSION,
-        find: "    transferPidToRegistry(\n        fallback, deadChild, terminationConfirmedDelivered(outcome));\n    return LaunchResult::FailedOwnershipTransferred;\n",
-        replace: "    return LaunchResult::FailedChildReleased;\n",
+        find: "    if (transferPidToRegistry(\n            fallback, deadChild, terminationConfirmedDelivered(outcome))) {\n",
+        replace:
+          "    if (true) {\n      return LaunchResult::FailedChildReleased;\n    }\n    if (transferPidToRegistry(\n            fallback, deadChild, terminationConfirmedDelivered(outcome))) {\n",
       },
     ],
   },
   // Credential rejection: the pre-fork executable check is skipped.
   MB11: {
+    category: "containment policy gating",
+    intended: /set-user-ID executable is rejected before fork/,
     property: "pre-fork credential rejection",
     runtime: ["containment-credentials"],
     edits: [
@@ -232,6 +277,8 @@ const MUTATIONS = {
   },
   // Low-descriptor alias handling: pipe ends are no longer relocated.
   MB12: {
+    category: "close-on-exec descriptor ownership",
+    intended: /low pipe descriptors were relocated/,
     property: "low-descriptor relocation",
     runtime: ["low-descriptors"],
     edits: [
@@ -239,6 +286,95 @@ const MUTATIONS = {
         file: SESSION,
         find: "    if (fd < kMinLaunchPipeFd && !relocateAboveChildDescriptors(fd)) {\n",
         replace: "    if (false && !relocateAboveChildDescriptors(fd)) {\n",
+      },
+    ],
+  },
+  // E0b-R1 F01: the transfer's result is ignored again (always "committed").
+  MB13: {
+    category: "failure ownership preservation",
+    intended: /f01 unconfirmed: Unknown, never DeferredRegistryTransfer/,
+    property: "unconfirmed transfer reported as committed",
+    runtime: ["launch-disposition"],
+    edits: [
+      {
+        file: SESSION,
+        find: "    if (transferPidToRegistry(\n            fallback, deadChild, terminationConfirmedDelivered(outcome))) {\n#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM\n      g_launchFailuresTransferred.fetch_add(1);\n#endif\n      return LaunchResult::FailedOwnershipTransferred;\n    }\n",
+        replace:
+          "    transferPidToRegistry(\n        fallback, deadChild, terminationConfirmedDelivered(outcome));\n    if (true) {\n      return LaunchResult::FailedOwnershipTransferred;\n    }\n",
+      },
+    ],
+  },
+  // E0b-R1 F01: start() no longer records the launch-failure disposition.
+  MB14: {
+    category: "failure ownership preservation",
+    intended: /f01 released: ConfirmedRelease, stable/,
+    property: "launch-failure disposition recorded",
+    runtime: ["launch-disposition"],
+    edits: [
+      {
+        file: SESSION,
+        find: "    childCleanupDisposition_ = launchFailureDisposition(launchResult);\n",
+        replace: "",
+      },
+    ],
+  },
+  // E0b-R1 F02: an interrupted notification write is not retried.
+  MB15: {
+    category: "checked required child setup",
+    intended:
+      /f02 interrupted-then-complete: the complete notification is classified ChildReportedFailure/,
+    property: "EINTR retry of the child failure notification",
+    runtime: ["notification-delivery"],
+    edits: [
+      {
+        file: SESSION,
+        find: "    if (result < 0 && errno == EINTR) {\n      continue;\n    }\n    return false;\n",
+        replace: "    return false;\n",
+      },
+    ],
+  },
+  // E0b-R1 F02: a short notification write is treated as complete.
+  MB16: {
+    category: "checked required child setup",
+    intended:
+      /f02 short-then-complete: the complete notification is classified ChildReportedFailure/,
+    property: "short-write completion of the child failure notification",
+    runtime: ["notification-delivery"],
+    edits: [
+      {
+        file: SESSION,
+        find: "      written += static_cast<size_t>(result);\n",
+        replace: "      written = sizeof(error);\n",
+      },
+    ],
+  },
+  // E0b-R1 F03: the native executable-form check is bypassed.
+  MB17: {
+    category: "containment policy gating",
+    intended: /f03: a #! script is rejected before fork/,
+    property: "native ELF executable-form boundary",
+    runtime: ["containment-credentials"],
+    edits: [
+      {
+        file: SESSION,
+        find: "               isNativeElfExecutableHeader(header, headerBytes);\n",
+        replace:
+          "               (isNativeElfExecutableHeader(header, headerBytes) || true);\n",
+      },
+    ],
+  },
+  // E0b-R1 F07: an unexpected inspection error is classified as absent.
+  MB18: {
+    category: "containment policy gating",
+    intended:
+      /f07: an unexpected error \(EIO\) is classified Error and rejected/,
+    property: "capability inspection classification",
+    runtime: ["containment-credentials"],
+    edits: [
+      {
+        file: SESSION,
+        find: "  return CapabilityInspection::Error;\n}\n",
+        replace: "  return CapabilityInspection::Absent;\n}\n",
       },
     ],
   },
@@ -520,7 +656,7 @@ function runStatic(root) {
         posixLaunch.includes("runPosixLaunchChild(plan);") &&
         allNoexcept &&
         headers.map((match) => match[1]).join(",") ===
-          "reportChildLaunchFailure,dup2Checked,runPosixLaunchChild",
+          "deliverChildLaunchFailure,reportChildLaunchFailure,dup2Checked,runPosixLaunchChild",
       `functions=${headers.length}`,
     );
   }
@@ -537,10 +673,12 @@ function runStatic(root) {
       "getppid",
       "execv",
       "poll",
+      "deliverChildLaunchFailure",
       "reportChildLaunchFailure",
       "dup2Checked",
       "runPosixLaunchChild",
       "if",
+      "for",
       "while",
       "defined",
       "sizeof",
@@ -583,17 +721,17 @@ function runStatic(root) {
         "if (plan.parentDeathSignal) {",
         "prctl(PR_SET_PDEATHSIG, static_cast<unsigned long>(SIGKILL)",
         "if (armed != 0) {",
-        "reportChildLaunchFailure(plan.execStatusFd, armError);",
+        "reportChildLaunchFailure(plan, armError);",
         "pid_t parent = getppid();",
         "if (parent != plan.parentPid) {",
-        "reportChildLaunchFailure(plan.execStatusFd, ESRCH);",
+        "reportChildLaunchFailure(plan, ESRCH);",
         "#endif",
         "dup2Checked(plan.stdinFd, STDIN_FILENO)",
         "dup2Checked(plan.stdoutFd, STDOUT_FILENO)",
         "dup2Checked(plan.stderrFd, STDERR_FILENO)",
         "dup2Checked(plan.frameFd, kFrameTransportChildFd)",
         "execv(plan.argv[0], plan.argv);",
-        "reportChildLaunchFailure(plan.execStatusFd, errno);",
+        "reportChildLaunchFailure(plan, errno);",
       ]) &&
         count(region, "prctl(") === 1 &&
         count(region, "getppid(") === 1 &&
@@ -699,21 +837,58 @@ function runStatic(root) {
       ),
   );
 
-  // S09 (C-R2 §5.2): credential-changing executables are rejected before
-  // fork, outside the critical section; an unknown result is ineligible.
+  // S09 (C-R2 §5.2, E0b-R1 F03/F07): before fork and outside the critical
+  // section, the contained launch inspects one descriptor of a regular file,
+  // accepts only a native ELF executable without S_ISUID/S_ISGID, and
+  // classifies the security.capability inspection; Present and Error are
+  // ineligible.
+  const classifier =
+    bodyAfter(
+      session,
+      session.indexOf(
+        "CapabilityInspection classifyCapabilityInspection(ssize_t result, int error)",
+      ),
+    ) ?? "";
+  const elfHeader =
+    bodyAfter(session, session.indexOf("bool isNativeElfExecutableHeader(")) ??
+    "";
   check(
     "S09",
-    "pre-fork-credential-rejection",
+    "pre-fork-executable-eligibility",
     ordered(eligible ?? "", [
-      "if (stat(path, &info) != 0) {",
+      "if (stat(path, &named) != 0 || !S_ISREG(named.st_mode)) {",
       "return false;",
-      "if ((info.st_mode & (S_ISUID | S_ISGID)) != 0) {",
-      "return false;",
-      'getxattr(path, "security.capability", nullptr, 0);',
-      "if (capabilityBytes >= 0) {",
-      "return false;",
-      "return errno == ENODATA || errno == ENOTSUP;",
+      "open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)",
+      "fstat(fd, &info) == 0 && S_ISREG(info.st_mode)",
+      "info.st_dev == named.st_dev && info.st_ino == named.st_ino",
+      "(info.st_mode & (S_ISUID | S_ISGID)) == 0",
+      "isNativeElfExecutableHeader(header, headerBytes)",
+      'fgetxattr(fd, "security.capability", nullptr, 0)',
+      "classifyCapabilityInspection(capabilityBytes, capabilityError)",
+      "eligible = inspection == CapabilityInspection::Absent ||\n               inspection == CapabilityInspection::Unsupported;",
+      "close(fd);",
+      "return eligible;",
     ]) &&
+      ordered(classifier, [
+        "if (result >= 0) {",
+        "return CapabilityInspection::Present;",
+        "if (error == ENODATA) {",
+        "return CapabilityInspection::Absent;",
+        "if (error == ENOTSUP || error == EOPNOTSUPP) {",
+        "return CapabilityInspection::Unsupported;",
+        "return CapabilityInspection::Error;",
+      ]) &&
+      ordered(elfHeader, [
+        "if (length < sizeof(elf)) {",
+        "elf.e_ident[EI_MAG0] == ELFMAG0",
+        "elf.e_ident[EI_CLASS] == ELFCLASS64",
+        "elf.e_ident[EI_DATA] == ELFDATA2LSB",
+        "(elf.e_type == ET_EXEC || elf.e_type == ET_DYN)",
+        "elf.e_machine == kNativeElfMachine;",
+        "#else",
+        "return false;",
+      ]) &&
+      !/(?<![\w.])getxattr\s*\(/.test(session) &&
       ordered(posixLaunch, [
         "const bool parentDeathSignal = launchRequestsParentDeathSignal(config);",
         "if (parentDeathSignal &&\n      !executableEligibleForParentDeathSignal(config.executablePath.c_str())) {",
@@ -912,8 +1087,13 @@ function runStatic(root) {
         "killAndReapBounded(deadChild, kDefaultChildCleanupDeadlineMs);",
         "if (childOwnershipReleased(outcome)) {",
         "return LaunchResult::FailedChildReleased;",
-        "transferPidToRegistry(\n        fallback, deadChild, terminationConfirmedDelivered(outcome));",
+        "if (transferPidToRegistry(\n            fallback, deadChild, terminationConfirmedDelivered(outcome))) {",
         "return LaunchResult::FailedOwnershipTransferred;",
+        "if (deadChild >= 0) {",
+        "handles.pid = deadChild;",
+        "handles.childFallback = std::move(fallback);",
+        "handles.launched = true;",
+        "return LaunchResult::FailedOwnershipUnconfirmed;",
       ]) &&
       ordered(session, [
         "if (!killDelivered_) {",
@@ -938,6 +1118,92 @@ function runStatic(root) {
       count(session, "constexpr int kDefaultChildCleanupDeadlineMs = 2000;") ===
         1,
   );
+
+  // S17 (E0b-R1 F01): every transfer result is used, and a launch failure
+  // records its disposition: ConfirmedRelease only for a confirmed reap,
+  // DeferredRegistryTransfer only for a confirmed commit, Unknown otherwise,
+  // NotApplicable only without a child.
+  {
+    const mapping =
+      bodyAfter(
+        session,
+        session.indexOf(
+          "inline HelperChildCleanupDisposition launchFailureDisposition(",
+        ),
+      ) ?? "";
+    const startAt = session.indexOf("bool HelperProcessSession::start()");
+    const start = startAt >= 0 ? (bodyAfter(session, startAt) ?? "") : "";
+    check(
+      "S17",
+      "launch-failure-disposition",
+      ordered(mapping, [
+        "case LaunchResult::FailedChildReleased:",
+        "return HelperChildCleanupDisposition::ConfirmedRelease;",
+        "case LaunchResult::FailedOwnershipTransferred:",
+        "return HelperChildCleanupDisposition::DeferredRegistryTransfer;",
+        "case LaunchResult::FailedOwnershipUnconfirmed:",
+        "return HelperChildCleanupDisposition::Unknown;",
+        "case LaunchResult::Launched:",
+        "case LaunchResult::FailedBeforeChild:",
+        "return HelperChildCleanupDisposition::NotApplicable;",
+      ]) &&
+        ordered(start, [
+          "platformLaunch(*handles_, config_, arguments, generation_);",
+          "if (launchFailed(launchResult)) {",
+          "childCleanupDisposition_ = launchFailureDisposition(launchResult);",
+          "HelperDiagnosticCategory::LaunchFailure",
+        ]) &&
+        !/^\s*transferPidToRegistry\(/m.test(session) &&
+        !/^\s*transferChildProcessToRegistry\(/m.test(session),
+    );
+  }
+
+  // S18 (E0b-R1 F02): the child's failure notification is checked and
+  // bounded, its outcome is reflected in the exit status, and the parent's
+  // zero-byte EOF is not called success.
+  {
+    const deliver =
+      bodyAfter(
+        region,
+        region.indexOf(
+          "bool deliverChildLaunchFailure(const PosixLaunchPlan& plan, int error) noexcept",
+        ),
+      ) ?? "";
+    const reportFn =
+      bodyAfter(
+        region,
+        region.indexOf("[[noreturn]] void reportChildLaunchFailure("),
+      ) ?? "";
+    check(
+      "S18",
+      "checked-child-notification",
+      region.includes("constexpr int kChildReportWriteAttempts = 8;") &&
+        region.includes("constexpr int kChildReportDeliveredExit = 127;") &&
+        region.includes("constexpr int kChildReportUndeliveredExit = 126;") &&
+        ordered(deliver, [
+          "for (int attempt = 0;",
+          "attempt < kChildReportWriteAttempts && written < sizeof(error);",
+          "result = write(plan.execStatusFd, bytes + written, length);",
+          "if (result > 0) {",
+          "written += static_cast<size_t>(result);",
+          "continue;",
+          "if (result < 0 && errno == EINTR) {",
+          "continue;",
+          "return false;",
+          "return written == sizeof(error);",
+        ]) &&
+        ordered(reportFn, [
+          "const bool delivered = deliverChildLaunchFailure(plan, error);",
+          "_exit(delivered ? kChildReportDeliveredExit : kChildReportUndeliveredExit);",
+        ]) &&
+        count(region, "write(") === 1 &&
+        count(region, "_exit(") === 1 &&
+        posixLaunch.includes(
+          "enum class ExecOutcome { NoFailureReported, ChildReportedFailure, Ambiguous };",
+        ) &&
+        !posixLaunch.includes("ExecOutcome::Success"),
+    );
+  }
 
   return results;
 }
@@ -1094,6 +1360,9 @@ function analyze(name, result) {
   return {
     reports: reports.filter((line) => line !== resultLine),
     skips: reports.filter((line) => line.startsWith("[posix-launch] skip=")),
+    blocked: reports.filter((line) =>
+      line.startsWith("[posix-launch] blocked="),
+    ),
     assertions,
     result: resultLine
       ? resultLine.slice(`[posix-launch] case=${name} result=`.length)
@@ -1136,7 +1405,7 @@ function requireInstrumentedSmoke(smoke) {
 async function runPositive(smoke, helper, env, selected) {
   let passed = 0;
   let skippedCases = 0;
-  let capabilitySkips = 0;
+  let environmentBlocked = 0;
   for (const [name, covers, watchdogMs, platforms] of CASES) {
     if (selected && !selected.includes(name)) continue;
     if (!caseApplies(platforms)) {
@@ -1157,11 +1426,14 @@ async function runPositive(smoke, helper, env, selected) {
       analysis.sanitizer.length === 0;
     if (!ok) fail(`${name} (${covers})`, outcomeDetails(result, analysis));
     passed += 1;
-    capabilitySkips += analysis.skips.length;
+    if (analysis.skips.length > 0) {
+      fail(`${name}: an unclassified skip is not allowed`, analysis.skips);
+    }
+    environmentBlocked += analysis.blocked.length;
     console.log(`${PREFIX} ${name} (${covers}) ok elapsed-ms=${result.ms}`);
     for (const line of analysis.reports) console.log(`${PREFIX}   ${line}`);
   }
-  return { passed, skippedCases, capabilitySkips };
+  return { passed, skippedCases, environmentBlocked };
 }
 
 async function runDetection(smoke, helper, env, id) {
@@ -1180,13 +1452,18 @@ async function runDetection(smoke, helper, env, id) {
         outcomeDetails(result, analysis),
       );
     }
+    const intendedHits = analysis.assertions.filter((line) =>
+      mutation.intended.test(line),
+    );
     const detected =
       analysis.result === "failed" &&
       result.code === 1 &&
-      analysis.assertions.length > 0;
+      result.signal === null &&
+      analysis.sanitizer.length === 0 &&
+      intendedHits.length > 0;
     if (!detected) {
       fail(
-        `${id} ${name}: not detected by its intended assertions`,
+        `${id} ${name}: not detected by its intended assertion ${mutation.intended}`,
         outcomeDetails(result, analysis),
       );
     }
@@ -1196,7 +1473,7 @@ async function runDetection(smoke, helper, env, id) {
       );
     }
     console.log(
-      `${PREFIX} ${id} ${name} detected assertions=${analysis.assertions.length} (${mutation.property})`,
+      `${PREFIX} ${id} ${name} detected intended=${intendedHits.length} assertions=${analysis.assertions.length} category="${mutation.category}" (${mutation.property})`,
     );
     for (const line of analysis.assertions.slice(0, 6))
       console.log(`${PREFIX}   ${line}`);
@@ -1316,6 +1593,345 @@ function resolvePrctlDefinition(root) {
   return null;
 }
 
+// Parses objdump -d --no-show-raw-insn output into {op, args} (objdump's
+// trailing "# address <symbol>" annotation removed).
+function parseDisassembly(textValue) {
+  return textValue
+    .split(/\r?\n/)
+    .map((line) =>
+      line.match(
+        /^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2}\s)*\s*((?:bnd |notrack )?[a-z][a-z0-9.]*)(?:\s+(.*))?$/,
+      ),
+    )
+    .filter(Boolean)
+    .map((match) => ({
+      op: match[1],
+      args: (match[2] ?? "").replace(/\s+#.*$/, "").trim(),
+    }));
+}
+
+// E0b-R1 (F06): every property is asserted positively. In particular the
+// errno path must contain exactly one %fs access, which must be the TLS
+// store "mov %eax,%fs:(%reg)" preceded by "neg %eax" and a RIP-relative GOT
+// load of the TLS offset into the same register; an absent store fails.
+function checkPrctlDisassembly(textValue) {
+  const instructions = parseDisassembly(textValue);
+  const text = (i) => `${i.op} ${i.args}`;
+  const fsAccesses = instructions
+    .map((instruction, index) => ({ instruction, index }))
+    .filter(({ instruction }) => /%fs:/.test(instruction.args));
+  const tlsStore = (() => {
+    if (fsAccesses.length !== 1) return false;
+    const { instruction, index } = fsAccesses[0];
+    const store = instruction.args.match(/^%eax,%fs:\(%(r[a-z0-9]+)\)$/);
+    if (instruction.op !== "mov" || !store) return false;
+    const window = instructions.slice(Math.max(0, index - 3), index);
+    return (
+      window.some((i) => i.op === "neg" && i.args === "%eax") &&
+      window.some(
+        (i) =>
+          i.op === "mov" &&
+          new RegExp(`^-?0x[0-9a-f]+\\(%rip\\),%${store[1]}$`).test(i.args),
+      )
+    );
+  })();
+  const checks = {
+    "instructions-present": instructions.length > 0,
+    "syscall-number-prctl-157": instructions.some(
+      (i) => i.op === "mov" && /^\$0x9d,%eax$/.test(i.args),
+    ),
+    "exactly-one-syscall":
+      instructions.filter((i) => i.op === "syscall").length === 1,
+    "no-call": !instructions.some((i) => /\bcall/.test(text(i))),
+    "no-lock-prefix": !instructions.some((i) => /\block\b/.test(text(i))),
+    "no-indirect-jump": !instructions.some(
+      (i) => /\bjmp\b/.test(text(i)) && /\*/.test(i.args),
+    ),
+    "errno-single-tls-store-present": tlsStore,
+  };
+  return { instructions, checks };
+}
+
+// The disassembly CI recorded for the qualified libc (E0b run 47519828489),
+// used only as the self-test baseline; variants remove or add one property.
+const PRCTL_FIXTURE = [
+  "000000000013fc20 <prctl@@GLIBC_2.2.5>:",
+  "  13fc20:\tendbr64",
+  "  13fc24:\tmov    %rcx,%r10",
+  "  13fc27:\tmov    $0x9d,%eax",
+  "  13fc2c:\tsyscall",
+  "  13fc2e:\tcmp    $0xfffffffffffff001,%rax",
+  "  13fc34:\tjae    13fc37 <prctl@@GLIBC_2.2.5+0x17>",
+  "  13fc36:\tret",
+  "  13fc37:\tmov    0xe31b2(%rip),%rcx        # 222df0 <.got+0x1a8>",
+  "  13fc3e:\tneg    %eax",
+  "  13fc40:\tmov    %eax,%fs:(%rcx)",
+  "  13fc43:\tor     $0xffffffffffffffff,%rax",
+  "  13fc47:\tret",
+];
+
+function runGl1SelfTest() {
+  const base = PRCTL_FIXTURE.join("\n");
+  const without = (needle) =>
+    PRCTL_FIXTURE.filter((line) => !line.includes(needle)).join("\n");
+  const withExtra = (after, line) =>
+    PRCTL_FIXTURE.flatMap((entry) =>
+      entry.includes(after) ? [entry, line] : [entry],
+    ).join("\n");
+  const fixtures = [
+    ["baseline", base, null],
+    [
+      "tls-store-absent",
+      without("%fs:(%rcx)"),
+      "errno-single-tls-store-present",
+    ],
+    [
+      "tls-offset-load-absent",
+      without("(%rip),%rcx"),
+      "errno-single-tls-store-present",
+    ],
+    ["neg-absent", without("neg    %eax"), "errno-single-tls-store-present"],
+    [
+      "extra-fs-read",
+      withExtra("neg    %eax", "  13fc3f:\tmov    %fs:0x10,%rdx"),
+      "errno-single-tls-store-present",
+    ],
+    [
+      "call-added",
+      withExtra("endbr64", "  13fc21:\tcall   140000 <__lll_lock_wait>"),
+      "no-call",
+    ],
+    [
+      "lock-added",
+      withExtra("endbr64", "  13fc21:\tlock cmpxchg %ecx,(%rdx)"),
+      "no-lock-prefix",
+    ],
+    [
+      "second-syscall",
+      withExtra("syscall", "  13fc2d:\tsyscall"),
+      "exactly-one-syscall",
+    ],
+    [
+      "indirect-jump",
+      withExtra("endbr64", "  13fc21:\tjmp    *%rax"),
+      "no-indirect-jump",
+    ],
+    ["empty", "", "instructions-present"],
+  ];
+  for (const [label, input, expectedFailure] of fixtures) {
+    const { checks } = checkPrctlDisassembly(input);
+    const failed = Object.entries(checks)
+      .filter(([, passed]) => !passed)
+      .map(([name]) => name);
+    const ok =
+      expectedFailure === null
+        ? failed.length === 0
+        : failed.includes(expectedFailure);
+    console.log(
+      `${PREFIX} g-l1-self-test ${label} failed-checks=${failed.join(",") || "none"} ${ok ? "ok" : "FAILED"}`,
+    );
+    if (!ok) fail(`g-l1 self-test: ${label} was not classified as expected`);
+  }
+  console.log(`${PREFIX} OK g-l1-self-test fixtures=${fixtures.length}`);
+}
+
+// E0b-R1 (F06): the caller side of G-L1. For the given ELF (built from this
+// tree), records and checks how the forked child's calls reach libc:
+//  - the child functions exist as separate functions and call only the
+//    allow-listed PLT symbols (plus each other), never indirectly;
+//  - the child calls prctl@plt exactly once;
+//  - every allow-listed symbol has a JUMP_SLOT/GLOB_DAT relocation, and the
+//    prctl PLT stub jumps through exactly that GOT slot;
+//  - the dynamic section requests immediate binding (BIND_NOW / FLAGS_1 NOW)
+//    and a GNU_RELRO segment exists, so no slot is resolved lazily (in the
+//    child) by the dynamic linker;
+//  - the LD_DEBUG=bindings log of a run that never calls prctl shows every
+//    symbol bound at startup, from this ELF, to the loaded libc.
+// "sanitized" is report-only: sanitizer instrumentation is not part of the
+// qualified child path.
+const CHILD_FUNCTIONS = [
+  "runPosixLaunchChild",
+  "reportChildLaunchFailure",
+  "deliverChildLaunchFailure",
+  "dup2Checked",
+];
+const CHILD_LIBC_CALLS = {
+  production: [
+    "prctl",
+    "getppid",
+    "dup2",
+    "fcntl",
+    "execv",
+    "write",
+    "_exit",
+    "__errno_location",
+    "__stack_chk_fail",
+  ],
+};
+CHILD_LIBC_CALLS.instrumented = [...CHILD_LIBC_CALLS.production, "poll"];
+
+function runGl1Caller(elf, bindingsLog, loadedLibc, profile) {
+  if (![elf, bindingsLog, loadedLibc].every((p) => p && existsSync(p))) {
+    fail("g-l1-caller: the ELF, bindings log, or loaded libc is missing");
+  }
+  if (!["production", "instrumented", "sanitized"].includes(profile)) {
+    fail(`g-l1-caller: unknown profile ${profile}`);
+  }
+  const reportOnly = profile === "sanitized";
+  const tool = (command, args) => {
+    const result = spawnSync(command, args, {
+      encoding: "utf8",
+      maxBuffer: 512 * 1024 * 1024,
+    });
+    if (result.status !== 0) fail(`g-l1-caller: ${command} failed`);
+    return result.stdout;
+  };
+  const dynamic = tool("readelf", ["-W", "-d", elf]);
+  const relocations = tool("readelf", ["-W", "-r", elf]);
+  const segments = tool("readelf", ["-W", "-l", elf]);
+  const disassembly = tool("objdump", ["-d", "--no-show-raw-insn", "-C", elf]);
+  const digest = createHash("sha256").update(readFileSync(elf)).digest("hex");
+
+  const functions = [];
+  let current = null;
+  for (const line of disassembly.split(/\r?\n/)) {
+    const header = line.match(/^([0-9a-f]+) <(.+)>:$/);
+    if (header) {
+      current = { address: header[1], name: header[2], lines: [] };
+      functions.push(current);
+      continue;
+    }
+    if (current && line.trim() !== "") current.lines.push(line);
+  }
+  const allowed = new Set(
+    CHILD_LIBC_CALLS[reportOnly ? "instrumented" : profile],
+  );
+  const checks = {};
+  const childCalls = new Map();
+  const unexpected = [];
+  let indirect = 0;
+  let prctlCalls = 0;
+  for (const name of CHILD_FUNCTIONS) {
+    const matches = functions.filter((f) => f.name.includes(`::${name}(`));
+    checks[`function-${name}`] = matches.length === 1;
+    for (const fn of matches) {
+      for (const line of fn.lines) {
+        const call = line.match(/\s(?:bnd |notrack )?call[q]?\s+(.*)$/);
+        if (!call) continue;
+        if (/^\*/.test(call[1])) {
+          indirect += 1;
+          continue;
+        }
+        const target = (call[1].match(/<(.+?)>/) ?? [])[1] ?? call[1];
+        const plt = target.match(/^(.+)@plt$/);
+        const internal = CHILD_FUNCTIONS.find((n) =>
+          target.includes(`::${n}(`),
+        );
+        const key = plt ? `${plt[1]}@plt` : (internal ?? target);
+        childCalls.set(key, (childCalls.get(key) ?? 0) + 1);
+        if (plt && plt[1] === "prctl" && name === "runPosixLaunchChild") {
+          prctlCalls += 1;
+        }
+        if (!(plt && allowed.has(plt[1])) && !internal) unexpected.push(key);
+      }
+    }
+  }
+  checks["child-calls-allow-listed"] = unexpected.length === 0;
+  checks["no-indirect-call"] = indirect === 0;
+  checks["prctl-called-once"] = prctlCalls === 1;
+
+  const slots = new Map();
+  for (const line of relocations.split(/\r?\n/)) {
+    const match = line.match(
+      /^([0-9a-f]+)\s+[0-9a-f]+\s+(R_X86_64_JUMP_SLOT|R_X86_64_GLOB_DAT)\s+[0-9a-f]+\s+([^@\s]+)@(\S+)/,
+    );
+    if (match) {
+      slots.set(match[3], {
+        offset: BigInt(`0x${match[1]}`),
+        type: match[2],
+        version: match[4],
+      });
+    }
+  }
+  const pltCalled = [...childCalls.keys()]
+    .filter((key) => key.endsWith("@plt"))
+    .map((key) => key.slice(0, -4));
+  checks["child-symbols-have-got-slots"] =
+    pltCalled.length > 0 && pltCalled.every((name) => slots.has(name));
+  checks["prctl-slot-glibc-2.2.5"] =
+    slots.get("prctl")?.version === "GLIBC_2.2.5";
+  const stub = functions.find((f) => f.name === "prctl@plt");
+  const stubTarget = (stub?.lines ?? [])
+    .join("\n")
+    .match(/jmp\s+\*0x[0-9a-f]+\(%rip\)\s+#\s+([0-9a-f]+)/);
+  checks["prctl-plt-stub-uses-its-slot"] =
+    Boolean(stubTarget) &&
+    slots.has("prctl") &&
+    BigInt(`0x${stubTarget[1]}`) === slots.get("prctl").offset;
+  checks["bind-now"] =
+    /\(FLAGS\)\s+.*\bBIND_NOW\b/.test(dynamic) ||
+    /\(FLAGS_1\)\s+.*\bNOW\b/.test(dynamic) ||
+    /\(BIND_NOW\)/.test(dynamic);
+  checks["gnu-relro"] = /^\s*GNU_RELRO\s/m.test(segments);
+  const interp =
+    (segments.match(/Requesting program interpreter: ([^\]]+)\]/) ?? [])[1] ??
+    "none";
+
+  const libcReal = realpathSync(loadedLibc);
+  const bound = new Set();
+  const elfName = basename(elf);
+  for (const line of readFileSync(bindingsLog, "utf8").split(/\r?\n/)) {
+    const match = line.match(
+      /binding file (\S+) \[0\] to (\S+) \[0\]: normal symbol `([^']+)' \[([^\]]+)\]/,
+    );
+    if (!match || basename(match[1]) !== elfName) continue;
+    let target = "";
+    try {
+      target = realpathSync(match[2]);
+    } catch {
+      continue;
+    }
+    if (target === libcReal) bound.add(match[3]);
+  }
+  const libcCalled = pltCalled.filter((name) => name !== "__stack_chk_fail");
+  checks["startup-binding-to-loaded-libc"] =
+    libcCalled.length > 0 && libcCalled.every((name) => bound.has(name));
+
+  console.log(
+    `${PREFIX} g-l1-caller profile=${profile} elf=${elfName} sha256=${digest} interp=${interp}`,
+  );
+  console.log(
+    `${PREFIX} g-l1-caller child-calls ${[...childCalls.entries()].map(([k, v]) => `${k}x${v}`).join(" ")}`,
+  );
+  for (const name of pltCalled) {
+    const slot = slots.get(name);
+    console.log(
+      `${PREFIX} g-l1-caller slot ${name} ${slot ? `${slot.type} version=${slot.version} got=0x${slot.offset.toString(16)}` : "MISSING"} startup-bound-to-loaded-libc=${bound.has(name) ? "yes" : name === "__stack_chk_fail" ? "n/a" : "no"}`,
+    );
+  }
+  if (unexpected.length > 0) {
+    console.log(
+      `${PREFIX} g-l1-caller unexpected-calls ${[...new Set(unexpected)].join(" ")}`,
+    );
+  }
+  let ok = true;
+  for (const [label, passed] of Object.entries(checks)) {
+    console.log(
+      `${PREFIX} g-l1-caller ${label} ${passed ? "ok" : reportOnly ? "no (report-only)" : "FAILED"}`,
+    );
+    ok &&= passed;
+  }
+  if (reportOnly) {
+    console.log(
+      `${PREFIX} g-l1-caller profile=sanitized recorded (not a qualified child path)`,
+    );
+    return;
+  }
+  if (!ok)
+    fail(`g-l1-caller: the ${profile} caller binding is not established`);
+  console.log(`${PREFIX} OK g-l1-caller profile=${profile}`);
+}
+
 function runGl1(sourceRoot, disassemblyPath) {
   if (!existsSync(sourceRoot) || !existsSync(disassemblyPath)) {
     fail("g-l1: the libc source root or the disassembly file is missing");
@@ -1371,32 +1987,9 @@ function runGl1(sourceRoot, disassemblyPath) {
         ["va_start", "va_arg", "va_end", "INLINE_SYSCALL_CALL"].includes(fn),
       );
   }
-  const instructions = readFileSync(disassemblyPath, "utf8")
-    .split(/\r?\n/)
-    .map((line) =>
-      line.match(
-        /^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2}\s)*\s*([a-z][a-z0-9.]*)(?:\s+(.*))?$/,
-      ),
-    )
-    .filter(Boolean)
-    .map((match) => ({ op: match[1], args: match[2] ?? "" }));
-  const text = (i) => `${i.op} ${i.args}`;
-  const disassemblyChecks = {
-    "instructions-present": instructions.length > 0,
-    "syscall-number-prctl-157": instructions.some(
-      (i) => i.op === "mov" && /^\$0x9d,%eax/.test(i.args),
-    ),
-    "exactly-one-syscall":
-      instructions.filter((i) => i.op === "syscall").length === 1,
-    "no-call": !instructions.some((i) => /\bcall/.test(text(i))),
-    "no-lock-prefix": !instructions.some((i) => /\block\b/.test(text(i))),
-    "no-indirect-jump": !instructions.some(
-      (i) => /\bjmp\b/.test(text(i)) && /\*/.test(i.args),
-    ),
-    "errno-store-via-tls-only": instructions
-      .filter((i) => /%fs:/.test(i.args))
-      .every((i) => /^mov/.test(i.op) && /%fs:\(%r[a-z0-9]+\)$/.test(i.args)),
-  };
+  const { instructions, checks: disassemblyChecks } = checkPrctlDisassembly(
+    readFileSync(disassemblyPath, "utf8"),
+  );
   let ok = true;
   for (const [label, passed] of Object.entries({
     ...sourceChecks,
@@ -1413,20 +2006,81 @@ function runGl1(sourceRoot, disassemblyPath) {
 }
 
 // ---------------------------------------------------------------------------
-// Baseline/candidate Face compatibility (MotionFrame v1). Runs the same
-// arguments through both trackers and compares exit codes, MotionFrame
-// stdout, and stderr diagnostics. Raw equality is reported first; only if it
-// fails are timing fields normalized (timestampMs values, and numbers on
-// stderr lines that carry a millisecond unit), and that is reported
-// explicitly. Raw output is never printed.
+// Baseline/candidate Face compatibility (MotionFrame v1), E0b-R1 F08.
+//
+// Every output is compared as the original bytes (no decoding, trimming,
+// line splitting, or path substitution). "raw-equal" means byte equality
+// only. The single approved normalization is the integer value of the first
+// "timestampMs" field of a MotionFrame v1 stdout line (a line starting
+// {"schemaVersion":1,); it is applied only when bytes differ and is reported
+// as "equal-after-normalization(timestampMs)". Nothing on stderr (the
+// private diagnostics) is normalized. Exit status and terminating signal are
+// compared exactly. To make bytes comparable without substitution, both
+// helpers are staged, one at a time, at the same private path.
 // ---------------------------------------------------------------------------
-function compareBaseline(baseline, candidate, helper) {
-  const missing = `${helper}.lvk-e0b-missing`;
+const MOTIONFRAME_V1_LINE = /^\{"schemaVersion":1,[^\n]*$/gm;
+
+function normalizeApproved(buffer, stream) {
+  const fields = new Set();
+  if (stream !== "stdout") return { value: null, fields };
+  const value = buffer.toString("latin1").replace(MOTIONFRAME_V1_LINE, (line) =>
+    line.replace(/("timestampMs":)(\d+)/, (match, key) => {
+      fields.add("timestampMs");
+      return `${key}N`;
+    }),
+  );
+  return { value, fields };
+}
+
+function compareBytes(base, candidate, stream) {
+  if (Buffer.compare(base, candidate) === 0) return "raw-equal";
+  const a = normalizeApproved(base, stream);
+  const b = normalizeApproved(candidate, stream);
+  if (
+    a.value !== null &&
+    a.value === b.value &&
+    (a.fields.size || b.fields.size)
+  ) {
+    return `equal-after-normalization(${[...new Set([...a.fields, ...b.fields])].join(",")})`;
+  }
+  return "DIFFERENT";
+}
+
+function termination(result) {
+  return result.signal ? `signal:${result.signal}` : `exit:${result.status}`;
+}
+
+function compareRuns(reference, other) {
+  const exitEqual =
+    reference.status === other.status && reference.signal === other.signal;
+  return {
+    exitEqual,
+    stdout: compareBytes(reference.stdout, other.stdout, "stdout"),
+    stderr: compareBytes(reference.stderr, other.stderr, "stderr"),
+  };
+}
+
+function comparisonOk(comparison) {
+  return (
+    comparison.exitEqual &&
+    comparison.stdout !== "DIFFERENT" &&
+    comparison.stderr !== "DIFFERENT"
+  );
+}
+
+function compareBaseline(baseTracker, baseHelper, candTracker, candHelper) {
+  const stage = mkdtempSync(join(tmpdir(), "lvk-e0b-compat-"));
+  const staged = join(stage, basename(candHelper));
+  const missing = `${staged}.lvk-e0b-missing`;
+  const install = (helper) => {
+    copyFileSync(helper, staged);
+    chmodSync(staged, 0o755);
+  };
   const helperArgs = (extra) => [
     "--tracking-backend",
     "synthetic-helper",
     "--helper-executable",
-    helper,
+    staged,
     ...extra,
   ];
   const cases = [
@@ -1465,61 +2119,173 @@ function compareBaseline(baseline, candidate, helper) {
     ],
     [
       "helper-runtime-smoke",
-      ["--helper-runtime-smoke", helper, "--frames", "3"],
+      ["--helper-runtime-smoke", staged, "--frames", "3"],
     ],
+  ];
+  const combinations = [
+    ["baseline-tracker+baseline-helper", baseTracker, baseHelper],
+    ["candidate-tracker+candidate-helper", candTracker, candHelper],
+    ["candidate-tracker+baseline-helper", candTracker, baseHelper],
+    ["baseline-tracker+candidate-helper", baseTracker, candHelper],
   ];
   const runTracker = (tracker, argv) =>
     spawnSync(tracker, argv, {
-      encoding: "utf8",
+      encoding: "buffer",
       timeout: 60000,
       windowsHide: true,
+      maxBuffer: 64 * 1024 * 1024,
     });
-  const scrub = (text) =>
-    (text ?? "")
-      .replaceAll(missing, "<missing-helper>")
-      .replaceAll(helper, "<helper>")
-      .split(/\r?\n/)
-      .filter((line) => line !== "");
-  const normalizeStdout = (lines) =>
-    lines.map((line) => line.replace(/"timestampMs":\d+/g, '"timestampMs":N'));
-  const normalizeStderr = (lines) =>
-    lines.map((line) =>
-      /\d+(\.\d+)?\s*ms\b|Ms=\d/.test(line)
-        ? line.replace(/\d+(\.\d+)?/g, "N")
-        : line,
-    );
-  const same = (a, b) =>
-    a.length === b.length && a.every((line, index) => line === b[index]);
-  let allEqual = true;
-  for (const [label, argv] of cases) {
-    const base = runTracker(baseline, argv);
-    const cand = runTracker(candidate, argv);
-    if (base.error || cand.error) {
-      fail(`compat ${label}: a tracker could not be run`);
+  let allOk = true;
+  let normalized = 0;
+  try {
+    for (const [label, argv] of cases) {
+      const runs = combinations.map(([combination, tracker, helper]) => {
+        install(helper);
+        const result = runTracker(tracker, argv);
+        if (result.error)
+          fail(`compat ${label} ${combination}: could not be run`);
+        return { combination, result };
+      });
+      const reference = runs[0].result;
+      const frames = (
+        reference.stdout.toString("latin1").match(MOTIONFRAME_V1_LINE) ?? []
+      ).length;
+      for (const { combination, result } of runs.slice(1)) {
+        const comparison = compareRuns(reference, result);
+        const ok = comparisonOk(comparison);
+        allOk &&= ok;
+        if (comparison.stdout.startsWith("equal-after")) normalized += 1;
+        if (comparison.stderr.startsWith("equal-after")) normalized += 1;
+        console.log(
+          `${PREFIX} compat ${label} ${combination} vs baseline-tracker+baseline-helper termination=${termination(result)} termination-equal=${comparison.exitEqual ? "yes" : "no"} motionframe-stdout=${comparison.stdout} diagnostic-stderr=${comparison.stderr} stdout-bytes=${result.stdout.length} stderr-bytes=${result.stderr.length} motionframe-v1-lines=${frames}`,
+        );
+      }
     }
-    const baseOut = scrub(base.stdout);
-    const candOut = scrub(cand.stdout);
-    const baseErr = scrub(base.stderr);
-    const candErr = scrub(cand.stderr);
-    const stdoutRaw = same(baseOut, candOut);
-    const stderrRaw = same(baseErr, candErr);
-    const stdoutNorm =
-      stdoutRaw || same(normalizeStdout(baseOut), normalizeStdout(candOut));
-    const stderrNorm =
-      stderrRaw || same(normalizeStderr(baseErr), normalizeStderr(candErr));
-    const exitEqual =
-      base.status === cand.status && base.signal === cand.signal;
-    const ok = exitEqual && stdoutNorm && stderrNorm;
-    allEqual &&= ok;
-    const frames = candOut.filter((line) =>
-      line.startsWith('{"schemaVersion":1,'),
-    ).length;
-    console.log(
-      `${PREFIX} compat ${label} exit-equal=${exitEqual ? "yes" : "no"} exit=${cand.status ?? cand.signal} motionframe-v1-lines=${frames} stdout=${stdoutRaw ? "raw-equal" : stdoutNorm ? "equal-after-timestampMs-normalization" : "DIFFERENT"} stderr=${stderrRaw ? "raw-equal" : stderrNorm ? "equal-after-ms-normalization" : "DIFFERENT"} stderr-lines=${candErr.length}`,
-    );
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
   }
-  if (!allEqual) fail("baseline/candidate Face compatibility differs");
-  console.log(`${PREFIX} OK compat cases=${cases.length}`);
+  if (!allOk) fail("baseline/candidate Face compatibility differs");
+  console.log(
+    `${PREFIX} OK compat cases=${cases.length} combinations=${combinations.length - 1} normalized-comparisons=${normalized}`,
+  );
+}
+
+// Checker-level regression fixtures for the comparison itself.
+function runCompareSelfTest() {
+  const out = (value) => Buffer.from(value, "latin1");
+  const frame = (ts, yaw = 1) =>
+    `{"schemaVersion":1,"timestampMs":${ts},"face":{"yaw":${yaw}}}\n`;
+  const run = (stdout, stderr = "", status = 0, signal = null) => ({
+    stdout: out(stdout),
+    stderr: out(stderr),
+    status,
+    signal,
+  });
+  const fixtures = [
+    ["identical", run(frame(1)), run(frame(1)), "raw-equal", "raw-equal", true],
+    [
+      "crlf-vs-lf",
+      run(frame(1)),
+      run(frame(1).replace("\n", "\r\n")),
+      "DIFFERENT",
+      "raw-equal",
+      true,
+    ],
+    [
+      "trailing-empty-line",
+      run(frame(1)),
+      run(`${frame(1)}\n`),
+      "DIFFERENT",
+      "raw-equal",
+      true,
+    ],
+    [
+      "missing-final-newline",
+      run(frame(1)),
+      run(frame(1).slice(0, -1)),
+      "DIFFERENT",
+      "raw-equal",
+      true,
+    ],
+    [
+      "field-order",
+      run(frame(1)),
+      run('{"timestampMs":1,"schemaVersion":1,"face":{"yaw":1}}\n'),
+      "DIFFERENT",
+      "raw-equal",
+      true,
+    ],
+    [
+      "timestamp-only",
+      run(frame(1)),
+      run(frame(2)),
+      "equal-after-normalization(timestampMs)",
+      "raw-equal",
+      true,
+    ],
+    [
+      "other-motionframe-number",
+      run(frame(1, 1)),
+      run(frame(1, 2)),
+      "DIFFERENT",
+      "raw-equal",
+      true,
+    ],
+    [
+      "timestamp-outside-motionframe",
+      run('{"timestampMs":1}\n'),
+      run('{"timestampMs":2}\n'),
+      "DIFFERENT",
+      "raw-equal",
+      true,
+    ],
+    [
+      "stderr-timing-value",
+      run(frame(1), "[tracker] elapsedMs=5\n"),
+      run(frame(1), "[tracker] elapsedMs=6\n"),
+      "raw-equal",
+      "DIFFERENT",
+      true,
+    ],
+    [
+      "stderr-count-in-timing-line",
+      run(frame(1), "elapsedMs=5 frames=3\n"),
+      run(frame(1), "elapsedMs=5 frames=4\n"),
+      "raw-equal",
+      "DIFFERENT",
+      true,
+    ],
+    [
+      "exit-status",
+      run(frame(1), "", 0),
+      run(frame(1), "", 1),
+      "raw-equal",
+      "raw-equal",
+      false,
+    ],
+    [
+      "terminating-signal",
+      run(frame(1), "", null, null),
+      run(frame(1), "", null, "SIGKILL"),
+      "raw-equal",
+      "raw-equal",
+      false,
+    ],
+  ];
+  for (const [label, a, b, stdout, stderr, exitEqual] of fixtures) {
+    const comparison = compareRuns(a, b);
+    const ok =
+      comparison.stdout === stdout &&
+      comparison.stderr === stderr &&
+      comparison.exitEqual === exitEqual &&
+      comparisonOk(comparison) ===
+        (stdout !== "DIFFERENT" && stderr !== "DIFFERENT" && exitEqual);
+    console.log(
+      `${PREFIX} compare-self-test ${label} stdout=${comparison.stdout} stderr=${comparison.stderr} termination-equal=${comparison.exitEqual ? "yes" : "no"} ${ok ? "ok" : "FAILED"}`,
+    );
+    if (!ok) fail(`compare self-test: ${label} was not classified as expected`);
+  }
+  console.log(`${PREFIX} OK compare-self-test fixtures=${fixtures.length}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,14 +2300,26 @@ if (args[0] === "--g-l1") {
   runGl1(args[1], args[2]);
   process.exit(0);
 }
+if (args[0] === "--g-l1-self-test") {
+  runGl1SelfTest();
+  process.exit(0);
+}
+if (args[0] === "--g-l1-caller") {
+  runGl1Caller(args[1], args[2], args[3], args[4]);
+  process.exit(0);
+}
+if (args[0] === "--compare-self-test") {
+  runCompareSelfTest();
+  process.exit(0);
+}
 if (args[0] === "--compare-baseline") {
-  const [baseline, candidate, helper] = args.slice(1).map((p) => resolve(p));
-  if (![baseline, candidate, helper].every((p) => p && existsSync(p))) {
+  const paths = args.slice(1, 5).map((p) => (p ? resolve(p) : p));
+  if (paths.length !== 4 || !paths.every((p) => p && existsSync(p))) {
     fail(
-      "usage: --compare-baseline <baseline-tracker> <candidate-tracker> <synthetic-helper>",
+      "usage: --compare-baseline <baseline-tracker> <baseline-helper> <candidate-tracker> <candidate-helper>",
     );
   }
-  compareBaseline(baseline, candidate, helper);
+  compareBaseline(...paths);
   process.exit(0);
 }
 if (args[0] === "--static") {
@@ -1567,7 +2345,7 @@ if (args[0] === "--static") {
         );
       }
       console.log(
-        `${PREFIX} OK mutation=${id} detected-by=${mutation.static} (${mutation.property})`,
+        `${PREFIX} OK mutation=${id} detected-by=${mutation.static} category="${mutation.category}" (${mutation.property})`,
       );
     }
     process.exit(0);
@@ -1614,6 +2392,6 @@ if (detectIndex >= 0) {
     runCliExclusion(tracker, helper);
   }
   console.log(
-    `${PREFIX} OK cases-passed=${summary.passed} cases-skipped=${summary.skippedCases} capability-skips=${summary.capabilitySkips} sanitized=${sanitized ? "yes" : "no"} platform=${process.platform}`,
+    `${PREFIX} OK cases-passed=${summary.passed} cases-skipped=${summary.skippedCases} environment-blocked=${summary.environmentBlocked} sanitized=${sanitized ? "yes" : "no"} platform=${process.platform}`,
   );
 }

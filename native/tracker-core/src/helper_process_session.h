@@ -759,14 +759,63 @@ enum class LaunchDescriptorFailure {
 };
 void setNextLaunchDescriptorFailure(LaunchDescriptorFailure stage);
 
-// Overrides the result of the next contained launch's executable credential
-// inspection. One-shot.
+// E0b-R1 (F07): substitutes the (result, errno) pair of the next contained
+// launch's security.capability inspection, which then goes through the
+// production classification and decision unchanged. One-shot. The file-type,
+// mode-bit, and executable-format checks still run on the real file.
+//   CapabilityPresent      -> result >= 0            (attribute present)
+//   CapabilityAbsent       -> -1 / ENODATA           (attribute absent)
+//   AttributesUnsupported  -> -1 / ENOTSUP           (no xattr support)
+//   InspectionError        -> -1 / EIO               (unexpected error)
+//   PermissionDenied       -> -1 / EACCES            (unexpected error)
 enum class ExecutableInspectionFault {
   None,
   CapabilityPresent,
   InspectionError,
+  CapabilityAbsent,
+  AttributesUnsupported,
+  PermissionDenied,
 };
 void setNextExecutableInspectionFault(ExecutableInspectionFault fault);
+
+// E0b-R1 (F01): the next durable-registry transfer of an unresolved child
+// (launch failure or stop) reports an unconfirmed result. One-shot.
+//   CommitUnconfirmed -> the commit happens, but the call reports false (the
+//                        registry still owns and reaps the child).
+//   ClaimUnavailable  -> models activateClaim() == NoPreparedNode: nothing is
+//                        committed; the pid and fallback stay with the caller.
+enum class RegistryTransferFault {
+  None,
+  CommitUnconfirmed,
+  ClaimUnavailable,
+};
+void setNextRegistryTransferFault(RegistryTransferFault fault);
+
+// E0b-R1 (F02): fault injection for the next launch child's private failure
+// notification on `lane` (exec-status pipe). Applied only when the child
+// reports a failure.
+//   InterruptFirstAttempt    -> the first write() fails with EINTR
+//   ShortFirstWrite          -> the first write() transfers one byte
+//   ShortWriteThenFailure    -> one byte, then every later write() fails
+//   PermanentFailure         -> every write() fails (EPIPE)
+//   InterruptEveryAttempt    -> every write() fails with EINTR (bound)
+enum class ChildNotificationFault {
+  None,
+  InterruptFirstAttempt,
+  ShortFirstWrite,
+  ShortWriteThenFailure,
+  PermanentFailure,
+  InterruptEveryAttempt,
+};
+void setNextChildNotificationFault(
+    ChildNotificationFault fault, CleanupLane lane);
+
+// E0b-R1 (F04) negative control: the parent keeps a close-on-exec duplicate
+// of the next launch's child stdout write end on `lane`, so the helper's
+// exit cannot produce stdout EOF. Released (closed) only by
+// releaseRetainedChildStdoutWriter(). Returns whether a writer was retained.
+void setRetainNextChildStdoutWriter(CleanupLane lane);
+bool releaseRetainedChildStdoutWriter();
 
 // Forces the next bounded child termination to report TerminateFailed
 // WITHOUT issuing any kill, modelling a failed termination request. Unlike
@@ -786,12 +835,30 @@ struct PosixLaunchCounters {
   long long execWaitsEntered = 0;
   long long execWaitsInsideCriticalSection = 0;
   long long failureCleanupsInsideCriticalSection = 0;
-  long long execSuccess = 0;
+  // E0b-R1 (F02): a zero-byte EOF on the exec-status pipe. The child did not
+  // report a failure; this alone does not prove exec (READY does).
+  long long execNoFailureReported = 0;
   long long execChildReportedFailure = 0;
   long long execAmbiguous = 0;
   long long containedLaunches = 0;
   long long credentialRejections = 0;
   long long durableKillRetries = 0;
+  // E0b-R1 (F01): launch-failure ownership outcomes.
+  long long launchFailuresReleased = 0;
+  long long launchFailuresTransferred = 0;
+  long long launchFailuresUnconfirmed = 0;
+  long long launchFailuresRetained = 0;
+  // E0b-R1 (F03/F07): executable eligibility classification.
+  long long executableFormatRejections = 0;
+  long long capabilityPresent = 0;
+  long long capabilityAbsent = 0;
+  long long capabilityUnsupported = 0;
+  long long capabilityInspectionErrors = 0;
+  // E0b-R1 (F04): how stdout ended and where ChildExit was decided.
+  long long stdoutZeroByteEof = 0;
+  long long stdoutReadErrorEof = 0;
+  long long requestWriteFailures = 0;
+  long long readPathChildExits = 0;
 };
 PosixLaunchCounters posixLaunchCountersForTest();
 // True while the calling thread holds the POSIX launch mutex.
