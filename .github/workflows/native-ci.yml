@@ -7,6 +7,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmake -S native/tracker-core -B native/tracker-core/build
       - run: cmake --build native/tracker-core/build
+      # v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): every child-path executable
+      # of this build is linked with -Wl,-z,now (actual link command) and its
+      # ELF has BIND_NOW, FLAGS_1 NOW, and GOT inside GNU_RELRO; no other
+      # target carries the option.
+      - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build
       - run: node tools/check-native-runtime-capabilities.mjs native/tracker-core/build/lvk-tracker-core
       - run: node tools/check-native-tracker-output.mjs native/tracker-core/build/lvk-tracker-core
       - run: node tools/check-native-tracker-stdout-flush.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
@@ -102,6 +107,8 @@ jobs:
       # is built in CI. Same OpenCV-enabled build directory as above.
       - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-captured-frame-opencv-smoke lvk-tracker-core
       - run: native/tracker-core/build-recovery-opencv/lvk-captured-frame-opencv-smoke native/tracker-core/build-recovery-opencv/lvk-synthetic-helper
+      # E0b-R2 (OD-E0b-R2-04): the OpenCV-only child-path targets.
+      - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build-recovery-opencv
 
   windows-cleanup:
     runs-on: windows-latest
@@ -240,7 +247,12 @@ jobs:
     env:
       LVK_SANITIZER_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
       LVK_SANITIZER_LINK_FLAGS: -fsanitize=address,undefined
-      LVK_MUTATION_CONTROL_CASES: plan,concurrent-fd-inheritance,launch-serialization,low-descriptors,containment-policy,containment-setup-failure,containment-parent-mismatch,containment-thread-lifetime,containment-credentials,launch-disposition,notification-delivery
+      LVK_MUTATION_CONTROL_CASES: plan,concurrent-fd-inheritance,launch-serialization,low-descriptors,containment-policy,deadline-boundary,containment-setup-failure,containment-parent-mismatch,containment-thread-lifetime,containment-credentials,launch-disposition,ownership-resolution,notification-delivery
+      # E0b-R2: the ownership-resolution outcomes the existing architecture
+      # cannot resolve (R2-O03 x2, R2-O04, R2-O08; owner decision pending).
+      # Declared so that any change in their number fails; the run then ends
+      # NOT-QUALIFIED, never OK.
+      LVK_DECLARED_UNRESOLVED: 4
     steps:
       - uses: actions/checkout@v4
       - name: Platform and toolchain record (G-L1)
@@ -264,12 +276,13 @@ jobs:
           node --version
           echo "sanitizer compile flags: $LVK_SANITIZER_FLAGS"
           echo "sanitizer link flags: $LVK_SANITIZER_LINK_FLAGS"
-      - name: Structural checks (S01-S18) and checker self-tests
+      - name: Structural checks (S01-S20) and checker self-tests
         run: |
           set -euo pipefail
           node tools/check-native-posix-launch.mjs --static
           node tools/check-native-posix-launch.mjs --g-l1-self-test
           node tools/check-native-posix-launch.mjs --compare-self-test
+          node tools/check-native-posix-launch.mjs --immediate-binding-self-test
       - name: Build fixture, smokes, and tracker (uninstrumented)
         run: |
           cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -290,6 +303,15 @@ jobs:
             readelf -W -d "$b/$target" | grep -E 'NEEDED|FLAGS|BIND_NOW' || true
             echo "GNU build id: $(readelf -n "$b/$target" | awk '/Build ID/ {print $3}')"
           done
+      - name: Immediate binding (OD-E0b-R2-04) link command and linked ELF
+        run: |
+          set -euo pipefail
+          b=native/tracker-core/build
+          echo "actual link command (lvk-tracker-core):"
+          sed "s#$GITHUB_WORKSPACE#\$WS#g" "$b/CMakeFiles/lvk-tracker-core.dir/link.txt"
+          echo "actual link command (lvk-helper-posix-launch-smoke):"
+          sed "s#$GITHUB_WORKSPACE#\$WS#g" "$b/CMakeFiles/lvk-helper-posix-launch-smoke.dir/link.txt"
+          node tools/check-native-posix-launch.mjs --immediate-binding "$b"
       - name: G-L1 loaded libc prctl disassembly
         run: |
           set -euo pipefail
@@ -361,7 +383,7 @@ jobs:
           node tools/check-native-posix-launch.mjs --g-l1-caller "$b/lvk-tracker-core" "$RUNNER_TEMP/bind-production.log" "$real" production
           node tools/check-native-posix-launch.mjs --g-l1-caller "$b/lvk-helper-posix-launch-smoke" "$RUNNER_TEMP/bind-instrumented.log" "$real" instrumented
       - name: Qualification cases (uninstrumented) and T-F03-6 CLI exclusion
-        run: node tools/check-native-posix-launch.mjs native/tracker-core/build/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --tracker native/tracker-core/build/lvk-tracker-core
+        run: node tools/check-native-posix-launch.mjs native/tracker-core/build/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --tracker native/tracker-core/build/lvk-tracker-core --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
       - name: Baseline/candidate Face compatibility (MotionFrame v1)
         run: |
           set -euo pipefail
@@ -387,7 +409,7 @@ jobs:
           cat "$RUNNER_TEMP"/bind-sanitized.* > "$RUNNER_TEMP/bind-sanitized.log"
           node tools/check-native-posix-launch.mjs --g-l1-caller native/tracker-core/build-asan/lvk-helper-posix-launch-smoke "$RUNNER_TEMP/bind-sanitized.log" "$real" sanitized
       - name: Qualification cases (ASan/UBSan)
-        run: node tools/check-native-posix-launch.mjs native/tracker-core/build-asan/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+        run: node tools/check-native-posix-launch.mjs native/tracker-core/build-asan/lvk-helper-posix-launch-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
       - name: Mutation campaign (isolated copies)
         run: |
           set -euo pipefail
@@ -397,23 +419,37 @@ jobs:
           helper=native/tracker-core/build/lvk-synthetic-helper
           echo "control (before):"
           node tools/check-native-posix-launch.mjs --static > /dev/null
-          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES"
-          for mutation in MB01 MB02 MB03 MB04 MB05 MB06 MB07 MB08 MB09 MB10 MB11 MB12 MB13 MB14 MB15 MB16 MB17 MB18; do
+          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES" --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
+          for mutation in MB01 MB02 MB03 MB04 MB05 MB06 MB07 MB08 MB09 MB10 MB11 MB12 MB13 MB14 MB15 MB16 MB17 MB18 MB19 MB20 MB21 MB22; do
             work="$RUNNER_TEMP/posix-launch-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core | tar -x -C "$work"
             node tools/check-native-posix-launch.mjs --apply-mutation "$mutation" "$work"
             node tools/check-native-posix-launch.mjs --static --root "$work" --expect-detected "$mutation" | grep 'mutation='
-            if [ "$mutation" = MB02 ]; then continue; fi
+            # Structural-only mutations (MB22's ELF effect: the next step).
+            if [ "$mutation" = MB02 ] || [ "$mutation" = MB22 ]; then continue; fi
             cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
             cmake --build "$work/build" --target lvk-helper-posix-launch-smoke -j 4 > /dev/null
             node tools/check-native-posix-launch.mjs "$work/build/lvk-helper-posix-launch-smoke" "$helper" --expect-detected "$mutation"
           done
           echo "control (after):"
           node tools/check-native-posix-launch.mjs --static > /dev/null
-          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES"
+          node tools/check-native-posix-launch.mjs "$smoke" "$helper" --cases "$LVK_MUTATION_CONTROL_CASES" --declared-unresolved "$LVK_DECLARED_UNRESOLVED"
           after=$(sha256sum $candidate)
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "$after"
           echo "candidate sources unchanged by the mutation campaign"
+      - name: Immediate binding negative control (MB22, isolated copy)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/posix-launch-MB22-elf"
+          mkdir -p "$work"
+          git archive HEAD native/tracker-core | tar -x -C "$work"
+          node tools/check-native-posix-launch.mjs --apply-mutation MB22 "$work"
+          cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+          cmake --build "$work/build" --target lvk-tracker-core lvk-helper-posix-launch-smoke -j 4 > /dev/null
+          echo "mutated link command (lvk-tracker-core):"
+          sed "s#$RUNNER_TEMP#\$TMP#g" "$work/build/CMakeFiles/lvk-tracker-core.dir/link.txt"
+          node tools/check-native-posix-launch.mjs --immediate-binding "$work/build" --expect-detected MB22
+          git diff --exit-code -- native/tracker-core tools

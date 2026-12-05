@@ -782,12 +782,21 @@ void setNextExecutableInspectionFault(ExecutableInspectionFault fault);
 // (launch failure or stop) reports an unconfirmed result. One-shot.
 //   CommitUnconfirmed -> the commit happens, but the call reports false (the
 //                        registry still owns and reaps the child).
-//   ClaimUnavailable  -> models activateClaim() == NoPreparedNode: nothing is
-//                        committed; the pid and fallback stay with the caller.
+//   ClaimUnavailable  -> a temporary rejection with the prepared claim node
+//                        INTACT: nothing is committed and the pid and fallback
+//                        stay with the caller; a later transfer can still
+//                        commit. Production cannot produce this outcome (with
+//                        an intact node a transfer is always Claimed or
+//                        DuplicateActive); it models no real failure.
+//   MissingClaimNode  -> E0b-R2: the actual invariant breach. The prepared
+//                        entry is replaced by an unprepared one, so the real
+//                        activateClaim() reports NoPreparedNode for this and
+//                        EVERY later transfer of the same child (permanent).
 enum class RegistryTransferFault {
   None,
   CommitUnconfirmed,
   ClaimUnavailable,
+  MissingClaimNode,
 };
 void setNextRegistryTransferFault(RegistryTransferFault fault);
 

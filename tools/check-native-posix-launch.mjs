@@ -4,7 +4,7 @@
 //
 // Usage:
 //   node tools/check-native-posix-launch.mjs --static [--root <tree>] [--expect-detected <MBxx>]
-//   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b]
+//   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--declared-unresolved <n>]
 //   node tools/check-native-posix-launch.mjs <posix-launch-smoke> <synthetic-helper> --expect-detected <MBxx>
 //   node tools/check-native-posix-launch.mjs --apply-mutation <MBxx> <isolated-tree-root>
 //   node tools/check-native-posix-launch.mjs --g-l1 <libc-source-root> <prctl-disassembly.txt>
@@ -12,8 +12,10 @@
 //   node tools/check-native-posix-launch.mjs --g-l1-caller <elf> <ld-debug-bindings-log> <loaded-libc> <production|instrumented|sanitized>
 //   node tools/check-native-posix-launch.mjs --compare-baseline <baseline-tracker> <baseline-helper> <candidate-tracker> <candidate-helper>
 //   node tools/check-native-posix-launch.mjs --compare-self-test
+//   node tools/check-native-posix-launch.mjs --immediate-binding <cmake-build-dir> [--expect-detected MB22]
+//   node tools/check-native-posix-launch.mjs --immediate-binding-self-test
 //
-// --static runs the structural checks (S01-S18) on this checkout or on
+// --static runs the structural checks (S01-S20) on this checkout or on
 // --root. Each runtime case of lvk-helper-posix-launch-smoke runs in its own
 // fresh process and process group under a finite watchdog; a case passes
 // only with exit 0, its "result=ok" line, no failed assertion, no sanitizer
@@ -24,6 +26,17 @@
 // (never this checkout) with exact single-occurrence replacements. --g-l1
 // resolves the x86_64 prctl definition in the libc source tree (explicit
 // wrapper or syscalls.list template) and checks it with the disassembly.
+//
+// E0b-R2: a smoke line "[posix-launch] unresolved=..." is an outcome the
+// existing ownership architecture cannot resolve (an owner decision is
+// pending). It is never a pass: the run fails unless the total equals
+// --declared-unresolved, and then ends with NOT-QUALIFIED instead of OK.
+// --immediate-binding verifies OD-E0b-R2-04 on a Unix Makefiles build tree:
+// every configured child-path executable (each executable compiling
+// helper_process_session.cpp) is linked with -Wl,-z,now in its actual link
+// command (CMakeFiles/<target>.dir/link.txt), no other target is, and each
+// built child-path ELF has BIND_NOW, FLAGS_1 NOW, GNU_RELRO, and every GOT
+// section inside GNU_RELRO. It does not establish G-L1 by itself.
 //
 // Output holds fixed tokens and counts only: no pid, descriptor number,
 // path, numeric errno value, or raw helper output (a blocked fixture names
@@ -74,6 +87,7 @@ const UBSAN_OPTIONS = ["halt_on_error=1", "print_stacktrace=1"].join(":");
 // [case, covers, watchdog ms, platforms]
 const CASES = [
   ["containment-policy", "A11 A16", 60000, "all"],
+  ["deadline-boundary", "T-R2-03-5 F05 R2-deadline", 30000, "all"],
   ["plan", "T-F03-3 A01", 30000, "posix"],
   ["concurrent-fd-inheritance", "T-F03-1 A02 A10", 240000, "posix"],
   ["concurrent-exit-isolation", "T-F03-2 F04", 180000, "posix"],
@@ -84,6 +98,7 @@ const CASES = [
   ["low-descriptors", "A03 A04 A05", 60000, "posix"],
   ["termination-outcomes", "T-R2-03-7", 120000, "posix"],
   ["launch-disposition", "F01 A13", 90000, "posix"],
+  ["ownership-resolution", "R2-O01..O08 A13", 120000, "posix"],
   ["notification-delivery", "F02", 90000, "posix"],
   ["containment-setup-failure", "T-R2-03-1 A12", 60000, "linux"],
   ["containment-parent-mismatch", "T-R2-03-2 A12", 60000, "linux"],
@@ -99,6 +114,8 @@ const FILES = {
   registry: `${SRC}/helper_process_cleanup_registry.cpp`,
   main: `${SRC}/main.cpp`,
   synthetic: `${SRC}/synthetic_helper_main.cpp`,
+  smoke: `${SRC}/helper_posix_launch_smoke.cpp`,
+  cmake: "native/tracker-core/CMakeLists.txt",
   helpers: "native/tracker-core/helpers",
 };
 
@@ -379,6 +396,70 @@ const MUTATIONS = {
       },
     ],
   },
+  // E0b-R2 (F05): the deadline decision compares a truncated whole-millisecond
+  // difference instead of time points.
+  MB19: {
+    category: "deadline qualification",
+    intended: /deadline-boundary: a completion after the deadline is rejected/,
+    property: "time-point deadline decision (no truncation)",
+    runtime: ["deadline-boundary"],
+    edits: [
+      {
+        file: FILES.smoke,
+        find: "  return completedAt.has_value() && *completedAt <= deadline;\n",
+        replace:
+          "  return completedAt.has_value() &&\n         std::chrono::duration_cast<std::chrono::milliseconds>(\n             *completedAt - deadline).count() <= 0;\n",
+      },
+    ],
+  },
+  // E0b-R2: a failed transfer marks the retained child as no longer launched,
+  // so ownership is reported complete without any reap.
+  MB20: {
+    category: "failure ownership preservation",
+    intended:
+      /r2-o01 (missing|intact)-node: ConfirmedRelease after the retained child was reaped/,
+    property: "premature ownership completion after a failed transfer",
+    runtime: ["ownership-resolution"],
+    edits: [
+      {
+        file: SESSION,
+        find: "      handles.childFallback = std::move(fallback);\n      handles.launched = true;\n",
+        replace:
+          "      handles.childFallback = std::move(fallback);\n      handles.launched = false;\n",
+      },
+    ],
+  },
+  // E0b-R2: the retained child's prepared fallback (reservation and claim
+  // node) is released at the end of the failed launch.
+  MB21: {
+    category: "failure ownership preservation",
+    intended:
+      /r2-o07 (missing|intact)-node: while retained, the session holds the child's reservation/,
+    property: "release of resources required by retained ownership",
+    runtime: ["ownership-resolution"],
+    edits: [
+      {
+        file: SESSION,
+        find: "      handles.pid = deadChild;\n      handles.childFallback = std::move(fallback);\n",
+        replace: "      handles.pid = deadChild;\n",
+      },
+    ],
+  },
+  // E0b-R2 (OD-E0b-R2-04): the explicit immediate-binding option becomes
+  // lazy binding. Structural (S19); the CI ELF control builds it.
+  MB22: {
+    category: "immediate binding",
+    intended: null,
+    property: "explicit immediate binding of the child-path executables",
+    static: "S19",
+    edits: [
+      {
+        file: FILES.cmake,
+        find: 'PRIVATE "LINKER:-z,now")',
+        replace: 'PRIVATE "LINKER:-z,lazy")',
+      },
+    ],
+  },
 };
 
 function fail(message, details = []) {
@@ -548,6 +629,7 @@ function runStatic(root) {
   const registry = read(FILES.registry);
   const main = stripCppComments(read(FILES.main));
   const synthetic = stripCppComments(read(FILES.synthetic));
+  const cmake = read(FILES.cmake);
   const results = [];
   const check = (id, label, ok, detail = "") =>
     results.push({ id, label, ok: Boolean(ok), detail });
@@ -1206,7 +1288,373 @@ function runStatic(root) {
     );
   }
 
+  // S19 (E0b-R2, OD-E0b-R2-04): explicit immediate binding, target-scoped.
+  // The Linux-only list equals the set of executables that compile
+  // helper_process_session.cpp, every entry is guarded by if(TARGET), the
+  // option is the only "-z" link option in the file, and no global linker
+  // flag or link option exists.
+  {
+    const scope = immediateBindingScope(cmake);
+    check(
+      "S19",
+      "immediate-binding-scope",
+      scope.block &&
+        scope.childPath.length > 0 &&
+        JSON.stringify(scope.listed) === JSON.stringify(scope.childPath) &&
+        scope.zOptions === 1 &&
+        !scope.globalFlags,
+      `targets=${scope.listed.length} child-path=${scope.childPath.length}`,
+    );
+  }
+
+  // S20 (E0b-R2): the claim-node invariant behind NoPreparedNode. The
+  // fallback entry is created and its claim node prepared strictly before
+  // fork(), a failed preparation fails the launch before any child, the node
+  // is assigned only by prepareClaim() and the duplicate-claim recovery, the
+  // one production activateClaim() call is the registry transfer, and the
+  // only other entry replacement is the MissingClaimNode test seam.
+  {
+    const prepStart = session.indexOf(
+      "PreparedChildFallback<PidCleanup> fallback{",
+    );
+    const forkAt = session.indexOf("const pid_t pid = fork();", prepStart);
+    const prep =
+      prepStart >= 0 && forkAt > prepStart
+        ? session.slice(prepStart, forkAt)
+        : "";
+    const transfer =
+      bodyAfter(session, session.indexOf("bool transferPidToRegistry(")) ?? "";
+    const seamReplacement =
+      "if (transferFault == 3) {\n    fallback.entry = std::make_unique<PidCleanup>();\n  }";
+    check(
+      "S20",
+      "claim-node-invariant",
+      ordered(prep, [
+        "fallback.entry = std::make_unique<PidCleanup>();",
+        "return LaunchResult::FailedBeforeChild;",
+        "if (!fallback.entry->prepareClaim()) {",
+        "return LaunchResult::FailedBeforeChild;",
+      ]) &&
+        count(prep, "fallback.entry =") === 1 &&
+        count(session, "fallback.entry = std::make_unique<PidCleanup>();") ===
+          2 &&
+        ordered(transfer, [
+          "#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM",
+          "const int transferFault = g_nextRegistryTransferFault.exchange(0);",
+          seamReplacement,
+          "#endif",
+          "switch (fallback.entry->activateClaim(pid)) {",
+        ]) &&
+        count(session, seamReplacement) === 1 &&
+        count(session, "claimNode_ = ") === 2 &&
+        count(session, "fallback.entry->activateClaim(pid)") === 1 &&
+        count(session, "case PidClaimResult::NoPreparedNode:") === 1,
+    );
+  }
+
   return results;
+}
+
+// E0b-R2 (OD-E0b-R2-04): the explicit immediate-binding scope in
+// CMakeLists.txt. childPath: every executable compiling
+// helper_process_session.cpp. listed: the targets of the Linux-only block.
+function immediateBindingScope(cmakeText) {
+  const code = cmakeText
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.replace(/#.*$/, ""))
+    .join("\n");
+  const childPath = [
+    ...code.matchAll(/add_executable\(\s*([A-Za-z0-9_-]+)([^)]*)\)/g),
+  ]
+    .filter((match) => match[2].includes("src/helper_process_session.cpp"))
+    .map((match) => match[1])
+    .sort();
+  const block = code.match(
+    /if\(CMAKE_SYSTEM_NAME STREQUAL "Linux"\)\s*foreach\(lvk_child_path_target IN ITEMS([^)]*)\)\s*if\(TARGET \$\{lvk_child_path_target\}\)\s*target_link_options\(\$\{lvk_child_path_target\} PRIVATE "LINKER:-z,now"\)\s*endif\(\)\s*endforeach\(\)\s*endif\(\)/,
+  );
+  const listed = block ? block[1].trim().split(/\s+/).sort() : [];
+  return {
+    block: block !== null,
+    childPath,
+    listed,
+    zOptions: [...code.matchAll(/-z[, ]|-znow\b/g)].length,
+    globalFlags:
+      /CMAKE_(EXE|SHARED|MODULE|STATIC)_LINKER_FLAGS|add_link_options\s*\(|(^|[^_A-Za-z])link_libraries\s*\(/m.test(
+        code,
+      ),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// E0b-R2 (OD-E0b-R2-04): immediate binding of the linked ELF files.
+// ---------------------------------------------------------------------------
+
+// The actual link command, tokenized: the explicit option must be its own
+// argument exactly.
+function linkHasImmediateBinding(linkTxt) {
+  return linkTxt.split(/\s+/).includes("-Wl,-z,now");
+}
+
+function linkMentionsImmediateBinding(linkTxt) {
+  return /-z,now\b|-znow\b|-z now\b/.test(linkTxt);
+}
+
+// readelf -W -d, -W -l, -W -S, -W -r texts of one ELF.
+function analyzeElfBinding({ dynamic, segments, sections, relocations }) {
+  const flags = dynamic.split("\n").find((line) => /\(FLAGS\)/.test(line));
+  const flags1 = dynamic.split("\n").find((line) => /\(FLAGS_1\)/.test(line));
+  const bindNow = Boolean(flags && /\bBIND_NOW\b/.test(flags));
+  const flags1Now = Boolean(flags1 && /\bNOW\b/.test(flags1));
+  const relroLine = segments
+    .split("\n")
+    .find((line) => /^\s*GNU_RELRO\s/.test(line));
+  let relroStart = null;
+  let relroEnd = null;
+  if (relroLine) {
+    const fields = relroLine.trim().split(/\s+/);
+    relroStart = BigInt(fields[2]);
+    relroEnd = relroStart + BigInt(fields[5]);
+  }
+  const gots = [];
+  for (const line of sections.split("\n")) {
+    const match = line.match(
+      /^\s*\[\s*\d+\]\s+(\.got(?:\.plt)?)\s+\S+\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s/,
+    );
+    if (match) {
+      const start = BigInt(`0x${match[2]}`);
+      gots.push({
+        name: match[1],
+        start,
+        end: start + BigInt(`0x${match[3]}`),
+      });
+    }
+  }
+  const gotInRelro =
+    relroStart !== null &&
+    gots.length > 0 &&
+    gots.every((got) => got.start >= relroStart && got.end <= relroEnd);
+  const jumpSlots = relocations
+    .split("\n")
+    .filter((line) => /_JUMP_SLOT\b/.test(line)).length;
+  return {
+    bindNow,
+    flags1Now,
+    relro: relroStart !== null,
+    gotInRelro,
+    gotSections: gots.map((got) => got.name).join("+") || "none",
+    jumpSlots,
+    ok: bindNow && flags1Now && relroStart !== null && gotInRelro,
+  };
+}
+
+function readelf(args, elf) {
+  const result = spawnSync("readelf", [...args, elf], {
+    encoding: "utf8",
+    maxBuffer: 64 * OUTPUT_LIMIT,
+  });
+  if (result.error || result.status !== 0) {
+    fail("readelf could not inspect a child-path executable");
+  }
+  return result.stdout;
+}
+
+function runImmediateBinding(buildArgument, expectDetected) {
+  const build = resolve(buildArgument);
+  const filesDir = join(build, "CMakeFiles");
+  if (!existsSync(filesDir)) fail("the build directory has no CMakeFiles");
+  const scope = immediateBindingScope(
+    readFileSync(join(repoRoot, FILES.cmake), "utf8"),
+  );
+  if (!scope.block || scope.childPath.length === 0) {
+    fail("the immediate-binding block or the child-path target set is missing");
+  }
+  const childPath = new Set(scope.childPath);
+  let configured = 0;
+  let linkOk = 0;
+  let elfChecked = 0;
+  let elfOk = 0;
+  let trackerChecked = false;
+  const lines = [];
+  for (const target of scope.childPath) {
+    const linkFile = join(filesDir, `${target}.dir`, "link.txt");
+    if (!existsSync(linkFile)) {
+      lines.push(`${target} not-configured`);
+      continue;
+    }
+    configured += 1;
+    const linked = linkHasImmediateBinding(readFileSync(linkFile, "utf8"));
+    if (linked) linkOk += 1;
+    const elf = join(build, target);
+    if (!existsSync(elf)) {
+      lines.push(`${target} link-z-now=${linked ? "yes" : "no"} elf=not-built`);
+      continue;
+    }
+    elfChecked += 1;
+    if (target === "lvk-tracker-core") trackerChecked = true;
+    const elfResult = analyzeElfBinding({
+      dynamic: readelf(["-W", "-d"], elf),
+      segments: readelf(["-W", "-l"], elf),
+      sections: readelf(["-W", "-S"], elf),
+      relocations: readelf(["-W", "-r"], elf),
+    });
+    if (elfResult.ok) elfOk += 1;
+    lines.push(
+      `${target} link-z-now=${linked ? "yes" : "no"} bind-now=${elfResult.bindNow ? "yes" : "no"} flags1-now=${elfResult.flags1Now ? "yes" : "no"} gnu-relro=${elfResult.relro ? "yes" : "no"} got-in-relro=${elfResult.gotInRelro ? "yes" : "no"} got-sections=${elfResult.gotSections} jump-slot-relocations=${elfResult.jumpSlots}`,
+    );
+  }
+  let unlisted = 0;
+  let unlistedWith = 0;
+  for (const entry of readdirSync(filesDir)) {
+    if (!entry.endsWith(".dir")) continue;
+    const target = entry.slice(0, -".dir".length);
+    if (childPath.has(target)) continue;
+    const linkFile = join(filesDir, entry, "link.txt");
+    if (!existsSync(linkFile)) continue;
+    unlisted += 1;
+    if (linkMentionsImmediateBinding(readFileSync(linkFile, "utf8"))) {
+      unlistedWith += 1;
+      lines.push(`${target} unlisted-target-has-z-now=yes`);
+    }
+  }
+  for (const line of lines) console.log(`${PREFIX} immediate-binding ${line}`);
+  const summary = `configured=${configured} link-z-now=${linkOk} elf-checked=${elfChecked} elf-ok=${elfOk} unlisted-targets=${unlisted} unlisted-with-z-now=${unlistedWith}`;
+  if (expectDetected) {
+    if (expectDetected !== "MB22")
+      fail(`${expectDetected} is not an immediate-binding mutation`);
+    // MB22 detection: the explicit option is absent from every configured
+    // child-path link command. The ELF flags are reported only: the
+    // toolchain may still default to immediate binding.
+    if (configured === 0 || linkOk !== 0 || unlistedWith !== 0) {
+      fail(`MB22: not detected by the link-command check (${summary})`);
+    }
+    console.log(
+      `${PREFIX} OK mutation=MB22 detected-by=link-command ${summary} category="${MUTATIONS.MB22.category}" (${MUTATIONS.MB22.property})`,
+    );
+    return;
+  }
+  if (
+    configured === 0 ||
+    linkOk !== configured ||
+    elfChecked === 0 ||
+    elfOk !== elfChecked ||
+    !trackerChecked ||
+    unlistedWith !== 0
+  ) {
+    fail(`immediate binding not established (${summary})`);
+  }
+  console.log(`${PREFIX} OK immediate-binding ${summary}`);
+}
+
+function runImmediateBindingSelfTest() {
+  const dynamicNow = [
+    " 0x000000000000001e (FLAGS)              BIND_NOW",
+    " 0x000000006ffffffb (FLAGS_1)            Flags: NOW PIE",
+  ].join("\n");
+  const segments =
+    "  GNU_RELRO      0x00dd10 0x000000000000ed10 0x000000000000ed10 0x0002f0 0x0002f0 R   0x1";
+  const sectionsIn =
+    "  [23] .got              PROGBITS        000000000000efc0 00dfc0 000040 08  WA  0   0  8";
+  const sectionsOut = [
+    sectionsIn,
+    "  [24] .got.plt          PROGBITS        000000000000f000 00e000 000030 08  WA  0   0  8",
+  ].join("\n");
+  const relocations = [
+    "000000000000efc8  0000000300000007 R_X86_64_JUMP_SLOT     0000000000000000 prctl@GLIBC_2.2.5 + 0",
+  ].join("\n");
+  const vectors = [
+    [
+      "full-relro-immediate",
+      { dynamic: dynamicNow, segments, sections: sectionsIn, relocations },
+      true,
+    ],
+    [
+      "lazy-no-flags",
+      { dynamic: "", segments, sections: sectionsIn, relocations },
+      false,
+    ],
+    [
+      "flags-without-flags1",
+      {
+        dynamic: dynamicNow.split("\n")[0],
+        segments,
+        sections: sectionsIn,
+        relocations,
+      },
+      false,
+    ],
+    [
+      "no-relro",
+      { dynamic: dynamicNow, segments: "", sections: sectionsIn, relocations },
+      false,
+    ],
+    [
+      "got-outside-relro",
+      { dynamic: dynamicNow, segments, sections: sectionsOut, relocations },
+      false,
+    ],
+    [
+      "no-got",
+      { dynamic: dynamicNow, segments, sections: "", relocations },
+      false,
+    ],
+  ];
+  let passed = 0;
+  for (const [name, input, expected] of vectors) {
+    const result = analyzeElfBinding(input);
+    if (result.ok !== expected) fail(`immediate-binding self-test ${name}`);
+    if (name === "full-relro-immediate" && result.jumpSlots !== 1) {
+      fail("immediate-binding self-test jump-slot count");
+    }
+    passed += 1;
+  }
+  const links = [
+    ["/usr/bin/c++ -O2 -Wl,-z,now main.o -o t", true, true],
+    ["/usr/bin/c++ -O2 -Wl,-z,lazy main.o -o t", false, false],
+    ["/usr/bin/c++ -O2 main.o -o t", false, false],
+    ["/usr/bin/c++ -O2 -Wl,-z,nowhere main.o -o t", false, false],
+    ["/usr/bin/c++ -O2 -Wl,-znow main.o -o t", false, true],
+  ];
+  for (const [line, exact, mentions] of links) {
+    if (linkHasImmediateBinding(line) !== exact) {
+      fail("immediate-binding self-test link token");
+    }
+    if (linkMentionsImmediateBinding(line) !== mentions) {
+      fail("immediate-binding self-test unlisted-target detection");
+    }
+    passed += 1;
+  }
+  const scopeOk = immediateBindingScope(
+    [
+      "add_executable(a src/helper_process_session.cpp)",
+      "add_executable(b src/other.cpp)",
+      'target_link_options(b PRIVATE "LINKER:--version-script=x")',
+      'if(CMAKE_SYSTEM_NAME STREQUAL "Linux")',
+      "  foreach(lvk_child_path_target IN ITEMS a)",
+      "    if(TARGET ${lvk_child_path_target})",
+      '      target_link_options(${lvk_child_path_target} PRIVATE "LINKER:-z,now")',
+      "    endif()",
+      "  endforeach()",
+      "endif()",
+    ].join("\n"),
+  );
+  if (
+    !scopeOk.block ||
+    scopeOk.listed.join() !== "a" ||
+    scopeOk.childPath.join() !== "a" ||
+    scopeOk.zOptions !== 1 ||
+    scopeOk.globalFlags
+  ) {
+    fail("immediate-binding self-test scope parse");
+  }
+  const scopeGlobal = immediateBindingScope(
+    'add_link_options("LINKER:-z,now")\nset(CMAKE_EXE_LINKER_FLAGS "-Wl,-z,now")',
+  );
+  if (!scopeGlobal.globalFlags || scopeGlobal.block) {
+    fail("immediate-binding self-test global flag detection");
+  }
+  passed += 2;
+  console.log(`${PREFIX} OK immediate-binding self-test vectors=${passed}`);
 }
 
 function printStatic(results) {
@@ -1364,6 +1812,16 @@ function analyze(name, result) {
     blocked: reports.filter((line) =>
       line.startsWith("[posix-launch] blocked="),
     ),
+    unresolved: reports.filter((line) =>
+      line.startsWith("[posix-launch] unresolved="),
+    ),
+    unresolvedRaw: result.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("[posix-launch] unresolved=")).length,
+    unresolvedDeclared: reports
+      .map((line) => line.match(/ unresolved-outcomes=(\d+)\b/))
+      .filter(Boolean)
+      .map((match) => Number(match[1])),
     assertions,
     result: resultLine
       ? resultLine.slice(`[posix-launch] case=${name} result=`.length)
@@ -1407,6 +1865,7 @@ async function runPositive(smoke, helper, env, selected) {
   let passed = 0;
   let skippedCases = 0;
   let environmentBlocked = 0;
+  let architectureUnresolved = 0;
   for (const [name, covers, watchdogMs, platforms] of CASES) {
     if (selected && !selected.includes(name)) continue;
     if (!caseApplies(platforms)) {
@@ -1431,10 +1890,29 @@ async function runPositive(smoke, helper, env, selected) {
       fail(`${name}: an unclassified skip is not allowed`, analysis.skips);
     }
     environmentBlocked += analysis.blocked.length;
-    console.log(`${PREFIX} ${name} (${covers}) ok elapsed-ms=${result.ms}`);
+    // Every unresolved line must be echoable, and a case that declares its
+    // unresolved total must agree with the lines it printed.
+    if (analysis.unresolvedRaw !== analysis.unresolved.length) {
+      fail(`${name}: an unresolved outcome line is not a fixed-token line`);
+    }
+    for (const declared of analysis.unresolvedDeclared) {
+      if (declared !== analysis.unresolved.length) {
+        fail(
+          `${name}: unresolved-outcomes=${declared} disagrees with ${analysis.unresolved.length} unresolved line(s)`,
+        );
+      }
+    }
+    architectureUnresolved += analysis.unresolved.length;
+    console.log(
+      `${PREFIX} ${name} (${covers}) ok elapsed-ms=${result.ms}${analysis.unresolved.length > 0 ? ` architecture-unresolved=${analysis.unresolved.length}` : ""}`,
+    );
     for (const line of analysis.reports) console.log(`${PREFIX}   ${line}`);
+    for (const line of analysis.unresolved)
+      console.log(
+        `${PREFIX} UNRESOLVED ${name}: ${line.slice("[posix-launch] ".length)}`,
+      );
   }
-  return { passed, skippedCases, environmentBlocked };
+  return { passed, skippedCases, environmentBlocked, architectureUnresolved };
 }
 
 async function runDetection(smoke, helper, env, id) {
@@ -2313,6 +2791,20 @@ if (args[0] === "--compare-self-test") {
   runCompareSelfTest();
   process.exit(0);
 }
+if (args[0] === "--immediate-binding-self-test") {
+  runImmediateBindingSelfTest();
+  process.exit(0);
+}
+if (args[0] === "--immediate-binding") {
+  if (!args[1] || !existsSync(args[1])) {
+    fail(
+      "usage: --immediate-binding <cmake-build-dir> [--expect-detected MB22]",
+    );
+  }
+  const detectAt = args.indexOf("--expect-detected");
+  runImmediateBinding(args[1], detectAt >= 0 ? args[detectAt + 1] : null);
+  process.exit(0);
+}
 if (args[0] === "--compare-baseline") {
   const paths = args.slice(1, 5).map((p) => (p ? resolve(p) : p));
   if (paths.length !== 4 || !paths.every((p) => p && existsSync(p))) {
@@ -2359,7 +2851,7 @@ if (args[0] === "--static") {
 const [smokeArgument, helperArgument, ...flags] = args;
 if (!smokeArgument || !helperArgument) {
   fail(
-    "usage: <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--expect-detected <MBxx>]",
+    "usage: <posix-launch-smoke> <synthetic-helper> [--sanitized] [--tracker <lvk-tracker-core>] [--cases a,b] [--declared-unresolved <n>] [--expect-detected <MBxx>]",
   );
 }
 const smoke = resolve(smokeArgument);
@@ -2371,6 +2863,12 @@ const sanitized = flags.includes("--sanitized");
 const detectIndex = flags.indexOf("--expect-detected");
 const trackerIndex = flags.indexOf("--tracker");
 const casesIndex = flags.indexOf("--cases");
+const declaredIndex = flags.indexOf("--declared-unresolved");
+const declaredUnresolved =
+  declaredIndex >= 0 ? Number(flags[declaredIndex + 1]) : 0;
+if (!Number.isInteger(declaredUnresolved) || declaredUnresolved < 0) {
+  fail("--declared-unresolved needs a non-negative integer");
+}
 const selected = casesIndex >= 0 ? flags[casesIndex + 1].split(",") : null;
 const env = { ...process.env };
 if (sanitized) {
@@ -2392,7 +2890,16 @@ if (detectIndex >= 0) {
     if (!existsSync(tracker)) fail("the tracker does not exist");
     runCliExclusion(tracker, helper);
   }
-  console.log(
-    `${PREFIX} OK cases-passed=${summary.passed} cases-skipped=${summary.skippedCases} environment-blocked=${summary.environmentBlocked} sanitized=${sanitized ? "yes" : "no"} platform=${process.platform}`,
-  );
+  const counts = `cases-passed=${summary.passed} cases-skipped=${summary.skippedCases} environment-blocked=${summary.environmentBlocked} architecture-unresolved=${summary.architectureUnresolved} sanitized=${sanitized ? "yes" : "no"} platform=${process.platform}`;
+  if (summary.architectureUnresolved !== declaredUnresolved) {
+    fail(
+      `architecture-unresolved=${summary.architectureUnresolved} differs from --declared-unresolved ${declaredUnresolved}`,
+    );
+  }
+  if (summary.architectureUnresolved > 0) {
+    // Declared, still never a pass: an owner decision is pending.
+    console.log(`${PREFIX} NOT-QUALIFIED ${counts}`);
+  } else {
+    console.log(`${PREFIX} OK ${counts}`);
+  }
 }

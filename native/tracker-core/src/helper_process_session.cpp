@@ -2677,12 +2677,19 @@ bool transferPidToRegistry(
     return false;  // nothing to transfer
   }
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  // E0b-R1 test-only: ClaimUnavailable models activateClaim() ==
-  // NoPreparedNode (nothing committed; the caller keeps the pid and the
-  // fallback); CommitUnconfirmed commits normally but reports false.
+  // E0b-R1 test-only: ClaimUnavailable is a temporary rejection with the
+  // prepared node intact (nothing committed; the caller keeps the pid and the
+  // fallback; production cannot produce it); CommitUnconfirmed commits
+  // normally but reports false. E0b-R2 test-only: MissingClaimNode replaces
+  // the prepared entry by an unprepared one, so the real activateClaim()
+  // below reports NoPreparedNode now and for every later transfer of this
+  // child (the actual, permanent invariant breach).
   const int transferFault = g_nextRegistryTransferFault.exchange(0);
   if (transferFault == 2) {
     return false;
+  }
+  if (transferFault == 3) {
+    fallback.entry = std::make_unique<PidCleanup>();
   }
 #endif
   switch (fallback.entry->activateClaim(pid)) {
@@ -2993,8 +3000,15 @@ LaunchResult platformLaunch(
   // confirmed commit is FailedOwnershipTransferred. If the transfer did not
   // confirm a commit and the pid is still with this launch (the claim could
   // not be activated), the session becomes its sole owner (handles.pid,
-  // launched) so stop()/resolveChildCleanup() resolves it with the existing
-  // bounded sequence; the child is never dropped from a local variable.
+  // launched); the child is never dropped from a local variable.
+  //
+  // E0b-R2 (unresolved, owner decision pending): with the actual missing
+  // claim node (NoPreparedNode) every later transfer also fails. stop(), the
+  // emergency path, and the destructor then resolve the child only if their
+  // bounded termination and reap succeed; otherwise they still release the
+  // fallback, clear launched, and mark cleanup complete while the pid is
+  // unowned. That contradiction (bounded destruction versus durable
+  // ownership) is reported, not resolved, in TRACKING_SPEC section 15.3.
   const auto failAfterChild = [&]() -> LaunchResult {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     if (t_holdsPosixLaunchMutex) {

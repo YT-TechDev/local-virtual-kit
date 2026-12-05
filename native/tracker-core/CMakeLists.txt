@@ -815,3 +815,28 @@ if(MSVC)
 else()
   target_compile_options(lvk-helper-pose-session-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+# v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): explicit immediate binding for
+# every Linux executable that compiles helper_process_session.cpp, i.e. that
+# contains the forked helper child's startup path. With "-z now" every PLT
+# slot is bound at load time, so the forked child never enters the dynamic
+# linker's lazy resolver (G-L1 caller binding). Target-scoped only: no global
+# linker flags, no other target, and no Windows or macOS change. Targets that
+# exist only with OpenCV are skipped when they are not defined. The option
+# alone does not establish G-L1; the linked ELF and its startup bindings are
+# verified separately (tools/check-native-posix-launch.mjs).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(lvk_child_path_target IN ITEMS
+      lvk-tracker-core
+      lvk-helper-frame-transport-smoke
+      lvk-helper-posix-launch-smoke
+      lvk-mediapipe-helper-frame-bridge-smoke
+      lvk-tracking-backend-terminal-failure-smoke
+      lvk-tracking-backend-result-timeout-recovery-smoke
+      lvk-captured-frame-opencv-smoke
+      lvk-helper-pose-session-smoke)
+    if(TARGET ${lvk_child_path_target})
+      target_link_options(${lvk_child_path_target} PRIVATE "LINKER:-z,now")
+    endif()
+  endforeach()
+endif()

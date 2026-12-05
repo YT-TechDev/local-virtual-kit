@@ -141,6 +141,23 @@ long long elapsedMs(std::chrono::steady_clock::time_point since) {
       .count();
 }
 
+// E0b-R2 (F05): T-R2-03-5's single absolute deadline. The decision compares
+// monotonic time points; whole milliseconds are only ever reported.
+constexpr int kParentExitDeadlineMs = 2000;
+using SteadyPoint = std::chrono::steady_clock::time_point;
+
+// True only when a completion was observed, at or before the deadline.
+bool completedByDeadline(const std::optional<SteadyPoint>& completedAt,
+                         SteadyPoint deadline) {
+  return completedAt.has_value() && *completedAt <= deadline;
+}
+
+// Whole milliseconds from `from` to `to`, truncated. Reporting only.
+long long reportedMs(SteadyPoint from, SteadyPoint to) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(to - from)
+      .count();
+}
+
 Counters counters() { return test_seam::posixLaunchCountersForTest(); }
 
 HelperSessionConfig helperConfig(
@@ -1216,7 +1233,9 @@ void caseLaunchDisposition() {
   }
 
   // (e) Post-fork failure, claim unavailable: the session stays sole owner
-  // and its own stop() resolves the (already signalled) child.
+  // and its own stop() resolves the (already signalled) child. ClaimUnavailable
+  // is the intact-node seam model; the actual missing claim node is covered,
+  // including its unresolved permanent failure, by ownership-resolution.
   {
     const Counters before = counters();
     test_seam::setForceNextChildCleanupTimeout(true);
@@ -1237,7 +1256,7 @@ void caseLaunchDisposition() {
                !session.testOnlyDirectlyOwnsChild(),
            "f01 retained: stop() confirmed the release, stable");
     clean("retained");
-    line += std::string(" retained=") + dispositionLabel(first);
+    line += std::string(" retained-intact-node-model=") + dispositionLabel(first);
   }
 
   // (f) Destruction after a failed start, with no explicit resolution.
@@ -1448,6 +1467,426 @@ void caseTerminationOutcomes() {
   }
   expect(childReservations() == 0 && pidClaimCount() == 0,
          "t-r2-03-7: no reservation or pid claim remains");
+}
+
+// ---------------------------------------------------------------------------
+// ownership-resolution: E0b-R2 R2-O01..O08. A launch that fails after fork
+// (exec-status injection) while its child is alive (a failed termination
+// request) and whose registry transfer does not commit: the session keeps
+// sole direct ownership (OD-E0b-R2-01). Two models:
+//   missing-node: the actual invariant breach (MissingClaimNode). The real
+//                 activateClaim() reports NoPreparedNode now and for every
+//                 later transfer, so only a confirmed reap can resolve it.
+//   intact-node:  ClaimUnavailable, a seam-only temporary rejection with the
+//                 prepared node intact (production cannot produce it); a later
+//                 transfer can commit.
+// Outcomes the existing architecture cannot resolve are reported on
+// "unresolved=" lines, never as a pass; their assertions cover only what does
+// hold (honest Unknown, no false commit, no second owner) and the fixture
+// then kills and reaps the abandoned child itself.
+// ---------------------------------------------------------------------------
+struct OwnershipAccounting {
+  std::size_t pending = 0;
+  std::size_t reservations = 0;
+  std::size_t claims = 0;
+  std::size_t lanePending = 0;
+  std::size_t laneReservations = 0;
+  bool valid = false;
+};
+
+OwnershipAccounting ownershipAccounting() {
+  OwnershipAccounting account;
+  account.pending = pendingCount();
+  account.reservations = childReservations();
+  account.claims = pidClaimCount();
+  const auto snapshot = registry().snapshotForTest();
+  const auto& lane =
+      snapshot.lanes[static_cast<std::size_t>(CleanupLane::UpperBody)];
+  account.lanePending = lane.pendingChildren;
+  account.laneReservations = lane.childReservations;
+  account.valid = snapshot.valid;
+  return account;
+}
+
+bool accountingIs(const OwnershipAccounting& account, std::size_t pending,
+                  std::size_t reservations, std::size_t claims) {
+  return account.valid && account.pending == pending &&
+         account.reservations == reservations && account.claims == claims &&
+         account.lanePending == pending &&
+         account.laneReservations == reservations;
+}
+
+std::string accountingText(const OwnershipAccounting& account) {
+  return "pending=" + std::to_string(account.pending) +
+         " reservations=" + std::to_string(account.reservations) +
+         " claims=" + std::to_string(account.claims) +
+         " lane-consistent=" +
+         yesNo(account.valid && account.lanePending == account.pending &&
+               account.laneReservations == account.reservations);
+}
+
+// Starts a blocking UpperBody helper whose launch fails after fork with the
+// child alive, and whose launch-time transfer is rejected by `fault`.
+bool startRetained(HelperProcessSession& session,
+                   test_seam::RegistryTransferFault fault) {
+  test_seam::setNextExecStatusInjection(test_seam::ExecStatusInjection::HardError);
+  test_seam::setForceNextChildTerminateFailure(true);
+  test_seam::setNextRegistryTransferFault(fault);
+  const bool started = session.start();
+  return !started &&
+         session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure &&
+         session.testOnlyDirectlyOwnsChild();
+}
+
+// After the session and registry are done: "released" when the child is no
+// longer this process's child (already reaped by its owner); otherwise the
+// fixture kills it and reaps it, bounded ("fixture-reaped" or "fixture-failed").
+std::string settleFixtureChild(long long pidValue) {
+  if (pidValue <= 0) {
+    return "none";
+  }
+  const pid_t pid = static_cast<pid_t>(pidValue);
+  int status = 0;
+  const pid_t probe = waitpid(pid, &status, WNOHANG);
+  if (probe < 0 && errno == ECHILD) {
+    return "released";
+  }
+  if (probe == pid) {
+    return "fixture-reaped";  // an unowned zombie, reaped by the fixture
+  }
+  kill(pid, SIGKILL);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const pid_t result = waitpid(pid, &status, WNOHANG);
+    if (result == pid) {
+      return "fixture-reaped";
+    }
+    if (result < 0 && errno != EINTR) {
+      return "fixture-failed";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return "fixture-failed";
+}
+
+void caseOwnershipResolution() {
+  using Fault = test_seam::RegistryTransferFault;
+  using Disposition = HelperChildCleanupDisposition;
+  const auto modelFault = [](bool missingNode) {
+    return missingNode ? Fault::MissingClaimNode : Fault::ClaimUnavailable;
+  };
+  const auto modelName = [](bool missingNode) {
+    return std::string(missingNode ? "missing-node" : "intact-node");
+  };
+  bool stableEverywhere = true;
+  int unresolved = 0;
+
+  // R2-O01 / O05 / O07: initial transfer failure, then a confirmed release.
+  for (const bool missingNode : {true, false}) {
+    const std::string id = "r2-o01 " + modelName(missingNode);
+    long long pid = -1;
+    Disposition first = Disposition::NotApplicable;
+    bool stable = false;
+    OwnershipAccounting retained;
+    OwnershipAccounting after;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      const Counters before = counters();
+      expect(startRetained(session, modelFault(missingNode)),
+             id + ": the failed launch retained the live child");
+      pid = session.testOnlyRetainedChildPid();
+      retained = ownershipAccounting();
+      expect(counters().launchFailuresRetained - before.launchFailuresRetained == 1,
+             id + ": counted as retained, never as transferred");
+      expect(accountingIs(retained, 0, 1, 0) && session.testOnlyHasPreparedChildFallback(),
+             "r2-o07 " + modelName(missingNode) +
+                 ": while retained, the session holds the child's reservation "
+                 "(no commit, no claim)");
+      first = session.resolveChildCleanup();
+      const Disposition second = session.resolveChildCleanup();
+      const Disposition third = session.resolveChildCleanup();
+      stable = second == first && third == first;
+      expect(first == Disposition::ConfirmedRelease && stable &&
+                 !session.testOnlyDirectlyOwnsChild(),
+             id + ": ConfirmedRelease after the retained child was reaped, stable");
+      after = ownershipAccounting();
+    }
+    stableEverywhere = stableEverywhere && stable;
+    expect(accountingIs(after, 0, 0, 0),
+           "r2-o07 " + modelName(missingNode) +
+               ": a confirmed release leaves no entry, reservation, or claim");
+    const std::string fixture = settleFixtureChild(pid);
+    expect(fixture == "released", id + ": the session itself reaped the child");
+    report(id + " disposition=" + dispositionLabel(first) +
+           " retained-" + accountingText(retained) + " final-" +
+           accountingText(after) + " fixture=" + fixture);
+  }
+
+  // R2-O02 / O07: initial transfer failure, then a confirmed durable transfer.
+  // Only the intact-node model can commit later; with the missing node the
+  // later transfer is impossible (R2-O03).
+  {
+    const std::string id = "r2-o02 intact-node";
+    long long pid = -1;
+    Disposition first = Disposition::NotApplicable;
+    OwnershipAccounting committed;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::ClaimUnavailable),
+             id + ": the failed launch retained the live child");
+      pid = session.testOnlyRetainedChildPid();
+      test_seam::setForceNextChildTerminateFailure(true);
+      first = session.resolveChildCleanup();
+      committed = ownershipAccounting();
+      expect(first == Disposition::DeferredRegistryTransfer &&
+                 session.resolveChildCleanup() == first &&
+                 !session.testOnlyDirectlyOwnsChild(),
+             id + ": DeferredRegistryTransfer after the later commit, stable");
+      expect(accountingIs(committed, 1, 0, 1),
+             "r2-o07 intact-node: the commit consumed the reservation and holds "
+             "one claim on the child's lane");
+    }
+    expect(pumpUntilEmpty(3000) == 0, id + ": the registry released the child");
+    const OwnershipAccounting after = ownershipAccounting();
+    expect(accountingIs(after, 0, 0, 0),
+           "r2-o07 intact-node: nothing remains after the registry release");
+    const std::string fixture = settleFixtureChild(pid);
+    expect(fixture == "released", id + ": the registry reaped the child");
+    report(id + " disposition=" + dispositionLabel(first) + " committed-" +
+           accountingText(committed) + " final-" + accountingText(after) +
+           " fixture=" + fixture + " r2-o02-missing-node=impossible-in-architecture");
+  }
+
+  // R2-O03 / O05 / O07: repeated transfer rejection while direct ownership
+  // remains (missing node), for both termination failures: a failed request
+  // (the child stays alive) and an unconfirmed reap (an unreaped zombie).
+  for (const bool requestFails : {true, false}) {
+    const std::string variant = requestFails ? "terminate-failed" : "reap-timeout";
+    const std::string id = "r2-o03 missing-node " + variant;
+    long long pid = -1;
+    Disposition first = Disposition::NotApplicable;
+    bool stable = false;
+    bool ownedAfter = false;
+    bool fallbackAfter = false;
+    ChildState stateAfterSecond = ChildState::Unknown;
+    OwnershipAccounting after;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             id + ": the failed launch retained the live child");
+      pid = session.testOnlyRetainedChildPid();
+      if (requestFails) {
+        test_seam::setForceNextChildTerminateFailure(true);
+      } else {
+        test_seam::setForceNextChildCleanupTimeout(true);
+      }
+      first = session.resolveChildCleanup();
+      after = ownershipAccounting();
+      ownedAfter = session.testOnlyDirectlyOwnsChild();
+      fallbackAfter = session.testOnlyHasPreparedChildFallback();
+      const Disposition second = session.resolveChildCleanup();
+      stable = second == first;
+      stateAfterSecond = observeChild(pid, 200);
+    }
+    stableEverywhere = stableEverywhere && stable;
+    // What holds: an honest Unknown, no false commit, no second owner.
+    expect(first == Disposition::Unknown && stable,
+           id + ": the owner-visible disposition is Unknown, never a release or "
+                "a transfer");
+    expect(after.pending == 0 && after.claims == 0,
+           id + ": nothing was committed and no second owner was created");
+    const std::string fixture = settleFixtureChild(pid);
+    expect(fixture != "fixture-failed",
+           id + ": the fixture child was reaped (bounded)");
+    // A later resolution that did any work would have killed the live child
+    // (terminate-failed) or reaped the zombie (reap-timeout).
+    const bool laterWork = requestFails ? stateAfterSecond != ChildState::Running
+                                        : fixture != "fixture-reaped";
+    unresolved += 1;
+    report("unresolved=" + std::string("r2-o03-") + variant +
+           " reason=missing-claim-node-and-failed-bounded-termination"
+           " disposition=" + dispositionLabel(first) +
+           " pid-recorded=" + yesNo(ownedAfter) +
+           " reservation-released=" + yesNo(!fallbackAfter && after.reservations == 0) +
+           " later-resolution-performed-work=" + yesNo(laterWork) +
+           " child-after-second-resolution=" + childStateLabel(stateAfterSecond) +
+           " durable-owner=none fixture=" + fixture);
+  }
+
+  // R2-O04: the emergency path after a failed start (missing node).
+  {
+    // (a) Bounded termination succeeds: confirmed release.
+    long long pid = -1;
+    Disposition disposition = Disposition::NotApplicable;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             "r2-o04 emergency: the failed launch retained the live child");
+      pid = session.testOnlyRetainedChildPid();
+      session.testOnlyRunEmergencyResolveChildOwnership();
+      disposition = session.resolveChildCleanup();
+      expect(disposition == Disposition::ConfirmedRelease &&
+                 session.resolveChildCleanup() == disposition,
+             "r2-o04 emergency: ConfirmedRelease after the emergency reap, stable");
+    }
+    const std::string fixtureA = settleFixtureChild(pid);
+    expect(fixtureA == "released" && accountingIs(ownershipAccounting(), 0, 0, 0),
+           "r2-o04 emergency: the emergency path reaped the child; nothing remains");
+    // (b) stop() throws: the #592 path reports the fixed Unknown but still
+    // resolves ownership.
+    long long pidB = -1;
+    Disposition dispositionB = Disposition::NotApplicable;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             "r2-o04 cleanup-throw: the failed launch retained the live child");
+      pidB = session.testOnlyRetainedChildPid();
+      test_seam::setForceNextCleanupResolveThrow(true);
+      dispositionB = session.resolveChildCleanup();
+      expect(dispositionB == Disposition::Unknown &&
+                 session.resolveChildCleanup() == dispositionB,
+             "r2-o04 cleanup-throw: the fixed Unknown, stable");
+    }
+    const std::string fixtureB = settleFixtureChild(pidB);
+    expect(fixtureB == "released" && accountingIs(ownershipAccounting(), 0, 0, 0),
+           "r2-o04 cleanup-throw: the emergency path reaped the child");
+    // (c) Bounded termination fails: unresolved.
+    long long pidC = -1;
+    Disposition dispositionC = Disposition::NotApplicable;
+    OwnershipAccounting afterC;
+    ChildState stateC = ChildState::Unknown;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             "r2-o04 permanent: the failed launch retained the live child");
+      pidC = session.testOnlyRetainedChildPid();
+      test_seam::setForceNextChildTerminateFailure(true);
+      session.testOnlyRunEmergencyResolveChildOwnership();
+      dispositionC = session.resolveChildCleanup();
+      afterC = ownershipAccounting();
+      stateC = observeChild(pidC, 200);
+    }
+    expect(dispositionC == Disposition::Unknown && afterC.pending == 0 &&
+               afterC.claims == 0,
+           "r2-o04 permanent: Unknown, nothing committed, no second owner");
+    const std::string fixtureC = settleFixtureChild(pidC);
+    expect(fixtureC != "fixture-failed",
+           "r2-o04 permanent: the fixture child was reaped (bounded)");
+    unresolved += 1;
+    report("r2-o04 emergency disposition=" + std::string(dispositionLabel(disposition)) +
+           " fixture=" + fixtureA + " cleanup-throw disposition=" +
+           dispositionLabel(dispositionB) + " fixture=" + fixtureB);
+    report("unresolved=r2-o04-emergency-permanent"
+           " reason=missing-claim-node-and-failed-bounded-termination"
+           " disposition=" + std::string(dispositionLabel(dispositionC)) +
+           " reservation-released=" + yesNo(afterC.reservations == 0) +
+           " later-resolution-performed-work=" +
+           yesNo(stateC != ChildState::Running) +
+           " child-after-resolution=" + childStateLabel(stateC) +
+           " durable-owner=none fixture=" + fixtureC);
+  }
+
+  // R2-O06: an unconfirmed committed transfer versus retained direct
+  // ownership. Both report the same owner-visible Unknown; only the actual
+  // ownership differs.
+  {
+    Disposition committedDisposition = Disposition::NotApplicable;
+    OwnershipAccounting committedAccount;
+    bool committedOwned = true;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      const Counters before = counters();
+      test_seam::setNextExecStatusInjection(test_seam::ExecStatusInjection::HardError);
+      test_seam::setForceNextChildTerminateFailure(true);
+      test_seam::setNextRegistryTransferFault(Fault::CommitUnconfirmed);
+      expect(!session.start() &&
+                 session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+             "r2-o06 committed-unconfirmed: the launch failed with LaunchFailure");
+      committedOwned = session.testOnlyDirectlyOwnsChild();
+      committedAccount = ownershipAccounting();
+      expect(counters().launchFailuresUnconfirmed - before.launchFailuresUnconfirmed == 1 &&
+                 counters().launchFailuresRetained == before.launchFailuresRetained,
+             "r2-o06 committed-unconfirmed: unconfirmed, and not retained");
+      committedDisposition = session.resolveChildCleanup();
+    }
+    expect(!committedOwned && accountingIs(committedAccount, 1, 0, 1) &&
+               committedDisposition == Disposition::Unknown,
+           "r2-o06 committed-unconfirmed: the registry is the sole owner; the "
+           "session holds nothing and reports Unknown");
+    expect(pumpUntilEmpty(3000) == 0,
+           "r2-o06 committed-unconfirmed: the registry released the child");
+    long long pidRetained = -1;
+    OwnershipAccounting retainedAccount;
+    Disposition retainedDisposition = Disposition::NotApplicable;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             "r2-o06 retained: the failed launch retained the live child");
+      pidRetained = session.testOnlyRetainedChildPid();
+      retainedAccount = ownershipAccounting();
+      retainedDisposition = session.resolveChildCleanup();
+    }
+    expect(accountingIs(retainedAccount, 0, 1, 0) &&
+               retainedDisposition == Disposition::ConfirmedRelease,
+           "r2-o06 retained: the session is the sole owner and its reap confirmed "
+           "the release");
+    const std::string fixture = settleFixtureChild(pidRetained);
+    expect(fixture == "released", "r2-o06 retained: the session reaped the child");
+    // Both launches end in the same start() outcome (false, LaunchFailure);
+    // only the ownership and the later resolution differ.
+    report("r2-o06 committed-unconfirmed owner=registry resolution=" +
+           std::string(dispositionLabel(committedDisposition)) + " " +
+           accountingText(committedAccount) +
+           " retained owner=session resolution=" +
+           dispositionLabel(retainedDisposition) + " " +
+           accountingText(retainedAccount) + " start-outcome-identical=yes");
+  }
+
+  // R2-O08: the destructor after a failed start (missing node), with no
+  // explicit resolution.
+  {
+    long long pid = -1;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             "r2-o08 bounded: the failed launch retained the live child");
+      pid = session.testOnlyRetainedChildPid();
+    }
+    const std::string fixture = settleFixtureChild(pid);
+    expect(fixture == "released" && accountingIs(ownershipAccounting(), 0, 0, 0),
+           "r2-o08 bounded: the destructor's bounded reap released the child");
+    long long pidPermanent = -1;
+    {
+      HelperProcessSession session(blockingConfig(CleanupLane::UpperBody, false));
+      expect(startRetained(session, Fault::MissingClaimNode),
+             "r2-o08 permanent: the failed launch retained the live child");
+      pidPermanent = session.testOnlyRetainedChildPid();
+      test_seam::setForceNextChildTerminateFailure(true);
+    }
+    const OwnershipAccounting afterPermanent = ownershipAccounting();
+    const ChildState state = observeChild(pidPermanent, 200);
+    expect(afterPermanent.pending == 0 && afterPermanent.claims == 0,
+           "r2-o08 permanent: nothing committed and no second owner");
+    const std::string fixturePermanent = settleFixtureChild(pidPermanent);
+    expect(fixturePermanent != "fixture-failed",
+           "r2-o08 permanent: the fixture child was reaped (bounded)");
+    unresolved += 1;
+    report("r2-o08 bounded destructor-resolved=yes fixture=" + fixture);
+    report("unresolved=r2-o08-destructor"
+           " reason=missing-claim-node-and-failed-bounded-termination"
+           " child-after-destruction=" + std::string(childStateLabel(state)) +
+           " reservation-released=" + yesNo(afterPermanent.reservations == 0) +
+           " durable-owner=none fixture=" + fixturePermanent +
+           " guarantee-scope=confirmed-release-or-durable-commit-except-this-case");
+  }
+
+  expect(stableEverywhere, "r2-o05: every repeated resolution returned the same "
+                           "disposition");
+  expect(accountingIs(ownershipAccounting(), 0, 0, 0),
+         "r2-o07: no entry, reservation, or claim remains after the case");
+  report("r2-o05 repeated-resolution-stable=" + std::string(yesNo(stableEverywhere)) +
+         " unresolved-outcomes=" + std::to_string(unresolved));
 }
 
 #if defined(__linux__)
@@ -1967,12 +2406,12 @@ ReapResult tryReapOrphan(pid_t pid, int& status) {
 
 // One run: the intermediate launches a blocked Face-lane helper; the harness
 // requests the intermediate's termination (SIGKILL) and, against ONE absolute
-// deadline that starts at that request, observes the intermediate's
-// termination and then the helper. observationDelayMs > 0 is the negative
-// control: the observation deliberately starts late, and the same deadline
-// assertion must reject it.
-constexpr int kParentExitDeadlineMs = 2000;
-
+// deadline built from the time point taken immediately before that request,
+// observes the intermediate's termination and then the helper. Each
+// completion is the time point at which its reap was observed and is compared
+// with the deadline directly (E0b-R2: never a truncated duration).
+// observationDelayMs > 0 is the negative control: the observation
+// deliberately starts late, and the same deadline decision must reject it.
 struct ParentExitRun {
   bool launched = false;
   bool killRequested = false;
@@ -1983,8 +2422,34 @@ struct ParentExitRun {
   bool observationError = false;
   bool helperAliveAtDeadline = false;
   bool cleanupReaped = true;
-  long long completionMs = -1;
+  bool parentCleanupReaped = true;
+  SteadyPoint requestedAt{};
+  SteadyPoint deadline{};
+  std::optional<SteadyPoint> parentTerminatedAt;
+  std::optional<SteadyPoint> helperReapedAt;
+  long long completionMs = -1;  // reporting only
 };
+
+// Bounded reap of a fixture process this harness already signalled: polls
+// WNOHANG until reaped or until waitMs passes. Never blocks.
+bool reapSignalledFixture(pid_t pid, int waitMs) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+  while (true) {
+    int status = 0;
+    const pid_t result = waitpid(pid, &status, WNOHANG);
+    if (result == pid) {
+      return true;
+    }
+    if (result < 0 && errno != EINTR) {
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
 
 ParentExitRun runParentExit(bool contained, int observationDelayMs) {
   ParentExitRun run;
@@ -2025,15 +2490,18 @@ ParentExitRun runParentExit(bool contained, int observationDelayMs) {
     return run;
   }
 
-  // The single absolute deadline starts at the termination request.
-  const auto requestedAt = std::chrono::steady_clock::now();
-  const auto deadline =
-      requestedAt + std::chrono::milliseconds(kParentExitDeadlineMs);
+  // The single absolute deadline: one time point taken immediately before
+  // the termination request.
+  run.requestedAt = std::chrono::steady_clock::now();
+  run.deadline =
+      run.requestedAt + std::chrono::milliseconds(kParentExitDeadlineMs);
+  const SteadyPoint deadline = run.deadline;
   run.killRequested = kill(intermediate, SIGKILL) == 0;
   int status = 0;
   while (true) {
     const pid_t result = waitpid(intermediate, &status, WNOHANG);
     if (result == intermediate) {
+      run.parentTerminatedAt = std::chrono::steady_clock::now();
       run.parentTerminated = true;
       run.parentBySigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
       break;
@@ -2048,9 +2516,10 @@ ParentExitRun runParentExit(bool contained, int observationDelayMs) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   if (!run.parentTerminated) {
-    // Fixture cleanup only (the run already failed): bounded blocking reap.
+    // Fixture cleanup only (the run already failed): a bounded reap whose
+    // failure is reported, never a blocking wait.
     kill(intermediate, SIGKILL);
-    waitpid(intermediate, &status, 0);
+    run.parentCleanupReaped = reapSignalledFixture(intermediate, 5000);
   }
   if (!run.launched) {
     return run;
@@ -2064,9 +2533,10 @@ ParentExitRun runParentExit(bool contained, int observationDelayMs) {
   while (true) {
     const ReapResult result = tryReapOrphan(helper, status);
     if (result == ReapResult::Reaped) {
+      run.helperReapedAt = std::chrono::steady_clock::now();
       run.helperReaped = true;
       run.helperBySigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
-      run.completionMs = elapsedMs(requestedAt);
+      run.completionMs = reportedMs(run.requestedAt, *run.helperReapedAt);
       break;
     }
     if (result == ReapResult::Error) {
@@ -2085,8 +2555,10 @@ ParentExitRun runParentExit(bool contained, int observationDelayMs) {
     if (probe == 0 && kill(helper, 0) == 0) {
       run.helperAliveAtDeadline = true;
     } else if (probe == helper) {
+      run.helperReapedAt = std::chrono::steady_clock::now();
       run.helperReaped = true;  // exited between the two observations
-      run.completionMs = elapsedMs(requestedAt);
+      run.helperBySigkill = WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+      run.completionMs = reportedMs(run.requestedAt, *run.helperReapedAt);
     } else {
       run.observationError = true;
     }
@@ -2118,9 +2590,13 @@ void caseContainmentParentExit() {
     expect(false, "t-r2-03-5: the harness could become a child subreaper");
     return;
   }
+  // Both completions are compared with the one absolute deadline as time
+  // points (completedByDeadline); completion-ms is reported only.
   const auto withinDeadline = [](const ParentExitRun& run) {
-    return run.helperReaped && run.completionMs >= 0 &&
-           run.completionMs <= kParentExitDeadlineMs;
+    return run.parentTerminated &&
+           completedByDeadline(run.parentTerminatedAt, run.deadline) &&
+           run.helperReaped &&
+           completedByDeadline(run.helperReapedAt, run.deadline);
   };
 
   // Positive: contained helper, observed continuously from the request.
@@ -2166,6 +2642,9 @@ void caseContainmentParentExit() {
          "t-r2-03-5 uncontained: a default helper outlives its parent (control)");
   expect(uncontained.cleanupReaped,
          "t-r2-03-5 uncontained: the fixture was killed and reaped afterwards");
+  expect(contained.parentCleanupReaped && delayed.parentCleanupReaped &&
+             uncontained.parentCleanupReaped,
+         "t-r2-03-5: every intermediate parent was reaped (bounded)");
   report("t-r2-03-5 uncontained alive-at-deadline=" +
          std::string(yesNo(uncontained.helperAliveAtDeadline)) +
          " observation-error=" + yesNo(uncontained.observationError) +
@@ -2239,6 +2718,63 @@ void caseContainmentPolicy() {
          " default-unchanged=" + yesNo(legacy.started && legacy.exchanged));
 }
 
+// ---------------------------------------------------------------------------
+// deadline-boundary: E0b-R2 (F05). The T-R2-03-5 deadline decision
+// (completedByDeadline) on synthetic monotonic time points, so the exact
+// boundary is exercised without depending on scheduling: a completion just
+// before or exactly at the deadline meets it, any later completion does not,
+// and a missing observation never does. The truncated whole-millisecond value
+// of the later points is reported to show that it alone would have accepted
+// them.
+// ---------------------------------------------------------------------------
+void caseDeadlineBoundary() {
+  using std::chrono::microseconds;
+  using std::chrono::milliseconds;
+  using std::chrono::nanoseconds;
+  const SteadyPoint requestedAt{};  // fixed origin; no clock is read
+  const SteadyPoint deadline = requestedAt + milliseconds(kParentExitDeadlineMs);
+  struct Point {
+    const char* label;
+    SteadyPoint at;
+    bool meets;
+  };
+  const Point points[] = {
+      {"before-1ns", deadline - nanoseconds(1), true},
+      {"at", deadline, true},
+      {"after-1ns", deadline + nanoseconds(1), false},
+      {"after-1us", deadline + microseconds(1), false},
+      {"after-999us", deadline + microseconds(999), false},
+  };
+  std::string line = "deadline-boundary deadline-ms=" +
+                     std::to_string(kParentExitDeadlineMs);
+  int truncationWouldAccept = 0;
+  for (const Point& point : points) {
+    const bool accepted = completedByDeadline(point.at, deadline);
+    if (point.meets) {
+      expect(accepted, std::string("deadline-boundary: a completion ") +
+                           point.label + " the deadline is accepted");
+    } else {
+      expect(!accepted, std::string("deadline-boundary: a completion after the "
+                                    "deadline is rejected (") +
+                            point.label + ")");
+      if (reportedMs(requestedAt, point.at) <= kParentExitDeadlineMs) {
+        truncationWouldAccept += 1;
+      }
+    }
+    line += std::string(" ") + point.label + "=" +
+            (accepted ? "accepted" : "rejected") + " reported-ms-" + point.label +
+            "=" + std::to_string(reportedMs(requestedAt, point.at));
+  }
+  const bool missingAccepted = completedByDeadline(std::nullopt, deadline);
+  expect(!missingAccepted,
+         "deadline-boundary: a missing observation never meets the deadline");
+  expect(truncationWouldAccept == 3,
+         "deadline-boundary: the control points are ones a truncated duration "
+         "would have accepted");
+  report(line + " missing=" + (missingAccepted ? "accepted" : "rejected") +
+         " truncation-would-accept=" + std::to_string(truncationWouldAccept));
+}
+
 struct CaseEntry {
   const char* name;
   void (*run)();
@@ -2246,6 +2782,7 @@ struct CaseEntry {
 
 const CaseEntry kCases[] = {
     {"containment-policy", caseContainmentPolicy},
+    {"deadline-boundary", caseDeadlineBoundary},
 #ifndef _WIN32
     {"plan", casePlan},
     {"concurrent-fd-inheritance", caseConcurrentFdInheritance},
@@ -2257,6 +2794,7 @@ const CaseEntry kCases[] = {
     {"low-descriptors", caseLowDescriptors},
     {"termination-outcomes", caseTerminationOutcomes},
     {"launch-disposition", caseLaunchDisposition},
+    {"ownership-resolution", caseOwnershipResolution},
     {"notification-delivery", caseNotificationDelivery},
 #if defined(__linux__)
     {"containment-setup-failure", caseContainmentSetupFailure},
