@@ -165,6 +165,11 @@ struct HelperOptions {
   // in native code), so neither a stop line nor stdin EOF ends it. Bounded by
   // kSessionNativeBlockMaxMs so the fixture can never outlive its test.
   bool sessionNativeBlock = false;
+  // v0.16.0 Phase E / E0c-W (T-R2-01-1): session-mode-only. Like
+  // sessionNativeBlock, but BEFORE ready: the helper never emits ready and
+  // never reads control input, so the parent stays in its ready wait and
+  // neither a stop line nor stdin EOF ends the helper. Same fixed bound.
+  bool sessionNativeBlockBeforeReady = false;
   // v0.16.0 Phase E / E0b-R1 (F04): session-mode-only. After reading one
   // request line the helper terminates itself abruptly (POSIX: SIGKILL;
   // Windows: TerminateProcess), writing nothing to stdout, so the parent is
@@ -461,6 +466,11 @@ void printUsage(std::ostream &output) {
             "input and blocks, so neither a stop line nor stdin EOF ends it, "
             "for at most "
          << kSessionNativeBlockMaxMs << " ms.\n";
+  output << "--session-native-block-before-ready (v0.16.0 E0c-W) is a "
+            "test-only session-mode flag: the helper blocks before ready, "
+            "without reading control input, so the parent stays in its ready "
+            "wait, for at most "
+         << kSessionNativeBlockMaxMs << " ms.\n";
   output << "--session-kill-on-request (v0.16.0 E0b-R1) is a test-only "
             "session-mode flag: after reading one request line the helper "
             "terminates itself abruptly (POSIX SIGKILL) without writing a "
@@ -738,6 +748,10 @@ bool parseHelperOptions(int argc, char *argv[], HelperOptions &options) {
     }
     if (argument == "--session-native-block") {
       options.sessionNativeBlock = true;
+      continue;
+    }
+    if (argument == "--session-native-block-before-ready") {
+      options.sessionNativeBlockBeforeReady = true;
       continue;
     }
     if (argument == "--session-kill-on-request") {
@@ -1226,6 +1240,18 @@ int runSyntheticHelperSession(const HelperOptions &options) {
                    "(reason=synthetic-session-frame-missing-endpoint)\n";
       return 1;
     }
+  }
+
+  if (options.sessionNativeBlockBeforeReady) {
+    std::cerr << "[helper] session: blocking before ready "
+                 "(reason=synthetic-session-native-block-before-ready)\n";
+    std::cerr.flush();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(kSessionNativeBlockMaxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return 0;
   }
 
   if (options.sessionExitBeforeReady) {

@@ -518,7 +518,7 @@ E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership
 
 ### 15.2 Linux child contract (C-R2 §5.1–§5.4)
 
-- `HelperSessionConfig::launchContainment` is a closed internal policy: `None` (default) or `LinuxParentDeathSignal`. `start()` rejects an out-of-range value as `MalformedMessage` and an unavailable value (any non-Linux platform) as `LaunchFailure`, before any reservation, descriptor, or child. A containment request is never downgraded to an uncontained launch.
+- `HelperSessionConfig::launchContainment` is a closed internal policy: `None` (default) or `LinuxParentDeathSignal` (E0c-W adds the Windows-only `WindowsJobObject`; §16). `start()` rejects an out-of-range value as `MalformedMessage` and an unavailable value (any non-Linux platform) as `LaunchFailure`, before any reservation, descriptor, or child. A containment request is never downgraded to an uncontained launch.
 - With `LinuxParentDeathSignal`, the parent checks the executable before fork (E0b-R1 F03, F07). The kernel clears the parent-death signal when exec changes credentials, so only a file that runs with its own unchanged credentials is eligible:
   - `stat(path)` must name a regular file. The file is then opened once (`O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`, following symbolic links as `execv` does), and `fstat` must report the same regular file (device and inode) without `S_ISUID` or `S_ISGID`.
   - The first 64 bytes must be a complete native ELF executable header: `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT`, `ET_EXEC` or `ET_DYN`, and the build's `e_machine` (`EM_X86_64` or `EM_AARCH64`; any other build accepts no file). Scripts (`#!`), non-ELF files, foreign or truncated ELF files, directories, and missing paths are rejected. A Python helper stays supported in the usual form: the native interpreter is the executable and the script is an argument. A shell-script shim (pyenv, asdf, or a wrapper script) is rejected under containment.
@@ -528,7 +528,7 @@ E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership
 - The child then runs, in order: a checked `prctl(PR_SET_PDEATHSIG, SIGKILL)`, a `getppid()` recheck against the launching pid, `dup2` of the stdio (and frame) descriptors, and `execv`. A failure at any step is reported as one `int` on the private exec-status pipe (E0b-R1 F02): at most 8 `write` calls, retrying `EINTR` and continuing after a short count; any other error stops. The child exits 127 when every byte was written and 126 otherwise.
 - The parent classifies only what it reads. A complete value is `ChildReportedFailure` and a partial value is `Ambiguous`; both fail `start()` as `LaunchFailure`. EOF with zero bytes is `NoFailureReported`. That is not proof of exec, because an undelivered notification looks the same. Startup is proven only by the unchanged READY handshake. A child whose notification was lost exits before READY, which is the existing `ChildExit` (or the applicable READY failure). Bounded retry is not claimed to guarantee delivery. Adopted as OD-E0b-R2-02: no new handshake or diagnostic category, and a session never reports a successful start without the existing READY contract.
 - `PR_SET_PDEATHSIG` is tied to the thread that forked. A helper launched from a worker thread receives `SIGKILL` when that thread exits. Registry ownership is unaffected: only the registry's reap confirms release.
-- No Job Objects (E0c-W), cgroups, supervisor, or E0d `ContainmentSetup`. Containment covers the direct helper only; a process-group observation is not universal descendant containment.
+- No Job Objects (E0c-W, §16), cgroups, supervisor, or E0d `ContainmentSetup`. Containment covers the direct helper only; a process-group observation is not universal descendant containment.
 
 ### 15.3 Launch-failure ownership (E0b-R1 F01, E0b-R2)
 
@@ -684,7 +684,7 @@ Unchanged: the meaning of every disposition, `ChildReportedFailure`, `Ambiguous`
 
   Each mutation names its category and intended assertion. It counts as detected only when that assertion fails with no signal and no sanitizer report. A watchdog expiry, an unrelated assertion, a missing binary, a build failure, or an environment block is never a detection. An environment-blocked case is never a pass.
 
-- T-F03-4 belongs to E0c-W and is not part of E0b.
+- T-F03-4 belongs to E0c-W (§16.4) and is not part of E0b.
 
 ### 15.6 Gate G-L1 evidence (T-R2-03-8)
 
@@ -796,3 +796,148 @@ The results below were reported by the independent E0b-R Cloud Linux session (en
     - the cleanup disposition stayed `NotApplicable`.
   - The normal control returned `ENODATA` and launched. Fixture cleanup was confirmed.
 - G-L1 is limited as described in §15.6. Any qualification outside OD-E0b-R-01 needs E6-Q.
+
+## 16. Windows Job Object containment (v0.16.0 E0c-W)
+
+Status: AL-0, dormant. E0c-W implements the Windows containment component of Phase C-R2 §3.1–§3.5 (OD-8). No production route, CLI flag, environment variable, Electron setting, protocol field, or public API selects or prepares it. `kMultiRegionQualifiedPlatforms` is neither introduced nor changed. The E0d coordinator (`ContainmentSetup`), E5, E6-D, and E6-Q are out of scope. The preserved behaviors are E0a, E2, #534, #592, the Face default, MotionFrame v1, Linux behavior, OD-E0b-R2-C-01, OD-E0b-R-01, and every cleanup deadline.
+
+### 16.1 Policy
+
+- `HelperLaunchContainment` is the closed set `None` (default), `LinuxParentDeathSignal`, `WindowsJobObject`. An out-of-range value is still `MalformedMessage`. An unavailable value is `LaunchFailure`, decided in `start()` before any reservation, descriptor, or child. `LinuxParentDeathSignal` is unchanged.
+- `WindowsJobObject` is available only on Windows and only after the process-lifetime holder reports `Ready`. `start()` never prepares the holder. A future coordinator decides the mode once (R-CONT-1) by calling `prepareWindowsJobContainment()` before the first launch.
+- A request is never downgraded. No launch is retried without `JOB_LIST`, and the implementation uses no `CREATE_SUSPENDED` + `AssignProcessToJobObject`, no `CREATE_BREAKAWAY_FROM_JOB`, and no attempt to leave a host job.
+
+### 16.2 Job holder
+
+- `prepareWindowsJobContainment()` runs under one mutex and is decided once: the status is `NotPrepared`, then `Ready` or `Unavailable`, and never changes afterwards. Concurrent callers create exactly one Job Object.
+- Preparation calls `CreateJobObjectW(nullptr, nullptr)`, which gives an unnamed job with a non-inheritable HANDLE. It then sets `JobObjectExtendedLimitInformation` with exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: no `BREAKAWAY_OK`, no `SILENT_BREAKAWAY_OK`, and no UI restriction (a UI restriction would also prevent nesting).
+- Every call is checked. A failed limit configuration closes the only HANDLE before any process is associated, and nothing is published. A failed preparation is `Unavailable` for the life of the process.
+- The published HANDLE is never closed during ordinary operation, never duplicated, never placed in `HANDLE_LIST`, and never passed to a child. It closes only when the process ends, and `KILL_ON_JOB_CLOSE` then terminates every remaining member.
+- If the SDK does not define `PROC_THREAD_ATTRIBUTE_JOB_LIST`, the holder is always `Unavailable` (fail closed). No OS-version helper is consulted.
+
+### 16.3 Launch, verification, and ownership
+
+- A contained launch uses one attribute list with two attributes: `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, which keeps the exact existing stdio (and frame) list, and `PROC_THREAD_ATTRIBUTE_JOB_LIST` holding the holder's job. A `None` launch keeps the single `HANDLE_LIST` attribute. Argv, quoting, environment, creation flags, and stdio inheritance are unchanged. The attribute storage lives until `CreateProcessA` returns.
+- A failure of initialization, `HANDLE_LIST`, or `JOB_LIST` fails the launch before `CreateProcessA` (`FailedBeforeChild`).
+- After `CreateProcessA`, `IsProcessInJob(child, ourJob, &inJob)` must both succeed and report `TRUE` before the session continues to READY. A requested assignment is never treated as confirmed membership.
+- If verification fails (the query fails, or the child is not in the job), the launch fails closed:
+  - The session takes the child's handles and its preallocated registry fallback, and runs the existing bounded terminate-and-confirm path (`kDefaultChildCleanupDeadlineMs`).
+  - A confirmed exit is `FailedChildReleased`.
+  - Any other outcome (`StillRunning`, `TerminateFailed`, or `WaitFailed`) commits the prepared entry through the infallible `transferChildProcessToRegistry` (`FailedOwnershipTransferred`, `DeferredRegistryTransfer`).
+  - A successful termination call is never treated as an exit.
+  - This mirrors the POSIX post-create path. No new ownership-loss path was identified.
+- Diagnostics stay generic. Test seams (`LVK_HELPER_LIFECYCLE_TEST_SEAM`, qualification targets only) inject preparation, attribute, and membership faults and expose counters. Nothing prints pids, HANDLE values, or paths.
+
+### 16.4 Qualification
+
+`lvk-helper-windows-job-smoke` (Windows only) runs one case per process under `tools/check-native-windows-job.mjs`, with a finite watchdog. A run also checks that no `lvk-synthetic-helper` process survives it. That image-name count is supplementary: it never replaces the owned identity and Job-membership evidence, nothing is terminated by image name, and an unavailable count fails the run.
+
+Observation and deadline semantics (E0c-W-R1):
+
+- A harness-job observation succeeds only when the membership query succeeds. A failed query is never an observed empty job.
+- Each listed member is classified as gone (no such process, or already exited), reused (confirmed not a member), a helper, another live image (counted, never discarded), or unresolved (any open, membership, or image inspection failure of a member not established to be gone).
+- Containment after a parent termination needs a confirmed parent exit and a successful observation with no live helper, no other live member, and nothing unresolved. Any failed query inside the deadline also fails it.
+- One absolute monotonic (`steady_clock`) 2000 ms deadline starts immediately before the parent termination request. It covers the parent's confirmation, the helpers' exit, and the mandatory membership observation. It is never restarted, extended, or rounded. This is not a hard real-time guarantee.
+- Deadline boundaries (E0c-W-R2), compared at full clock precision, never on truncated milliseconds:
+  - A qualified wait or observation starts strictly before the deadline. Nothing starts at or after it.
+  - It is accepted only when its completion time, taken after it returns, is no later than the deadline. Completion exactly at the deadline is accepted; any later completion, including a sub-millisecond overrun, is rejected.
+  - `WAIT_FAILED`, `WAIT_ABANDONED`, and unexpected wait results are never success. Each wait's timeout is the remaining time rounded up to whole milliseconds, so the loop never spins; the completion check rejects a wait that returns late.
+  - A late observation never establishes containment. Its failed query is still counted, and the absence of a timely observation is recorded explicitly.
+- Cleanup of owned fixtures (terminating the harness job and confirming it empty) runs separately afterwards. Its success never changes a containment or observation result.
+
+The cases:
+
+- W01 `default-policy`: the default lifecycle, one attribute, the exact `HANDLE_LIST`, and no holder preparation. A prepared holder leaves the default path unassigned.
+- W02 `job-holder` and `setup-concurrent`: exactly one job across 16 concurrent preparations; the HANDLE is not inheritable and `KILL_ON_JOB_CLOSE` is the only limit flag, with no breakaway and no UI restriction; the HANDLE is still open after ordinary operation.
+- W03 `setup-create-failure`, `setup-limit-failure`, and `setup-unavailable`:
+  - Each failed preparation is `Unavailable` and final, with no leaked handle.
+  - The partial job is closed.
+  - A contained start fails closed before `platformLaunch`.
+  - `start()` never prepares the holder.
+  - An out-of-range value stays `MalformedMessage`.
+- W04 `attribute-list`: two attributes when contained and one otherwise; the job HANDLE is never in `HANDLE_LIST`. Each attribute failure fails closed with no `CreateProcess`. A fault armed for one lane is consumed only by that lane.
+- W05 `assignment`: Face and UpperBody helpers are verified members of the job before READY, both exchange results, and both stop with `ConfirmedRelease`.
+- W06 `verification-failure`: `QueryFailure` and `NotInJob` are tested separately on both lanes, each ending in `ConfirmedRelease`. The mode is unchanged and the next launch is verified.
+- W07 `durable-fallback`: an unconfirmed termination (wait timeout, or termination failure with the child still alive) gives `DeferredRegistryTransfer`, with one durable owner on the launching lane and no duplicate owner. The registry then confirms release.
+- W08 `concurrent-isolation` (T-F03-4): 21 iterations, one in deterministic order and 20 barrier-concurrent.
+  - Only the Pose session's stdin is closed. The Pose helper exits on EOF, observed by a process-handle wait within `stopTimeoutMs`. Face stays alive and exchanges.
+  - Control: without EOF, the helper survives the 1000 ms deadline.
+- W09 `concurrent-failure-isolation` (T-F03-5, Windows part): reserve, `JOB_LIST`, and membership failures (released and transferred) are each injected on one lane. The healthy lane starts verified and stays functional, lane accounting is exact, and no writer reservation remains.
+- W10 `parent-termination`:
+  - An owned parent runs inside a harness job and holds a contained blocking helper that ignores stop and EOF.
+  - The harness opens the actual helper handle, requests the parent's termination, and then confirms the parent's exit and waits on the helper's handle within one deadline. The helper exits within 2000 ms of the request on both lanes.
+  - Negative control: an uncontained helper is still alive when the deadline is reached.
+- W11 `startup-interruption`: the parent is killed at four points: after job setup, during the Face ready wait, after Face READY, and during the UpperBody ready wait.
+  - The pause-point snapshot must be a successful, fully resolved observation with the expected helpers and the live parent as the only other member. This includes the point with zero expected helpers.
+  - After the termination request, the helpers' handles and a mandatory job observation must show containment within the same deadline.
+- W11 `createprocess-campaign` (T-R2-01-8):
+  - 1000 iterations with seed 5002827. The kill is aimed at the parent's contained `CreateProcessA` call.
+  - Instrumentation: a test-only observer increments an attempt sequence and stores a pre-call marker immediately before the call, and stores a post-call marker immediately after it returns.
+    - The markers bracket the API call. A final pre-call marker means that the post-call marker of that attempt was not observed. It does not identify an instruction or a kernel stage.
+    - The attempt sequence read when the kill is aimed and after the parent's death shows whether both refer to the same launch attempt.
+    - Job association counts are aggregate and do not establish per-attempt ordering.
+  - Revised run (E0c-W-R1, local Windows 11):
+    - 1000 of 1000 iterations completed and were observed.
+    - 989 kills with the pre-call marker of the same attempt, 0 with a changed attempt, 11 with the post-call marker, and 0 with another marker. Targeting timeouts: 0.
+    - The job association count increased after aiming in 784 iterations.
+    - Failed observations 0, failed queries 0, unconfirmed parents 0, survivors 0, unexpected live members 0, unresolved members 0, cleanup failures 0.
+  - Earlier runs (before E0c-W-R1) reported "kills inside the call" and "after child association". That wording overstated what the markers show and is withdrawn.
+  - Each completed iteration records exactly one containment verdict (`containment-successes` / `containment-failures`, E0c-W-R2). The campaign passes only when every requested iteration has a successful verdict; zero survivor, unresolved, or cleanup counts are never a substitute.
+  - Revised run (E0c-W-R2, local Windows 11): 1000 of 1000 iterations completed and were observed. Containment verdicts: 1000 successes and 0 failures. Markers: pre-call with the same attempt 999, pre-call with a changed attempt 0, post-call 1, other 0. The association count increased in 821 iterations. Failed observations, failed queries, unconfirmed parents, survivors, unexpected live members, unresolved members, and cleanup failures: all 0.
+  - The runner rejects a campaign report that does not account for every iteration exactly once, whose verdict counts do not reconcile with completed iterations, or that shows any failure count, including any containment failure.
+  - This is empirical coverage, not proof. Atomicity of `CreateProcess` with respect to termination is not claimed (residual R2-R1).
+- W12 `host-job`, with the parent inside a host job:
+  - Basic nesting: verified.
+  - Active-process limit at the host's current count: the launch fails at `CreateProcess`, and no child is left.
+  - UI-restricted host: verified on the measured system.
+  - Host with `SILENT_BREAKAWAY_OK`: verified, and the helper is not a member of the host job.
+  - The invariant held in every configuration: a launch never succeeds unverified, and a failed launch leaves no child.
+  - A terminating host job is NOT RUN; no deterministic arrangement exists without racing job termination.
+- W13: `check-native-posix-launch.mjs` S10, S11, and S19 are updated for the extended enum and the new target. The containment-policy case also checks that `WindowsJobObject` fails closed where it is unavailable.
+- W14 (AL-0): WS07 confirms that only the session, its header, and the two qualification smokes refer to the policy or the holder.
+- Structural checks WS01–WS09 cover the closed policy, the holder contract, HANDLE ownership, attribute order and verification, the absence of downgrades, verification-failure ownership, dormancy, seam scope, and CI wiring.
+- Negative controls MW01–MW09 run on isolated copies and must each be detected by their intended assertion. MW01–MW08 are runtime controls and MW09 is structural:
+  - MW01: no `KILL_ON_JOB_CLOSE` (W10).
+  - MW02: no `JOB_LIST` (W05).
+  - MW03: an inheritable job HANDLE (W02).
+  - MW04: the job HANDLE in `HANDLE_LIST` (W04).
+  - MW05: verification ignored (W06).
+  - MW06: a downgrade when unavailable (W03).
+  - MW07: an early release instead of transfer (W07).
+  - MW08: `HANDLE_LIST` isolation removed (W08).
+  - MW09: the job HANDLE duplicated (WS03).
+- `observation-verdict` (F01) checks the verdict and deadline rules deterministically. It covers a failed query, a recovered query, unresolved or unexpected members, an unconfirmed parent, an injected query failure on the real observation path, and the deadline boundary. Since E0c-W-R2 it also runs DV01–DV11 through the qualification's own `waitUntilDeadline`, `observeUntilDeadline`, `containmentObserved`, and campaign-verdict functions, using scripted time sources so that boundaries do not depend on scheduler timing:
+  - DV01–DV04 cover waits: a signal before the deadline, exactly at it, after it (1 ms, 1 µs, and one clock tick late), and a wait that would start at or after it. They also check timeout and failed, abandoned, or unexpected results.
+  - DV05–DV08 cover observations in the same way, including a late failed query.
+  - DV09: a parent confirmation that consumes the whole deadline allows no qualified observation.
+  - DV10–DV11: a failed verdict with zero survivor and unresolved counts fails the campaign, and successful cleanup leaves it failed.
+- Observation controls MO01–MO03 use the smoke's test-only `--observation-fault` on the real observation path. Each must fail through its intended assertion while its report shows that fixture cleanup succeeded:
+  - MO01: a failed membership query in the campaign.
+  - MO02: a failed membership query at the zero-expected-helper pause point.
+  - MO03: unresolved member identities at the pause points.
+- `--report-self-test` checks the campaign-report classification on fixed vectors. DV12 adds a nonzero, missing, malformed, or unreconciled containment-failure result.
+- Deadline controls MD01–MD03 (isolated mutations of the smoke, run like MW01–MW08) each reintroduce one original defect class and must be detected by `observation-verdict`:
+  - MD01: no wait-completion deadline check (DV03).
+  - MD02: no observation-completion deadline check (DV07).
+  - MD03: the direct containment-failure count ignored (DV10).
+- The Native CI job `windows-job-containment` runs the structural checks, every case (including the 1000-iteration campaign), the observation controls and report self-test, and the negative-control campaign. All existing jobs are kept.
+
+### 16.5 Limits and deferrals
+
+- Prerequisite: Windows 10 / Server 2016 or later, for `PROC_THREAD_ATTRIBUTE_JOB_LIST` and nested jobs. Unsupported cases fail closed.
+- Nested-job limits:
+  - A host job with UI restrictions may prevent nesting on other Windows versions. The launch then fails closed.
+  - A host job with an active-process limit can refuse the child.
+  - A host breakaway setting is not used and not relied on.
+- Not claimed:
+  - Hard real-time termination.
+  - Containment during `CreateProcess` itself (residual R2-R1).
+  - Containment of descendants created outside the job's rules.
+  - Full platform qualification.
+- Evidence comes from the local Windows 11 run recorded in the PR and from GitHub-hosted Windows CI. No other Windows version was measured.
+- Integration tests are deferred:
+  - T-R2-01-3 and T-R2-01-7 (the OD-17 transition and replacement): E0d and E6-D.
+  - T-R2-01-5 (#589 replacement under containment): E5 and E6-D.
+  - Tests 52–54: E6-D.
+  - AG-C (Windows): E6-Q.
+  - Actual Pose tracking evidence under containment: later units.

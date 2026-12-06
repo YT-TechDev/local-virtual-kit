@@ -451,6 +451,28 @@ else()
   target_compile_options(lvk-helper-posix-launch-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# v0.16.0 Phase E / E0c-W: Windows Job Object containment qualification (one
+# case per process, driven by tools/check-native-windows-job.mjs). Windows
+# only; seams are compiled into this target only, and no production target
+# selects the containment policy.
+if(WIN32)
+  add_executable(lvk-helper-windows-job-smoke
+    src/helper_frame_packet.cpp
+    src/helper_message.cpp
+    src/helper_process_cleanup_registry.cpp
+    src/helper_process_session.cpp
+    src/helper_windows_job_smoke.cpp
+  )
+
+  target_compile_features(lvk-helper-windows-job-smoke PRIVATE cxx_std_17)
+  target_link_libraries(lvk-helper-windows-job-smoke PRIVATE Threads::Threads)
+  target_compile_definitions(lvk-helper-windows-job-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+
+  if(MSVC)
+    target_compile_options(lvk-helper-windows-job-smoke PRIVATE /W4)
+  endif()
+endif()
+
 # E2: exercise the production registry with deterministic cleanup owners.
 add_executable(lvk-helper-cleanup-lane-smoke
   src/helper_cleanup_lane_smoke.cpp
@@ -834,7 +856,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       lvk-tracking-backend-terminal-failure-smoke
       lvk-tracking-backend-result-timeout-recovery-smoke
       lvk-captured-frame-opencv-smoke
-      lvk-helper-pose-session-smoke)
+      lvk-helper-pose-session-smoke
+      # E0c-W: Windows-only target (never defined on Linux; skipped by the
+      # if(TARGET) guard). Listed so the list keeps equal to the set of
+      # executables compiling helper_process_session.cpp.
+      lvk-helper-windows-job-smoke)
     if(TARGET ${lvk_child_path_target})
       target_link_options(${lvk_child_path_target} PRIVATE "LINKER:-z,now")
     endif()
