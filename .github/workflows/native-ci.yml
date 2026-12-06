@@ -509,3 +509,69 @@ jobs:
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "candidate sources unchanged by the negative controls"
+
+  # v0.16.0 Phase E / E0d (Phase C-R2 §3.1, §3.4, §8.1 R-CONT-1; adopted
+  # OD-17(b); Phase D-R2 §3.2; AL-0 dormant): containment-mode selection
+  # (ContainmentSetup) qualification on the two platforms with a containment
+  # primitive. Every row and case runs in a fresh process under a finite
+  # watchdog; the select rows are compared with the checker's own oracle
+  # (simulated platforms are labelled as such); then the negative controls
+  # run on isolated copies of the committed tree and must be detected by
+  # their intended assertion.
+  containment-selection:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Structural checks and oracle self-test
+        run: |
+          set -euo pipefail
+          node tools/check-native-containment-setup.mjs --static
+          node tools/check-native-containment-setup.mjs --oracle-self-test
+      - name: Build
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --target lvk-helper-containment-setup-smoke lvk-synthetic-helper --parallel
+      - name: Qualification rows and cases (C01-C12)
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then bin=native/tracker-core/build/Release; ext=.exe; else bin=native/tracker-core/build; ext=; fi
+          smoke="$bin/lvk-helper-containment-setup-smoke$ext"
+          helper="$bin/lvk-synthetic-helper$ext"
+          node tools/check-native-containment-setup.mjs "$smoke" "$helper"
+      - name: Negative controls (isolated copies)
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=native/tracker-core/build/Release; ext=.exe; mbin=build/Release
+            # GNU tar (Git Bash) reads "D:..." as a remote host: use the POSIX form.
+            tmp="$(cygpath -u "$RUNNER_TEMP")"
+          else
+            bin=native/tracker-core/build; ext=; mbin=build; tmp="$RUNNER_TEMP"
+          fi
+          helper="$bin/lvk-synthetic-helper$ext"
+          candidate="native/tracker-core/src/containment_setup.cpp native/tracker-core/src/containment_setup.h native/tracker-core/src/helper_containment_setup_smoke.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-native-containment-setup.mjs"
+          before=$(sha256sum $candidate)
+          for mutation in MC01 MC02 MC03 MC04 MC05 MC06; do
+            work="$tmp/containment-setup-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-native-containment-setup.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-native-containment-setup.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
+            # Structural-only controls (production activation paths).
+            if [ "$mutation" = MC05 ] || [ "$mutation" = MC06 ]; then continue; fi
+            cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+            cmake --build "$work/build" --config Release --target lvk-helper-containment-setup-smoke --parallel > /dev/null
+            node tools/check-native-containment-setup.mjs "$work/$mbin/lvk-helper-containment-setup-smoke$ext" "$helper" --expect-detected $mutation
+          done
+          after=$(sha256sum $candidate)
+          test "$before" = "$after"
+          git diff --exit-code -- native/tracker-core tools
+          echo "candidate sources unchanged by the negative controls"

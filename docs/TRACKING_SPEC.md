@@ -941,3 +941,85 @@ The cases:
   - Tests 52–54: E6-D.
   - AG-C (Windows): E6-Q.
   - Actual Pose tracking evidence under containment: later units.
+
+## 17. Containment-mode selection (v0.16.0 E0d)
+
+Status: AL-0, dormant. E0d implements the pre-launch `ContainmentSetup` decision of Phase C-R2 §3.1 (R-CONT-1), §3.4, and §8.1 with the adopted OD-17(b) transition, and applies the Phase D-R2 §3.2 platform fail-closed rule (OD-D14). It composes the existing E0b (`LinuxParentDeathSignal`) and E0c-W (`WindowsJobObject`) primitives without changing them. `containment_setup.{h,cpp}` is compiled only into the qualification target `lvk-helper-containment-setup-smoke`. `lvk-tracker-core` does not compile it, and `main.cpp`, `tracking_backend.cpp`, every other production source, Electron, the Web Preview, and MotionFrame v1 are unchanged. No CLI flag, environment variable, Electron setting, protocol field, or public API reaches it. `kMultiRegionQualifiedPlatforms` is not introduced (E6-D).
+
+### 17.1 Decision
+
+- Request: `FaceOnly` or `MultiRegion`. Result: the closed `ContainmentDecisionKind` `LegacyFaceOnly`, `Contained`, or `Rejected`. Only the component constructs a decision.
+  - `LegacyFaceOnly` carries policy `None`.
+  - `Contained` carries `WindowsJobObject` or `LinuxParentDeathSignal`, never `None`.
+  - `Rejected` carries no policy: `launchContainment()` and `authorizeLaunch()` return nothing, so it cannot be used as a legacy launch or as a contained launch with `None`.
+- A Face-only request is `LegacyFaceOnly`. It consults no evidence and prepares nothing.
+- A multi-region request is evaluated in this order. Every step that does not end in `Contained` ends in `Rejected`, with no edge to `LegacyFaceOnly` and no weaker policy:
+  1. Platform: macOS (OD-15) and unsupported platforms are rejected.
+  2. Qualification: the caller-supplied `platformQualified` (membership of the compiled qualified-platform set; E6-D introduces it empty, and E6-Q(p) adds p).
+  3. Prerequisite: the caller-supplied `platformPrerequisiteMet` (Windows 10 / Server 2016 or newer; on Linux, a libc identity recorded by G-L1, C-N02).
+  4. Capability, established by the component itself. Windows: exactly one `prepareWindowsJobContainment()` call, and `Contained` only for `Ready`. Linux: a Linux build only. The build target alone is never qualification.
+- Qualification and capability are separate. E0d evaluates neither the Windows version nor the libc identity. Both are inputs that default to false (deny), and E0d never derives them from the build target, a flag, an environment variable, a file, or a download. Refused qualification or prerequisites never create a Job Object.
+- Selection success is not launch success. It proves neither child-side `prctl` and exec on Linux nor Job membership on Windows. Each launch still runs the existing E0b / E0c-W fail-closed path.
+
+### 17.2 OD-17(b) outcome
+
+- `startupAbort()` exists only for `Rejected`: the single fixed, generic line `[multi-region] containment unavailable; startup aborted` and exit status 1. The reason (`PlatformUnsupported`, `PlatformNotQualified`, `PrerequisiteNotMet`, `ContainmentUnavailable`) is internal and never printed.
+- The component itself prints nothing and reads no configuration. The startup boundary (E6-D) writes the line once to stderr and returns the status before any helper launch, camera start, or MotionFrame. There is no Face-only fallback and no retry with a weaker policy.
+
+### 17.3 Immutability and propagation (R-CONT-1)
+
+- `establishContainmentDecision(request, qualification)` decides once per process under one mutex. Every later or concurrent call returns the established decision unchanged, whatever it requests. A rejection is never retried into an accepted or legacy mode, and a legacy decision is never followed by a preparation. No setter, reset, or override exists.
+- `authorizeLaunch(config)` replaces the route's `launchContainment` with the decision's policy. Initial Face, the #589 replacement Face (built from the retained, already authorized configuration), and Pose therefore always use one policy, and no route can keep its own.
+- A failed contained launch changes neither the decision nor the holder, causes no retry and no `None` launch, and keeps the existing release, registry transfer, and ownership accounting.
+- The test seam alone adds a simulated-platform establish path and counters. Capability is never simulated: a simulated Windows decision still needs the real Job holder, and a simulated Linux decision still needs a Linux build.
+
+### 17.4 Qualification
+
+`tools/check-native-containment-setup.mjs` runs each row and case of the smoke in a fresh process under a finite watchdog, because the decision is process-wide. `select` rows are compared with the checker's own expectation table (`--oracle-self-test` covers it), computed from the row inputs and the actual host. Rows that name another platform are simulated and labelled as such.
+
+| ID  | Rows / cases                                      | Evidence                                                                                                                                                                                                                                                                                                |
+| --- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C01 | R01–R03                                           | Face-only stays `LegacyFaceOnly` / `None` with or without evidence. No preparation and no diagnostic.                                                                                                                                                                                                   |
+| C02 | R04, R12 (Windows host)                           | `Contained` / `WindowsJobObject` after one preparation, holder `Ready`, and no launch during selection. Child membership is shown separately (C09).                                                                                                                                                     |
+| C03 | R08, R09 (Windows); R12 (non-Windows host)        | Job create or limit failure (existing seam), or no holder on the host, gives `Rejected` / `ContainmentUnavailable`. A repeat neither re-prepares nor downgrades.                                                                                                                                        |
+| C04 | R04, R15 (Linux host)                             | `Contained` / `LinuxParentDeathSignal` with controlled qualification inputs only. This does not establish G-L1.                                                                                                                                                                                         |
+| C05 | R05, R06, R10, R13, R15 (non-Linux host), R16–R18 | Unqualified Windows or Linux, macOS, and unsupported platforms are rejected.                                                                                                                                                                                                                            |
+| C06 | R07, R11, R14                                     | A failed prerequisite is rejected with no preparation, and the Windows holder stays `NotPrepared`.                                                                                                                                                                                                      |
+| C07 | I01–I04                                           | Accepted, rejected, and legacy decisions are final across conflicting requests: one selection and no extra preparation. 16 concurrent mixed requests observe one decision (8 runs).                                                                                                                     |
+| C08 | B01–B06                                           | The owned startup boundary decides first. A rejection (B01–B04, including the T-R2-01-3 job-setup failure) prints exactly the fixed line, exits 1, writes nothing to stdout, launches no helper, and starts no camera. The accepted and legacy controls decide, launch, and then start the camera stub. |
+| C09 | P01                                               | Initial Face, replacement Face, and UpperBody configurations preset to other policies are all authorized to the one decided policy, and each runs contained on the real platform.                                                                                                                       |
+| C10 | F01                                               | Windows: `NotInJob` released, `NotInJob` transferred, and a `JOB_LIST` attribute failure. Linux: `prctl` failure released and transferred, and a parent mismatch. Each fails closed once with no retry and its existing ownership outcome, the decision is unchanged, and the next launch is contained. |
+| C11 | D01                                               | The default session never consults the component: uncontained, holder `NotPrepared`, and no decision. Existing E0b / E0c-W qualification is rerun unchanged.                                                                                                                                            |
+| C12 | CS05, CS06, S11, WS07                             | Production dormancy (§17.5).                                                                                                                                                                                                                                                                            |
+
+Structural checks CS01–CS07 cover the closed decision type, the selection order, the single latch write, the abort outcome, dormancy, seam scope, and CI wiring.
+
+Negative controls run on isolated copies. Each must be detected by its intended assertion; a watchdog expiry, a crash, or another assertion alone is not a detection.
+
+- MC01: the qualification check is removed (rows R05, R10, R13).
+- MC02: a rejection becomes legacy `None` (R05, R16).
+- MC03: the latch re-selects (I01–I03).
+- MC04: an `Unavailable` holder is accepted (R08, R09, R12).
+- MC05: `main.cpp` calls the selector (CS05, structural).
+- MC06: `lvk-tracker-core` compiles the selector (CS05, structural).
+
+The Native CI job `containment-selection` runs all of this on `windows-latest` and `ubuntu-latest`. Every existing job is kept.
+
+### 17.5 AL-0
+
+- CS05: only the component and its smoke refer to the selector symbols. `lvk-tracker-core` does not compile `containment_setup.cpp`, the qualification target is the only one that does, and `main.cpp` and `tracking_backend.cpp` do not refer to it.
+- CS06: the simulated-platform path and the counters exist only under `LVK_HELPER_LIFECYCLE_TEST_SEAM`, which only qualification targets define. The smoke is in the Linux immediate-binding list (S19).
+- S11 and WS07 allow exactly the three new files, and their patterns now also cover the selector symbols. S11 and WS07 also require that `lvk-tracker-core` compiles no selection source.
+
+### 17.6 Deferred to later units
+
+The rows above are component evidence only. They are not counted as integrated test passes.
+
+- Actual coordinator startup ordering (T-R2-01-3 in production), dev-flag parsing, and the empty compiled `kMultiRegionQualifiedPlatforms`: E6-D.
+- Runtime evaluation of the Windows 10 / Server 2016 prerequisite and the G-L1 libc identity (the qualification predicate itself): E6-Q(p).
+- #589 replacement Face lifecycle under containment (T-R2-01-5, T-R2-01-7): E5 / E6-D.
+- Real Pose lane integration: E5 / E6-D.
+- C-N01 and tests 52–54: E6-D.
+- Supported-platform activation and full AG-C qualification: E6-Q.
+- macOS was not executed. Its rows are simulated, and it stays unqualified (OD-15).
+- Existing residuals (R2-R1, OD-E0b-R2-C-01, OD-E0b-R-01, G-L1 limits) are unchanged.
