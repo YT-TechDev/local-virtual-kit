@@ -5,15 +5,17 @@
 // Usage:
 //   node tools/check-native-windows-job.mjs --static [--root <tree>] [--expect-detected <MWxx>]
 //   node tools/check-native-windows-job.mjs <windows-job-smoke> <synthetic-helper> [--cases a,b] [--iterations N]
-//   node tools/check-native-windows-job.mjs <windows-job-smoke> <synthetic-helper> --expect-detected <MWxx>
+//   node tools/check-native-windows-job.mjs <windows-job-smoke> <synthetic-helper> --expect-detected <MWxx|MOxx>
 //   node tools/check-native-windows-job.mjs --apply-mutation <MWxx> <isolated-tree-root>
 //   node tools/check-native-windows-job.mjs --list-mutations
+//   node tools/check-native-windows-job.mjs --report-self-test
 //
 // --static runs the structural checks (WS01-WS09) on this checkout or on
 // --root. Each runtime case of lvk-helper-windows-job-smoke runs in its own
 // fresh process under a finite watchdog; a case passes only with exit 0, its
 // "result=ok" line, and no failed assertion. After the run, the number of
-// live synthetic-helper processes must equal the number before it.
+// live synthetic-helper processes must not exceed the number before it
+// (supplementary evidence; an unavailable count fails the run).
 // --expect-detected inverts the check for a mutated tree: every listed case
 // must fail through the mutation's intended assertion (a watchdog expiry, a
 // crash, or another assertion alone is never a detection). --apply-mutation
@@ -60,6 +62,7 @@ const CASES = [
   ["startup-interruption", "W11 T-R2-01-1(component)", 120000],
   ["createprocess-campaign", "W11 T-R2-01-8", 600000],
   ["host-job", "W12", 120000],
+  ["observation-verdict", "F01 verdict/deadline", 60000],
 ];
 
 const SRC = "native/tracker-core/src";
@@ -210,6 +213,44 @@ const MUTATIONS = {
           "  HANDLE duplicate = nullptr;\n  DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), &duplicate, 0, TRUE, DUPLICATE_SAME_ACCESS);\n  g_windowsJobHolder.job = job;\n",
       },
     ],
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Observation controls (E0c-W-R1, F01). No source edit: the smoke's
+// test-only --observation-fault makes the real observation path fail, and
+// the listed case must fail through its intended assertion while its report
+// shows that fixture cleanup itself succeeded (`report`), so cleanup can
+// never conceal the failed observation.
+// ---------------------------------------------------------------------------
+const OBSERVATION_CONTROLS = {
+  MO01: {
+    property:
+      "a failed membership query in the campaign is never an empty job, even with successful cleanup",
+    intended:
+      /t-r2-01-8: every post-termination membership observation succeeded/,
+    runtime: ["createprocess-campaign"],
+    args: ["--iterations", "3", "--observation-fault", "query-failure"],
+    report: /^\[windows-job\] t-r2-01-8 .* cleanup-failures=0 /,
+  },
+  MO02: {
+    property:
+      "a failed membership query at the zero-expected-helper pause point never passes",
+    intended:
+      /w11: the pause-point membership observation succeeded \(after-job-setup-before-face-launch\)/,
+    runtime: ["startup-interruption"],
+    args: ["--observation-fault", "query-failure"],
+    report:
+      /^\[windows-job\] w11 pause-point=after-job-setup-before-face-launch .*observation=failed .*cleanup=ok$/,
+  },
+  MO03: {
+    property:
+      "an unresolved member identity is never containment, even with successful cleanup",
+    intended: /w11: every harness-job member was identified at the pause point/,
+    runtime: ["startup-interruption"],
+    args: ["--observation-fault", "unresolved-member"],
+    report:
+      /^\[windows-job\] w11 pause-point=.* observation=failed contained=no cleanup=ok$/,
   },
 };
 
@@ -794,11 +835,17 @@ async function runPositive(smoke, helper, selected, iterations) {
     const result = await runCase(smoke, helper, name, watchdog, extra);
     if (result.error) fail(`${name}: the smoke could not be launched`);
     const analysis = analyze(name, result);
+    const consistency =
+      name === "createprocess-campaign"
+        ? campaignConsistency(analysis.reports, iterations ?? 1000)
+        : null;
+    if (consistency) console.log(`${PREFIX}   campaign-report=${consistency}`);
     const ok =
       !result.timedOut &&
       result.code === 0 &&
       analysis.result === "ok" &&
-      analysis.assertions.length === 0;
+      analysis.assertions.length === 0 &&
+      (consistency === null || consistency === "consistent");
     for (const line of analysis.reports) console.log(`${PREFIX}   ${line}`);
     console.log(
       `${PREFIX} ${ok ? "PASS" : "FAIL"} ${name} (${covers}) exit=${result.code} ms=${result.ms}${result.timedOut ? " watchdog" : ""}`,
@@ -813,9 +860,13 @@ async function runPositive(smoke, helper, selected, iterations) {
   }
   await sleep(SURVIVOR_SETTLE_MS);
   const after = liveHelperCount(helper);
+  // Supplementary, mandatory evidence: an image-name process count can
+  // never replace the owned identity and Job-membership evidence of each
+  // case, and nothing is ever terminated by image name. An unavailable
+  // count is not a pass.
   const survivorCheck =
     before === null || after === null
-      ? "unavailable"
+      ? "UNAVAILABLE"
       : after <= before
         ? "ok"
         : "FAILED";
@@ -823,17 +874,75 @@ async function runPositive(smoke, helper, selected, iterations) {
   if (failures.length > 0) fail(`cases failed: ${failures.join(",")}`);
   if (survivorCheck === "FAILED")
     fail("a synthetic-helper process survived the run");
+  if (survivorCheck === "UNAVAILABLE")
+    fail("the post-run survivor observation was unavailable");
   return passed;
 }
 
+// F02: the campaign report must use the marker vocabulary, account for
+// every iteration exactly once, and show every observation as successful.
+function campaignConsistency(reports, requested) {
+  const line = reports.find((r) => r.startsWith(`${REPORT_PREFIX}t-r2-01-8 `));
+  if (!line) return "missing";
+  if (/kills-inside|kills-elsewhere/.test(line)) return "legacy-wording";
+  const field = (key) => {
+    const match = line.match(new RegExp(` ${key}=(\\d+)`));
+    return match ? Number(match[1]) : null;
+  };
+  const keys = [
+    "requested",
+    "completed",
+    "kills-with-pre-call-marker-same-attempt",
+    "kills-with-pre-call-marker-changed-attempt",
+    "kills-with-post-call-marker",
+    "kills-with-other-marker",
+    "observed",
+    "failed-observations",
+    "failed-queries",
+    "parent-unconfirmed",
+    "survivors",
+    "unexpected-live",
+    "unresolved",
+    "cleanup-failures",
+  ];
+  const v = Object.fromEntries(keys.map((k) => [k, field(k)]));
+  if (keys.some((k) => v[k] === null)) return "missing-field";
+  const markers =
+    v["kills-with-pre-call-marker-same-attempt"] +
+    v["kills-with-pre-call-marker-changed-attempt"] +
+    v["kills-with-post-call-marker"] +
+    v["kills-with-other-marker"];
+  if (v.requested !== requested || v.completed !== requested)
+    return "incomplete";
+  if (markers !== v.completed) return "marker-accounting";
+  if (v.observed !== v.completed) return "unobserved-iterations";
+  const zero = [
+    "failed-observations",
+    "failed-queries",
+    "parent-unconfirmed",
+    "survivors",
+    "unexpected-live",
+    "unresolved",
+    "cleanup-failures",
+  ];
+  if (zero.some((k) => v[k] !== 0)) return "nonzero-failure-count";
+  return "consistent";
+}
+
 async function runDetection(smoke, helper, id) {
-  const mutation = MUTATIONS[id];
+  const mutation = MUTATIONS[id] ?? OBSERVATION_CONTROLS[id];
   if (!mutation) fail(`unknown mutation ${id}`);
   if (!mutation.runtime)
     fail(`mutation ${id} is detected structurally; use --static --root`);
   for (const name of mutation.runtime) {
     const entry = CASES.find(([caseName]) => caseName === name);
-    const result = await runCase(smoke, helper, name, entry[2], []);
+    const result = await runCase(
+      smoke,
+      helper,
+      name,
+      entry[2],
+      mutation.args ?? [],
+    );
     if (result.error) fail(`${id} ${name}: the smoke could not be launched`);
     const analysis = analyze(name, result);
     if (result.timedOut) fail(`${id} ${name}: inconclusive (watchdog)`);
@@ -853,6 +962,15 @@ async function runDetection(smoke, helper, id) {
         ],
       );
     }
+    if (
+      mutation.report &&
+      !analysis.reports.some((line) => mutation.report.test(line))
+    ) {
+      fail(
+        `${id} ${name}: the report does not show the required outcome ${mutation.report}`,
+        analysis.reports.slice(0, 8),
+      );
+    }
     console.log(
       `${PREFIX} ${id} ${name} detected intended=${intendedHits.length} assertions=${analysis.assertions.length} (${mutation.property})`,
     );
@@ -869,11 +987,44 @@ async function runDetection(smoke, helper, id) {
 // ---------------------------------------------------------------------------
 const args = process.argv.slice(2);
 if (args[0] === "--list-mutations") {
-  for (const [id, mutation] of Object.entries(MUTATIONS)) {
+  for (const [id, mutation] of Object.entries({
+    ...MUTATIONS,
+    ...OBSERVATION_CONTROLS,
+  })) {
     console.log(
       `${id} ${mutation.static ? `static=${mutation.static}` : `runtime=${mutation.runtime.join(",")}`} (${mutation.property})`,
     );
   }
+  process.exit(0);
+}
+if (args[0] === "--report-self-test") {
+  // F02: the campaign-report classification on fixed synthetic lines.
+  const good = `${REPORT_PREFIX}t-r2-01-8 requested=4 completed=4 seed=1 kills-with-pre-call-marker-same-attempt=1 kills-with-pre-call-marker-changed-attempt=1 kills-with-post-call-marker=1 kills-with-other-marker=1 targeting-timeouts=0 job-association-count-increased=1 observed=4 failed-observations=0 failed-queries=0 parent-unconfirmed=0 survivors=0 unexpected-live=0 unresolved=0 cleanup-failures=0 (empirical, not a proof)`;
+  const vectors = [
+    [good, 4, "consistent"],
+    [good, 5, "incomplete"],
+    [good.replace("same-attempt=1", "same-attempt=2"), 4, "marker-accounting"],
+    [good.replace("observed=4", "observed=3"), 4, "unobserved-iterations"],
+    [
+      good.replace("failed-queries=0", "failed-queries=1"),
+      4,
+      "nonzero-failure-count",
+    ],
+    [good.replace("unresolved=0", "unresolved=1"), 4, "nonzero-failure-count"],
+    [good.replace(" observed=4", ""), 4, "missing-field"],
+    [`${good} kills-inside-createprocess=1`, 4, "legacy-wording"],
+    [`${REPORT_PREFIX}case=x result=ok`, 4, "missing"],
+  ];
+  let failures = 0;
+  for (const [line, requested, expected] of vectors) {
+    const actual = campaignConsistency([line], requested);
+    if (actual !== expected) failures += 1;
+    console.log(
+      `${PREFIX} report-self-test expected=${expected} actual=${actual} ${actual === expected ? "ok" : "FAILED"}`,
+    );
+  }
+  if (failures > 0) fail(`report self-test failed: ${failures}`);
+  console.log(`${PREFIX} OK report-self-test vectors=${vectors.length}`);
   process.exit(0);
 }
 if (args[0] === "--apply-mutation") {

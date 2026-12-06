@@ -479,6 +479,14 @@ jobs:
         run: |
           bin=native/tracker-core/build/Release
           node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --iterations 1000
+      - name: Observation controls and report self-test
+        run: |
+          set -euo pipefail
+          bin=native/tracker-core/build/Release
+          node tools/check-native-windows-job.mjs --report-self-test
+          for control in MO01 MO02 MO03; do
+            node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --expect-detected $control
+          done
       - name: Negative controls (isolated copies)
         run: |
           set -euo pipefail

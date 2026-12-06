@@ -1146,10 +1146,13 @@ struct WindowsJobHolderProbe {
   long long activeProcesses = -1;
 };
 WindowsJobHolderProbe inspectWindowsJobHolderForTest();
-// T-R2-01-8 observation: while set, every contained launch stores 1 into
-// *phase immediately before CreateProcessA and 2 immediately after it
-// returns (interlocked). The storage belongs to the caller (the owned
-// harness's shared mapping). nullptr disables it.
+// T-R2-01-8 observation: while set, every contained launch increments
+// phase[1] (the attempt sequence) and then stores 1 into phase[0]
+// immediately before CreateProcessA, and stores 2 into phase[0]
+// immediately after it returns (all interlocked). The markers bracket the
+// API call; they do not identify an instruction or kernel stage. The
+// storage (at least two longs) belongs to the caller (the owned harness's
+// shared mapping). nullptr disables it.
 void setWindowsLaunchPhaseObserver(volatile long* phase);
 #endif
 

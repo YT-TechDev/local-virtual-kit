@@ -1131,54 +1131,87 @@ std::string lowerBasename(const std::string& path) {
   return name;
 }
 
-// Processes currently in `job`: opened helper fixtures (identified by image
-// name and re-checked as members of `job`, so a reused pid can never be
-// mistaken for one), plus counts of other and unidentifiable members.
-struct JobMembers {
+// Membership observation of a harness job. `ok` is true only when the
+// membership query succeeded and every listed member was classified; a
+// failed query is never an empty job. Classification per listed pid:
+//  - gone: OpenProcess reports no such process (ERROR_INVALID_PARAMETER),
+//    or the opened process has already exited;
+//  - reused: the opened process is confirmed (IsProcessInJob succeeded
+//    and reported FALSE) not to be a member, i.e. the pid was reused;
+//  - helper: a live member whose image is the synthetic helper (handle kept);
+//  - other: a live member with another image (counted, never discarded);
+//  - unresolved: any inspection failure of a member not established to be
+//    gone (open, membership, or image query failure).
+struct JobObservation {
+  bool ok = false;  // query succeeded (unresolved members are counted apart)
   std::vector<HANDLE> helpers;
   int others = 0;
-  int unidentified = 0;
-  bool queried = false;
+  int unresolved = 0;
+  bool resolved() const { return ok && unresolved == 0; }
 };
 
-void closeMembers(JobMembers& members) {
+// Test-only observation fault injection (--observation-fault), applied
+// inside openJobMembers() so the real observation-to-verdict path runs.
+enum class ObservationFault { None, QueryFailure, UnresolvedMember };
+ObservationFault gObservationFault = ObservationFault::None;
+
+void closeMembers(JobObservation& members) {
   for (HANDLE handle : members.helpers) {
     CloseHandle(handle);
   }
   members.helpers.clear();
 }
 
-JobMembers openJobMembers(HANDLE job) {
-  JobMembers members;
+JobObservation openJobMembers(HANDLE job) {
+  JobObservation members;
   std::vector<ULONG_PTR> storage(2 + 512, 0);
   auto* list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(storage.data());
-  if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, list,
-                                 static_cast<DWORD>(storage.size() *
-                                                    sizeof(ULONG_PTR)),
-                                 nullptr)) {
-    return members;
+  const bool queried =
+      gObservationFault != ObservationFault::QueryFailure &&
+      QueryInformationJobObject(job, JobObjectBasicProcessIdList, list,
+                                static_cast<DWORD>(storage.size() *
+                                                   sizeof(ULONG_PTR)),
+                                nullptr) != FALSE;
+  if (!queried) {
+    return members;  // ok=false: never an observed empty job
   }
-  members.queried = true;
+  members.ok = true;
   const std::string helperName = lowerBasename(gHelperPath);
   for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
     const DWORD pid = static_cast<DWORD>(list->ProcessIdList[i]);
-    HANDLE process = OpenProcess(
-        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-        FALSE, pid);
+    HANDLE process =
+        gObservationFault == ObservationFault::UnresolvedMember
+            ? nullptr
+            : OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION |
+                              PROCESS_TERMINATE,
+                          FALSE, pid);
     if (process == nullptr) {
-      ++members.unidentified;
+      if (gObservationFault == ObservationFault::None &&
+          GetLastError() == ERROR_INVALID_PARAMETER) {
+        continue;  // gone: no process has this pid any more
+      }
+      ++members.unresolved;
+      continue;
+    }
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+      CloseHandle(process);  // gone: exited
       continue;
     }
     BOOL inJob = FALSE;
-    if (!IsProcessInJob(process, job, &inJob) || !inJob) {
-      CloseHandle(process);  // exited and reused: not a member
+    if (!IsProcessInJob(process, job, &inJob)) {
+      ++members.unresolved;  // inspection failure of a live process
+      CloseHandle(process);
+      continue;
+    }
+    if (inJob == FALSE) {
+      CloseHandle(process);  // reused: confirmed not a member
       continue;
     }
     char image[MAX_PATH * 2] = {};
     DWORD size = static_cast<DWORD>(sizeof(image));
     if (!QueryFullProcessImageNameA(process, 0, image, &size)) {
       if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
-        ++members.unidentified;
+        ++members.unresolved;
       }
       CloseHandle(process);
       continue;
@@ -1193,20 +1226,98 @@ JobMembers openJobMembers(HANDLE job) {
   return members;
 }
 
-// Live helper-image members of `job` (identified fixtures only).
-int liveHelpers(HANDLE job, int* unidentified = nullptr) {
-  JobMembers members = openJobMembers(job);
-  int live = 0;
+// One counted observation of a harness job: live helper-image members,
+// live members of other images, unresolved members, and query status.
+struct JobCount {
+  bool ok = false;
+  int liveHelpers = 0;
+  int others = 0;
+  int unresolved = 0;
+  // Successfully observed with nothing live or unresolved.
+  bool empty() const {
+    return ok && liveHelpers == 0 && others == 0 && unresolved == 0;
+  }
+};
+
+JobCount countJobMembers(HANDLE job) {
+  JobObservation members = openJobMembers(job);
+  JobCount count;
+  count.ok = members.ok;
+  count.others = members.others;
+  count.unresolved = members.unresolved;
   for (HANDLE handle : members.helpers) {
     if (WaitForSingleObject(handle, 0) != WAIT_OBJECT_0) {
-      ++live;
+      ++count.liveHelpers;
     }
   }
-  if (unidentified != nullptr) {
-    *unidentified = members.unidentified;
-  }
   closeMembers(members);
-  return live;
+  return count;
+}
+
+// Containment deadline: one monotonic deadline that starts immediately
+// before the parent termination request and covers the parent's
+// confirmation and the helper observation. Never restarted.
+using Clock = std::chrono::steady_clock;
+
+Clock::time_point containmentDeadlineFromNow() {
+  return Clock::now() + std::chrono::milliseconds(kContainmentDeadlineMs);
+}
+
+// Waits for `handle` without passing `deadline`: true only when a wait whose
+// timeout ended no later than the deadline observed the signal; false once
+// the deadline is reached without it.
+bool waitUntilDeadline(HANDLE handle, Clock::time_point deadline) {
+  for (;;) {
+    const auto now = Clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const long long remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    if (WaitForSingleObject(handle, static_cast<DWORD>(remaining)) ==
+        WAIT_OBJECT_0) {
+      return true;
+    }
+  }
+}
+
+// Mandatory post-termination observation, polled until `deadline`: passes
+// only on a successful observation with nothing live and nothing
+// unresolved. Every failed query is counted; the last observation is
+// returned for accounting.
+struct DeadlineObservation {
+  JobCount last;
+  int failedQueries = 0;
+  bool contained = false;
+};
+
+DeadlineObservation observeUntilDeadline(HANDLE job,
+                                         Clock::time_point deadline) {
+  DeadlineObservation result;
+  for (;;) {
+    result.last = countJobMembers(job);
+    if (!result.last.ok) {
+      ++result.failedQueries;
+    }
+    if (result.last.empty()) {
+      result.contained = result.failedQueries == 0;
+      return result;
+    }
+    if (Clock::now() >= deadline) {
+      return result;
+    }
+    Sleep(5);
+  }
+}
+
+// Verdict of one post-termination observation (pure; checked
+// deterministically by the observation-verdict case). Cleanup outcome is
+// deliberately not an input: cleanup success never makes containment pass.
+bool containmentObserved(bool parentConfirmedInDeadline,
+                         const DeadlineObservation& observation) {
+  return parentConfirmedInDeadline && observation.contained &&
+         observation.failedQueries == 0 && observation.last.empty();
 }
 
 struct OwnedParent {
@@ -1378,10 +1489,11 @@ std::string fieldValue(const std::string& line, const std::string& key) {
                                                      : end - begin);
 }
 
-bool terminateParentConfirmed(OwnedParent& parent) {
+// Requests the parent's termination and confirms it within the containment
+// deadline the caller started immediately before this call.
+bool terminateParentBy(OwnedParent& parent, Clock::time_point deadline) {
   TerminateProcess(parent.process, 9);
-  return WaitForSingleObject(parent.process, kParentExitTimeoutMs) ==
-         WAIT_OBJECT_0;
+  return waitUntilDeadline(parent.process, deadline);
 }
 
 // Cleans every owned fixture below `hostJob` and confirms it: the whole
@@ -1446,25 +1558,29 @@ void caseParentTermination() {
                  label + ")");
     }
     if (helper != nullptr) {
-      const bool parentGone = terminateParentConfirmed(parent);
-      expect(parentGone, "w10: the parent's termination is confirmed (" +
-                             label + ")");
-      const auto killedAt = std::chrono::steady_clock::now();
-      const DWORD wait = WaitForSingleObject(helper, kContainmentDeadlineMs);
-      const long long waitedMs = elapsedMs(killedAt);
+      // One deadline from immediately before the termination request,
+      // covering the parent's confirmation and the helper's exit.
+      const auto requestedAt = Clock::now();
+      const auto deadline = containmentDeadlineFromNow();
+      const bool parentGone = terminateParentBy(parent, deadline);
+      expect(parentGone, "w10: the parent's termination is confirmed within "
+                         "the containment deadline (" + label + ")");
+      const bool exited = parentGone && waitUntilDeadline(helper, deadline);
+      const long long waitedMs = elapsedMs(requestedAt);
       if (scenario.contained) {
-        expect(wait == WAIT_OBJECT_0,
+        expect(exited,
                "w10: a contained blocking helper exits within 2000 ms after "
-               "the parent is terminated (" + label + ")");
+               "the parent termination request (" + label + ")");
       } else {
-        expect(wait == WAIT_TIMEOUT,
+        // The control must reach the deadline with the helper alive.
+        expect(parentGone && !exited && Clock::now() >= deadline &&
+                   WaitForSingleObject(helper, 0) == WAIT_TIMEOUT,
                "w10-control: an uncontained blocking helper survives parent "
                "termination beyond 2000 ms (" + label + ")");
       }
-      report("w10 " + label + " helper-exited=" +
-             yesNo(wait == WAIT_OBJECT_0) + " waited-ms=" +
-             std::to_string(wait == WAIT_OBJECT_0 ? waitedMs
-                                                  : kContainmentDeadlineMs));
+      report("w10 " + label + " parent-confirmed=" + yesNo(parentGone) +
+             " helper-exited=" + yesNo(exited) + " ms-since-request=" +
+             std::to_string(exited ? waitedMs : kContainmentDeadlineMs));
     }
     expect(cleanupHostJob(hostJob),
            "w10: every owned fixture is confirmed gone after cleanup (" +
@@ -1510,45 +1626,81 @@ void caseStartupInterruption() {
     const bool paused = launched && awaitParentLine(parent, "paused", line);
     expect(paused, "w11: the parent reaches its pause point (" + label + ")");
     // Wait until the expected helpers exist in the harness job (a helper in
-    // its ready wait is not reported by the blocked parent).
-    JobMembers members;
+    // its ready wait is not reported by the blocked parent). Every snapshot
+    // must be a successful observation with every member classified; the
+    // live parent is the one expected member of another image.
+    JobObservation members;
+    bool observed = false;
     const auto start = std::chrono::steady_clock::now();
     while (paused) {
       closeMembers(members);
       members = openJobMembers(hostJob);
+      if (!members.resolved()) {
+        break;  // a failed mandatory observation is never retried into a pass
+      }
       if (static_cast<int>(members.helpers.size()) >= point.expectedHelpers) {
+        observed = true;
         break;
       }
       if (elapsedMs(start) > kParentLineTimeoutMs) {
+        observed = true;  // observed, but short of the expected helpers
         break;
       }
       Sleep(5);
     }
-    expect(static_cast<int>(members.helpers.size()) == point.expectedHelpers,
+    expect(!paused || (members.ok && observed),
+           "w11: the pause-point membership observation succeeded (" + label +
+               ")");
+    expect(!paused || members.unresolved == 0,
+           "w11: every harness-job member was identified at the pause point (" +
+               label + ")");
+    expect(observed && members.others == 1 &&
+               static_cast<int>(members.helpers.size()) ==
+                   point.expectedHelpers,
            "w11: the expected helpers exist at the pause point (" + label +
                ")");
-    bool allExited = true;
+    bool contained = false;
+    DeadlineObservation after;
+    bool parentGone = false;
     if (paused) {
-      expect(terminateParentConfirmed(parent),
-             "w11: the parent's termination is confirmed (" + label + ")");
-      const auto killedAt = std::chrono::steady_clock::now();
+      const auto deadline = containmentDeadlineFromNow();
+      parentGone = terminateParentBy(parent, deadline);
+      expect(parentGone, "w11: the parent's termination is confirmed within "
+                         "the containment deadline (" + label + ")");
+      bool allExited = parentGone;
       for (HANDLE helper : members.helpers) {
-        const long long remaining =
-            kContainmentDeadlineMs - elapsedMs(killedAt);
-        if (WaitForSingleObject(helper, static_cast<DWORD>(
-                                            remaining > 0 ? remaining : 0)) !=
-            WAIT_OBJECT_0) {
+        if (!waitUntilDeadline(helper, deadline)) {
           allExited = false;
         }
       }
-      expect(allExited,
-             "w11: no helper survives 2000 ms after the parent is terminated "
-             "at the pause point (" + label + ")");
+      // Mandatory job observation inside the same deadline: nothing live,
+      // nothing unresolved, and every query succeeded.
+      after = observeUntilDeadline(hostJob, deadline);
+      // Containment at this point also needs the pause-point snapshot to
+      // have been a resolved observation of the expected helpers.
+      contained = members.resolved() && observed && allExited &&
+                  containmentObserved(parentGone, after);
+      expect(after.failedQueries == 0,
+             "w11: every post-termination membership observation succeeded (" +
+                 label + ")");
+      expect(after.last.unresolved == 0,
+             "w11: no harness-job member remained unresolved after "
+             "termination (" + label + ")");
+      expect(contained,
+             "w11: no helper survives 2000 ms after the parent termination "
+             "request at the pause point (" + label + ")");
     }
+    // Cleanup of owned fixtures is separate and never changes the verdict.
+    const bool cleaned = cleanupHostJob(hostJob);
     report("w11 pause-point=" + label + " helpers=" +
-           std::to_string(members.helpers.size()) + " all-exited=" +
-           yesNo(paused && allExited));
-    expect(cleanupHostJob(hostJob),
+           std::to_string(members.helpers.size()) + " observation=" +
+           (members.resolved() && after.failedQueries == 0 &&
+                    after.last.unresolved == 0
+                ? "ok"
+                : "failed") +
+           " contained=" + yesNo(contained) +
+           " cleanup=" + (cleaned ? "ok" : "failed"));
+    expect(cleaned,
            "w11: every owned fixture is confirmed gone after cleanup (" +
                label + ")");
     closeMembers(members);
@@ -1559,6 +1711,17 @@ void caseStartupInterruption() {
 
 // ---------------------------------------------------------------------------
 // W11: T-R2-01-8 empirical CreateProcess interruption campaign.
+//
+// The test-only phase observer (shared mapping: [0] marker, [1] attempt
+// sequence) brackets each contained CreateProcessA call: marker 1 is stored
+// immediately before the call (after the attempt sequence is incremented)
+// and marker 2 immediately after it returns. A final marker of 1 means the
+// pre-call marker of the final attempt was written and its post-call marker
+// was not; it does not prove the parent's instruction pointer was inside
+// CreateProcessA, nor identify a kernel stage. The attempt sequence read at
+// targeting and after the kill tells whether both refer to the same launch
+// attempt. Job association counts are aggregate and do not establish
+// per-attempt ordering. Empirical evidence only: no atomicity claim (R2-R1).
 // ---------------------------------------------------------------------------
 int gIterations = 1000;
 
@@ -1577,16 +1740,25 @@ void caseCreateProcessCampaign() {
     CloseHandle(mapping);
     return;
   }
+  volatile long* const attempt = phase + 1;
   constexpr unsigned kSeed = 0x4c564bu;
   std::mt19937 random(kSeed);
   std::uniform_int_distribution<int> delay(0, 20);
   std::uniform_int_distribution<int> spin(0, 20000);
-  int inside = 0;
-  int childAssociatedInside = 0;
-  int elsewhere = 0;
+  int preCallSameAttempt = 0;
+  int preCallChangedAttempt = 0;
+  int postCallMarker = 0;
+  int otherMarker = 0;
+  int targetingTimeouts = 0;
+  int associationCountIncreased = 0;
+  int observedIterations = 0;
+  int failedObservations = 0;  // iterations with a failed mandatory observation
+  int failedQueries = 0;
+  int parentUnconfirmed = 0;
   int survivors = 0;
-  int unidentifiedTotal = 0;
-  int observationFailures = 0;
+  int unexpectedLive = 0;
+  int unresolved = 0;
+  int setupFailures = 0;
   int cleanupFailures = 0;
   int completed = 0;
   const std::string role =
@@ -1595,65 +1767,87 @@ void caseCreateProcessCampaign() {
   for (int i = 0; i < gIterations; ++i) {
     HANDLE hostJob = createHostJob({});
     if (hostJob == nullptr) {
-      ++observationFailures;
+      ++setupFailures;
       break;
     }
     InterlockedExchange(phase, 0);
+    InterlockedExchange(attempt, 0);
     OwnedParent parent;
     std::string line;
     if (!launchParent(hostJob, role, mapping, parent) ||
         !awaitParentLine(parent, "looping", line)) {
-      ++observationFailures;
-      cleanupHostJob(hostJob);
+      ++setupFailures;
+      if (!cleanupHostJob(hostJob)) {
+        ++cleanupFailures;
+      }
       closeParent(parent);
       CloseHandle(hostJob);
       break;
     }
     Sleep(static_cast<DWORD>(delay(random)));
-    // Targeting: wait (bounded) until the parent is inside a contained
-    // CreateProcessA call, then spin a random short time before the kill, so
-    // the kill lands at varying points of the call. The final phase value,
-    // read after the parent's death is confirmed, classifies each kill.
+    // Targeting: wait (bounded) for a pre-call marker and record the
+    // attempt it belongs to (the sequence is unchanged around the marker
+    // read), then spin a random short time before the kill.
+    long targetAttempt = 0;
     const auto targetStart = std::chrono::steady_clock::now();
-    while (InterlockedCompareExchange(phase, 0, 0) != 1 &&
-           elapsedMs(targetStart) < 1000) {
+    while (elapsedMs(targetStart) < 1000) {
+      const long before = InterlockedCompareExchange(attempt, 0, 0);
+      const long marker = InterlockedCompareExchange(phase, 0, 0);
+      const long after = InterlockedCompareExchange(attempt, 0, 0);
+      if (marker == 1 && before == after) {
+        targetAttempt = before;
+        break;
+      }
       YieldProcessor();
     }
-    const long long totalAtEntry = jobTotalProcesses(hostJob);
+    if (targetAttempt == 0) {
+      ++targetingTimeouts;
+    }
+    const long long totalAtTarget = jobTotalProcesses(hostJob);
     const int spins = spin(random);
     for (int s = 0; s < spins; ++s) {
       YieldProcessor();
     }
-    if (!terminateParentConfirmed(parent)) {
-      ++observationFailures;
+    // One containment deadline from immediately before the termination
+    // request: parent confirmation and helper observation both inside it.
+    const auto deadline = containmentDeadlineFromNow();
+    const bool parentGone = terminateParentBy(parent, deadline);
+    if (!parentGone) {
+      ++parentUnconfirmed;
     }
-    const long long finalPhase = InterlockedCompareExchange(phase, 0, 0);
-    if (finalPhase == 1) {
-      ++inside;
-      // A process was associated with the harness job after the call was
-      // entered: the interrupted call had already created the child.
-      if (totalAtEntry >= 0 && jobTotalProcesses(hostJob) > totalAtEntry) {
-        ++childAssociatedInside;
+    // Markers are final once the parent's death is confirmed.
+    const long finalMarker = InterlockedCompareExchange(phase, 0, 0);
+    const long finalAttempt = InterlockedCompareExchange(attempt, 0, 0);
+    if (finalMarker == 1) {
+      if (targetAttempt != 0 && finalAttempt == targetAttempt) {
+        ++preCallSameAttempt;
+      } else {
+        ++preCallChangedAttempt;
       }
+    } else if (finalMarker == 2) {
+      ++postCallMarker;
     } else {
-      ++elsewhere;
+      ++otherMarker;
     }
-    // Observation: every process below the harness job at the deadline.
-    const auto killedAt = std::chrono::steady_clock::now();
-    int live = 0;
-    int unidentified = 0;
-    for (;;) {
-      live = liveHelpers(hostJob, &unidentified);
-      if ((live == 0 && unidentified == 0) ||
-          elapsedMs(killedAt) >= kContainmentDeadlineMs) {
-        break;
-      }
-      Sleep(5);
+    const long long totalAfter = jobTotalProcesses(hostJob);
+    if (totalAtTarget >= 0 && totalAfter > totalAtTarget) {
+      ++associationCountIncreased;  // aggregate; not per-attempt ordering
     }
-    if (live > 0) {
-      survivors += live;
+    // Mandatory observation of every process below the harness job.
+    const DeadlineObservation observation =
+        observeUntilDeadline(hostJob, deadline);
+    failedQueries += observation.failedQueries;
+    if (observation.failedQueries > 0 || !observation.last.ok) {
+      ++failedObservations;
+    } else {
+      ++observedIterations;
     }
-    unidentifiedTotal += unidentified;
+    if (!containmentObserved(parentGone, observation)) {
+      survivors += observation.last.liveHelpers;
+      unexpectedLive += observation.last.others;
+      unresolved += observation.last.unresolved;
+    }
+    // Cleanup of owned fixtures: separate, never part of the verdict.
     if (!cleanupHostJob(hostJob)) {
       ++cleanupFailures;
     }
@@ -1667,22 +1861,110 @@ void caseCreateProcessCampaign() {
   test_seam::setWindowsLaunchPhaseObserver(nullptr);
   UnmapViewOfFile(const_cast<long*>(phase));
   CloseHandle(mapping);
-  expect(observationFailures == 0 && completed == gIterations,
-         "t-r2-01-8: every iteration was observed");
+  expect(setupFailures == 0 && completed == gIterations,
+         "t-r2-01-8: every requested iteration completed");
+  expect(failedObservations == 0 && failedQueries == 0 &&
+             observedIterations == completed,
+         "t-r2-01-8: every post-termination membership observation succeeded");
+  expect(parentUnconfirmed == 0,
+         "t-r2-01-8: every parent termination was confirmed within the "
+         "containment deadline");
+  expect(unresolved == 0 && unexpectedLive == 0,
+         "t-r2-01-8: no harness-job member remained unresolved or "
+         "unaccounted for");
+  expect(survivors == 0,
+         "t-r2-01-8: no helper survived 2000 ms after a parent termination "
+         "request");
   expect(cleanupFailures == 0,
          "t-r2-01-8: every created fixture was confirmed gone after cleanup");
-  expect(survivors == 0 && unidentifiedTotal == 0,
-         "t-r2-01-8: no helper survived 2000 ms after a parent kill");
-  report("t-r2-01-8 iterations=" + std::to_string(completed) + " requested=" +
-         std::to_string(gIterations) + " seed=" + std::to_string(kSeed) +
-         " kills-inside-createprocess=" + std::to_string(inside) +
-         " kills-inside-after-child-association=" +
-         std::to_string(childAssociatedInside) +
-         " kills-elsewhere=" + std::to_string(elsewhere) + " survivors=" +
-         std::to_string(survivors) + " unidentified=" +
-         std::to_string(unidentifiedTotal) + " observation-failures=" +
-         std::to_string(observationFailures) + " cleanup-failures=" +
+  report("t-r2-01-8 requested=" + std::to_string(gIterations) +
+         " completed=" + std::to_string(completed) + " seed=" +
+         std::to_string(kSeed) + " kills-with-pre-call-marker-same-attempt=" +
+         std::to_string(preCallSameAttempt) +
+         " kills-with-pre-call-marker-changed-attempt=" +
+         std::to_string(preCallChangedAttempt) +
+         " kills-with-post-call-marker=" + std::to_string(postCallMarker) +
+         " kills-with-other-marker=" + std::to_string(otherMarker) +
+         " targeting-timeouts=" + std::to_string(targetingTimeouts) +
+         " job-association-count-increased=" +
+         std::to_string(associationCountIncreased) +
+         " observed=" + std::to_string(observedIterations) +
+         " failed-observations=" + std::to_string(failedObservations) +
+         " failed-queries=" + std::to_string(failedQueries) +
+         " parent-unconfirmed=" + std::to_string(parentUnconfirmed) +
+         " survivors=" + std::to_string(survivors) + " unexpected-live=" +
+         std::to_string(unexpectedLive) + " unresolved=" +
+         std::to_string(unresolved) + " cleanup-failures=" +
          std::to_string(cleanupFailures) + " (empirical, not a proof)");
+}
+
+// ---------------------------------------------------------------------------
+// F01: deterministic observation-to-verdict and deadline-boundary checks.
+// ---------------------------------------------------------------------------
+void caseObservationVerdict() {
+  DeadlineObservation clean;
+  clean.last.ok = true;
+  clean.contained = true;
+  expect(containmentObserved(true, clean),
+         "ov: a successful empty observation is containment");
+  expect(!containmentObserved(false, clean),
+         "ov: an unconfirmed parent termination is never containment");
+  DeadlineObservation failedQuery;  // ok=false, empty collections
+  expect(!failedQuery.last.empty() && !containmentObserved(true, failedQuery),
+         "ov: a failed membership query is never an empty job");
+  DeadlineObservation recovered = clean;
+  recovered.failedQueries = 1;
+  recovered.contained = false;
+  expect(!containmentObserved(true, recovered),
+         "ov: a failed query earlier in the deadline is never containment");
+  DeadlineObservation unresolvedMember = clean;
+  unresolvedMember.last.unresolved = 1;
+  unresolvedMember.contained = false;
+  expect(!containmentObserved(true, unresolvedMember),
+         "ov: an unresolved member is never containment");
+  DeadlineObservation unexpectedMember = clean;
+  unexpectedMember.last.others = 1;
+  unexpectedMember.contained = false;
+  expect(!containmentObserved(true, unexpectedMember),
+         "ov: an unexpected live member is never containment");
+
+  // The real observation path under an injected query failure.
+  HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  expect(job != nullptr, "ov: the probe job is created");
+  if (job != nullptr) {
+    const JobCount real = countJobMembers(job);
+    expect(real.empty(), "ov: an empty job is observed as empty");
+    gObservationFault = ObservationFault::QueryFailure;
+    const JobCount injected = countJobMembers(job);
+    const DeadlineObservation polled = observeUntilDeadline(
+        job, Clock::now() + std::chrono::milliseconds(30));
+    gObservationFault = ObservationFault::None;
+    expect(!injected.ok && !injected.empty(),
+           "ov: an injected query failure is not observed as empty");
+    expect(polled.failedQueries > 0 && !containmentObserved(true, polled),
+           "ov: an injected query failure fails the deadline observation");
+    CloseHandle(job);
+  }
+
+  // Deadline boundaries.
+  HANDLE signaled = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+  HANDLE unsignaled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  expect(signaled != nullptr && unsignaled != nullptr,
+         "ov: the boundary events are created");
+  if (signaled != nullptr && unsignaled != nullptr) {
+    expect(!waitUntilDeadline(signaled, Clock::now()),
+           "ov: a signal is not counted once the deadline has been reached");
+    expect(waitUntilDeadline(signaled,
+                             Clock::now() + std::chrono::milliseconds(50)),
+           "ov: a signal before the deadline is counted");
+    const auto deadline = Clock::now() + std::chrono::milliseconds(30);
+    expect(!waitUntilDeadline(unsignaled, deadline) && Clock::now() >= deadline,
+           "ov: an absent signal is reported only once the deadline is "
+           "reached");
+  }
+  if (signaled != nullptr) CloseHandle(signaled);
+  if (unsignaled != nullptr) CloseHandle(unsignaled);
+  report("observation-verdict checks=ok");
 }
 
 // ---------------------------------------------------------------------------
@@ -1742,7 +2024,11 @@ void caseHostJob() {
     }
     int helpersInHost = 0;
     if (started) {
-      helpersInHost = liveHelpers(hostJob);
+      const JobCount count = countJobMembers(hostJob);
+      expect(count.ok && count.unresolved == 0,
+             "w12: the host-job membership observation succeeded (" + label +
+                 ")");
+      helpersInHost = count.liveHelpers;
     }
     if (reported) {
       DWORD written = 0;
@@ -1947,6 +2233,7 @@ const CaseEntry kCases[] = {
     {"startup-interruption", caseStartupInterruption},
     {"createprocess-campaign", caseCreateProcessCampaign},
     {"host-job", caseHostJob},
+    {"observation-verdict", caseObservationVerdict},
 };
 
 }  // namespace
@@ -1956,10 +2243,11 @@ int main(int argc, char** argv) {
     gHelperPath = argv[1];
     return runParentRole(argc, argv);
   }
-  if ((argc != 4 && argc != 6) || std::string(argv[2]) != "--case") {
+  if (argc < 4 || argc % 2 != 0 || std::string(argv[2]) != "--case") {
     std::cerr << "[helper-windows-job-smoke] usage: "
                  "lvk-helper-windows-job-smoke <synthetic-helper> --case <name> "
-                 "[--iterations N]\n";
+                 "[--iterations N] [--observation-fault query-failure|"
+                 "unresolved-member]\n";
     return 2;
   }
   gHelperPath = argv[1];
@@ -1971,14 +2259,24 @@ int main(int argc, char** argv) {
     return 2;
   }
   gSelfPath = self;
-  if (argc == 6) {
-    if (std::string(argv[4]) != "--iterations") {
+  for (int i = 4; i + 1 < argc; i += 2) {
+    const std::string option = argv[i];
+    const std::string value = argv[i + 1];
+    if (option == "--iterations") {
+      gIterations = std::atoi(value.c_str());
+      if (gIterations < 1 || gIterations > 100000) {
+        std::cerr << "[helper-windows-job-smoke] invalid iteration count\n";
+        return 2;
+      }
+    } else if (option == "--observation-fault" && value == "query-failure") {
+      // Test-only negative control: every membership query fails.
+      gObservationFault = ObservationFault::QueryFailure;
+    } else if (option == "--observation-fault" &&
+               value == "unresolved-member") {
+      // Test-only negative control: every listed member is uninspectable.
+      gObservationFault = ObservationFault::UnresolvedMember;
+    } else {
       std::cerr << "[helper-windows-job-smoke] unknown option\n";
-      return 2;
-    }
-    gIterations = std::atoi(argv[5]);
-    if (gIterations < 1 || gIterations > 100000) {
-      std::cerr << "[helper-windows-job-smoke] invalid iteration count\n";
       return 2;
     }
   }

@@ -1162,6 +1162,7 @@ LaunchResult platformLaunch(
   volatile long* const launchPhase =
       contained ? g_windowsLaunchPhaseObserver.load() : nullptr;
   if (launchPhase != nullptr) {
+    InterlockedIncrement(launchPhase + 1);  // attempt sequence first
     InterlockedExchange(launchPhase, 1);
   }
 #endif

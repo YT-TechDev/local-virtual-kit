@@ -830,7 +830,17 @@ Status: AL-0, dormant. E0c-W implements the Windows containment component of Pha
 
 ### 16.4 Qualification
 
-`lvk-helper-windows-job-smoke` (Windows only) runs one case per process under `tools/check-native-windows-job.mjs`, with a finite watchdog. A run also checks that no `lvk-synthetic-helper` process survives it. The cases:
+`lvk-helper-windows-job-smoke` (Windows only) runs one case per process under `tools/check-native-windows-job.mjs`, with a finite watchdog. A run also checks that no `lvk-synthetic-helper` process survives it. That image-name count is supplementary: it never replaces the owned identity and Job-membership evidence, nothing is terminated by image name, and an unavailable count fails the run.
+
+Observation and deadline semantics (E0c-W-R1):
+
+- A harness-job observation succeeds only when the membership query succeeds. A failed query is never an observed empty job.
+- Each listed member is classified as gone (no such process, or already exited), reused (confirmed not a member), a helper, another live image (counted, never discarded), or unresolved (any open, membership, or image inspection failure of a member not established to be gone).
+- Containment after a parent termination needs a confirmed parent exit and a successful observation with no live helper, no other live member, and nothing unresolved. Any failed query inside the deadline also fails it.
+- One monotonic 2000 ms deadline starts immediately before the parent termination request. It covers the parent's confirmation and the helper observation, and is never restarted. A signal counts only when observed by a wait that ended no later than the deadline. This is not a hard real-time guarantee.
+- Cleanup of owned fixtures (terminating the harness job and confirming it empty) runs separately afterwards. Its success never changes a containment or observation result.
+
+The cases:
 
 - W01 `default-policy`: the default lifecycle, one attribute, the exact `HANDLE_LIST`, and no holder preparation. A prepared holder leaves the default path unassigned.
 - W02 `job-holder` and `setup-concurrent`: exactly one job across 16 concurrent preparations; the HANDLE is not inheritable and `KILL_ON_JOB_CLOSE` is the only limit flag, with no breakaway and no UI restriction; the HANDLE is still open after ordinary operation.
@@ -850,13 +860,24 @@ Status: AL-0, dormant. E0c-W implements the Windows containment component of Pha
 - W09 `concurrent-failure-isolation` (T-F03-5, Windows part): reserve, `JOB_LIST`, and membership failures (released and transferred) are each injected on one lane. The healthy lane starts verified and stays functional, lane accounting is exact, and no writer reservation remains.
 - W10 `parent-termination`:
   - An owned parent runs inside a harness job and holds a contained blocking helper that ignores stop and EOF.
-  - The harness opens the actual helper handle, confirms the parent's termination, and then waits on the helper's handle. The helper exits within 2000 ms (observed 0–1 ms) on both lanes.
-  - Negative control: an uncontained helper survives past 2000 ms.
-- W11 `startup-interruption`: the parent is killed at four points: after job setup, during the Face ready wait, after Face READY, and during the UpperBody ready wait. No helper survives 2000 ms.
+  - The harness opens the actual helper handle, requests the parent's termination, and then confirms the parent's exit and waits on the helper's handle within one deadline. The helper exits within 2000 ms of the request on both lanes.
+  - Negative control: an uncontained helper is still alive when the deadline is reached.
+- W11 `startup-interruption`: the parent is killed at four points: after job setup, during the Face ready wait, after Face READY, and during the UpperBody ready wait.
+  - The pause-point snapshot must be a successful, fully resolved observation with the expected helpers and the live parent as the only other member. This includes the point with zero expected helpers.
+  - After the termination request, the helpers' handles and a mandatory job observation must show containment within the same deadline.
 - W11 `createprocess-campaign` (T-R2-01-8):
-  - 1000 iterations with seed 5002827. The kill is targeted at the parent's contained `CreateProcessA` call.
-  - Kills landing inside the call: 1000 (999 in an earlier run). Of these, 826 came after the child had been associated with the harness job (822 in the earlier run).
-  - Survivors 0, unidentified 0, observation failures 0, cleanup failures 0.
+  - 1000 iterations with seed 5002827. The kill is aimed at the parent's contained `CreateProcessA` call.
+  - Instrumentation: a test-only observer increments an attempt sequence and stores a pre-call marker immediately before the call, and stores a post-call marker immediately after it returns.
+    - The markers bracket the API call. A final pre-call marker means that the post-call marker of that attempt was not observed. It does not identify an instruction or a kernel stage.
+    - The attempt sequence read when the kill is aimed and after the parent's death shows whether both refer to the same launch attempt.
+    - Job association counts are aggregate and do not establish per-attempt ordering.
+  - Revised run (E0c-W-R1, local Windows 11):
+    - 1000 of 1000 iterations completed and were observed.
+    - 989 kills with the pre-call marker of the same attempt, 0 with a changed attempt, 11 with the post-call marker, and 0 with another marker. Targeting timeouts: 0.
+    - The job association count increased after aiming in 784 iterations.
+    - Failed observations 0, failed queries 0, unconfirmed parents 0, survivors 0, unexpected live members 0, unresolved members 0, cleanup failures 0.
+  - Earlier runs (before E0c-W-R1) reported "kills inside the call" and "after child association". That wording overstated what the markers show and is withdrawn.
+  - The runner rejects a campaign report that does not account for every iteration exactly once or that shows any failure count.
   - This is empirical coverage, not proof. Atomicity of `CreateProcess` with respect to termination is not claimed (residual R2-R1).
 - W12 `host-job`, with the parent inside a host job:
   - Basic nesting: verified.
@@ -878,7 +899,13 @@ Status: AL-0, dormant. E0c-W implements the Windows containment component of Pha
   - MW07: an early release instead of transfer (W07).
   - MW08: `HANDLE_LIST` isolation removed (W08).
   - MW09: the job HANDLE duplicated (WS03).
-- The Native CI job `windows-job-containment` runs the structural checks, every case (including the 1000-iteration campaign), and the negative-control campaign. All existing jobs are kept.
+- `observation-verdict` (F01) checks the verdict and deadline rules deterministically. It covers a failed query, a recovered query, unresolved or unexpected members, an unconfirmed parent, an injected query failure on the real observation path, and the deadline boundary.
+- Observation controls MO01–MO03 use the smoke's test-only `--observation-fault` on the real observation path. Each must fail through its intended assertion while its report shows that fixture cleanup succeeded:
+  - MO01: a failed membership query in the campaign.
+  - MO02: a failed membership query at the zero-expected-helper pause point.
+  - MO03: unresolved member identities at the pause points.
+- `--report-self-test` checks the campaign-report classification on fixed vectors.
+- The Native CI job `windows-job-containment` runs the structural checks, every case (including the 1000-iteration campaign), the observation controls and report self-test, and the negative-control campaign. All existing jobs are kept.
 
 ### 16.5 Limits and deferrals
 
