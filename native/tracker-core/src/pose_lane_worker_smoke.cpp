@@ -1458,7 +1458,7 @@ int casePublicationExpiry(const Harness& h) {
   std::unique_ptr<PoseLaneWorker> worker =
       createWorker(*decision, h, kScriptNormal, "publication-expiry");
   if (!worker) return report("publication-expiry", "worker=none");
-  const UpperBodySchedulePolicy& policy = worker->policy();
+  const UpperBodySchedulePolicy policy = worker->policy();
   const std::int64_t p = policy.periodNs();
   const std::int64_t e = policy.expiryNs();
   TestClock clock;
@@ -1792,7 +1792,7 @@ int caseFrameLifetime(const Harness& h) {
   expect(peak <= 3,
          "t-f05-3: at most three live CapturedFrames (capture, pending, "
          "in-flight)");
-  const UpperBodyRegionCounters& cc = worker->captureCounters();
+  const UpperBodyRegionCounters cc = worker->captureCounters();
   const std::optional<UpperBodyRegionCounters> wc =
       worker->workerCountersAfterJoin();
   expect(cc.superseded > 0, "t-f05-3: pending replacement was exercised");
@@ -1882,7 +1882,7 @@ int caseGrid(const Harness& h) {
       ++expectedRateSkips;
     }
   }
-  const UpperBodyRegionCounters& cc = worker->captureCounters();
+  const UpperBodyRegionCounters cc = worker->captureCounters();
   expect(mismatches == 0,
          "t-f05-5: every gate decision and missedTicks equals the literal "
          "grid formula");
@@ -1940,7 +1940,7 @@ int caseSaturation(const Harness& h) {
            "saturation: exchange published");
   }
   stopAndJoin(*worker, "saturation");
-  const UpperBodyRegionCounters& cc = worker->captureCounters();
+  const UpperBodyRegionCounters cc = worker->captureCounters();
   const std::optional<UpperBodyRegionCounters> wc =
       worker->workerCountersAfterJoin();
   expect(cc.offered == cap && cc.skippedRate == cap,
