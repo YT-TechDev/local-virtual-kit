@@ -71,6 +71,7 @@ const TARGET_SOURCES = [
   "src/pose_lane_worker_smoke.cpp",
   "src/region_fusion.cpp",
 ];
+const SANITIZED = process.argv.includes("--sanitized");
 const HOST =
   process.platform === "win32"
     ? "windows"
@@ -1064,6 +1065,16 @@ async function evaluate(smoke, helper, kase, watchdogMs) {
       findings.push(`sanitizer: ${line.slice(0, 200)}`);
     }
   }
+  // --sanitized only: the smoke's own stderr carries assertion lines and
+  // sanitizer reports (helper stderr is discarded by the session), so a
+  // bounded excerpt is shown for an abnormal exit to make CI diagnosable.
+  if (SANITIZED && !normal && !result.timedOut) {
+    const excerpt = lines(result.stderr)
+      .filter((line) => !line.startsWith(FAIL_PREFIX))
+      .slice(0, 80)
+      .map((line) => `stderr: ${line.slice(0, 240)}`);
+    findings.push(...(excerpt.length > 0 ? excerpt : ["stderr: (empty)"]));
+  }
   if (result.code === EXIT_NOT_APPLICABLE) {
     return {
       findings,
@@ -1133,7 +1144,10 @@ async function runPositive(smoke, helper, only, repeat, watchdogMs) {
         watchdogMs,
       );
       if (findings.length > 0) {
-        fail(`${kase.name} (${kase.covers.join(",")})`, findings.slice(0, 12));
+        fail(
+          `${kase.name} (${kase.covers.join(",")})`,
+          findings.slice(0, SANITIZED ? 100 : 12),
+        );
       }
       if (notApplicable) {
         console.log(`${PREFIX} ${kase.name} not-run (host=${HOST})`);
@@ -1263,9 +1277,7 @@ const helper = resolve(helperArgument);
 if (!existsSync(smoke) || !existsSync(helper)) {
   fail("the smoke or the synthetic helper does not exist");
 }
-const watchdogMs = flags.includes("--sanitized")
-  ? SANITIZED_WATCHDOG_MS
-  : WATCHDOG_MS;
+const watchdogMs = SANITIZED ? SANITIZED_WATCHDOG_MS : WATCHDOG_MS;
 const detectIndex = flags.indexOf("--expect-detected");
 const onlyIndex = flags.indexOf("--only");
 const repeatIndex = flags.indexOf("--repeat");
