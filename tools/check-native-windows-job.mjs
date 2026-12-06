@@ -214,6 +214,46 @@ const MUTATIONS = {
       },
     ],
   },
+  // E0c-W-R2 deadline controls: each reintroduces one original defect class
+  // in the qualification smoke itself and must be detected by the
+  // deterministic DV assertions of observation-verdict.
+  MD01: {
+    property: "a wait signal completed after the deadline is not qualified",
+    intended: /dv03: /,
+    runtime: ["observation-verdict"],
+    edits: [
+      {
+        file: FILES.smoke,
+        find: "    if (result == WAIT_OBJECT_0) {\n      return completesByDeadline(completed, deadline);\n    }\n",
+        replace:
+          "    if (result == WAIT_OBJECT_0) {\n      (void)completed;\n      return true;\n    }\n",
+      },
+    ],
+  },
+  MD02: {
+    property: "an observation completed after the deadline is not qualified",
+    intended: /dv07: /,
+    runtime: ["observation-verdict"],
+    edits: [
+      {
+        file: FILES.smoke,
+        find: "    if (!completesByDeadline(completed, deadline)) {\n      result.lateObservation = true;\n",
+        replace: "    if (false) {\n      result.lateObservation = true;\n",
+      },
+    ],
+  },
+  MD03: {
+    property: "every failed containment verdict fails the campaign directly",
+    intended: /dv10: /,
+    runtime: ["observation-verdict"],
+    edits: [
+      {
+        file: FILES.smoke,
+        find: "  return verdicts.completed == requested && verdicts.containmentFailures == 0 &&\n         verdicts.containmentSuccesses == verdicts.completed;\n",
+        replace: "  return verdicts.completed == requested;\n",
+      },
+    ],
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -900,6 +940,8 @@ function campaignConsistency(reports, requested) {
     "failed-observations",
     "failed-queries",
     "parent-unconfirmed",
+    "containment-successes",
+    "containment-failures",
     "survivors",
     "unexpected-live",
     "unresolved",
@@ -916,6 +958,10 @@ function campaignConsistency(reports, requested) {
     return "incomplete";
   if (markers !== v.completed) return "marker-accounting";
   if (v.observed !== v.completed) return "unobserved-iterations";
+  // Direct verdict accounting: one containment verdict per iteration.
+  if (v["containment-successes"] + v["containment-failures"] !== v.completed)
+    return "verdict-accounting";
+  if (v["containment-failures"] !== 0) return "containment-failures";
   const zero = [
     "failed-observations",
     "failed-queries",
@@ -999,7 +1045,7 @@ if (args[0] === "--list-mutations") {
 }
 if (args[0] === "--report-self-test") {
   // F02: the campaign-report classification on fixed synthetic lines.
-  const good = `${REPORT_PREFIX}t-r2-01-8 requested=4 completed=4 seed=1 kills-with-pre-call-marker-same-attempt=1 kills-with-pre-call-marker-changed-attempt=1 kills-with-post-call-marker=1 kills-with-other-marker=1 targeting-timeouts=0 job-association-count-increased=1 observed=4 failed-observations=0 failed-queries=0 parent-unconfirmed=0 survivors=0 unexpected-live=0 unresolved=0 cleanup-failures=0 (empirical, not a proof)`;
+  const good = `${REPORT_PREFIX}t-r2-01-8 requested=4 completed=4 seed=1 kills-with-pre-call-marker-same-attempt=1 kills-with-pre-call-marker-changed-attempt=1 kills-with-post-call-marker=1 kills-with-other-marker=1 targeting-timeouts=0 job-association-count-increased=1 observed=4 failed-observations=0 failed-queries=0 parent-unconfirmed=0 containment-successes=4 containment-failures=0 survivors=0 unexpected-live=0 unresolved=0 cleanup-failures=0 (empirical, not a proof)`;
   const vectors = [
     [good, 4, "consistent"],
     [good, 5, "incomplete"],
@@ -1014,6 +1060,25 @@ if (args[0] === "--report-self-test") {
     [good.replace(" observed=4", ""), 4, "missing-field"],
     [`${good} kills-inside-createprocess=1`, 4, "legacy-wording"],
     [`${REPORT_PREFIX}case=x result=ok`, 4, "missing"],
+    // DV12: direct containment-verdict accounting.
+    [
+      good
+        .replace("containment-successes=4", "containment-successes=3")
+        .replace("containment-failures=0", "containment-failures=1"),
+      4,
+      "containment-failures",
+    ],
+    [good.replace(" containment-failures=0", ""), 4, "missing-field"],
+    [
+      good.replace("containment-failures=0", "containment-failures=x"),
+      4,
+      "missing-field",
+    ],
+    [
+      good.replace("containment-successes=4", "containment-successes=3"),
+      4,
+      "verdict-accounting",
+    ],
   ];
   let failures = 0;
   for (const [line, requested, expected] of vectors) {

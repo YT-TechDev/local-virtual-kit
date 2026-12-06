@@ -493,7 +493,7 @@ jobs:
           bin=native/tracker-core/build/Release
           candidate="native/tracker-core/src/helper_process_session.cpp native/tracker-core/src/helper_windows_job_smoke.cpp tools/check-native-windows-job.mjs"
           before=$(sha256sum $candidate)
-          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09; do
+          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09 MD01 MD02 MD03; do
             # GNU tar (Git Bash) reads "D:..." as a remote host: use the POSIX form.
             work="$(cygpath -u "$RUNNER_TEMP")/windows-job-$mutation"
             mkdir -p "$work"

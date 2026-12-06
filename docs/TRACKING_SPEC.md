@@ -837,7 +837,12 @@ Observation and deadline semantics (E0c-W-R1):
 - A harness-job observation succeeds only when the membership query succeeds. A failed query is never an observed empty job.
 - Each listed member is classified as gone (no such process, or already exited), reused (confirmed not a member), a helper, another live image (counted, never discarded), or unresolved (any open, membership, or image inspection failure of a member not established to be gone).
 - Containment after a parent termination needs a confirmed parent exit and a successful observation with no live helper, no other live member, and nothing unresolved. Any failed query inside the deadline also fails it.
-- One monotonic 2000 ms deadline starts immediately before the parent termination request. It covers the parent's confirmation and the helper observation, and is never restarted. A signal counts only when observed by a wait that ended no later than the deadline. This is not a hard real-time guarantee.
+- One absolute monotonic (`steady_clock`) 2000 ms deadline starts immediately before the parent termination request. It covers the parent's confirmation, the helpers' exit, and the mandatory membership observation. It is never restarted, extended, or rounded. This is not a hard real-time guarantee.
+- Deadline boundaries (E0c-W-R2), compared at full clock precision, never on truncated milliseconds:
+  - A qualified wait or observation starts strictly before the deadline. Nothing starts at or after it.
+  - It is accepted only when its completion time, taken after it returns, is no later than the deadline. Completion exactly at the deadline is accepted; any later completion, including a sub-millisecond overrun, is rejected.
+  - `WAIT_FAILED`, `WAIT_ABANDONED`, and unexpected wait results are never success. Each wait's timeout is the remaining time rounded up to whole milliseconds, so the loop never spins; the completion check rejects a wait that returns late.
+  - A late observation never establishes containment. Its failed query is still counted, and the absence of a timely observation is recorded explicitly.
 - Cleanup of owned fixtures (terminating the harness job and confirming it empty) runs separately afterwards. Its success never changes a containment or observation result.
 
 The cases:
@@ -877,7 +882,9 @@ The cases:
     - The job association count increased after aiming in 784 iterations.
     - Failed observations 0, failed queries 0, unconfirmed parents 0, survivors 0, unexpected live members 0, unresolved members 0, cleanup failures 0.
   - Earlier runs (before E0c-W-R1) reported "kills inside the call" and "after child association". That wording overstated what the markers show and is withdrawn.
-  - The runner rejects a campaign report that does not account for every iteration exactly once or that shows any failure count.
+  - Each completed iteration records exactly one containment verdict (`containment-successes` / `containment-failures`, E0c-W-R2). The campaign passes only when every requested iteration has a successful verdict; zero survivor, unresolved, or cleanup counts are never a substitute.
+  - Revised run (E0c-W-R2, local Windows 11): 1000 of 1000 iterations completed and were observed. Containment verdicts: 1000 successes and 0 failures. Markers: pre-call with the same attempt 999, pre-call with a changed attempt 0, post-call 1, other 0. The association count increased in 821 iterations. Failed observations, failed queries, unconfirmed parents, survivors, unexpected live members, unresolved members, and cleanup failures: all 0.
+  - The runner rejects a campaign report that does not account for every iteration exactly once, whose verdict counts do not reconcile with completed iterations, or that shows any failure count, including any containment failure.
   - This is empirical coverage, not proof. Atomicity of `CreateProcess` with respect to termination is not claimed (residual R2-R1).
 - W12 `host-job`, with the parent inside a host job:
   - Basic nesting: verified.
@@ -899,12 +906,20 @@ The cases:
   - MW07: an early release instead of transfer (W07).
   - MW08: `HANDLE_LIST` isolation removed (W08).
   - MW09: the job HANDLE duplicated (WS03).
-- `observation-verdict` (F01) checks the verdict and deadline rules deterministically. It covers a failed query, a recovered query, unresolved or unexpected members, an unconfirmed parent, an injected query failure on the real observation path, and the deadline boundary.
+- `observation-verdict` (F01) checks the verdict and deadline rules deterministically. It covers a failed query, a recovered query, unresolved or unexpected members, an unconfirmed parent, an injected query failure on the real observation path, and the deadline boundary. Since E0c-W-R2 it also runs DV01–DV11 through the qualification's own `waitUntilDeadline`, `observeUntilDeadline`, `containmentObserved`, and campaign-verdict functions, using scripted time sources so that boundaries do not depend on scheduler timing:
+  - DV01–DV04 cover waits: a signal before the deadline, exactly at it, after it (1 ms, 1 µs, and one clock tick late), and a wait that would start at or after it. They also check timeout and failed, abandoned, or unexpected results.
+  - DV05–DV08 cover observations in the same way, including a late failed query.
+  - DV09: a parent confirmation that consumes the whole deadline allows no qualified observation.
+  - DV10–DV11: a failed verdict with zero survivor and unresolved counts fails the campaign, and successful cleanup leaves it failed.
 - Observation controls MO01–MO03 use the smoke's test-only `--observation-fault` on the real observation path. Each must fail through its intended assertion while its report shows that fixture cleanup succeeded:
   - MO01: a failed membership query in the campaign.
   - MO02: a failed membership query at the zero-expected-helper pause point.
   - MO03: unresolved member identities at the pause points.
-- `--report-self-test` checks the campaign-report classification on fixed vectors.
+- `--report-self-test` checks the campaign-report classification on fixed vectors. DV12 adds a nonzero, missing, malformed, or unreconciled containment-failure result.
+- Deadline controls MD01–MD03 (isolated mutations of the smoke, run like MW01–MW08) each reintroduce one original defect class and must be detected by `observation-verdict`:
+  - MD01: no wait-completion deadline check (DV03).
+  - MD02: no observation-completion deadline check (DV07).
+  - MD03: the direct containment-failure count ignored (DV10).
 - The Native CI job `windows-job-containment` runs the structural checks, every case (including the 1000-iteration campaign), the observation controls and report self-test, and the negative-control campaign. All existing jobs are kept.
 
 ### 16.5 Limits and deferrals

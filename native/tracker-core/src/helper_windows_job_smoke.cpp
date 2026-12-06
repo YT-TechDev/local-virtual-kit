@@ -1254,60 +1254,105 @@ JobCount countJobMembers(HANDLE job) {
   return count;
 }
 
-// Containment deadline: one monotonic deadline that starts immediately
-// before the parent termination request and covers the parent's
-// confirmation and the helper observation. Never restarted.
+// Containment deadline: one absolute monotonic deadline that starts
+// immediately before the parent termination request and covers the
+// parent's confirmation, the helpers' exit, and the mandatory membership
+// observation. Never restarted, extended, or rounded.
 using Clock = std::chrono::steady_clock;
 
 Clock::time_point containmentDeadlineFromNow() {
   return Clock::now() + std::chrono::milliseconds(kContainmentDeadlineMs);
 }
 
-// Waits for `handle` without passing `deadline`: true only when a wait whose
-// timeout ended no later than the deadline observed the signal; false once
-// the deadline is reached without it.
-bool waitUntilDeadline(HANDLE handle, Clock::time_point deadline) {
+// Acceptance predicates at full steady_clock precision (no truncated
+// milliseconds): a qualified operation starts strictly before the deadline
+// and completes no later than it.
+bool startsBeforeDeadline(Clock::time_point start, Clock::time_point deadline) {
+  return start < deadline;
+}
+bool completesByDeadline(Clock::time_point completed,
+                         Clock::time_point deadline) {
+  return completed <= deadline;
+}
+
+// Time and observation sources of the deadline-bound operations. The real
+// sources are the defaults; the observation-verdict case substitutes
+// scripted ones to check exact boundaries deterministically through the
+// same functions the qualification uses.
+struct DeadlineSources {
+  Clock::time_point (*now)() = [] { return Clock::now(); };
+  DWORD (*wait)(HANDLE, DWORD) = [](HANDLE handle, DWORD ms) {
+    return WaitForSingleObject(handle, ms);
+  };
+  JobCount (*observe)(HANDLE) = countJobMembers;
+  void (*pause)() = [] { Sleep(5); };
+};
+
+// Waits for `handle` within `deadline`: true only when a wait started
+// strictly before the deadline returned WAIT_OBJECT_0 and its completion
+// time is no later than the deadline. A late signal, WAIT_FAILED,
+// WAIT_ABANDONED, or any unexpected value is never success. Each wait's
+// timeout is the remaining time rounded up to whole milliseconds, so the
+// loop never spins; a wait that returns past the deadline is rejected by
+// the completion check.
+bool waitUntilDeadline(HANDLE handle, Clock::time_point deadline,
+                       const DeadlineSources& sources = {}) {
   for (;;) {
-    const auto now = Clock::now();
-    if (now >= deadline) {
+    const auto start = sources.now();
+    if (!startsBeforeDeadline(start, deadline)) {
       return false;
     }
-    const long long remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    if (WaitForSingleObject(handle, static_cast<DWORD>(remaining)) ==
-        WAIT_OBJECT_0) {
-      return true;
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+        deadline - start);
+    const DWORD result =
+        sources.wait(handle, static_cast<DWORD>(remaining.count()));
+    const auto completed = sources.now();
+    if (result == WAIT_OBJECT_0) {
+      return completesByDeadline(completed, deadline);
+    }
+    if (result != WAIT_TIMEOUT) {
+      return false;
     }
   }
 }
 
-// Mandatory post-termination observation, polled until `deadline`: passes
-// only on a successful observation with nothing live and nothing
-// unresolved. Every failed query is counted; the last observation is
-// returned for accounting.
+// Mandatory post-termination observation, polled within `deadline`. Each
+// observation starts strictly before the deadline; its result counts only
+// if it completed no later than the deadline. Containment needs a timely,
+// successful observation with nothing live and nothing unresolved, and no
+// failed query. Every failed query is counted, timely or not; the last
+// observation is returned for accounting.
 struct DeadlineObservation {
   JobCount last;
   int failedQueries = 0;
+  int timelyObservations = 0;  // completed no later than the deadline
+  bool lateObservation = false;  // one completed after the deadline
   bool contained = false;
 };
 
 DeadlineObservation observeUntilDeadline(HANDLE job,
-                                         Clock::time_point deadline) {
+                                         Clock::time_point deadline,
+                                         const DeadlineSources& sources = {}) {
   DeadlineObservation result;
   for (;;) {
-    result.last = countJobMembers(job);
+    if (!startsBeforeDeadline(sources.now(), deadline)) {
+      return result;  // deadline exhausted: no observation started
+    }
+    result.last = sources.observe(job);
+    const auto completed = sources.now();
     if (!result.last.ok) {
       ++result.failedQueries;
     }
+    if (!completesByDeadline(completed, deadline)) {
+      result.lateObservation = true;
+      return result;  // a late observation never establishes containment
+    }
+    ++result.timelyObservations;
     if (result.last.empty()) {
       result.contained = result.failedQueries == 0;
       return result;
     }
-    if (Clock::now() >= deadline) {
-      return result;
-    }
-    Sleep(5);
+    sources.pause();
   }
 }
 
@@ -1317,7 +1362,38 @@ DeadlineObservation observeUntilDeadline(HANDLE job,
 bool containmentObserved(bool parentConfirmedInDeadline,
                          const DeadlineObservation& observation) {
   return parentConfirmedInDeadline && observation.contained &&
+         !observation.lateObservation && observation.timelyObservations > 0 &&
          observation.failedQueries == 0 && observation.last.empty();
+}
+
+// Direct campaign verdict accounting: every completed iteration records
+// exactly one containment verdict. Cleanup is tallied separately and is
+// never an input to the containment verdict.
+struct CampaignVerdicts {
+  int completed = 0;
+  int containmentSuccesses = 0;
+  int containmentFailures = 0;
+  int cleanupFailures = 0;
+  void record(bool contained, bool cleaned) {
+    ++completed;
+    if (contained) {
+      ++containmentSuccesses;
+    } else {
+      ++containmentFailures;
+    }
+    if (!cleaned) {
+      ++cleanupFailures;
+    }
+  }
+};
+
+// The campaign's containment verdict: every requested iteration completed
+// with a successful containment verdict. Survivor, unresolved, and cleanup
+// counts are not substitutes for it.
+bool campaignContainmentQualified(const CampaignVerdicts& verdicts,
+                                  int requested) {
+  return verdicts.completed == requested && verdicts.containmentFailures == 0 &&
+         verdicts.containmentSuccesses == verdicts.completed;
 }
 
 struct OwnedParent {
@@ -1759,8 +1835,8 @@ void caseCreateProcessCampaign() {
   int unexpectedLive = 0;
   int unresolved = 0;
   int setupFailures = 0;
-  int cleanupFailures = 0;
-  int completed = 0;
+  int setupCleanupFailures = 0;
+  CampaignVerdicts verdicts;  // one containment verdict per iteration
   const std::string role =
       "campaign --phase-mapping " +
       std::to_string(reinterpret_cast<std::uintptr_t>(mapping));
@@ -1778,7 +1854,7 @@ void caseCreateProcessCampaign() {
         !awaitParentLine(parent, "looping", line)) {
       ++setupFailures;
       if (!cleanupHostJob(hostJob)) {
-        ++cleanupFailures;
+        ++setupCleanupFailures;
       }
       closeParent(parent);
       CloseHandle(hostJob);
@@ -1837,30 +1913,31 @@ void caseCreateProcessCampaign() {
     const DeadlineObservation observation =
         observeUntilDeadline(hostJob, deadline);
     failedQueries += observation.failedQueries;
-    if (observation.failedQueries > 0 || !observation.last.ok) {
+    if (observation.failedQueries > 0 || !observation.last.ok ||
+        observation.timelyObservations == 0) {
       ++failedObservations;
     } else {
       ++observedIterations;
     }
-    if (!containmentObserved(parentGone, observation)) {
+    const bool contained = containmentObserved(parentGone, observation);
+    if (!contained) {
       survivors += observation.last.liveHelpers;
       unexpectedLive += observation.last.others;
       unresolved += observation.last.unresolved;
     }
     // Cleanup of owned fixtures: separate, never part of the verdict.
-    if (!cleanupHostJob(hostJob)) {
-      ++cleanupFailures;
-    }
+    verdicts.record(contained, cleanupHostJob(hostJob));
     closeParent(parent);
     CloseHandle(hostJob);
-    ++completed;
-    if (cleanupFailures > 0) {
+    if (verdicts.cleanupFailures > 0) {
       break;  // a fixture could not be accounted for: stop, never continue
     }
   }
   test_seam::setWindowsLaunchPhaseObserver(nullptr);
   UnmapViewOfFile(const_cast<long*>(phase));
   CloseHandle(mapping);
+  const int completed = verdicts.completed;
+  const int cleanupFailures = verdicts.cleanupFailures + setupCleanupFailures;
   expect(setupFailures == 0 && completed == gIterations,
          "t-r2-01-8: every requested iteration completed");
   expect(failedObservations == 0 && failedQueries == 0 &&
@@ -1875,6 +1952,9 @@ void caseCreateProcessCampaign() {
   expect(survivors == 0,
          "t-r2-01-8: no helper survived 2000 ms after a parent termination "
          "request");
+  expect(campaignContainmentQualified(verdicts, gIterations),
+         "t-r2-01-8: every completed iteration has a successful containment "
+         "verdict");
   expect(cleanupFailures == 0,
          "t-r2-01-8: every created fixture was confirmed gone after cleanup");
   report("t-r2-01-8 requested=" + std::to_string(gIterations) +
@@ -1892,10 +1972,159 @@ void caseCreateProcessCampaign() {
          " failed-observations=" + std::to_string(failedObservations) +
          " failed-queries=" + std::to_string(failedQueries) +
          " parent-unconfirmed=" + std::to_string(parentUnconfirmed) +
+         " containment-successes=" +
+         std::to_string(verdicts.containmentSuccesses) +
+         " containment-failures=" +
+         std::to_string(verdicts.containmentFailures) +
          " survivors=" + std::to_string(survivors) + " unexpected-live=" +
          std::to_string(unexpectedLive) + " unresolved=" +
          std::to_string(unresolved) + " cleanup-failures=" +
          std::to_string(cleanupFailures) + " (empirical, not a proof)");
+}
+
+// Scripted deadline sources for DV01-DV11: each now() returns the next
+// scripted time (the last one once exhausted), so exact boundaries are
+// checked without scheduler timing, through the qualification functions.
+std::vector<Clock::time_point> gScriptTimes;
+std::size_t gScriptIndex = 0;
+DWORD gScriptWaitResult = WAIT_OBJECT_0;
+int gScriptWaitCalls = 0;
+JobCount gScriptObservation;
+int gScriptObserveCalls = 0;
+
+DeadlineSources scriptedSources(std::vector<Clock::time_point> times,
+                                DWORD waitResult = WAIT_OBJECT_0) {
+  gScriptTimes = std::move(times);
+  gScriptIndex = 0;
+  gScriptWaitResult = waitResult;
+  gScriptWaitCalls = 0;
+  gScriptObserveCalls = 0;
+  gScriptObservation = JobCount{};
+  gScriptObservation.ok = true;  // a resolved, empty job
+  DeadlineSources sources;
+  sources.now = [] {
+    const std::size_t at = gScriptIndex < gScriptTimes.size()
+                               ? gScriptIndex++
+                               : gScriptTimes.size() - 1;
+    return gScriptTimes[at];
+  };
+  sources.wait = [](HANDLE, DWORD) {
+    ++gScriptWaitCalls;
+    return gScriptWaitResult;
+  };
+  sources.observe = [](HANDLE) {
+    ++gScriptObserveCalls;
+    return gScriptObservation;
+  };
+  sources.pause = [] {};
+  return sources;
+}
+
+void checkDeadlineBoundaries() {
+  using std::chrono::microseconds;
+  using std::chrono::milliseconds;
+  using std::chrono::nanoseconds;
+  const Clock::time_point t0 = Clock::time_point{} + std::chrono::hours(1);
+  const Clock::time_point d = t0 + milliseconds(kContainmentDeadlineMs);
+  HANDLE none = nullptr;  // scripted sources never touch the handle
+
+  // Waits.
+  expect(waitUntilDeadline(none, d, scriptedSources({t0, d - milliseconds(1)})),
+         "dv01: a wait started and signaled before the deadline is qualified");
+  expect(waitUntilDeadline(none, d, scriptedSources({t0, d})),
+         "dv02: a wait signaled exactly at the deadline is qualified");
+  expect(!waitUntilDeadline(none, d, scriptedSources({t0, d + milliseconds(1)})),
+         "dv03: a wait signaled after the deadline is rejected");
+  expect(!waitUntilDeadline(none, d, scriptedSources({t0, d + microseconds(1)})),
+         "dv03: a sub-millisecond late wait signal is rejected");
+  expect(!waitUntilDeadline(none, d, scriptedSources({t0, d + nanoseconds(1)})),
+         "dv03: a one-tick late wait signal is rejected");
+  const bool atDeadline = waitUntilDeadline(none, d, scriptedSources({d}));
+  expect(!atDeadline && gScriptWaitCalls == 0,
+         "dv04: no wait starts at the deadline");
+  const bool pastDeadline =
+      waitUntilDeadline(none, d, scriptedSources({d + nanoseconds(1)}));
+  expect(!pastDeadline && gScriptWaitCalls == 0,
+         "dv04: no wait starts after the deadline");
+  const bool timedOut =
+      waitUntilDeadline(none, d, scriptedSources({t0, d}, WAIT_TIMEOUT));
+  expect(!timedOut && gScriptWaitCalls == 1,
+         "dv04: a timed-out wait does not restart at the deadline");
+  for (DWORD bad : {static_cast<DWORD>(WAIT_FAILED),
+                    static_cast<DWORD>(WAIT_ABANDONED),
+                    static_cast<DWORD>(0x1234)}) {
+    expect(!waitUntilDeadline(none, d,
+                              scriptedSources({t0, d - milliseconds(1)}, bad)),
+           "dv01: a failed, abandoned, or unexpected wait result is never "
+           "success");
+  }
+
+  // Observations.
+  DeadlineObservation dv05 = observeUntilDeadline(
+      none, d, scriptedSources({t0, d - milliseconds(1)}));
+  expect(dv05.contained && containmentObserved(true, dv05),
+         "dv05: a resolved empty observation completed before the deadline "
+         "is containment");
+  DeadlineObservation dv06 =
+      observeUntilDeadline(none, d, scriptedSources({t0, d}));
+  expect(dv06.contained && containmentObserved(true, dv06),
+         "dv06: a resolved empty observation completed exactly at the "
+         "deadline is containment");
+  DeadlineObservation dv07 = observeUntilDeadline(
+      none, d, scriptedSources({t0, d + milliseconds(1)}));
+  expect(!dv07.contained && dv07.lateObservation &&
+             !containmentObserved(true, dv07),
+         "dv07: a resolved empty observation completed after the deadline "
+         "is rejected");
+  DeadlineObservation dv07sub = observeUntilDeadline(
+      none, d, scriptedSources({t0, d + microseconds(1)}));
+  expect(!dv07sub.contained && !containmentObserved(true, dv07sub),
+         "dv07: a sub-millisecond late observation is rejected");
+  DeadlineObservation dv08 = observeUntilDeadline(none, d, scriptedSources({d}));
+  expect(gScriptObserveCalls == 0 && dv08.timelyObservations == 0 &&
+             !containmentObserved(true, dv08),
+         "dv08: no observation starts at or after the deadline");
+  // A late failed query is still counted.
+  DeadlineSources lateFailure =
+      scriptedSources({t0, d + milliseconds(1)});
+  gScriptObservation.ok = false;
+  DeadlineObservation lateFailed = observeUntilDeadline(none, d, lateFailure);
+  expect(lateFailed.failedQueries == 1 && !containmentObserved(true, lateFailed),
+         "dv07: a late failed query is counted and rejected");
+
+  // DV09: the parent's confirmation consumes the whole deadline.
+  DeadlineSources consumed = scriptedSources({t0, d, d});
+  const bool parentAtDeadline = waitUntilDeadline(none, d, consumed);
+  const DeadlineObservation afterParent =
+      observeUntilDeadline(none, d, consumed);
+  expect(parentAtDeadline && gScriptObserveCalls == 0 &&
+             afterParent.timelyObservations == 0 &&
+             !containmentObserved(parentAtDeadline, afterParent),
+         "dv09: no qualified observation follows a parent confirmation "
+         "that consumed the deadline");
+
+  // DV10/DV11: direct verdict accounting with zero survivor, unexpected,
+  // and unresolved counts, and with successful cleanup.
+  CampaignVerdicts failed;
+  const bool lateVerdict = containmentObserved(true, dv07);
+  expect(dv07.last.liveHelpers == 0 && dv07.last.others == 0 &&
+             dv07.last.unresolved == 0,
+         "dv10: the late observation has zero survivor and unresolved counts");
+  failed.record(lateVerdict, true);
+  expect(failed.containmentFailures == 1 &&
+             !campaignContainmentQualified(failed, 1),
+         "dv10: a failed verdict with zero survivor and unresolved counts "
+         "fails the campaign");
+  expect(failed.cleanupFailures == 0 &&
+             !campaignContainmentQualified(failed, failed.completed),
+         "dv11: successful cleanup after a failed deadline verdict leaves "
+         "the qualification failed");
+  CampaignVerdicts passed;
+  passed.record(containmentObserved(true, dv06), true);
+  expect(campaignContainmentQualified(passed, 1),
+         "dv10: one successful verdict per iteration qualifies");
+  expect(!campaignContainmentQualified(passed, 2),
+         "dv10: a missing verdict never qualifies");
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,6 +2133,7 @@ void caseCreateProcessCampaign() {
 void caseObservationVerdict() {
   DeadlineObservation clean;
   clean.last.ok = true;
+  clean.timelyObservations = 1;
   clean.contained = true;
   expect(containmentObserved(true, clean),
          "ov: a successful empty observation is containment");
@@ -1964,7 +2194,10 @@ void caseObservationVerdict() {
   }
   if (signaled != nullptr) CloseHandle(signaled);
   if (unsignaled != nullptr) CloseHandle(unsignaled);
-  report("observation-verdict checks=ok");
+  checkDeadlineBoundaries();
+  report(std::string("observation-verdict checks=") +
+         (gFailures.load() == 0 ? "ok" : "failed") +
+         " deadline-vectors=dv01-dv11");
 }
 
 // ---------------------------------------------------------------------------
