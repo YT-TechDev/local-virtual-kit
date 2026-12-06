@@ -1237,7 +1237,8 @@ int caseLifecycle(const Harness& h) {
       createWorker(*decision, h, kScriptNormal, "lifecycle");
   if (!worker) return report("lifecycle", "worker=none");
 
-  const HelperSessionConfig& authorized = worker->authorizedConfig();
+  // A copy: the summary below is written after the worker is destroyed.
+  const HelperSessionConfig authorized = worker->authorizedConfig();
   expect(decision->launchContainment().has_value() &&
              authorized.launchContainment == *decision->launchContainment() &&
              authorized.launchContainment != HelperLaunchContainment::None,
