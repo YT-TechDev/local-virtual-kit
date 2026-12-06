@@ -1043,8 +1043,16 @@ Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 an
   - the authorized policy equals the decided policy and is not `None`.
     `LegacyFaceOnly` and `Rejected` decisions never produce a worker, and there is no fallback to `None` or to a weaker decision. Unsupported platforms (no native timed join) are refused.
 - One native thread per worker: `_beginthreadex` on Windows, `pthread_create` on Linux. Never `std::thread`, and never detached. The thread constructs the Pose session, launches it, exchanges with it, runs `resolveChildCleanup()`, and destroys it. Cleanup reuses the existing session dispositions and registry transfer.
-- The completion signal (`waitForCompletion`, `completionSignaled`) is a notification only. Termination is confirmed only by `timedJoin(ms)` returning `Joined`, via `WaitForSingleObject` + `CloseHandle` on Windows and `pthread_timedjoin_np` (absolute `CLOCK_REALTIME`, Phase C-R2 R2-R8) on Linux. Worker counters are readable only after `Joined`. The destructor joins without a bound as a last resort, never detaches, and never frees state the thread may still use. The coordinator's `J_lane` deadline and fast exit belong to E6-D.
+- The completion signal (`waitForCompletion`, `completionSignaled`) is a notification only. Termination is confirmed only by `timedJoin(ms)` returning `Joined`, via `WaitForSingleObject` + `CloseHandle` on Windows and `pthread_timedjoin_np` (absolute `CLOCK_REALTIME`, Phase C-R2 R2-R8) on Linux. Worker counters are readable only after `Joined`.
+- Termination ownership (E5-R1, C-R2 §6.4):
+  - Everything the worker thread can reach (mailbox, slot, stop flag, worker counters, completion, configuration, clock, native handle) lives in one private `State`. The `PoseLaneWorker` object is only the coordinator's and capture thread's handle to it.
+  - Only a successful native confirmation establishes `Joined`: `WAIT_OBJECT_0` on Windows, and `pthread_timedjoin_np` returning 0 on Linux. Only then is the Windows handle closed.
+  - `TimedOut` (wait timeout, `ETIMEDOUT`) and `JoinError` (any other native result, including `WAIT_FAILED`) change nothing: the thread, its handle, and the `State` stay owned. A later `timedJoin` may try again with a new deadline. Every wait is bounded (strictly below `INFINITE` on Windows, at most 24 h on Linux). There is no `pthread_join` and no detach.
+  - Destruction never waits without a deadline. A never-started worker frees its `State`. Otherwise destruction calls `requestStop()` and makes one zero-deadline termination probe. If termination is confirmed, the `State` is freed. If not, the `State` and the native thread stay owned by the process for its lifetime ("the thread stays owned by the process"). They are never freed, never detached, and the handle is never closed. This applies at most once per unconfirmed worker.
+  - The completion notification never stands in for termination.
+  - Bounding the unconfirmed case (`J_lane`, fast exit) belongs to the E6-D coordinator, which destroys the worker only after `timedJoin() == Joined`.
 - `start()` is refused after `requestStop()`. `requestStop()` follows the C-R2 §6.3 C0 order: `stopRequested` (release), then mailbox close, then slot close.
+- When the worker loop ends for any reason (stop, launch or exchange failure, or exception), the worker itself closes the mailbox before `beginStopping` (E5-N01). `close` is idempotent and drains outside the lock. A frame accepted before the lane left `Available` is released at worker finish rather than at the coordinator's stop, and every later offer is `SkippedClosed`, so nothing can be left pending in a lane that will never take again.
 
 ### 18.2 Mailbox (C-R2 §7.3)
 
@@ -1090,8 +1098,11 @@ Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 an
 | T-F04-4         | stop-ignored                                   | integrated             |
 | Latch, failure  | slot, launch-failure, exchange-failure         | component + integrated |
 | Containment     | lifecycle, containment-{legacy,rejected,route} | integrated             |
+| Join ownership  | join-error, destroy-confirmed                  | integrated             |
+| Destruction     | destroy-unconfirmed, destroy-confirmed         | integrated             |
+| E5-N01          | exchange-failure-pending                       | integrated             |
 
-Structural checks PW01–PW07 cover:
+Structural checks PW01–PW08 cover:
 
 - the single target and its seam scope;
 - the native thread with no detach;
@@ -1099,9 +1110,10 @@ Structural checks PW01–PW07 cover:
 - AL-0;
 - no I/O or network;
 - linearization, stop, mapping, and authorization order;
-- CI wiring.
+- CI wiring;
+- termination ownership: `Joined` only on native success, the handle closed only then, no unbounded wait, and the `State` freed only after confirmation.
 
-Negative controls MW01–MW16 run on isolated copies. Each must be detected by its intended assertion:
+Negative controls MW01–MW21 run on isolated copies. Each must be detected by its intended assertion:
 
 - MW01: notify removed;
 - MW02: blocking offer;
@@ -1117,7 +1129,14 @@ Negative controls MW01–MW16 run on isolated copies. Each must be detected by i
 - MW12: downgraded containment;
 - MW13: Pose launch without `Contained`;
 - MW14 and MW15: production activation (structural);
-- MW16: detach (structural).
+- MW16: detach (structural);
+- MW17: a native join failure treated as `Joined`;
+- MW18: `State` freed without confirmed termination;
+- MW19: an unbounded join fallback in destruction;
+- MW20: the completion notification treated as termination;
+- MW21: the mailbox left open at worker finish (E5-N01).
+
+The join-failure cases inject the native result (`WAIT_FAILED` / `EINVAL`) through the target-local test seam, so production code has no fault path. If an ownership assertion fails while the fixture still blocks a worker thread, the smoke reports it and ends the process without releasing that thread. Detection therefore never depends on a crash or the watchdog. Fixture cleanup joins are bounded.
 
 The Native CI job `pose-lane-worker` runs this on `windows-latest` and `ubuntu-latest`. On Linux it adds ThreadSanitizer and ASan/UBSan builds, each preceded by a runtime control. The S11, WS07, CS05, region-model, and Pose-envelope allowlists name exactly the three new files and the one new target.
 

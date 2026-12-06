@@ -12,7 +12,7 @@
 //   node tools/check-native-pose-lane-worker.mjs --apply-mutation <MWxx> <isolated-tree-root>
 //   node tools/check-native-pose-lane-worker.mjs --list-mutations
 //
-// --static runs the structural checks (PW01-PW07) on this checkout or on
+// --static runs the structural checks (PW01-PW08) on this checkout or on
 // --root. The runtime run executes every case of lvk-pose-lane-worker-smoke
 // in its own fresh process under a finite watchdog (the E0d decision is
 // process-wide and final), then prints the acceptance matrix. A case passes
@@ -183,6 +183,32 @@ const CASES = [
     coordinator: "coordinator-clock J_lane enforcement (E6-D)",
   },
   {
+    name: "join-error",
+    level: "integrated",
+    minChecks: 17,
+    covers: ["JOIN-OWNERSHIP", "JOIN-IDEMPOTENT"],
+    coordinator: "J_lane deadline and fast exit on TimedOut/JoinError (E6-D)",
+  },
+  {
+    name: "destroy-unconfirmed",
+    level: "integrated",
+    minChecks: 11,
+    covers: ["DESTROY-OWNERSHIP", "TERMINATION"],
+    coordinator: "destroy the worker only after timedJoin() == Joined (E6-D)",
+  },
+  {
+    name: "destroy-confirmed",
+    level: "integrated",
+    minChecks: 10,
+    covers: ["DESTROY-OWNERSHIP", "JOIN-IDEMPOTENT"],
+  },
+  {
+    name: "exchange-failure-pending",
+    level: "integrated",
+    minChecks: 20,
+    covers: ["E5-N01", "FAILURE"],
+  },
+  {
     name: "containment-legacy",
     level: "integrated",
     minChecks: 4,
@@ -227,6 +253,14 @@ const REQUIRED = {
   "THREAD-OWNERSHIP": "session launched and cleaned up on the worker thread",
   CONTAINMENT: "decided policy propagated; no Pose launch without Contained",
   CONSUMPTION: "consumption expiry without re-stamping",
+  "JOIN-OWNERSHIP":
+    "wait timeout / native join failure never establish Joined; thread, handle, and state stay owned",
+  "JOIN-IDEMPOTENT":
+    "a successful join confirms termination; Joined is idempotent",
+  "DESTROY-OWNERSHIP":
+    "state destroyed only after confirmed termination; no unbounded join fallback, no detach",
+  "E5-N01":
+    "natural exchange failure: the pending frame is released at worker finish; no stale offer",
 };
 
 // ---------------------------------------------------------------------------
@@ -331,8 +365,8 @@ const MUTATIONS = {
     edits: [
       {
         file: S,
-        find: "  mailbox_.close();\n  slot_.beginStopping();\n}\n",
-        replace: "  mailbox_.close();\n}\n",
+        find: "  state_->mailbox_.close();\n  state_->slot_.beginStopping();\n}\n",
+        replace: "  state_->mailbox_.close();\n}\n",
       },
     ],
   },
@@ -461,8 +495,79 @@ const MUTATIONS = {
     edits: [
       {
         file: S,
-        find: "    pthread_join(thread_, nullptr);\n",
+        find: "    // Not a confirmation: the thread stays owned (never detached).\n",
         replace: "    pthread_detach(thread_);\n",
+      },
+    ],
+  },
+  MW17: {
+    property:
+      "a native join result other than success never establishes Joined",
+    intended:
+      /^ownership: a (Windows wait failure|POSIX join error) is JoinError, never Joined$/,
+    runtime: ["join-error"],
+    edits: [
+      {
+        file: S,
+        find: "  if (waited != WAIT_OBJECT_0) {\n    // Not a confirmation: the handle stays open and owned.\n    return PoseLaneJoinResult::JoinError;\n  }\n",
+        replace: "",
+      },
+      {
+        file: S,
+        find: "  if (joinedStatus != 0) {\n    // Not a confirmation: the thread stays owned (never detached).\n    return PoseLaneJoinResult::JoinError;\n  }\n",
+        replace: "",
+      },
+    ],
+  },
+  MW18: {
+    property: "worker state is never destroyed without confirmed termination",
+    intended:
+      /^ownership: worker state is not destroyed before confirmed termination$/,
+    runtime: ["destroy-unconfirmed"],
+    edits: [
+      {
+        file: S,
+        find: "      retainUnconfirmed(state);\n      return;\n",
+        replace: "",
+      },
+    ],
+  },
+  MW19: {
+    property: "destruction has no unbounded join fallback",
+    intended: /^ownership: destruction never waits for an unconfirmed thread/,
+    runtime: ["destroy-unconfirmed"],
+    edits: [
+      {
+        file: S,
+        find: "    if (state->join(std::chrono::milliseconds(0)) !=\n",
+        replace:
+          "    if (state->join(std::chrono::milliseconds(0x7fffffff)) !=\n",
+      },
+    ],
+  },
+  MW20: {
+    property: "completion notification is never treated as termination",
+    intended:
+      /^ownership: worker state is not destroyed before confirmed termination$/,
+    runtime: ["destroy-unconfirmed"],
+    edits: [
+      {
+        file: S,
+        find: "  if (state->started_ && !state->joined_) {\n",
+        replace:
+          "  if (state->started_ && !state->joined_ && !state->done_) {\n",
+      },
+    ],
+  },
+  MW21: {
+    property: "the worker closes the mailbox when it finishes (E5-N01)",
+    intended: /^e5-n01: the mailbox is closed when the worker finishes$/,
+    runtime: ["exchange-failure-pending"],
+    edits: [
+      {
+        file: S,
+        find: "  mailbox_.close();  // E5-N01 worker finish\n",
+        replace: "",
       },
     ],
   },
@@ -675,10 +780,13 @@ function runStatic(root) {
   // PW02: native thread only, never detached; the session is created and
   // destroyed in run() on the worker thread; the join is bounded.
   {
-    const run = functionBody(source, "void PoseLaneWorker::run() noexcept");
+    const run = functionBody(
+      source,
+      "void PoseLaneWorker::State::run() noexcept",
+    );
     const timedJoin = functionBody(
       source,
-      "PoseLaneJoinResult PoseLaneWorker::timedJoin(",
+      "PoseLaneJoinResult PoseLaneWorker::State::join(",
     );
     check(
       "PW02",
@@ -697,12 +805,81 @@ function runStatic(root) {
         ordered(run, [
           "slot_.markStarting();",
           "runSession(*session);",
+          "mailbox_.close();",
           "slot_.beginStopping();",
           "session->resolveChildCleanup();",
           "slot_.finishStopping(laneStopDispositionFromCleanup(disposition));",
           "session.reset();",
           "signalCompletion();",
         ]),
+    );
+  }
+
+  // PW08: termination ownership (Phase C-R2 section 6.4; E5-R1). Joined only
+  // on a successful native confirmation; the Windows handle is closed only
+  // then; no unbounded wait anywhere; destruction frees the state only when
+  // termination is confirmed (or no thread exists) and otherwise retains it.
+  {
+    const join = functionBody(
+      source,
+      "PoseLaneJoinResult PoseLaneWorker::State::join(",
+    );
+    const dtor = functionBody(source, "PoseLaneWorker::~PoseLaneWorker()");
+    const retain = functionBody(
+      source,
+      "void PoseLaneWorker::retainUnconfirmed(State* state) noexcept",
+    );
+    const deletes = source.match(/\bdelete\s+\w+;/g) ?? [];
+    check(
+      "PW08",
+      "termination-ownership",
+      ordered(join, [
+        "if (!started_) {",
+        "return PoseLaneJoinResult::NotStarted;",
+        "if (joined_) {",
+        "return PoseLaneJoinResult::Joined;",
+        "INFINITE - 1",
+        "WaitForSingleObject(handle, waitMs)",
+        "if (waited == WAIT_TIMEOUT) {",
+        "return PoseLaneJoinResult::TimedOut;",
+        "if (waited != WAIT_OBJECT_0) {",
+        "return PoseLaneJoinResult::JoinError;",
+        "CloseHandle(handle);",
+        "joined_ = true;",
+        "return PoseLaneJoinResult::Joined;",
+        "pthread_timedjoin_np(thread_, nullptr, &deadline)",
+        "if (joinedStatus == ETIMEDOUT) {",
+        "return PoseLaneJoinResult::TimedOut;",
+        "if (joinedStatus != 0) {",
+        "return PoseLaneJoinResult::JoinError;",
+        "joined_ = true;",
+        "return PoseLaneJoinResult::Joined;",
+      ]) &&
+        count(source, "joined_ = true;") === 2 &&
+        count(join, "joined_ = true;") === 2 &&
+        count(source, "CloseHandle(") === 1 &&
+        count(source, "WaitForSingleObject(") === 1 &&
+        !/\bpthread_join\s*\(|WaitForMultipleObjects|SignalObjectAndWait|\bINFINITE\s*\)/.test(
+          source + header,
+        ) &&
+        ordered(dtor, [
+          "if (state->started_ && !state->joined_) {",
+          "requestStop();",
+          "state->join(std::chrono::milliseconds(0))",
+          "PoseLaneJoinResult::Joined",
+          "retainUnconfirmed(state);",
+          "return;",
+          "delete state;",
+        ]) &&
+        dtor !== null &&
+        count(dtor, "join(") === 1 &&
+        !/done_|completion/i.test(dtor.replace(/\/\/[^\n]*/g, "")) &&
+        retain !== null &&
+        !/\bdelete\s+\w+;/.test(retain) &&
+        deletes.length === 2 &&
+        count(source, "delete state;") === 1 &&
+        count(source, "delete list;") === 1,
+      `deletes=${deletes.length}`,
     );
   }
 
@@ -804,7 +981,10 @@ function runStatic(root) {
   // PW06: dispatch, publication, stop, cleanup-mapping, and authorization
   // order (Phase C-R2 sections 6.3, 7.3, 7.4, 7.5; E0d).
   {
-    const runSession = functionBody(source, "void PoseLaneWorker::runSession(");
+    const runSession = functionBody(
+      source,
+      "void PoseLaneWorker::State::runSession(",
+    );
     const publish = functionBody(
       source,
       "PublishResult SynchronizedUpperBodySlot::publish(",
@@ -867,9 +1047,9 @@ function runStatic(root) {
           "mutex_.unlock();",
         ]) &&
         ordered(requestStop, [
-          "stopRequested_.store(true, std::memory_order_release);",
-          "mailbox_.close();",
-          "slot_.beginStopping();",
+          "state_->stopRequested_.store(true, std::memory_order_release);",
+          "state_->mailbox_.close();",
+          "state_->slot_.beginStopping();",
         ]) &&
         mappingOk &&
         ordered(create, [
@@ -957,7 +1137,7 @@ function oracleSelfTest() {
   );
   for (const [id, m] of Object.entries(MUTATIONS)) {
     const ok = m.static
-      ? /^PW0[1-7]$/.test(m.static)
+      ? /^PW0[1-8]$/.test(m.static)
       : m.runtime.every((n) => CASES.some((c) => c.name === n)) &&
         m.intended instanceof RegExp;
     note(ok, `mutation ${id} target`);

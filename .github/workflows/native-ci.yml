@@ -681,7 +681,7 @@ jobs:
           helper="$bin/lvk-synthetic-helper$ext"
           candidate="native/tracker-core/src/pose_lane_worker.cpp native/tracker-core/src/pose_lane_worker.h native/tracker-core/src/pose_lane_worker_smoke.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-native-pose-lane-worker.mjs"
           before=$(sha256sum $candidate)
-          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09 MW10 MW11 MW12 MW13 MW14 MW15 MW16; do
+          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09 MW10 MW11 MW12 MW13 MW14 MW15 MW16 MW17 MW18 MW19 MW20 MW21; do
             work="$tmp/pose-lane-worker-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core | tar -x -C "$work"

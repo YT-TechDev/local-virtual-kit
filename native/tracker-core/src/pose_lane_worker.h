@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -231,13 +232,25 @@ enum class PoseLaneJoinResult : std::uint8_t {
 // only by the worker thread (dispatch, failure, publication). Worker counters
 // are readable only after a confirmed join.
 //
-// Ownership: the worker thread exclusively owns its HelperProcessSession and
-// its in-flight FrameRef. Completion notification is not termination; only
-// timedJoin() == Joined is. The object is non-movable and must outlive the
-// thread: its destructor never detaches and never destroys live
-// worker-owned state; if no join was confirmed it requests stop and then
-// joins without a deadline (a last resort that the E6-D coordinator replaces
-// with its timed join and fast exit).
+// Ownership (Phase C-R2 section 6.4; E5-R1):
+//   - The worker thread exclusively owns its HelperProcessSession and its
+//     in-flight FrameRef. Everything the thread can reach lives in a private
+//     State object; the PoseLaneWorker object is only the coordinator's and
+//     capture thread's handle to it.
+//   - Completion notification is not termination. Only a successful native
+//     termination confirmation (WaitForSingleObject == WAIT_OBJECT_0, or
+//     pthread_timedjoin_np == 0) establishes Joined; only then is the Windows
+//     thread handle closed.
+//   - TimedOut and JoinError change nothing: the thread, its handle, and the
+//     State stay owned, and a later call may try again with a new deadline.
+//   - Destruction never waits without a deadline and never detaches. After
+//     requestStop() it makes one zero-deadline termination probe. If
+//     termination is confirmed the State is destroyed; otherwise the State
+//     and the native thread stay owned by the process for its lifetime
+//     ("the thread stays owned by the process", section 6.4): never
+//     destroyed, never detached, the handle never closed. Bounding that
+//     condition (J_lane and fast exit) belongs to the E6-D coordinator, which
+//     destroys the worker only after timedJoin() == Joined.
 class PoseLaneWorker {
  public:
   // The adopted Pose lane generation (always 1 in Phase E; recovery is
@@ -292,10 +305,8 @@ class PoseLaneWorker {
     return snapshotContention_;
   }
 
-  LaneStatus statusMirror() const noexcept { return slot_.statusMirror(); }
-  LaneTerminalOutcome terminalOutcomeMirror() const noexcept {
-    return slot_.terminalOutcomeMirror();
-  }
+  LaneStatus statusMirror() const noexcept;
+  LaneTerminalOutcome terminalOutcomeMirror() const noexcept;
 
   // Coordinator (Phase C-R2 section 6.3 C0): stopRequested (release), then the
   // mailbox close, then the slot close (Stopping). The slot close is refused
@@ -308,18 +319,17 @@ class PoseLaneWorker {
   bool completionSignaled();
 
   // Confirmed termination with a deadline (WaitForSingleObject /
-  // pthread_timedjoin_np). Never detaches; on TimedOut or JoinError the
-  // thread stays owned. A later call may retry with a new deadline.
+  // pthread_timedjoin_np). Joined only on a successful native confirmation;
+  // never detaches; on TimedOut or JoinError the thread, its handle, and the
+  // worker state stay owned. A later call may retry with a new deadline.
   PoseLaneJoinResult timedJoin(std::chrono::milliseconds remaining) noexcept;
-  bool terminationConfirmed() const noexcept { return joined_; }
+  bool terminationConfirmed() const noexcept;
 
   std::optional<UpperBodyRegionCounters> workerCountersAfterJoin()
       const noexcept;
 
-  const HelperSessionConfig& authorizedConfig() const noexcept {
-    return authorizedConfig_;
-  }
-  const UpperBodySchedulePolicy& policy() const noexcept { return policy_; }
+  const HelperSessionConfig& authorizedConfig() const noexcept;
+  const UpperBodySchedulePolicy& policy() const noexcept;
 
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   // Qualification only, before start(); false afterwards.
@@ -327,62 +337,48 @@ class PoseLaneWorker {
   bool testOnlyInstallClock(PoseLaneClock clock, void* context);
   bool testOnlyPresetCounters(const UpperBodyRegionCounters& capture,
                               const UpperBodyRegionCounters& worker);
-  UpperBodyFrameMailbox& testOnlyMailbox() noexcept { return mailbox_; }
-  SynchronizedUpperBodySlot& testOnlySlot() noexcept { return slot_; }
+  UpperBodyFrameMailbox& testOnlyMailbox() noexcept;
+  SynchronizedUpperBodySlot& testOnlySlot() noexcept;
+
+  // Target-local fault injection: the next native termination confirmation
+  // (timedJoin or the destructor's probe) observes the given native result
+  // instead of calling the OS (Windows WAIT_FAILED; POSIX EINVAL). One-shot.
+  enum class JoinFault : std::uint8_t { None, NativeJoinFailure };
+  void testOnlyInjectNextJoinFault(JoinFault fault) noexcept;
+  // True while this worker still owns an unconfirmed native thread (Windows:
+  // the handle is open and valid).
+  bool testOnlyNativeThreadOwned() const noexcept;
+
+  // Process-wide observability of the ownership contract.
+  static std::size_t testOnlyRetainedUnconfirmedCount() noexcept;
+  static std::size_t testOnlyStatesDestroyed() noexcept;
+  // Fixture cleanup only (never a production retry policy): one bounded
+  // termination confirmation per retained State; confirmed ones are
+  // destroyed. Returns how many stay retained.
+  static std::size_t testOnlyReclaimRetained(
+      std::chrono::milliseconds perWorker) noexcept;
 #endif
 
  private:
-  PoseLaneWorker(HelperSessionConfig authorizedConfig,
-                 const UpperBodySchedulePolicy& policy,
-                 const UpperBodyObservationSlot& slot);
+  struct State;  // everything the worker thread can reach (pose_lane_worker.cpp)
+
+  explicit PoseLaneWorker(State* state) noexcept : state_(state) {}
 
 #ifdef _WIN32
-  static unsigned __stdcall threadEntry(void* self);
+  static unsigned __stdcall threadEntry(void* state);
 #else
-  static void* threadEntry(void* self);
+  static void* threadEntry(void* state);
 #endif
-  void run() noexcept;
-  void runSession(HelperProcessSession& session);
-  void signalCompletion() noexcept;
-  std::int64_t now() noexcept { return clock_(clockContext_); }
+  static void retainUnconfirmed(State* state) noexcept;
 
-  const HelperSessionConfig authorizedConfig_;
-  const UpperBodySchedulePolicy policy_;
-  PoseLaneClock clock_;
-  void* clockContext_ = nullptr;
+  // Owned. Destroyed only after confirmed termination (or when no thread was
+  // ever created); otherwise retained by the process (see above).
+  State* const state_;
 
-  UpperBodyFrameMailbox mailbox_;
-  SynchronizedUpperBodySlot slot_;
-  std::atomic<bool> stopRequested_{false};
-
-  // Capture-thread state.
+  // Capture-thread state (never reachable by the worker thread).
   std::optional<UpperBodyGridGate> gate_;
   UpperBodyRegionCounters captureCounters_;
   std::uint64_t snapshotContention_ = 0;
-
-  // Worker-thread state.
-  UpperBodyRegionCounters workerCounters_;
-
-  // Completion notification (worker sets, coordinator waits).
-  std::mutex completionMutex_;
-  std::condition_variable completionCv_;
-  bool done_ = false;
-
-  // Native thread (coordinator-owned).
-  bool started_ = false;
-  bool joined_ = false;
-#ifdef _WIN32
-  void* threadHandle_ = nullptr;
-#else
-  pthread_t thread_{};
-#endif
-
-#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
-  PoseLaneTestHook hook_;
-  void hit(PoseLaneTestPoint point, const PoseLaneTestContext& context) {
-    if (hook_) hook_(point, context);
-  }
-#endif
 };
 
 }  // namespace lvk::tracker

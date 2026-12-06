@@ -1765,6 +1765,287 @@ int caseCompletionTermination(const Harness& h) {
   return report("completion-termination", "early-join=TimedOut join=Joined");
 }
 
+// ===========================================================================
+// E5-R1: thread-termination ownership (Phase C-R2 section 6.4).
+
+// Fixture guard (test-only): when an ownership assertion shows that worker
+// state may already be gone while this test still blocks the worker thread,
+// the process ends here, after the assertion was reported, without
+// releasing that thread into freed state.
+[[noreturn]] void endAfterOwnershipViolation(const char* name) {
+  std::cout << kReportPrefix << "case=" << name << " failed checks=" << gChecks
+            << " ownership-violation\n";
+  std::cout.flush();
+  std::cerr.flush();
+  std::_Exit(1);
+}
+
+// Starts a worker whose thread then blocks after its completion
+// notification (AfterCompletion) until `release` is signaled (bounded).
+bool startBlockedAtCompletion(PoseLaneWorker& worker, Event& entered,
+                              Event& release, const std::string& label) {
+  worker.testOnlyInstallHook(
+      [&entered, &release](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+        if (point == PoseLaneTestPoint::AfterCompletion) {
+          entered.signal();
+          release.wait(kWaitMs);
+        }
+      });
+  expect(worker.start(), label + ": started");
+  waitStatus(worker, LaneStatus::Available, label + ": Available");
+  worker.requestStop();
+  expect(worker.waitForCompletion(Clock::now() + milliseconds(kWaitMs)),
+         label + ": completion notified");
+  const bool blocked = entered.wait(kWaitMs);
+  expect(blocked, label + ": the thread is still running after completion");
+  return blocked;
+}
+
+int caseJoinError(const Harness& h) {
+  const char* name = "join-error";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, name);
+  if (!worker) return report(name, "worker=none");
+  static Event entered;
+  static Event release;
+  if (!startBlockedAtCompletion(*worker, entered, release, name)) {
+    endAfterOwnershipViolation(name);
+  }
+  const std::size_t destroyedBefore = PoseLaneWorker::testOnlyStatesDestroyed();
+
+  // Native wait timeout.
+  expect(worker->timedJoin(milliseconds(100)) == PoseLaneJoinResult::TimedOut,
+         "ownership: a native wait timeout is TimedOut, never Joined");
+  expect(!worker->terminationConfirmed() && worker->testOnlyNativeThreadOwned(),
+         "ownership: after a wait timeout the native thread and its handle "
+         "stay owned");
+  if (worker->terminationConfirmed()) endAfterOwnershipViolation(name);
+
+  // Native join failure (Windows WAIT_FAILED / POSIX EINVAL), injected as
+  // the native result.
+  worker->testOnlyInjectNextJoinFault(
+      PoseLaneWorker::JoinFault::NativeJoinFailure);
+  const auto t = Clock::now();
+  const PoseLaneJoinResult failed = worker->timedJoin(milliseconds(kWaitMs));
+  const long long elapsedMs = static_cast<long long>(
+      std::chrono::duration_cast<milliseconds>(Clock::now() - t).count());
+  expect(failed == PoseLaneJoinResult::JoinError,
+#ifdef _WIN32
+         "ownership: a Windows wait failure is JoinError, never Joined"
+#else
+         "ownership: a POSIX join error is JoinError, never Joined"
+#endif
+  );
+  expect(!worker->terminationConfirmed() && worker->testOnlyNativeThreadOwned(),
+         "ownership: after a join failure the native thread and its handle "
+         "stay owned (not closed, not detached)");
+  expect(!worker->workerCountersAfterJoin().has_value(),
+         "ownership: worker counters stay unreadable without confirmed "
+         "termination");
+  expect(PoseLaneWorker::testOnlyStatesDestroyed() == destroyedBefore,
+         "ownership: no worker state is destroyed on a join failure");
+  expect(worker->completionSignaled() &&
+             worker->statusMirror() == LaneStatus::Stopped,
+         "ownership: worker state stays valid after a join failure");
+  expect(elapsedMs < 2000, "join-error: the injected failure did not wait");
+  if (worker->terminationConfirmed()) endAfterOwnershipViolation(name);
+
+  // Fixture cleanup: release the thread, then one bounded join.
+  release.signal();
+  expect(worker->timedJoin(milliseconds(kWaitMs)) == PoseLaneJoinResult::Joined,
+         "termination: a later bounded join confirms termination");
+  expect(worker->terminationConfirmed() && !worker->testOnlyNativeThreadOwned() &&
+             worker->workerCountersAfterJoin().has_value(),
+         "termination: Joined releases the native thread and exposes counters");
+  expect(worker->timedJoin(milliseconds(0)) == PoseLaneJoinResult::Joined &&
+             worker->timedJoin(milliseconds(kWaitMs)) ==
+                 PoseLaneJoinResult::Joined,
+         "termination: Joined is idempotent");
+  worker.reset();
+  expect(PoseLaneWorker::testOnlyStatesDestroyed() == destroyedBefore + 1,
+         "ownership: the state is destroyed once, after confirmed termination");
+  std::ostringstream details;
+  details << "timeout=TimedOut injected="
+#ifdef _WIN32
+          << "WAIT_FAILED"
+#else
+          << "EINVAL"
+#endif
+          << " result=JoinError cleanup=Joined";
+  return report(name, details.str());
+}
+
+int caseDestroyUnconfirmed(const Harness& h) {
+  const char* name = "destroy-unconfirmed";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, name);
+  if (!worker) return report(name, "worker=none");
+  static Event entered;
+  static Event release;
+  if (!startBlockedAtCompletion(*worker, entered, release, name)) {
+    endAfterOwnershipViolation(name);
+  }
+  const std::size_t destroyedBefore = PoseLaneWorker::testOnlyStatesDestroyed();
+  const std::size_t retainedBefore =
+      PoseLaneWorker::testOnlyRetainedUnconfirmedCount();
+  const auto t = Clock::now();
+  worker.reset();  // the thread is still blocked: termination unconfirmed
+  const long long elapsedMs = static_cast<long long>(
+      std::chrono::duration_cast<milliseconds>(Clock::now() - t).count());
+  expect(elapsedMs < 2000,
+         "ownership: destruction never waits for an unconfirmed thread (no "
+         "unbounded join fallback)");
+  const bool destroyed =
+      PoseLaneWorker::testOnlyStatesDestroyed() != destroyedBefore;
+  expect(!destroyed,
+         "ownership: worker state is not destroyed before confirmed "
+         "termination");
+  expect(PoseLaneWorker::testOnlyRetainedUnconfirmedCount() ==
+             retainedBefore + 1,
+         "ownership: an unconfirmed worker stays owned by the process");
+  if (destroyed) endAfterOwnershipViolation(name);
+
+  // Fixture cleanup only: release the thread, then one bounded termination
+  // confirmation per retained State.
+  release.signal();
+  const std::size_t remaining =
+      PoseLaneWorker::testOnlyReclaimRetained(milliseconds(kWaitMs));
+  expect(remaining == 0 && PoseLaneWorker::testOnlyRetainedUnconfirmedCount() ==
+                               retainedBefore,
+         "destroy-unconfirmed: bounded fixture cleanup confirms termination");
+  expect(PoseLaneWorker::testOnlyStatesDestroyed() == destroyedBefore + 1,
+         "ownership: the retained state is destroyed only after confirmed "
+         "termination");
+  expect(gFramesLive.load() == 0, "destroy-unconfirmed: no frame leaked");
+  std::ostringstream details;
+  details << "destroy-ms=" << elapsedMs << " retained=1 reclaimed=1";
+  return report(name, details.str());
+}
+
+int caseDestroyConfirmed(const Harness& h) {
+  const char* name = "destroy-confirmed";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  const std::size_t retainedBefore =
+      PoseLaneWorker::testOnlyRetainedUnconfirmedCount();
+  {
+    std::unique_ptr<PoseLaneWorker> idle =
+        createWorker(*decision, h, kScriptNormal, name);
+    const std::size_t before = PoseLaneWorker::testOnlyStatesDestroyed();
+    idle.reset();
+    expect(PoseLaneWorker::testOnlyStatesDestroyed() == before + 1,
+           "ownership: a never-started worker is destroyed (no thread exists)");
+  }
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, name);
+  if (!worker) return report(name, "worker=none");
+  expect(worker->start(), "destroy-confirmed: started");
+  waitStatus(*worker, LaneStatus::Available, "destroy-confirmed: Available");
+  stopAndJoin(*worker, name);
+  expect(worker->timedJoin(milliseconds(0)) == PoseLaneJoinResult::Joined,
+         "termination: Joined is idempotent");
+  const std::size_t before = PoseLaneWorker::testOnlyStatesDestroyed();
+  worker.reset();
+  expect(PoseLaneWorker::testOnlyStatesDestroyed() == before + 1 &&
+             PoseLaneWorker::testOnlyRetainedUnconfirmedCount() ==
+                 retainedBefore,
+         "ownership: a confirmed worker's state is destroyed with the worker");
+  return report(name, "joined=yes destroyed=yes retained=0");
+}
+
+// E5-N01: natural exchange failure with one more frame pending.
+int caseExchangeFailurePending(const Harness& h) {
+  const char* name = "exchange-failure-pending";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptFailOnSecond, name);
+  if (!worker) return report(name, "worker=none");
+  TestClock clock;
+  const std::int64_t t0 = 3000000000000LL;
+  clock.now = t0;
+  worker->testOnlyInstallClock(&testClockNow, &clock);
+  Event failedExchange;
+  Event go;
+  std::atomic<int> exchanges{0};
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+        if (point == PoseLaneTestPoint::AfterExchange &&
+            exchanges.fetch_add(1) == 1) {
+          failedExchange.signal();
+          expect(go.wait(kWaitMs), "e5-n01 fixture: pause released");
+        }
+      });
+  expect(worker->start(), "e5-n01 fixture: started");
+  waitStatus(*worker, LaneStatus::Available, "e5-n01 fixture: Available");
+  const std::int64_t p = worker->policy().periodNs();
+  SnapshotAudit audit;
+  gFramesPeak.store(gFramesLive.load());
+  expect(isAccepted(worker->offerCapturedFrame(makeFrame(1, t0, kTsObserved))
+                        .mailbox),
+         "e5-n01 fixture: frame 1 offered");
+  expect(waitForRecord(*worker, 1, audit).has_value(),
+         "e5-n01 fixture: frame 1 published");
+  clock.now = t0 + p;
+  expect(isAccepted(
+             worker->offerCapturedFrame(makeFrame(2, t0 + p, kTsObserved))
+                 .mailbox),
+         "e5-n01 fixture: frame 2 offered");
+  expect(failedExchange.wait(kWaitMs),
+         "e5-n01 fixture: the second exchange failed; the lane is not yet "
+         "marked failed");
+  // One more frame is accepted while the failed exchange is being reported.
+  clock.now = t0 + 2 * p;
+  const PoseLaneWorker::CaptureOffer pending =
+      worker->offerCapturedFrame(makeFrame(3, t0 + 2 * p, kTsObserved));
+  expect(isAccepted(pending.mailbox) &&
+             worker->testOnlyMailbox().testOnlyHasPending(),
+         "e5-n01 fixture: frame 3 is pending in the mailbox");
+  go.signal();
+  expect(worker->waitForCompletion(Clock::now() + milliseconds(kWaitMs)),
+         "e5-n01 fixture: the worker finished after the failure");
+  // Before any coordinator stop:
+  expect(worker->testOnlyMailbox().testOnlyClosed(),
+         "e5-n01: the mailbox is closed when the worker finishes");
+  expect(!worker->testOnlyMailbox().testOnlyHasPending() && frameDestroyed(3),
+         "e5-n01: the pending frame is released by worker completion, not "
+         "retained until stop");
+  expect(gFramesLive.load() == 0, "e5-n01: no live frame after completion");
+  clock.now = t0 + 3 * p;
+  const PoseLaneWorker::CaptureOffer late =
+      worker->offerCapturedFrame(makeFrame(4, t0 + 3 * p, kTsObserved));
+  expect(late.gate.decision == GridGateDecision::SkipLaneUnavailable &&
+             !late.mailbox && frameDestroyed(4),
+         "e5-n01: no offer is made to a finished lane");
+  const MailboxOfferOutcome stale = worker->testOnlyMailbox().offer(
+      makeFrame(5, t0 + 3 * p, kTsObserved));
+  expect(stale == MailboxOfferOutcome::SkippedClosed && frameDestroyed(5),
+         "e5-n01: a stale offer after completion is never accepted");
+  expect(gFramesPeak.load() <= 3, "e5-n01: at most three live frames");
+  stopAndJoin(*worker, name);
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(wc && wc->dispatched == 2 && wc->sessionFailed == 1 &&
+             worker->terminalOutcomeMirror() ==
+                 LaneTerminalOutcome::OrdinaryFailure,
+         "e5-n01: one success, one failed exchange, OrdinaryFailure latched");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "e5-n01: no frame leaked");
+  std::ostringstream details;
+  details << "pending-released-at-completion=" << (frameDestroyed(3) ? 1 : 0)
+          << " peak-live=" << gFramesPeak.load();
+  return report(name, details.str());
+}
+
 int caseFrameLifetime(const Harness& h) {
   if (!hostHasContainment()) return notApplicable("frame-lifetime");
   const std::optional<ContainmentDecision> decision = establishContained();
@@ -2199,6 +2480,11 @@ int main(int argc, char** argv) {
   else if (name == "saturation") status = caseSaturation(h);
   else if (name == "face-pose-isolation") status = caseFacePoseIsolation(h);
   else if (name == "stop-ignored") status = caseStopIgnored(h);
+  else if (name == "join-error") status = caseJoinError(h);
+  else if (name == "destroy-unconfirmed") status = caseDestroyUnconfirmed(h);
+  else if (name == "destroy-confirmed") status = caseDestroyConfirmed(h);
+  else if (name == "exchange-failure-pending")
+    status = caseExchangeFailurePending(h);
   else if (name == "containment-legacy") status = caseContainmentRefusal(h, true);
   else if (name == "containment-rejected") status = caseContainmentRefusal(h, false);
   else if (name == "containment-route") status = caseContainmentRoute(h);
