@@ -1297,6 +1297,11 @@ function runStatic(root) {
       `${SRC}/helper_posix_launch_smoke.cpp`,
       // E0c-W: the Windows Job Object qualification smoke.
       `${SRC}/helper_windows_job_smoke.cpp`,
+      // E0d: the dormant containment-mode selection component and its
+      // qualification smoke (exact files; lvk-tracker-core compiles neither).
+      `${SRC}/containment_setup.h`,
+      `${SRC}/containment_setup.cpp`,
+      `${SRC}/helper_containment_setup_smoke.cpp`,
     ]);
     const roots = [
       "native/tracker-core/src",
@@ -1313,7 +1318,7 @@ function runStatic(root) {
         if (allowedRefs.has(rel)) continue;
         const text = readFileSync(file, "utf8");
         if (
-          /LinuxParentDeathSignal|HelperLaunchContainment|launchContainment/.test(
+          /LinuxParentDeathSignal|HelperLaunchContainment|launchContainment|containment_setup|ContainmentDecision|ContainmentStartupRequest|establishContainmentDecision/.test(
             text,
           )
         ) {
@@ -1321,10 +1326,18 @@ function runStatic(root) {
         }
       }
     }
+    // E0d: the production tracker target compiles no selection source.
+    const trackerTarget = (() => {
+      const at = cmake.indexOf("add_executable(lvk-tracker-core");
+      const end = at >= 0 ? cmake.indexOf(")", at) : -1;
+      return at >= 0 && end > at ? cmake.slice(at, end) : "";
+    })();
     check(
       "S11",
       "containment-dormant",
       offenders.length === 0 &&
+        trackerTarget.length > 0 &&
+        !trackerTarget.includes("containment_setup") &&
         !/getenv\s*\(/.test(session) &&
         !/containment|pdeathsig|PDEATHSIG/i.test(main),
       `offending-files=${offenders.length}`,

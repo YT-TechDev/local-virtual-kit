@@ -473,6 +473,29 @@ if(WIN32)
   endif()
 endif()
 
+# v0.16.0 Phase E / E0d: containment-mode selection (ContainmentSetup)
+# qualification (one case per process, driven by
+# tools/check-native-containment-setup.mjs). containment_setup.cpp is compiled
+# into this target only; lvk-tracker-core does not contain it (AL-0).
+add_executable(lvk-helper-containment-setup-smoke
+  src/containment_setup.cpp
+  src/helper_containment_setup_smoke.cpp
+  src/helper_frame_packet.cpp
+  src/helper_message.cpp
+  src/helper_process_cleanup_registry.cpp
+  src/helper_process_session.cpp
+)
+
+target_compile_features(lvk-helper-containment-setup-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-helper-containment-setup-smoke PRIVATE Threads::Threads)
+target_compile_definitions(lvk-helper-containment-setup-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+
+if(MSVC)
+  target_compile_options(lvk-helper-containment-setup-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-helper-containment-setup-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # E2: exercise the production registry with deterministic cleanup owners.
 add_executable(lvk-helper-cleanup-lane-smoke
   src/helper_cleanup_lane_smoke.cpp
@@ -857,6 +880,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       lvk-tracking-backend-result-timeout-recovery-smoke
       lvk-captured-frame-opencv-smoke
       lvk-helper-pose-session-smoke
+      lvk-helper-containment-setup-smoke
       # E0c-W: Windows-only target (never defined on Linux; skipped by the
       # if(TARGET) guard). Listed so the list keeps equal to the set of
       # executables compiling helper_process_session.cpp.

@@ -83,6 +83,9 @@ const privatePoseOwners = new Set([
   // E4c (Phase C R4): the dormant Pose route factory and its smoke.
   "mediapipe_helper_route_config.cpp",
   "mediapipe_helper_route_config_smoke.cpp",
+  // E0d-F01: the containment qualification smoke (test-only target
+  // lvk-helper-containment-setup-smoke) probes legacy Pose refusal.
+  "helper_containment_setup_smoke.cpp",
 ]);
 // Production files that must stay Pose-free at AL-0 even if the owner set
 // above ever grows. The route-config header only declares the Pose factory;

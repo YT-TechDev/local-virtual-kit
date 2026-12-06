@@ -71,6 +71,9 @@ const FILES = {
   header: `${SRC}/helper_process_session.h`,
   smoke: `${SRC}/helper_windows_job_smoke.cpp`,
   posixSmoke: `${SRC}/helper_posix_launch_smoke.cpp`,
+  selection: `${SRC}/containment_setup.cpp`,
+  selectionHeader: `${SRC}/containment_setup.h`,
+  selectionSmoke: `${SRC}/helper_containment_setup_smoke.cpp`,
   main: `${SRC}/main.cpp`,
   cmake: "native/tracker-core/CMakeLists.txt",
   workflow: ".github/workflows/native-ci.yml",
@@ -689,6 +692,11 @@ function runStatic(root) {
       FILES.header,
       FILES.smoke,
       FILES.posixSmoke,
+      // E0d: the dormant containment-mode selection component and its
+      // qualification smoke (exact files; lvk-tracker-core compiles neither).
+      FILES.selection,
+      FILES.selectionHeader,
+      FILES.selectionSmoke,
     ]);
     const offenders = [];
     for (const dir of [
@@ -704,7 +712,7 @@ function runStatic(root) {
         if (allowed.has(rel)) continue;
         const text = readFileSync(file, "utf8");
         if (
-          /WindowsJobObject|prepareWindowsJobContainment|windowsJobContainmentStatus|WindowsJobContainmentStatus|kMultiRegionQualifiedPlatforms/.test(
+          /WindowsJobObject|prepareWindowsJobContainment|windowsJobContainmentStatus|WindowsJobContainmentStatus|kMultiRegionQualifiedPlatforms|containment_setup|ContainmentDecision|ContainmentStartupRequest|establishContainmentDecision/.test(
             text,
           )
         ) {
@@ -712,10 +720,18 @@ function runStatic(root) {
         }
       }
     }
+    // E0d: the production tracker target compiles no selection source.
+    const trackerSources = (() => {
+      const at = cmake.indexOf("add_executable(lvk-tracker-core");
+      const end = at >= 0 ? cmake.indexOf(")", at) : -1;
+      return at >= 0 && end > at ? cmake.slice(at, end) : "";
+    })();
     check(
       "WS07",
       "containment-dormant",
       offenders.length === 0 &&
+        trackerSources.length > 0 &&
+        !trackerSources.includes("containment_setup") &&
         !/getenv\s*\(/.test(session) &&
         !/containment|JobObject/i.test(main) &&
         !/kMultiRegionQualifiedPlatforms/.test(sessionRaw),
