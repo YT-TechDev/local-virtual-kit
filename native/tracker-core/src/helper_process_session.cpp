@@ -239,6 +239,45 @@ std::atomic<long long> g_idleTimerTimeouts{0};
 std::atomic<long long> g_idleWaitEntries{0};
 std::atomic<long long> g_idleWaitFallbackSleeps{0};
 std::atomic<long long> g_idleWaitReturnsWithoutWait{0};
+// v0.16.0 Phase E / E0c-W seams (see test_seam::WindowsJob*). Lane-scoped
+// one-shots store lane + 1 in the high byte and the fault in the low byte.
+std::atomic<int> g_nextWindowsJobSetupFault{0};
+std::atomic<int> g_nextWindowsAttributeListFault{0};
+std::atomic<int> g_nextWindowsJobMembershipFault{0};
+std::atomic<bool> g_forceNextWindowsTerminateFailure{false};
+std::atomic<volatile long*> g_windowsLaunchPhaseObserver{nullptr};
+std::atomic<long long> g_winJobCreateCalls{0};
+std::atomic<long long> g_winJobPreparationFailures{0};
+std::atomic<long long> g_winPartialJobHandlesClosed{0};
+std::atomic<long long> g_winLaunches{0};
+std::atomic<long long> g_winContainedLaunches{0};
+std::atomic<long long> g_winLastAttributeCount{0};
+std::atomic<long long> g_winLastHandleListEntries{0};
+std::atomic<long long> g_winJobListApplied{0};
+std::atomic<long long> g_winJobHandleInHandleList{0};
+std::atomic<long long> g_winContainedCreateWithoutJobList{0};
+std::atomic<long long> g_winAttributeListFailures{0};
+std::atomic<long long> g_winCreateProcessFailures{0};
+std::atomic<long long> g_winMembershipVerified{0};
+std::atomic<long long> g_winMembershipQueryFailures{0};
+std::atomic<long long> g_winMembershipNotInJob{0};
+std::atomic<long long> g_winVerificationFailuresReleased{0};
+std::atomic<long long> g_winVerificationFailuresTransferred{0};
+std::atomic<long long> g_winVerificationFailuresUnconfirmed{0};
+
+// Consumes a lane-scoped one-shot armed for `lane`; returns its fault value,
+// or 0 when nothing is armed for this lane (an entry armed for the other
+// lane stays armed).
+int consumeLaneScopedFault(std::atomic<int>& slot, CleanupLane lane) {
+  const int laneTag = (static_cast<int>(lane) + 1) << 8;
+  int armed = slot.load();
+  while (armed != 0 && (armed & 0xff00) == laneTag) {
+    if (slot.compare_exchange_weak(armed, 0)) {
+      return armed & 0xff;
+    }
+  }
+  return 0;
+}
 #endif
 }  // namespace
 }  // namespace lvk::tracker
@@ -590,6 +629,105 @@ class ProcessHandleCleanup : public PendingCleanup {
   bool terminationDelivered_ = false;
 };
 
+// v0.16.0 Phase E / E0c-W (Phase C-R2 §3.2, OD-8): the process-lifetime
+// Windows Job holder. A namespace-scope object that nothing uses during
+// static initialization, and its destructor never touches the HANDLE: once published,
+// the Job HANDLE is never closed, duplicated, made inheritable, or passed to
+// a child, so the kernel closes it -- the last handle -- only when Native
+// Core terminates, which terminates every associated process
+// (KILL_ON_JOB_CLOSE). The mutex serializes preparation, so concurrent
+// callers can never create two process-lifetime jobs; the decision is made
+// exactly once (Ready or Unavailable) and is immutable afterwards.
+struct WindowsJobHolder {
+  std::mutex mutex;
+  HANDLE job = nullptr;  // non-null only while status == Ready
+  WindowsJobContainmentStatus status = WindowsJobContainmentStatus::NotPrepared;
+};
+
+WindowsJobHolder g_windowsJobHolder;
+
+// The published Job HANDLE, or nullptr unless the holder is Ready. The value
+// is immutable once published; the lock only orders the read after the
+// publication.
+HANDLE windowsJobHandleIfReady() noexcept {
+  std::lock_guard<std::mutex> lock(g_windowsJobHolder.mutex);
+  return g_windowsJobHolder.status == WindowsJobContainmentStatus::Ready
+      ? g_windowsJobHolder.job
+      : nullptr;
+}
+
+}  // namespace
+
+WindowsJobContainmentStatus prepareWindowsJobContainment() noexcept {
+  std::lock_guard<std::mutex> lock(g_windowsJobHolder.mutex);
+  if (g_windowsJobHolder.status != WindowsJobContainmentStatus::NotPrepared) {
+    return g_windowsJobHolder.status;  // decided once; never re-prepared
+  }
+  // From here every exit decides the status; nothing is published unless
+  // every step succeeded.
+  g_windowsJobHolder.status = WindowsJobContainmentStatus::Unavailable;
+#if defined(PROC_THREAD_ATTRIBUTE_JOB_LIST)
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  const int setupFault = g_nextWindowsJobSetupFault.exchange(0);
+#endif
+  HANDLE job = nullptr;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (setupFault != 1) {  // CreateFailure: the call is not made
+    g_winJobCreateCalls.fetch_add(1);
+    job = CreateJobObjectW(nullptr, nullptr);
+  }
+#else
+  // Null security attributes: the HANDLE is not inheritable. Unnamed: no
+  // other process can open it by name.
+  job = CreateJobObjectW(nullptr, nullptr);
+#endif
+  if (job == nullptr) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winJobPreparationFailures.fetch_add(1);
+#endif
+    return g_windowsJobHolder.status;
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  // Exactly KILL_ON_JOB_CLOSE: no BREAKAWAY_OK, no SILENT_BREAKAWAY_OK, and
+  // no UI restriction (which would also prevent nesting in a host job).
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  BOOL limited = SetInformationJobObject(
+      job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (setupFault == 2) {  // LimitFailure: the real job exists; report failure
+    limited = FALSE;
+  }
+#endif
+  if (!limited) {
+    // Partial preparation: close the only handle (no process was ever
+    // associated with this job) and publish nothing.
+    CloseHandle(job);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winPartialJobHandlesClosed.fetch_add(1);
+    g_winJobPreparationFailures.fetch_add(1);
+#endif
+    return g_windowsJobHolder.status;
+  }
+  g_windowsJobHolder.job = job;
+  g_windowsJobHolder.status = WindowsJobContainmentStatus::Ready;
+#endif  // PROC_THREAD_ATTRIBUTE_JOB_LIST (otherwise: Unavailable, fail closed)
+  return g_windowsJobHolder.status;
+}
+
+WindowsJobContainmentStatus windowsJobContainmentStatus() noexcept {
+  std::lock_guard<std::mutex> lock(g_windowsJobHolder.mutex);
+  return g_windowsJobHolder.status;
+}
+
+namespace {
+
+// Defined below; used by platformLaunch's post-create verification failure.
+ChildCleanupOutcome platformForceTerminate(
+    HelperSessionHandles& handles, int deadlineMs);
+void platformReleaseChildProcess(HelperSessionHandles& handles);
+bool transferChildProcessToRegistry(
+    HelperSessionHandles& handles, bool terminationDelivered);
+
 }  // namespace
 
 struct HelperSessionHandles {
@@ -778,12 +916,38 @@ std::vector<char> buildChildEnvironmentWithFrameHandle(HANDLE frameReadHandle) {
 // ONLY the intended stdio (+ frame, when enabled) handles are inheritable.
 // Every setup call is checked and every partial-failure path closes exactly
 // what it created.
+//
+// v0.16.0 Phase E / E0c-W: under HelperLaunchContainment::WindowsJobObject
+// the same attribute list also carries PROC_THREAD_ATTRIBUTE_JOB_LIST with
+// the holder's Job HANDLE (two attributes instead of one), so the child is
+// associated with the job by CreateProcess itself; the Job HANDLE is never
+// in HANDLE_LIST and is not inherited. After CreateProcess succeeds,
+// IsProcessInJob must succeed and report membership. Every contained failure
+// fails closed: no retry without JOB_LIST, no CREATE_SUSPENDED assignment,
+// no CREATE_BREAKAWAY_FROM_JOB, no downgrade. The None path is unchanged.
 LaunchResult platformLaunch(
     HelperSessionHandles& handles,
     const HelperSessionConfig& config,
     const std::vector<std::string>& arguments,
     std::uint32_t generation) {
   const bool enableFrameTransport = config.enableFrameTransport;
+  const bool contained =
+      config.launchContainment == HelperLaunchContainment::WindowsJobObject;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  g_winLaunches.fetch_add(1);
+  const int attributeListFault = consumeLaneScopedFault(
+      g_nextWindowsAttributeListFault, config.transportLane);
+#endif
+
+  // The Job HANDLE is read once; it is immutable after publication. A
+  // contained request without a Ready holder never reaches a child.
+  HANDLE containmentJob = nullptr;
+  if (contained) {
+    containmentJob = windowsJobHandleIfReady();
+    if (containmentJob == nullptr) {
+      return LaunchResult::FailedBeforeChild;
+    }
+  }
 
   // v0.13.0 (#534 final-ownership hardening): reserve durable-registry
   // capacity and pre-allocate the platform cleanup entry BEFORE any child
@@ -870,14 +1034,26 @@ LaunchResult platformLaunch(
 
   // Build a proc-thread attribute list restricting inheritance to exactly the
   // intended child handles (three stdio, plus the frame-read end when frame
-  // transport is enabled).
+  // transport is enabled). E0c-W: a contained launch adds JOB_LIST, so its
+  // list holds two attributes; the None path keeps exactly one.
+  const DWORD attributeCount = contained ? 2 : 1;
   SIZE_T attributeListSize = 0;
-  InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeListSize);
+  InitializeProcThreadAttributeList(nullptr, attributeCount, 0, &attributeListSize);
   std::vector<char> attributeListBuffer(attributeListSize);
   auto* attributeList =
       reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeListBuffer.data());
-  if (!InitializeProcThreadAttributeList(
-          attributeList, 1, 0, &attributeListSize)) {
+  BOOL listInitialized = InitializeProcThreadAttributeList(
+      attributeList, attributeCount, 0, &attributeListSize);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (listInitialized && attributeListFault == 1) {  // InitializeFailure
+    DeleteProcThreadAttributeList(attributeList);
+    listInitialized = FALSE;
+  }
+#endif
+  if (!listInitialized) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winAttributeListFailures.fetch_add(1);
+#endif
     closeAllPipes();
     return LaunchResult::FailedBeforeChild;
   }
@@ -886,14 +1062,73 @@ LaunchResult platformLaunch(
   if (enableFrameTransport) {
     inheritedHandles.push_back(frameRead);
   }
-  if (!UpdateProcThreadAttribute(
-          attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-          inheritedHandles.data(),
-          inheritedHandles.size() * sizeof(HANDLE), nullptr, nullptr)) {
+  BOOL handleListSet = UpdateProcThreadAttribute(
+      attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+      inheritedHandles.data(),
+      inheritedHandles.size() * sizeof(HANDLE), nullptr, nullptr);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (attributeListFault == 2) {  // HandleListFailure
+    handleListSet = FALSE;
+  }
+#endif
+  if (!handleListSet) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winAttributeListFailures.fetch_add(1);
+#endif
     DeleteProcThreadAttributeList(attributeList);
     closeAllPipes();
     return LaunchResult::FailedBeforeChild;
   }
+
+  // E0c-W: the JOB_LIST backing storage lives in this scope, i.e. until after
+  // CreateProcessA returns and the list is deleted.
+  HANDLE jobList[1] = {containmentJob};
+  bool jobListInAttributeList = false;
+  if (contained) {
+#if defined(PROC_THREAD_ATTRIBUTE_JOB_LIST)
+    BOOL jobListSet = UpdateProcThreadAttribute(
+        attributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobList,
+        sizeof(jobList), nullptr, nullptr);
+#else
+    (void)jobList;
+    BOOL jobListSet = FALSE;  // no JOB_LIST in this SDK: fail closed
+#endif
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    if (attributeListFault == 3) {  // JobListFailure
+      jobListSet = FALSE;
+    }
+#endif
+    if (!jobListSet) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_winAttributeListFailures.fetch_add(1);
+#endif
+      // Never retried without JOB_LIST and never downgraded.
+      DeleteProcThreadAttributeList(attributeList);
+      closeAllPipes();
+      return LaunchResult::FailedBeforeChild;
+    }
+    jobListInAttributeList = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winJobListApplied.fetch_add(1);
+#endif
+  }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (contained) {
+    g_winContainedLaunches.fetch_add(1);
+    if (!jobListInAttributeList) {
+      g_winContainedCreateWithoutJobList.fetch_add(1);
+    }
+  }
+  g_winLastAttributeCount.store(static_cast<long long>(attributeCount));
+  g_winLastHandleListEntries.store(
+      static_cast<long long>(inheritedHandles.size()));
+  for (const HANDLE inherited : inheritedHandles) {
+    if (containmentJob != nullptr && inherited == containmentJob) {
+      g_winJobHandleInHandleList.fetch_add(1);
+    }
+  }
+#endif
+  (void)jobListInAttributeList;
 
   STARTUPINFOEXA startupInfo{};
   startupInfo.StartupInfo.cb = sizeof(STARTUPINFOEXA);
@@ -923,10 +1158,22 @@ LaunchResult platformLaunch(
   }
 
   PROCESS_INFORMATION processInfo{};
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  volatile long* const launchPhase =
+      contained ? g_windowsLaunchPhaseObserver.load() : nullptr;
+  if (launchPhase != nullptr) {
+    InterlockedExchange(launchPhase, 1);
+  }
+#endif
   const BOOL launched = CreateProcessA(
       nullptr, commandLineBuffer.data(), nullptr, nullptr, TRUE,
       EXTENDED_STARTUPINFO_PRESENT, environmentBlock, nullptr,
       &startupInfo.StartupInfo, &processInfo);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (launchPhase != nullptr) {
+    InterlockedExchange(launchPhase, 2);
+  }
+#endif
 
   DeleteProcThreadAttributeList(attributeList);
 
@@ -940,12 +1187,89 @@ LaunchResult platformLaunch(
 
   if (!launched) {
     // CreateProcess failed: no child process was created, so there is no
-    // child ownership to release or transfer.
+    // child ownership to release or transfer. E0c-W: this includes a
+    // contained launch whose job assignment the system rejected (for
+    // example a restrictive host job); it is never retried without JOB_LIST.
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winCreateProcessFailures.fetch_add(1);
+#endif
     closeHandleOnce(stdinWrite);
     closeHandleOnce(stdoutRead);
     closeHandleOnce(stderrRead);
     closeHandleOnce(frameWrite);
     return LaunchResult::FailedBeforeChild;
+  }
+
+  if (contained) {
+    // E0c-W post-create verification (Phase C-R2 §3.2, §3.3): both the call
+    // and the membership are required. Requested assignment (JOB_LIST) is
+    // never treated as confirmed membership.
+    BOOL inJob = FALSE;
+    BOOL queried = IsProcessInJob(processInfo.hProcess, containmentJob, &inJob);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    switch (consumeLaneScopedFault(
+        g_nextWindowsJobMembershipFault, config.transportLane)) {
+      case 1:  // QueryFailure
+        queried = FALSE;
+        break;
+      case 2:  // NotInJob
+        queried = TRUE;
+        inJob = FALSE;
+        break;
+      default:
+        break;
+    }
+    if (!queried) {
+      g_winMembershipQueryFailures.fetch_add(1);
+    } else if (inJob != TRUE) {
+      g_winMembershipNotInJob.fetch_add(1);
+    }
+#endif
+    if (!queried || inJob != TRUE) {
+      // Ambiguous containment of a created child. The session-local handles
+      // take ownership first, so the child is never held only by a local
+      // variable; then the existing bounded termination confirms its exit,
+      // otherwise the prepared registry entry adopts it. READY is never
+      // awaited and the launch fails closed. No mode switch.
+      handles.process = processInfo.hProcess;
+      handles.thread = processInfo.hThread;
+      handles.childFallback = std::move(fallback);
+      const ChildCleanupOutcome outcome =
+          platformForceTerminate(handles, kDefaultChildCleanupDeadlineMs);
+      closeHandleOnce(stdinWrite);
+      closeHandleOnce(stdoutRead);
+      closeHandleOnce(stderrRead);
+      closeHandleOnce(frameWrite);
+      if (childOwnershipReleased(outcome)) {
+        // Confirmed exit (WAIT_OBJECT_0): close both handles and release the
+        // unused fallback reservation.
+        platformReleaseChildProcess(handles);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+        g_winVerificationFailuresReleased.fetch_add(1);
+#endif
+        return LaunchResult::FailedChildReleased;
+      }
+      if (transferChildProcessToRegistry(
+              handles, terminationConfirmedDelivered(outcome))) {
+        // The registry entry now owns both handles; nothing is closed here.
+        platformReleaseChildProcess(handles);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+        g_winVerificationFailuresTransferred.fetch_add(1);
+#endif
+        return LaunchResult::FailedOwnershipTransferred;
+      }
+      // Not reachable with a prepared entry (the transfer is infallible), but
+      // never drop the child: the session keeps sole ownership and stop()
+      // resolves it through the existing sequence.
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      g_winVerificationFailuresUnconfirmed.fetch_add(1);
+#endif
+      handles.launched = true;
+      return LaunchResult::FailedOwnershipUnconfirmed;
+    }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    g_winMembershipVerified.fetch_add(1);
+#endif
   }
 
   handles.childStdinWrite = stdinWrite;
@@ -1075,6 +1399,13 @@ ChildCleanupOutcome platformForceTerminate(
   if (handles.process == nullptr) {
     return ChildCleanupOutcome::NoChild;  // nothing left to own
   }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // E0c-W: test-only, one-shot. Models a failed termination request: no
+  // TerminateProcess is issued, so a durable owner must retry it.
+  if (g_forceNextWindowsTerminateFailure.exchange(false)) {
+    return ChildCleanupOutcome::TerminateFailed;
+  }
+#endif
   const BOOL terminateResult = TerminateProcess(handles.process, 1);
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   // Test-only: model an unconfirmed termination without an actually-stuck
@@ -1493,9 +1824,14 @@ void setNextChildSetupFault(ChildSetupFault, CleanupLane) {}
 void setNextPreExecStall(int, CleanupLane) {}
 void setNextLaunchDescriptorFailure(LaunchDescriptorFailure) {}
 void setNextExecutableInspectionFault(ExecutableInspectionFault) {}
-void setForceNextChildTerminateFailure(bool) {}
-// E0b-R1: Windows never fails after CreateProcess, has no exec-status pipe,
-// and is not covered by the POSIX EOF observation; these are inert.
+// E0c-W: on Windows the next bounded termination reports TerminateFailed
+// without issuing TerminateProcess (see platformForceTerminate).
+void setForceNextChildTerminateFailure(bool enabled) {
+  g_forceNextWindowsTerminateFailure.store(enabled);
+}
+// E0b-R1: no exec-status pipe and no POSIX EOF observation on Windows, and
+// the Windows registry transfer has no claim to fault; these are inert. (A
+// contained Windows launch can fail after CreateProcess: E0c-W verification.)
 void setNextRegistryTransferFault(RegistryTransferFault) {}
 void setNextChildNotificationFault(ChildNotificationFault, CleanupLane) {}
 void setRetainNextChildStdoutWriter(CleanupLane) {}
@@ -1546,6 +1882,90 @@ bool exerciseWriterTeardownForTest() {
   const long long afterCount =
       g_durableWriterThreadHandleCount.load(std::memory_order_acquire);
   return adoptedCount == 1 && afterCount == 0;
+}
+
+// v0.16.0 Phase E / E0c-W seams.
+void setNextWindowsJobSetupFault(WindowsJobSetupFault fault) {
+  g_nextWindowsJobSetupFault.store(static_cast<int>(fault));
+}
+void setNextWindowsAttributeListFault(
+    WindowsAttributeListFault fault, CleanupLane lane) {
+  g_nextWindowsAttributeListFault.store(
+      fault == WindowsAttributeListFault::None
+          ? 0
+          : (((static_cast<int>(lane) + 1) << 8) | static_cast<int>(fault)));
+}
+void setNextWindowsJobMembershipFault(
+    WindowsJobMembershipFault fault, CleanupLane lane) {
+  g_nextWindowsJobMembershipFault.store(
+      fault == WindowsJobMembershipFault::None
+          ? 0
+          : (((static_cast<int>(lane) + 1) << 8) | static_cast<int>(fault)));
+}
+WindowsJobCounters windowsJobCountersForTest() {
+  WindowsJobCounters c;
+  c.jobCreateCalls = g_winJobCreateCalls.load();
+  c.jobPreparationFailures = g_winJobPreparationFailures.load();
+  c.partialJobHandlesClosed = g_winPartialJobHandlesClosed.load();
+  c.launches = g_winLaunches.load();
+  c.containedLaunches = g_winContainedLaunches.load();
+  c.lastAttributeCount = g_winLastAttributeCount.load();
+  c.lastHandleListEntries = g_winLastHandleListEntries.load();
+  c.jobListApplied = g_winJobListApplied.load();
+  c.jobHandleInHandleList = g_winJobHandleInHandleList.load();
+  c.containedCreateWithoutJobList = g_winContainedCreateWithoutJobList.load();
+  c.attributeListFailures = g_winAttributeListFailures.load();
+  c.createProcessFailures = g_winCreateProcessFailures.load();
+  c.membershipVerified = g_winMembershipVerified.load();
+  c.membershipQueryFailures = g_winMembershipQueryFailures.load();
+  c.membershipNotInJob = g_winMembershipNotInJob.load();
+  c.verificationFailuresReleased = g_winVerificationFailuresReleased.load();
+  c.verificationFailuresTransferred =
+      g_winVerificationFailuresTransferred.load();
+  c.verificationFailuresUnconfirmed =
+      g_winVerificationFailuresUnconfirmed.load();
+  return c;
+}
+WindowsJobHolderProbe inspectWindowsJobHolderForTest() {
+  WindowsJobHolderProbe probe;
+  const HANDLE job = windowsJobHandleIfReady();
+  if (job == nullptr) {
+    return probe;
+  }
+  probe.ready = true;
+  DWORD flags = 0;
+  probe.handleValid = GetHandleInformation(job, &flags) != FALSE;
+  probe.inheritable = probe.handleValid && (flags & HANDLE_FLAG_INHERIT) != 0;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  if (QueryInformationJobObject(
+          job, JobObjectExtendedLimitInformation, &limits, sizeof(limits),
+          nullptr)) {
+    const DWORD limitFlags = limits.BasicLimitInformation.LimitFlags;
+    probe.limitFlags = limitFlags;
+    probe.killOnJobClose = (limitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
+    probe.breakawayOk = (limitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0;
+    probe.silentBreakawayOk =
+        (limitFlags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0;
+  } else {
+    probe.limitFlags = 0xffffffffu;  // query failed: never reads as correct
+  }
+  JOBOBJECT_BASIC_UI_RESTRICTIONS ui{};
+  if (QueryInformationJobObject(
+          job, JobObjectBasicUIRestrictions, &ui, sizeof(ui), nullptr)) {
+    probe.uiRestrictions = ui.UIRestrictionsClass;
+  } else {
+    probe.uiRestrictions = 0xffffffffu;
+  }
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+  if (QueryInformationJobObject(
+          job, JobObjectBasicAccountingInformation, &accounting,
+          sizeof(accounting), nullptr)) {
+    probe.activeProcesses = static_cast<long long>(accounting.ActiveProcesses);
+  }
+  return probe;
+}
+void setWindowsLaunchPhaseObserver(volatile long* phase) {
+  g_windowsLaunchPhaseObserver.store(phase);
 }
 }  // namespace test_seam
 #endif
@@ -3002,13 +3422,13 @@ LaunchResult platformLaunch(
   // not be activated), the session becomes its sole owner (handles.pid,
   // launched); the child is never dropped from a local variable.
   //
-  // E0b-R2 (unresolved, owner decision pending): with the actual missing
-  // claim node (NoPreparedNode) every later transfer also fails. stop(), the
-  // emergency path, and the destructor then resolve the child only if their
-  // bounded termination and reap succeed; otherwise they still release the
-  // fallback, clear launched, and mark cleanup complete while the pid is
-  // unowned. That contradiction (bounded destruction versus durable
-  // ownership) is reported, not resolved, in TRACKING_SPEC section 15.3.
+  // E0b-R2 (bounded residual accepted as OD-E0b-R2-C-01): with the actual
+  // missing claim node (NoPreparedNode) every later transfer also fails.
+  // stop(), the emergency path, and the destructor then resolve the child
+  // only if their bounded termination and reap succeed; otherwise they still
+  // release the fallback, clear launched, and mark cleanup complete while the
+  // pid is unowned. The owner accepted exactly that invariant-breaking
+  // residual, not a general leak; see TRACKING_SPEC section 15.3.
   const auto failAfterChild = [&]() -> LaunchResult {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     if (t_holdsPosixLaunchMutex) {
@@ -3621,6 +4041,65 @@ void HelperProcessSession::testOnlySetLastRequestId(
   nextRequestId_ = lastRequestId;
 }
 
+bool HelperProcessSession::testOnlyCloseChildStdin() {
+  if (!handles_) {
+    return false;
+  }
+#ifdef _WIN32
+  if (handles_->childStdinWrite == nullptr) {
+    return false;
+  }
+  closeHandleOnce(handles_->childStdinWrite);
+  return true;
+#else
+  if (handles_->stdinWrite < 0) {
+    return false;
+  }
+  closeFdOnce(handles_->stdinWrite);
+  return true;
+#endif
+}
+
+bool HelperProcessSession::testOnlyWaitChildExit(int timeoutMs) const {
+#ifdef _WIN32
+  if (!handles_ || handles_->process == nullptr) {
+    return false;
+  }
+  return WaitForSingleObject(
+             handles_->process,
+             static_cast<DWORD>(timeoutMs < 0 ? 0 : timeoutMs)) ==
+         WAIT_OBJECT_0;
+#else
+  (void)timeoutMs;
+  return false;
+#endif
+}
+
+bool HelperProcessSession::testOnlyChildInWindowsJob() const {
+#ifdef _WIN32
+  const HANDLE job = windowsJobHandleIfReady();
+  if (!handles_ || handles_->process == nullptr || job == nullptr) {
+    return false;
+  }
+  BOOL inJob = FALSE;
+  return IsProcessInJob(handles_->process, job, &inJob) != FALSE &&
+         inJob == TRUE;
+#else
+  return false;
+#endif
+}
+
+unsigned long HelperProcessSession::testOnlyWindowsChildProcessId() const {
+#ifdef _WIN32
+  if (!handles_ || handles_->process == nullptr) {
+    return 0;
+  }
+  return GetProcessId(handles_->process);
+#else
+  return 0;
+#endif
+}
+
 namespace test_seam {
 // v0.16.0 E0b: the same argument selection and pre-fork argv preparation
 // platformLaunch() uses, without creating any descriptor or child.
@@ -3849,12 +4328,16 @@ bool isConsistentHelperResultConfiguration(const HelperSessionConfig& config) {
 // child launch. Any value outside the closed set fails closed.
 bool isSupportedHelperLaunchContainment(HelperLaunchContainment containment) {
   return containment == HelperLaunchContainment::None ||
-         containment == HelperLaunchContainment::LinuxParentDeathSignal;
+         containment == HelperLaunchContainment::LinuxParentDeathSignal ||
+         containment == HelperLaunchContainment::WindowsJobObject;
 }
 
 // v0.16.0 Phase E / E0b: whether this platform can honor a supported policy.
 // LinuxParentDeathSignal exists only on Linux; elsewhere the request fails the
 // launch closed instead of silently launching without containment.
+// E0c-W: WindowsJobObject exists only on Windows, and only once the
+// process-lifetime holder was explicitly prepared (Ready); start() never
+// prepares it, so an unprepared or Unavailable holder fails the launch closed.
 bool isAvailableHelperLaunchContainment(HelperLaunchContainment containment) {
   switch (containment) {
     case HelperLaunchContainment::None:
@@ -3862,6 +4345,12 @@ bool isAvailableHelperLaunchContainment(HelperLaunchContainment containment) {
     case HelperLaunchContainment::LinuxParentDeathSignal:
 #if defined(__linux__)
       return true;
+#else
+      return false;
+#endif
+    case HelperLaunchContainment::WindowsJobObject:
+#if defined(_WIN32)
+      return windowsJobContainmentStatus() == WindowsJobContainmentStatus::Ready;
 #else
       return false;
 #endif
@@ -4479,6 +4968,17 @@ HelperPoseTrackOutcome HelperProcessSession::trackPoseWithFrame(
   outcome.result = parsed;
   return outcome;
 }
+
+#ifndef _WIN32
+// v0.16.0 Phase E / E0c-W: the Windows Job holder does not exist on this
+// platform, so containment through it is always unavailable.
+WindowsJobContainmentStatus prepareWindowsJobContainment() noexcept {
+  return WindowsJobContainmentStatus::Unavailable;
+}
+WindowsJobContainmentStatus windowsJobContainmentStatus() noexcept {
+  return WindowsJobContainmentStatus::Unavailable;
+}
+#endif
 
 void HelperProcessSession::stop() {
   if (cleaned_) {

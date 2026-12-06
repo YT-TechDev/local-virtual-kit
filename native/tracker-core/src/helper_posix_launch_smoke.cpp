@@ -2700,6 +2700,23 @@ void caseContainmentPolicy() {
 #endif
     session.stop();
   }
+  // E0c-W: the Windows Job Object policy is never available here (Linux and
+  // other POSIX platforms; on Windows this smoke never prepares the holder),
+  // so the request fails closed before any child and is never downgraded.
+  for (const CleanupLane lane : {CleanupLane::Face, CleanupLane::UpperBody}) {
+    HelperSessionConfig config = helperConfig(lane, true);
+    config.launchContainment = HelperLaunchContainment::WindowsJobObject;
+    const Counters before = counters();
+    HelperProcessSession session(config);
+    expect(!session.start() &&
+               session.lastDiagnostic() == HelperDiagnosticCategory::LaunchFailure,
+           "a16: an unavailable Windows Job request fails closed");
+    expect(!session.testOnlyDirectlyOwnsChild() &&
+               !session.testOnlyHasPreparedChildFallback() &&
+               counters().forkAttempts == before.forkAttempts,
+           "a16: no child exists after an unavailable Windows Job request");
+    session.stop();
+  }
   // Default policy: unchanged lifecycle, never contained.
   const Counters before = counters();
   const auto legacy = runLifecycle(helperConfig(CleanupLane::Face, true), 1);

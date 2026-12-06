@@ -455,3 +455,48 @@ jobs:
           sed "s#$RUNNER_TEMP#\$TMP#g" "$work/build/CMakeFiles/lvk-tracker-core.dir/link.txt"
           node tools/check-native-posix-launch.mjs --immediate-binding "$work/build" --expect-detected MB22
           git diff --exit-code -- native/tracker-core tools
+
+  # v0.16.0 Phase E / E0c-W (Phase C-R2 §3.1-§3.5, AL-0 dormant): Windows Job
+  # Object containment qualification. Every case runs in a fresh process
+  # under a finite watchdog (W01-W12, including T-F03-4/5, abrupt parent
+  # termination, startup pause points, and the 1000-iteration CreateProcess
+  # interruption campaign); then the negative controls run on isolated copies
+  # of the committed tree and must be detected by their intended assertion.
+  windows-job-containment:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --target lvk-helper-windows-job-smoke lvk-synthetic-helper --parallel
+      - name: Structural checks
+        run: node tools/check-native-windows-job.mjs --static
+      - name: Qualification cases
+        run: |
+          bin=native/tracker-core/build/Release
+          node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --iterations 1000
+      - name: Negative controls (isolated copies)
+        run: |
+          set -euo pipefail
+          bin=native/tracker-core/build/Release
+          candidate="native/tracker-core/src/helper_process_session.cpp native/tracker-core/src/helper_windows_job_smoke.cpp tools/check-native-windows-job.mjs"
+          before=$(sha256sum $candidate)
+          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09; do
+            work="$RUNNER_TEMP/windows-job-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-native-windows-job.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-native-windows-job.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
+            if [ "$mutation" = MW09 ]; then continue; fi
+            cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+            cmake --build "$work/build" --config Release --target lvk-helper-windows-job-smoke --parallel > /dev/null
+            node tools/check-native-windows-job.mjs "$work/build/Release/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --expect-detected $mutation
+          done
+          after=$(sha256sum $candidate)
+          test "$before" = "$after"
+          git diff --exit-code -- native/tracker-core tools
+          echo "candidate sources unchanged by the negative controls"

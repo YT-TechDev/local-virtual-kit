@@ -193,10 +193,49 @@ enum class HelperResultKind {
 // no CLI flag, environment variable, Electron setting, or production route
 // selects it. Mode selection belongs to E0d. Never serialized into
 // MotionFrame.
+//
+// v0.16.0 Phase E / E0c-W (Phase C-R2 §3.2-§3.3, OD-8): WindowsJobObject
+// assigns the child, at creation, to the process-lifetime Job Object of
+// prepareWindowsJobContainment() through PROC_THREAD_ATTRIBUTE_JOB_LIST in
+// the same attribute list as the existing HANDLE_LIST, then requires
+// IsProcessInJob(child, job) to succeed and report membership before the
+// launch can succeed. It is available only on Windows, and only after an
+// explicit successful preparation; start() never prepares the holder itself.
+// A failed preparation, attribute setup, CreateProcess, or verification fails
+// the launch closed: no retry without JOB_LIST, no suspended assignment, no
+// breakaway, and no downgrade to None. A created child whose membership is
+// not verified is terminated and confirmed, or transferred to its prepared
+// registry entry. At AL-0 no production route selects it.
 enum class HelperLaunchContainment {
   None,
   LinuxParentDeathSignal,
+  WindowsJobObject,
 };
+
+// v0.16.0 Phase E / E0c-W: state of the process-lifetime Windows Job holder.
+// NotPrepared until the first prepareWindowsJobContainment() call; that call
+// decides Ready or Unavailable exactly once for the life of the process (a
+// failed preparation is not retried, matching the single pre-launch decision
+// of Phase C-R2 R-CONT-1). Unavailable on every non-Windows platform.
+enum class WindowsJobContainmentStatus {
+  NotPrepared,
+  Ready,
+  Unavailable,
+};
+
+// v0.16.0 Phase E / E0c-W: explicit, idempotent, thread-safe preparation of
+// the single unnamed Job Object used by HelperLaunchContainment::
+// WindowsJobObject: CreateJobObjectW, then SetInformationJobObject(
+// JobObjectExtendedLimitInformation) with exactly
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (no breakaway permission, no UI
+// restriction). The handle is non-inheritable, never duplicated, never passed
+// to a child, and never closed after a successful preparation, so the kernel
+// closes it last when Native Core terminates. A partial preparation closes
+// what it created and publishes nothing. Concurrent callers serialize on one
+// mutex, so at most one Job Object is ever created. No production caller
+// invokes it at AL-0; the E0d coordinator owns the mode decision.
+WindowsJobContainmentStatus prepareWindowsJobContainment() noexcept;
+WindowsJobContainmentStatus windowsJobContainmentStatus() noexcept;
 
 struct HelperSessionConfig {
   std::string executablePath;
@@ -497,6 +536,21 @@ class HelperProcessSession {
   // Pose request-id exhaustion guard can be exercised without 2^63 exchanges.
   // Compiled out of production.
   void testOnlySetLastRequestId(std::uint64_t lastRequestId);
+  // v0.16.0 Phase E / E0c-W: test-only. Closes the parent's write end of the
+  // child's stdin (nothing else), so the child observes stdin EOF while the
+  // session still owns the child. Returns whether an open end was closed.
+  bool testOnlyCloseChildStdin();
+  // Test-only bounded wait on the directly owned child (Windows: the process
+  // HANDLE; POSIX: always false, no non-reaping wait exists there). True only
+  // for a confirmed exit within timeoutMs. Never releases ownership.
+  bool testOnlyWaitChildExit(int timeoutMs) const;
+  // Test-only, Windows: true only when IsProcessInJob(child, holder job)
+  // succeeds and reports membership. False on POSIX.
+  bool testOnlyChildInWindowsJob() const;
+  // Test-only, Windows: the directly owned child's process id (0 if none),
+  // used only by the owned parent-termination harness to open its own
+  // waitable handle while this session still holds the child. Never printed.
+  unsigned long testOnlyWindowsChildProcessId() const;
 #endif
 
  private:
@@ -1029,6 +1083,74 @@ struct IdleTimerWaitProbe {
 };
 IdleTimerWaitProbe exerciseIdleTimerWaitForTest(
     int remainingMs, const IdleTimerFault* waitFaults, int calls);
+
+// v0.16.0 Phase E / E0c-W qualification seams (Windows only). Each one-shot
+// is consumed by the step it names; a lane-scoped one-shot only by the next
+// launch whose transportLane matches. Faults are injected at the call site
+// of the real API: the result that the production decision then classifies
+// is substituted, nothing else changes.
+//
+// Job holder preparation: CreateFailure skips CreateJobObjectW and reports a
+// failure; LimitFailure creates the real Job Object, then reports a failed
+// SetInformationJobObject, so the partial-preparation cleanup runs for real.
+enum class WindowsJobSetupFault { None, CreateFailure, LimitFailure };
+void setNextWindowsJobSetupFault(WindowsJobSetupFault fault);
+// Attribute list of the next launch on `lane`.
+enum class WindowsAttributeListFault {
+  None,
+  InitializeFailure,
+  HandleListFailure,
+  JobListFailure,
+};
+void setNextWindowsAttributeListFault(
+    WindowsAttributeListFault fault, CleanupLane lane);
+// Post-create verification of the next contained launch on `lane`. The real
+// IsProcessInJob still runs; QueryFailure substitutes a failed call and
+// NotInJob a successful call reporting FALSE.
+enum class WindowsJobMembershipFault { None, QueryFailure, NotInJob };
+void setNextWindowsJobMembershipFault(
+    WindowsJobMembershipFault fault, CleanupLane lane);
+// Process-wide monotonic counters (tests compare deltas). No HANDLE value,
+// pid, or path is exposed.
+struct WindowsJobCounters {
+  long long jobCreateCalls = 0;
+  long long jobPreparationFailures = 0;
+  long long partialJobHandlesClosed = 0;
+  long long launches = 0;
+  long long containedLaunches = 0;
+  long long lastAttributeCount = 0;
+  long long lastHandleListEntries = 0;
+  long long jobListApplied = 0;
+  long long jobHandleInHandleList = 0;
+  long long containedCreateWithoutJobList = 0;
+  long long attributeListFailures = 0;
+  long long createProcessFailures = 0;
+  long long membershipVerified = 0;
+  long long membershipQueryFailures = 0;
+  long long membershipNotInJob = 0;
+  long long verificationFailuresReleased = 0;
+  long long verificationFailuresTransferred = 0;
+  long long verificationFailuresUnconfirmed = 0;
+};
+WindowsJobCounters windowsJobCountersForTest();
+// Properties of the published holder, queried from the kernel object.
+struct WindowsJobHolderProbe {
+  bool ready = false;
+  bool handleValid = false;
+  bool inheritable = false;
+  bool killOnJobClose = false;
+  bool breakawayOk = false;
+  bool silentBreakawayOk = false;
+  unsigned long limitFlags = 0;
+  unsigned long uiRestrictions = 0;
+  long long activeProcesses = -1;
+};
+WindowsJobHolderProbe inspectWindowsJobHolderForTest();
+// T-R2-01-8 observation: while set, every contained launch stores 1 into
+// *phase immediately before CreateProcessA and 2 immediately after it
+// returns (interlocked). The storage belongs to the caller (the owned
+// harness's shared mapping). nullptr disables it.
+void setWindowsLaunchPhaseObserver(volatile long* phase);
 #endif
 
 }  // namespace test_seam

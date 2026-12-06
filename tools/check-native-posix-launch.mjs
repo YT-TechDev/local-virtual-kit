@@ -1255,7 +1255,10 @@ function runStatic(root) {
     check(
       "S10",
       "closed-containment-policy",
-      enumBody.replace(/\s+/g, "") === "None,LinuxParentDeathSignal," &&
+      // E0c-W extended the closed set with WindowsJobObject (Windows only;
+      // never available here) without changing the Linux entries.
+      enumBody.replace(/\s+/g, "") ===
+        "None,LinuxParentDeathSignal,WindowsJobObject," &&
         header.includes(
           "HelperLaunchContainment launchContainment = HelperLaunchContainment::None;",
         ) &&
@@ -1275,6 +1278,11 @@ function runStatic(root) {
           "#else",
           "return false;",
           "#endif",
+          "case HelperLaunchContainment::WindowsJobObject:",
+          "#if defined(_WIN32)",
+          "#else",
+          "return false;",
+          "#endif",
         ]),
     );
   }
@@ -1287,6 +1295,8 @@ function runStatic(root) {
       FILES.session,
       FILES.header,
       `${SRC}/helper_posix_launch_smoke.cpp`,
+      // E0c-W: the Windows Job Object qualification smoke.
+      `${SRC}/helper_windows_job_smoke.cpp`,
     ]);
     const roots = [
       "native/tracker-core/src",
