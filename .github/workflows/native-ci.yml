@@ -559,7 +559,7 @@ jobs:
           helper="$bin/lvk-synthetic-helper$ext"
           candidate="native/tracker-core/src/containment_setup.cpp native/tracker-core/src/containment_setup.h native/tracker-core/src/helper_containment_setup_smoke.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-native-containment-setup.mjs"
           before=$(sha256sum $candidate)
-          for mutation in MC01 MC02 MC03 MC04 MC05 MC06; do
+          for mutation in MC01 MC02 MC03 MC04 MC05 MC06 MC07; do
             work="$tmp/containment-setup-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core | tar -x -C "$work"

@@ -178,6 +178,15 @@ std::optional<HelperSessionConfig> ContainmentDecision::authorizeLaunch(
   if (kind_ == ContainmentDecisionKind::Rejected) {
     return std::nullopt;
   }
+  // E0d-F01 (R-CONT-1): LegacyUncontained exists only for Face-only
+  // operation, so a legacy decision authorizes only the Face lane with the
+  // FaceV1 envelope. Any other lane or result kind, including an
+  // out-of-range value, is refused here and never reaches start().
+  if (kind_ == ContainmentDecisionKind::LegacyFaceOnly &&
+      (config.transportLane != CleanupLane::Face ||
+       config.resultKind != HelperResultKind::FaceV1)) {
+    return std::nullopt;
+  }
   config.launchContainment = policy_;
   return config;
 }

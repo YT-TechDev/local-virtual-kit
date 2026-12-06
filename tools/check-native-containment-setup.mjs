@@ -333,6 +333,13 @@ const CASES = [
     /^c11 default-started=yes exchanged=yes contained=no decision=none/,
     1,
   ],
+  [
+    "A01",
+    "legacy-authorization",
+    "E0d-F01 L01-L08",
+    /^legacy-authorization decision=legacy probes=11 authorized=4 refused=7 launches=1 preparations=0 face-started=yes$/,
+    1,
+  ],
 ].map(([id, kase, covers, report, repeat]) => ({
   id,
   kase,
@@ -509,6 +516,20 @@ const MUTATIONS = {
         find: "  src/helper_tracking_result.cpp\n  src/main.cpp\n",
         replace:
           "  src/helper_tracking_result.cpp\n  src/containment_setup.cpp\n  src/main.cpp\n",
+      },
+    ],
+  },
+  // E0d-F01: restores the original defect (LegacyFaceOnly authorized every
+  // configuration, including UpperBody / Pose, with policy None).
+  MC07: {
+    property: "a legacy decision authorizes only Face / FaceV1 configurations",
+    intended: /^l0[2-6]: legacy authorization refuses /,
+    runtime: ["A01"],
+    edits: [
+      {
+        file: SOURCE,
+        find: "  if (kind_ == ContainmentDecisionKind::LegacyFaceOnly &&\n      (config.transportLane != CleanupLane::Face ||\n       config.resultKind != HelperResultKind::FaceV1)) {\n    return std::nullopt;\n  }\n",
+        replace: "",
       },
     ],
   },
@@ -783,6 +804,9 @@ function runStatic(root) {
         ordered(authorize, [
           "if (kind_ == ContainmentDecisionKind::Rejected) {",
           "return std::nullopt;",
+          // E0d-F01: legacy authorizes only Face / FaceV1.
+          "if (kind_ == ContainmentDecisionKind::LegacyFaceOnly &&\n      (config.transportLane != CleanupLane::Face ||\n       config.resultKind != HelperResultKind::FaceV1)) {",
+          "return std::nullopt;",
           "config.launchContainment = policy_;",
           "return config;",
         ]),
@@ -1000,7 +1024,7 @@ function runStatic(root) {
         ) &&
         /check-native-containment-setup\.mjs "\$smoke" "\$helper"/.test(job) &&
         job.includes("--expect-detected $mutation") &&
-        job.includes("MC01 MC02 MC03 MC04 MC05 MC06"),
+        job.includes("MC01 MC02 MC03 MC04 MC05 MC06 MC07"),
     );
   }
   return results;

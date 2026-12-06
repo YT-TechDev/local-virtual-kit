@@ -29,6 +29,7 @@
 //   propagation          C09: one policy for initial/replacement Face and Pose
 //   launch-failure       C10: a failed contained launch changes nothing
 //   default-preserved    C11: the existing default path without the component
+//   legacy-authorization E0d-F01 (L01-L08): legacy authorizes Face/FaceV1 only
 
 #include "containment_setup.h"
 #include "helper_cleanup_lane.h"
@@ -62,6 +63,7 @@ using lvk::tracker::HelperDiagnosticCategory;
 using lvk::tracker::HelperLaunchContainment;
 using lvk::tracker::HelperProcessCleanupRegistry;
 using lvk::tracker::HelperProcessSession;
+using lvk::tracker::HelperResultKind;
 using lvk::tracker::HelperSessionConfig;
 using lvk::tracker::WindowsJobContainmentStatus;
 namespace test_seam = lvk::tracker::test_seam;
@@ -289,6 +291,11 @@ void checkDecisionShape(const ContainmentDecision& decision,
   HelperSessionConfig probe = helperConfig(
       CleanupLane::Face, false, HelperLaunchContainment::WindowsJobObject);
   const auto authorized = decision.authorizeLaunch(probe);
+  // E0d-F01: an UpperBody Pose route under the same decision.
+  HelperSessionConfig poseProbe = helperConfig(
+      CleanupLane::UpperBody, false, HelperLaunchContainment::None);
+  poseProbe.resultKind = HelperResultKind::Pose;
+  const auto poseAuthorized = decision.authorizeLaunch(poseProbe);
   if (request == ContainmentStartupRequest::MultiRegion) {
     expect(decision.kind() != ContainmentDecisionKind::LegacyFaceOnly,
            "no-downgrade: a multi-region request never yields a legacy "
@@ -306,6 +313,9 @@ void checkDecisionShape(const ContainmentDecision& decision,
                      HelperLaunchContainment::None &&
                  decision.rejectionReason() == ContainmentRejectionReason::None,
              "shape: legacy carries policy None and no abort (" + label + ")");
+      expect(!poseAuthorized.has_value(),
+             "shape: legacy never authorizes an UpperBody Pose route (" +
+                 label + ")");
       break;
     case ContainmentDecisionKind::Contained: {
       const HelperLaunchContainment expected =
@@ -321,10 +331,15 @@ void checkDecisionShape(const ContainmentDecision& decision,
                  decision.rejectionReason() == ContainmentRejectionReason::None,
              "shape: contained carries the platform's own policy (" + label +
                  ")");
+      expect(poseAuthorized.has_value() &&
+                 poseAuthorized->launchContainment == expected,
+             "shape: contained authorizes the UpperBody Pose route with its "
+             "policy (" + label + ")");
       break;
     }
     case ContainmentDecisionKind::Rejected:
-      expect(!policy.has_value() && !authorized.has_value(),
+      expect(!policy.has_value() && !authorized.has_value() &&
+                 !poseAuthorized.has_value(),
              "shape: a rejected decision authorizes no launch (" + label + ")");
       expect(abort.has_value() &&
                  std::string(abort->diagnostic) ==
@@ -970,6 +985,141 @@ void caseLaunchFailure() {
 }
 
 // ---------------------------------------------------------------------------
+// legacy-authorization: E0d-F01 (L01-L08). LegacyUncontained exists only for
+// Face-only operation (R-CONT-1), so a LegacyFaceOnly decision authorizes
+// only Face-lane FaceV1 configurations, always with policy None. Every check
+// goes through the real ContainmentDecision::authorizeLaunch(); only an
+// authorized configuration is ever passed to HelperProcessSession::start().
+// ---------------------------------------------------------------------------
+HelperSessionConfig laneKindConfig(CleanupLane lane, HelperResultKind kind,
+                                   HelperLaunchContainment preset) {
+  HelperSessionConfig config = helperConfig(lane, false, preset);
+  config.resultKind = kind;
+  return config;
+}
+
+void caseLegacyAuthorization() {
+  const ContainmentDecision decision =
+      lvk::tracker::establishContainmentDecision(kFace, evidence(false, false));
+  expect(decision.kind() == ContainmentDecisionKind::LegacyFaceOnly,
+         "legacy-authorization: the face-only request is legacy");
+  const auto setupBefore = setupCounters();
+  const LaunchCounters launchBefore = launchCounters();
+
+  struct Probe {
+    const char* id;
+    const char* label;
+    CleanupLane lane;
+    HelperResultKind kind;
+    HelperLaunchContainment preset;
+    bool authorized;
+  };
+  const Probe probes[] = {
+      {"l01", "Face / FaceV1", CleanupLane::Face, HelperResultKind::FaceV1,
+       HelperLaunchContainment::None, true},
+      {"l02", "UpperBody / Pose", CleanupLane::UpperBody,
+       HelperResultKind::Pose, HelperLaunchContainment::None, false},
+      {"l03", "Face / Pose", CleanupLane::Face, HelperResultKind::Pose,
+       HelperLaunchContainment::None, false},
+      {"l04", "UpperBody / FaceV1", CleanupLane::UpperBody,
+       HelperResultKind::FaceV1, HelperLaunchContainment::None, false},
+      {"l05", "invalid lane / FaceV1", static_cast<CleanupLane>(7),
+       HelperResultKind::FaceV1, HelperLaunchContainment::None, false},
+      {"l06", "Face / invalid result kind", CleanupLane::Face,
+       static_cast<HelperResultKind>(7), HelperLaunchContainment::None, false},
+      {"l07", "Face / FaceV1 preset WindowsJobObject", CleanupLane::Face,
+       HelperResultKind::FaceV1, HelperLaunchContainment::WindowsJobObject,
+       true},
+      {"l07", "Face / FaceV1 preset LinuxParentDeathSignal", CleanupLane::Face,
+       HelperResultKind::FaceV1,
+       HelperLaunchContainment::LinuxParentDeathSignal, true},
+      // Refused configurations with a contained preset are refused too: a
+      // preset never turns a legacy refusal into an authorization.
+      {"l02", "UpperBody / Pose preset WindowsJobObject", CleanupLane::UpperBody,
+       HelperResultKind::Pose, HelperLaunchContainment::WindowsJobObject, false},
+      {"l04", "UpperBody / FaceV1 preset LinuxParentDeathSignal",
+       CleanupLane::UpperBody, HelperResultKind::FaceV1,
+       HelperLaunchContainment::LinuxParentDeathSignal, false},
+  };
+  int refused = 0;
+  int authorized = 0;
+  for (const Probe& probe : probes) {
+    const auto result =
+        decision.authorizeLaunch(laneKindConfig(probe.lane, probe.kind, probe.preset));
+    if (probe.authorized) {
+      expect(result.has_value() &&
+                 result->launchContainment == HelperLaunchContainment::None &&
+                 result->transportLane == CleanupLane::Face &&
+                 result->resultKind == HelperResultKind::FaceV1,
+             std::string(probe.id) +
+                 ": legacy authorization admits Face / FaceV1 with policy None (" +
+                 probe.label + ")");
+      authorized += result.has_value() ? 1 : 0;
+    } else {
+      expect(!result.has_value(),
+             std::string(probe.id) + ": legacy authorization refuses " +
+                 probe.label);
+      refused += result.has_value() ? 0 : 1;
+    }
+  }
+  // L08: a valid Face configuration after the refusals is still authorized,
+  // and nothing about the established decision changed.
+  const auto after = decision.authorizeLaunch(laneKindConfig(
+      CleanupLane::Face, HelperResultKind::FaceV1, HelperLaunchContainment::None));
+  expect(after.has_value() &&
+             after->launchContainment == HelperLaunchContainment::None,
+         "l08: legacy authorization admits Face / FaceV1 after refusals");
+  const auto established = lvk::tracker::establishedContainmentDecision();
+  const auto setupAfter = setupCounters();
+  const LaunchCounters launchAfter = launchCounters();
+  expect(established.has_value() && *established == decision &&
+             setupAfter.selections == setupBefore.selections &&
+             setupAfter.establishCalls == setupBefore.establishCalls,
+         "l08: authorization checks leave the established decision unchanged");
+  expect(setupAfter.preparationCalls == setupBefore.preparationCalls &&
+             launchAfter.jobCreateCalls == launchBefore.jobCreateCalls,
+         "l08: authorization checks prepare no containment");
+  expect(launchAfter.launchAttempts == launchBefore.launchAttempts,
+         "l08: authorization checks launch no helper");
+#ifdef _WIN32
+  expect(lvk::tracker::windowsJobContainmentStatus() ==
+             WindowsJobContainmentStatus::NotPrepared,
+         "l08: the Job holder stays unprepared");
+#endif
+  // Only the authorized Face configuration is started: it runs uncontained
+  // as before.
+  bool started = false;
+  bool exchanged = false;
+  if (after.has_value()) {
+    HelperProcessSession session(*after);
+    started = session.start();
+    exchanged = started && exchangeOnce(session, false, 1);
+    bool inJob = false;
+#ifdef _WIN32
+    inJob = started && session.testOnlyChildInWindowsJob();
+#endif
+    expect(started && exchanged && !inJob &&
+               session.resolveChildCleanup() ==
+                   HelperChildCleanupDisposition::ConfirmedRelease,
+           "l08: the authorized legacy Face helper runs uncontained");
+  }
+  const LaunchCounters launchEnd = launchCounters();
+  expect(launchEnd.launchAttempts - launchBefore.launchAttempts == 1 &&
+             launchEnd.containedLaunches == launchBefore.containedLaunches,
+         "l08: only the authorized configuration was launched");
+  report(std::string("legacy-authorization decision=") +
+         kindName(decision.kind()) + " probes=" +
+         std::to_string(sizeof(probes) / sizeof(probes[0]) + 1) +
+         " authorized=" + std::to_string(authorized + (after ? 1 : 0)) +
+         " refused=" + std::to_string(refused) + " launches=" +
+         std::to_string(launchEnd.launchAttempts - launchBefore.launchAttempts) +
+         " preparations=" +
+         std::to_string(setupAfter.preparationCalls -
+                        setupBefore.preparationCalls) +
+         " face-started=" + yesNo(started && exchanged));
+}
+
+// ---------------------------------------------------------------------------
 // default-preserved: C11. The existing default path never consults the
 // component: a default session runs exactly as before, uncontained, with no
 // decision and no Job holder preparation.
@@ -1025,6 +1175,7 @@ const CaseEntry kCases[] = {
     {"propagation", casePropagation},
     {"launch-failure", caseLaunchFailure},
     {"default-preserved", caseDefaultPreserved},
+    {"legacy-authorization", caseLegacyAuthorization},
 };
 
 bool parseOption(const std::string& option, const std::string& value) {

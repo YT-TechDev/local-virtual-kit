@@ -123,9 +123,15 @@ class ContainmentDecision {
   std::optional<HelperLaunchContainment> launchContainment() const noexcept;
 
   // Returns `config` with launchContainment replaced by this decision's
-  // policy, or nothing for Rejected. Every route (initial Face, #589
-  // replacement Face, Pose) passes through this, so no route can choose its
-  // own policy.
+  // policy, or nothing when the launch is not authorized:
+  //   - Rejected: nothing, for every configuration.
+  //   - LegacyFaceOnly: only a Face-lane FaceV1 configuration (policy None);
+  //     any other lane or result kind, including an out-of-range value, gets
+  //     nothing (E0d-F01: LegacyUncontained is Face-only, R-CONT-1).
+  //   - Contained: every configuration, with the decided policy.
+  // Every route (initial Face, #589 replacement Face, Pose) passes through
+  // this, so no route can choose its own policy. A refusal changes nothing:
+  // not the decision, the holder, or any launch.
   std::optional<HelperSessionConfig> authorizeLaunch(
       HelperSessionConfig config) const;
 
