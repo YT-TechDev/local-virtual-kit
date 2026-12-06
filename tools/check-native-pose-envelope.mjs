@@ -86,6 +86,10 @@ const privatePoseOwners = new Set([
   // E0d-F01: the containment qualification smoke (test-only target
   // lvk-helper-containment-setup-smoke) probes legacy Pose refusal.
   "helper_containment_setup_smoke.cpp",
+  // E5: the dormant Pose lane worker (compiled only into the test-only
+  // target lvk-pose-lane-worker-smoke) and its qualification smoke.
+  "pose_lane_worker.cpp",
+  "pose_lane_worker_smoke.cpp",
 ]);
 // Production files that must stay Pose-free at AL-0 even if the owner set
 // above ever grows. The route-config header only declares the Pose factory;
@@ -105,6 +109,9 @@ const poseFactoryOwners = new Set([
   "mediapipe_helper_route_config.cpp",
   "mediapipe_helper_route_config_smoke.cpp",
   "helper_pose_session_smoke.cpp",
+  // E5: the worker qualification smoke builds its synthetic Pose route with
+  // the factory (the worker itself takes an authorized configuration).
+  "pose_lane_worker_smoke.cpp",
 ]);
 // Electron, Web Preview, and the public protocol package must never name the
 // Pose route factory or the private Pose ready identity.

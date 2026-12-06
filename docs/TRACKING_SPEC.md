@@ -1029,3 +1029,129 @@ The rows above are component evidence only. They are not counted as integrated t
 - Supported-platform activation and full AG-C qualification: E6-Q.
 - macOS was not executed. Its rows are simulated, and it stays unqualified (OD-15).
 - Existing residuals (R2-R1, OD-E0b-R2-C-01, OD-E0b-R-01, G-L1 limits) are unchanged.
+
+## 18. Native Pose lane worker (v0.16.0 E5)
+
+Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 and §7, with the Phase D-R2 §6.3 terminal latch. It composes E1 (`FrameRef`), E3 (grid gate, dispatch predicate, observation slot, transition predicates, saturated counters), E4 (`trackPoseWithFrame`, the Pose route factory), E0d (`ContainmentDecision::authorizeLaunch`), and the E2 `UpperBody` lane, and changes none of their contracts. `pose_lane_worker.{h,cpp}` is compiled only into the qualification target `lvk-pose-lane-worker-smoke`. `lvk-tracker-core` does not compile it, and `main.cpp`, `tracking_backend.cpp`, every other production source, Electron, the Web Preview, and MotionFrame v1 are unchanged. No CLI flag, environment variable, Electron setting, protocol field, or public API reaches it.
+
+### 18.1 Worker and ownership
+
+- `PoseLaneWorker::create(decision, poseRouteConfig, policy)` refuses, launching nothing, unless:
+  - the decision is `Contained`;
+  - the configuration is the Pose route (`HelperResultKind::Pose`, `CleanupLane::UpperBody`);
+  - `authorizeLaunch()` authorizes it;
+  - the authorized policy equals the decided policy and is not `None`.
+    `LegacyFaceOnly` and `Rejected` decisions never produce a worker, and there is no fallback to `None` or to a weaker decision. Unsupported platforms (no native timed join) are refused.
+- One native thread per worker: `_beginthreadex` on Windows, `pthread_create` on Linux. Never `std::thread`, and never detached. The thread constructs the Pose session, launches it, exchanges with it, runs `resolveChildCleanup()`, and destroys it. Cleanup reuses the existing session dispositions and registry transfer.
+- The completion signal (`waitForCompletion`, `completionSignaled`) is a notification only. Termination is confirmed only by `timedJoin(ms)` returning `Joined`, via `WaitForSingleObject` + `CloseHandle` on Windows and `pthread_timedjoin_np` (absolute `CLOCK_REALTIME`, Phase C-R2 R2-R8) on Linux. Worker counters are readable only after `Joined`.
+- Termination ownership (E5-R1, C-R2 §6.4):
+  - Everything the worker thread can reach (mailbox, slot, stop flag, worker counters, completion, configuration, clock, native handle) lives in one private `State`. The `PoseLaneWorker` object is only the coordinator's and capture thread's handle to it.
+  - Only a successful native confirmation establishes `Joined`: `WAIT_OBJECT_0` on Windows, and `pthread_timedjoin_np` returning 0 on Linux. Only then is the Windows handle closed.
+  - `TimedOut` (wait timeout, `ETIMEDOUT`) and `JoinError` (any other native result, including `WAIT_FAILED`) change nothing: the thread, its handle, and the `State` stay owned. A later `timedJoin` may try again with a new deadline. Every wait is bounded (strictly below `INFINITE` on Windows, at most 24 h on Linux). There is no `pthread_join` and no detach.
+  - Destruction never waits without a deadline. A never-started worker frees its `State`. Otherwise destruction calls `requestStop()` and makes one zero-deadline termination probe. If termination is confirmed, the `State` is freed. If not, the `State` and the native thread stay owned by the process for its lifetime ("the thread stays owned by the process"). They are never freed, never detached, and the handle is never closed. This applies at most once per unconfirmed worker.
+  - The completion notification never stands in for termination.
+  - Bounding the unconfirmed case (`J_lane`, fast exit) belongs to the E6-D coordinator, which destroys the worker only after `timedJoin() == Joined`.
+- `start()` is refused after `requestStop()`. `requestStop()` follows the C-R2 §6.3 C0 order: `stopRequested` (release), then mailbox close, then slot close.
+- When the worker loop ends for any reason (stop, launch or exchange failure, or exception), the worker itself closes the mailbox before `beginStopping` (E5-N01). `close` is idempotent and drains outside the lock. A frame accepted before the lane left `Available` is released at worker finish rather than at the coordinator's stop, and every later offer is `SkippedClosed`, so nothing can be left pending in a lane that will never take again.
+
+### 18.2 Mailbox (C-R2 §7.3)
+
+- One pending `FrameRef`. `offer` uses `try_lock`, so contention gives `SkippedContention` and never waits. A closed mailbox gives `SkippedClosed`. Otherwise the new frame replaces the pending one, the lock is released, `notify_one` runs, and only then is a displaced frame released (`AcceptedDisplacingPending`).
+- `take` waits on `pending || closed`, returns null once closed, and otherwise moves the frame out under the lock (the take linearization point).
+- `close` sets `closed`, moves the pending frame out, unlocks, notifies all, and then releases the frame. It is idempotent. No take returns a frame after close.
+
+### 18.3 Scheduling, dispatch, and publication
+
+- The capture thread owns the reused E3 `UpperBodyGridGate`. Its origin is the first evaluated capture, with policy 5 Hz and E = 2P by default. At most one offer is made per grid interval, with no catch-up, exact `missedTicks`, and no minimum spacing. There is no second scheduler and no public rate.
+- The worker copies the capture sequence, read-done time, and legacy timestamp before the frame can be released. `decideUpperBodyDispatch` observes `stopRequested` (acquire) immediately before `trackPoseWithFrame`. Stop takes precedence over expiry. A frame taken before stop counts as `unfinishedAtStop` and is never dispatched. Frames past E and inconsistent times are not dispatched. There is no retry, and nothing is counted twice.
+- The frame and its pixel view are released before publication. `publish` samples the publication time inside the slot's critical section, so closure, status, expiry (`expiredAtPublication`), generation, and sequence are all judged at the actual publication. Records are replaced whole.
+
+### 18.4 Synchronized slot and terminal latch
+
+- One mutex holds the E3 slot (status, record, and terminal outcome together). The atomic `statusMirror` and `terminalOutcomeMirror` are stored inside the critical section and are for gating only.
+- `trySnapshot` uses `try_lock`. It samples the consumption time inside the critical section, never blocks, never re-stamps, and counts contention.
+- The terminal latch is the E3 first-writer-wins `fail()`. The worker records only `OrdinaryFailure` (launch failure, exchange failure, unexpected exception). `ContainmentIntegrityFailure` is kept distinct by the slot but is not classified here: the E6-D integrity classifier and emission authority are not invented. The latch is never reset or overwritten, including by stop.
+- Cleanup mapping (C-R2 §7.4): `ConfirmedRelease` → `Stopped`, `DeferredRegistryTransfer` → `StopDeferred`, and `Unknown` or `NotApplicable` → `StopUnknown`, never `Stopped`.
+
+### 18.5 Counters and resources
+
+- Capture counters (gate, mailbox offer, consumption, snapshot contention) have the capture thread as their single writer. Worker counters (dispatch, failure, publication) have the worker thread as their single writer. Both saturate at `kRegionCounterSaturationCap` (999 999 999).
+- At most three `CapturedFrame`s are live per lane: capture, pending, and in-flight. The worker adds no buffer, queue, or allocation per frame. The Face path, the #589 replacement path, and E1 are unchanged.
+
+### 18.6 Qualification
+
+`tools/check-native-pose-lane-worker.mjs` runs each case of the smoke in a fresh process under a finite watchdog, then prints the acceptance matrix. Integrated cases run the real E0d decision, the E4c route, the session, the registry, and contained launch. The Pose child is the smoke itself: a synthetic self-exec helper that reads the private LVKF packet, checks the real FNV-1a32 checksum, and returns a private `poseResult`. Ordering uses deterministic test-seam pause points, an injected clock, and bounded waits, never sleeps alone.
+
+| Obligation      | Cases                                          | Level                  |
+| --------------- | ---------------------------------------------- | ---------------------- |
+| T-R2-05-1, -2   | mailbox                                        | component              |
+| T-R2-05-3       | stop-before-dispatch                           | integrated             |
+| T-R2-05-4       | slot, publish-after-stop                       | component + integrated |
+| T-R2-05-5       | slot, publication-expiry                       | component + integrated |
+| T-R2-05-6       | slot (mapping), cleanup-unknown                | component + integrated |
+| T-R2-05-7       | slot (10 000 randomized interleavings)         | component              |
+| T-F05-1, -4, -7 | mailbox, slot                                  | component              |
+| T-F05-2         | lifecycle                                      | integrated             |
+| T-F05-3         | frame-lifetime (10 000 unpaced, 500 ms)        | integrated             |
+| T-F05-5, -6     | grid, saturation                               | integrated             |
+| T-F02-3         | face-pose-isolation                            | integrated             |
+| T-F04-4         | stop-ignored                                   | integrated             |
+| Latch, failure  | slot, launch-failure, exchange-failure         | component + integrated |
+| Containment     | lifecycle, containment-{legacy,rejected,route} | integrated             |
+| Join ownership  | join-error, destroy-confirmed                  | integrated             |
+| Destruction     | destroy-unconfirmed, destroy-confirmed         | integrated             |
+| E5-N01          | exchange-failure-pending                       | integrated             |
+
+Structural checks PW01–PW08 cover:
+
+- the single target and its seam scope;
+- the native thread with no detach;
+- the mailbox protocol;
+- AL-0;
+- no I/O or network;
+- linearization, stop, mapping, and authorization order;
+- CI wiring;
+- termination ownership: `Joined` only on native success, the handle closed only then, no unbounded wait, and the `State` freed only after confirmation.
+
+Negative controls MW01–MW21 run on isolated copies. Each must be detected by its intended assertion:
+
+- MW01: notify removed;
+- MW02: blocking offer;
+- MW03: pending capacity greater than one;
+- MW04: dispatch after stop;
+- MW05: expiry taken from completion time;
+- MW06: expiry sampled before the lock;
+- MW07: publication after closure;
+- MW08: incoherent snapshot;
+- MW09: Unknown mapped to Stopped;
+- MW10: latch overwrite;
+- MW11: latch reset;
+- MW12: downgraded containment;
+- MW13: Pose launch without `Contained`;
+- MW14 and MW15: production activation (structural);
+- MW16: detach (structural);
+- MW17: a native join failure treated as `Joined`;
+- MW18: `State` freed without confirmed termination;
+- MW19: an unbounded join fallback in destruction;
+- MW20: the completion notification treated as termination;
+- MW21: the mailbox left open at worker finish (E5-N01).
+
+The join-failure cases inject the native result (`WAIT_FAILED` / `EINVAL`) through the target-local test seam, so production code has no fault path. If an ownership assertion fails while the fixture still blocks a worker thread, the smoke reports it and ends the process without releasing that thread. Detection therefore never depends on a crash or the watchdog. Fixture cleanup joins are bounded.
+
+The Native CI job `pose-lane-worker` runs this on `windows-latest` and `ubuntu-latest`. On Linux it adds ThreadSanitizer and ASan/UBSan builds, each preceded by a runtime control. The S11, WS07, CS05, region-model, and Pose-envelope allowlists name exactly the three new files and the one new target.
+
+### 18.7 Deferred to E6-D / E6-Q
+
+These cases are component and integrated-unit evidence for E5. They are not coordinator test passes.
+
+- E6-D:
+  - coordinator integration;
+  - the `J_lane` coordinator deadline and fast exit (T-F01-3, T-F04-1);
+  - shutdown checkpoints;
+  - the process-integrity latch and the `ContainmentIntegrityFailure` classifier;
+  - the dev flag and `kMultiRegionQualifiedPlatforms`;
+  - MotionFrame emission;
+  - capture Mat ≤ 1 with a real camera loop (rest of T-F05-3);
+  - the coordinator-thread Face lane (rest of T-F02-3).
+- E6-Q: supported-platform activation, including G-L1 for Linux. The Linux worker is exercised in CI only.
+- T-F04-2 and T-F04-5 (session frame-write and control-line bounds) are session properties. The worker adds no write path, and they are not re-run here.

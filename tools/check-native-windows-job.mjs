@@ -697,6 +697,11 @@ function runStatic(root) {
       FILES.selection,
       FILES.selectionHeader,
       FILES.selectionSmoke,
+      // E5: the dormant Pose lane worker and its qualification smoke (exact
+      // files; compiled only into lvk-pose-lane-worker-smoke).
+      `${SRC}/pose_lane_worker.h`,
+      `${SRC}/pose_lane_worker.cpp`,
+      `${SRC}/pose_lane_worker_smoke.cpp`,
     ]);
     const offenders = [];
     for (const dir of [

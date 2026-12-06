@@ -53,6 +53,18 @@ const e3ObservationConsumers = new Set([
   "helper_pose_envelope_smoke.cpp",
 ]);
 
+// v0.16.0 Phase E / E5: the dormant Pose lane worker composes the E3 model
+// (gate, dispatch predicate, slot). Only these exact files may include any E3
+// header, and only the test-only target lvk-pose-lane-worker-smoke may
+// compile an E3 source (exactly region_fusion.cpp). lvk-tracker-core stays
+// E3-free.
+const e5WorkerConsumers = new Set([
+  "pose_lane_worker.h",
+  "pose_lane_worker.cpp",
+  "pose_lane_worker_smoke.cpp",
+]);
+const e5WorkerTarget = "lvk-pose-lane-worker-smoke";
+
 const allowedStandardHeaders = new Set([
   "array",
   "cmath",
@@ -161,6 +173,13 @@ function checkCMakeDormancy() {
       ) {
         fail("lvk-region-model-smoke must build exactly the E3 sources");
       }
+    } else if (block.target === e5WorkerTarget) {
+      if (
+        regionSources.length !== 1 ||
+        regionSources[0] !== "region_fusion.cpp"
+      ) {
+        fail(`${e5WorkerTarget} must build exactly region_fusion.cpp of E3`);
+      }
     } else if (regionSources.length > 0) {
       fail(`target ${block.target} must not compile E3 sources (dormant)`);
     }
@@ -182,7 +201,12 @@ function checkIncludeBoundary() {
     const observationOnly =
       e3ObservationConsumers.has(name) &&
       e3Includes.every((include) => include.name === e3ObservationHeader);
-    if (e3Includes.length > 0 && !e3Files.has(name) && !observationOnly) {
+    if (
+      e3Includes.length > 0 &&
+      !e3Files.has(name) &&
+      !observationOnly &&
+      !e5WorkerConsumers.has(name)
+    ) {
       fail(`${name} includes an E3 header; E3 is dormant`);
     }
   }

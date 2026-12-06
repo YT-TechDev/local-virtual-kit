@@ -1,0 +1,762 @@
+#include "pose_lane_worker.h"
+
+#include <cerrno>
+#include <ctime>
+#include <limits>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>  // _beginthreadex: CRT-aware native thread start
+#endif
+
+// v0.16.0 Phase E / E5 (dormant, AL-0). See pose_lane_worker.h for the
+// contract. Phase C-R2 section 6.4 (native thread, notification vs
+// termination), section 7.1-section 7.5 (shared objects, coherence, mailbox,
+// worker loop, expiry at publication), section 8.3 (lane machine); Phase D-R2
+// section 6.3 (terminal latch).
+
+namespace lvk::tracker {
+namespace {
+
+std::int64_t steadyClockNow(void*) noexcept {
+  return steadyClockNanoseconds(std::chrono::steady_clock::now());
+}
+
+#if defined(_WIN32) || (defined(__linux__) && defined(__GLIBC__))
+constexpr bool kNativeTimedJoinAvailable = true;
+#else
+constexpr bool kNativeTimedJoinAvailable = false;
+#endif
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Mailbox.
+
+MailboxOfferOutcome UpperBodyFrameMailbox::offer(FrameRef frame) noexcept {
+  // `frame` is destroyed (if it still holds the incoming or a displaced
+  // frame) only when this function returns, after the lock is released.
+  if (!mutex_.try_lock()) {
+    return MailboxOfferOutcome::SkippedContention;
+  }
+  if (closed_) {
+    mutex_.unlock();
+    return MailboxOfferOutcome::SkippedClosed;
+  }
+  std::swap(pending_, frame);
+  mutex_.unlock();
+  cv_.notify_one();
+  return frame ? MailboxOfferOutcome::AcceptedDisplacingPending
+               : MailboxOfferOutcome::Accepted;
+}
+
+FrameRef UpperBodyFrameMailbox::take() {
+  std::unique_lock<std::mutex> lock(mutex_);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  ++waitingTakers_;
+#endif
+  cv_.wait(lock, [this] { return pending_ != nullptr || closed_; });
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  --waitingTakers_;
+#endif
+  if (closed_) {
+    return nullptr;  // close() already drained the pending frame
+  }
+  // Take linearization point: moved while the lock is held and !closed_.
+  FrameRef taken = std::move(pending_);
+  return taken;
+}
+
+bool UpperBodyFrameMailbox::close() noexcept {
+  FrameRef drained;
+  bool closedNow = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    closedNow = !closed_;
+    closed_ = true;
+    drained = std::move(pending_);
+  }
+  cv_.notify_all();
+  return closedNow;  // `drained` is destroyed here, outside the lock
+}
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+std::size_t UpperBodyFrameMailbox::testOnlyWaitingTakers() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return waitingTakers_;
+}
+
+bool UpperBodyFrameMailbox::testOnlyHasPending() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pending_ != nullptr;
+}
+
+bool UpperBodyFrameMailbox::testOnlyClosed() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return closed_;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Synchronized observation slot.
+
+SynchronizedUpperBodySlot::SynchronizedUpperBodySlot(
+    const UpperBodyObservationSlot& slot)
+    : slot_(slot),
+      statusMirror_(slot.status()),
+      terminalMirror_(slot.terminalOutcome()) {}
+
+void SynchronizedUpperBodySlot::storeMirrorsLocked() noexcept {
+  statusMirror_.store(slot_.status(), std::memory_order_release);
+  terminalMirror_.store(slot_.terminalOutcome(), std::memory_order_release);
+}
+
+LaneTransitionResult SynchronizedUpperBodySlot::markStarting() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const LaneTransitionResult result = slot_.markStarting();
+  storeMirrorsLocked();
+  return result;
+}
+
+LaneTransitionResult SynchronizedUpperBodySlot::markAvailable() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const LaneTransitionResult result = slot_.markAvailable();
+  storeMirrorsLocked();
+  return result;
+}
+
+LaneTransitionResult SynchronizedUpperBodySlot::fail(
+    LaneFailureKind kind, UpperBodyRegionCounters& counters) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const LaneTransitionResult result = slot_.fail(kind, counters);
+  storeMirrorsLocked();
+  return result;
+}
+
+LaneTransitionResult SynchronizedUpperBodySlot::beginStopping() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const LaneTransitionResult result = slot_.beginStopping();
+  storeMirrorsLocked();
+  return result;
+}
+
+LaneTransitionResult SynchronizedUpperBodySlot::finishStopping(
+    LaneStopDisposition disposition) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const LaneTransitionResult result = slot_.finishStopping(disposition);
+  storeMirrorsLocked();
+  return result;
+}
+
+PublishResult SynchronizedUpperBodySlot::publish(
+    const UpperBodyObservation& observation, PoseLaneClock clock,
+    void* clockContext, UpperBodyRegionCounters& counters) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (hook_) hook_(PoseLaneTestPoint::PublishLocked, PoseLaneTestContext{});
+#endif
+  // Phase C-R2 section 7.5: the publication time is sampled inside the critical
+  // section, so closure, status, and expiry are judged at the actual
+  // publication, never at exchange completion.
+  const std::int64_t publicationNs = clock(clockContext);
+  return slot_.publish(observation, publicationNs, counters);
+}
+
+std::optional<UpperBodyConsumption> SynchronizedUpperBodySlot::trySnapshot(
+    PoseLaneClock clock, void* clockContext,
+    UpperBodyRegionCounters& counters) noexcept {
+  if (!mutex_.try_lock()) {
+    return std::nullopt;
+  }
+  const std::int64_t consumedNs = clock(clockContext);
+  UpperBodyConsumption consumption = slot_.consume(consumedNs, counters);
+  mutex_.unlock();
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (hook_) hook_(PoseLaneTestPoint::SnapshotReleased, PoseLaneTestContext{});
+#endif
+  return consumption;
+}
+
+LaneStopDisposition laneStopDispositionFromCleanup(
+    HelperChildCleanupDisposition disposition) noexcept {
+  switch (disposition) {
+    case HelperChildCleanupDisposition::ConfirmedRelease:
+      return LaneStopDisposition::ConfirmedRelease;
+    case HelperChildCleanupDisposition::DeferredRegistryTransfer:
+      return LaneStopDisposition::DeferredRegistryTransfer;
+    case HelperChildCleanupDisposition::Unknown:
+    case HelperChildCleanupDisposition::NotApplicable:
+      return LaneStopDisposition::Unknown;
+  }
+  return LaneStopDisposition::Unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Worker.
+//
+// E5-R1 (Phase C-R2 section 6.4): everything the worker thread can reach is
+// in State. PoseLaneWorker destroys its State only after confirmed native
+// termination (or when no thread was ever created); otherwise the State and
+// the native thread stay owned by the process.
+
+struct PoseLaneWorker::State {
+  State(HelperSessionConfig authorizedConfig,
+        const UpperBodySchedulePolicy& policy,
+        const UpperBodyObservationSlot& slot)
+      : authorizedConfig_(std::move(authorizedConfig)),
+        policy_(policy),
+        clock_(&steadyClockNow),
+        slot_(slot) {}
+  ~State();
+  State(const State&) = delete;
+  State& operator=(const State&) = delete;
+
+  void run() noexcept;
+  void runSession(HelperProcessSession& session);
+  void signalCompletion() noexcept;
+  std::int64_t now() noexcept { return clock_(clockContext_); }
+  // Coordinator: one native termination confirmation with a deadline.
+  PoseLaneJoinResult join(std::chrono::milliseconds remaining) noexcept;
+
+  const HelperSessionConfig authorizedConfig_;
+  const UpperBodySchedulePolicy policy_;
+  PoseLaneClock clock_;
+  void* clockContext_ = nullptr;
+
+  UpperBodyFrameMailbox mailbox_;
+  SynchronizedUpperBodySlot slot_;
+  std::atomic<bool> stopRequested_{false};
+
+  // Worker-thread state.
+  UpperBodyRegionCounters workerCounters_;
+
+  // Completion notification (worker sets, coordinator waits).
+  std::mutex completionMutex_;
+  std::condition_variable completionCv_;
+  bool done_ = false;
+
+  // Native thread (coordinator-owned).
+  bool started_ = false;
+  bool joined_ = false;
+#ifdef _WIN32
+  void* threadHandle_ = nullptr;
+#else
+  pthread_t thread_{};
+#endif
+
+  // Process ownership of an unconfirmed worker (never destroyed).
+  State* retainedNext_ = nullptr;
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  PoseLaneTestHook hook_;
+  JoinFault nextJoinFault_ = JoinFault::None;
+  void hit(PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+    if (hook_) hook_(point, context);
+  }
+#endif
+};
+
+namespace {
+
+// Process-lifetime owner of State objects whose thread termination was never
+// confirmed. Intrusive (no allocation), lock-free push; never destroyed, so
+// static teardown never touches state a live thread may still use.
+std::atomic<void*>& retainedHead() noexcept {
+  static std::atomic<void*> head{nullptr};
+  return head;
+}
+std::atomic<std::size_t>& retainedCount() noexcept {
+  static std::atomic<std::size_t> count{0};
+  return count;
+}
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+std::atomic<std::size_t>& statesDestroyed() noexcept {
+  static std::atomic<std::size_t> count{0};
+  return count;
+}
+#endif
+
+}  // namespace
+
+PoseLaneWorker::State::~State() {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  statesDestroyed().fetch_add(1);
+#endif
+}
+
+PoseLaneWorker::CreateResult PoseLaneWorker::create(
+    const ContainmentDecision& decision,
+    const HelperSessionConfig& poseRouteConfig,
+    const UpperBodySchedulePolicy& policy) {
+  CreateResult result;
+  if (!kNativeTimedJoinAvailable) {
+    result.refusal = PoseLaneWorkerRefusal::PlatformUnsupported;
+    return result;
+  }
+  if (decision.kind() != ContainmentDecisionKind::Contained) {
+    result.refusal = PoseLaneWorkerRefusal::DecisionNotContained;
+    return result;
+  }
+  if (poseRouteConfig.resultKind != HelperResultKind::Pose ||
+      poseRouteConfig.transportLane != CleanupLane::UpperBody) {
+    result.refusal = PoseLaneWorkerRefusal::NotPoseRoute;
+    return result;
+  }
+  std::optional<HelperSessionConfig> authorized =
+      decision.authorizeLaunch(poseRouteConfig);
+  if (!authorized) {
+    result.refusal = PoseLaneWorkerRefusal::LaunchNotAuthorized;
+    return result;
+  }
+  const std::optional<HelperLaunchContainment> decided =
+      decision.launchContainment();
+  if (!decided || *decided == HelperLaunchContainment::None ||
+      authorized->launchContainment != *decided ||
+      authorized->resultKind != HelperResultKind::Pose ||
+      authorized->transportLane != CleanupLane::UpperBody) {
+    result.refusal = PoseLaneWorkerRefusal::ContainmentMismatch;
+    return result;
+  }
+  const std::optional<UpperBodyObservationSlot> slot =
+      UpperBodyObservationSlot::create(policy, kLaneGeneration);
+  if (!slot) {
+    result.refusal = PoseLaneWorkerRefusal::NotPoseRoute;
+    return result;
+  }
+  std::unique_ptr<State> state(new State(std::move(*authorized), policy, *slot));
+  result.worker.reset(new PoseLaneWorker(state.get()));
+  state.release();  // owned by the worker from here on
+  return result;
+}
+
+PoseLaneWorker::~PoseLaneWorker() {
+  State* const state = state_;
+  if (state->started_ && !state->joined_) {
+    // Never wait without a deadline and never detach (Phase C-R2 section
+    // 6.4). Request stop (bounded critical sections only), then make one
+    // zero-deadline termination probe.
+    requestStop();
+    if (state->join(std::chrono::milliseconds(0)) !=
+        PoseLaneJoinResult::Joined) {
+      // Unconfirmed: the thread and everything it can reach stay owned by
+      // the process. Nothing is destroyed, detached, or closed.
+      retainUnconfirmed(state);
+      return;
+    }
+  }
+  delete state;  // never started, or termination confirmed
+}
+
+void PoseLaneWorker::retainUnconfirmed(State* state) noexcept {
+  std::atomic<void*>& head = retainedHead();
+  void* expected = head.load(std::memory_order_relaxed);
+  do {
+    state->retainedNext_ = static_cast<State*>(expected);
+  } while (!head.compare_exchange_weak(expected, state,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_relaxed));
+  retainedCount().fetch_add(1);
+}
+
+bool PoseLaneWorker::start() noexcept {
+  State& s = *state_;
+  if (s.started_ || s.stopRequested_.load(std::memory_order_acquire)) {
+    return false;
+  }
+#ifdef _WIN32
+  const std::uintptr_t handle =
+      _beginthreadex(nullptr, 0, &PoseLaneWorker::threadEntry, state_, 0,
+                     nullptr);
+  if (handle == 0) {
+    return false;
+  }
+  s.threadHandle_ = reinterpret_cast<void*>(handle);
+#else
+  if (pthread_create(&s.thread_, nullptr, &PoseLaneWorker::threadEntry,
+                     state_) != 0) {
+    return false;
+  }
+#endif
+  s.started_ = true;
+  return true;
+}
+
+#ifdef _WIN32
+unsigned __stdcall PoseLaneWorker::threadEntry(void* state) {
+  static_cast<State*>(state)->run();
+  return 0;
+}
+#else
+void* PoseLaneWorker::threadEntry(void* state) {
+  static_cast<State*>(state)->run();
+  return nullptr;
+}
+#endif
+
+void PoseLaneWorker::State::run() noexcept {
+  slot_.markStarting();
+  std::unique_ptr<HelperProcessSession> session;
+  try {
+    // Constructed, launched, exchanged with, cleaned up, and destroyed on
+    // this thread only (lane-owning-thread launch).
+    session.reset(
+        new HelperProcessSession(authorizedConfig_, kLaneGeneration));
+    runSession(*session);
+  } catch (...) {
+    // Any unexpected failure ends the lane as an ordinary failure; the
+    // in-flight frame was released by unwinding.
+    slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
+  }
+
+  // E5-N01: however the loop ended (stop, failure, or exception), nothing
+  // will take from the mailbox again. Closing it (idempotent; drains outside
+  // the lock) releases a frame accepted before the lane left Available and
+  // makes every later offer SkippedClosed.
+  mailbox_.close();  // E5-N01 worker finish
+  slot_.beginStopping();  // status Stopping, record cleared, slot closed
+  HelperChildCleanupDisposition disposition =
+      HelperChildCleanupDisposition::NotApplicable;
+  if (session) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    {
+      PoseLaneTestContext context;
+      context.session = session.get();
+      hit(PoseLaneTestPoint::BeforeCleanup, context);
+    }
+#endif
+    disposition = session->resolveChildCleanup();  // existing, noexcept
+  }
+  slot_.finishStopping(laneStopDispositionFromCleanup(disposition));
+  session.reset();  // destruction stays on the owning thread (inert cleanup)
+  signalCompletion();
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  hit(PoseLaneTestPoint::AfterCompletion, PoseLaneTestContext{});
+#endif
+}
+
+void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
+  if (!session.start()) {
+    slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
+    return;
+  }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  {
+    PoseLaneTestContext context;
+    context.session = &session;
+    hit(PoseLaneTestPoint::AfterSessionStart, context);
+  }
+#endif
+  slot_.markAvailable();
+
+  for (;;) {
+    FrameRef inflight = mailbox_.take();
+    if (!inflight) {
+      return;  // closed
+    }
+    // Copy identity and timing before the frame can be released.
+    const std::uint64_t captureSequence = inflight->captureSeq();
+    const std::int64_t captureReadDoneNs = inflight->captureReadDoneNs();
+    const long long legacyTimestampMs = inflight->legacyTimestampMs();
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    {
+      PoseLaneTestContext context;
+      context.captureSequence = captureSequence;
+      hit(PoseLaneTestPoint::AfterTake, context);
+    }
+#endif
+    // Dispatch linearization (Phase C-R2 section 7.3): stopRequested is
+    // observed (acquire) immediately before the exchange; a frame is dispatched
+    // only if it was false.
+    const DispatchDecision decision = decideUpperBodyDispatch(
+        policy_, captureReadDoneNs, now(),
+        stopRequested_.load(std::memory_order_acquire), workerCounters_);
+    if (decision == DispatchDecision::UnfinishedAtStop) {
+      inflight.reset();
+      return;
+    }
+    if (decision != DispatchDecision::Dispatch) {
+      inflight.reset();  // expired before dispatch, or inconsistent time
+      continue;
+    }
+
+    FramePixelView view;
+    view.data = inflight->pixels();
+    view.width = inflight->width();
+    view.height = inflight->height();
+    const HelperPoseTrackOutcome outcome =
+        session.trackPoseWithFrame(legacyTimestampMs, view);
+    const std::int64_t completedNs = now();
+    view = FramePixelView{};  // never outlives the FrameRef
+    inflight.reset();         // released before publication
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    {
+      PoseLaneTestContext context;
+      context.session = &session;
+      context.outcome = &outcome;
+      context.captureSequence = captureSequence;
+      hit(PoseLaneTestPoint::AfterExchange, context);
+    }
+#endif
+    if (!outcome.ok) {
+      slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
+      return;
+    }
+
+    UpperBodyObservation observation;
+    observation.laneGeneration = kLaneGeneration;
+    observation.captureSequence = captureSequence;
+    observation.captureReadDoneNs = captureReadDoneNs;
+    observation.completedNs = completedNs;
+    observation.detection = outcome.result.detection;
+    observation.parts = outcome.result.parts;
+    slot_.publish(observation, clock_, clockContext_, workerCounters_);
+  }
+}
+
+void PoseLaneWorker::State::signalCompletion() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(completionMutex_);
+    done_ = true;
+  }
+  completionCv_.notify_all();
+}
+
+PoseLaneWorker::CaptureOffer PoseLaneWorker::offerCapturedFrame(
+    FrameRef frame) noexcept {
+  CaptureOffer offer;
+  if (!frame) {
+    return offer;
+  }
+  const std::int64_t captureReadDoneNs = frame->captureReadDoneNs();
+  if (!gate_) {
+    gate_.emplace(state_->policy_, captureReadDoneNs);  // E5 grid origin
+  }
+  offer.gate = gate_->evaluate(state_->slot_.statusMirror(), captureReadDoneNs);
+  recordGridGateEvaluation(offer.gate, captureCounters_);
+  if (offer.gate.decision == GridGateDecision::Offer) {
+    const MailboxOfferOutcome outcome = state_->mailbox_.offer(std::move(frame));
+    recordMailboxOfferOutcome(outcome, captureCounters_);
+    offer.mailbox = outcome;
+  }
+  return offer;
+}
+
+std::optional<UpperBodyConsumption> PoseLaneWorker::trySnapshot() noexcept {
+  std::optional<UpperBodyConsumption> snapshot = state_->slot_.trySnapshot(
+      state_->clock_, state_->clockContext_, captureCounters_);
+  if (!snapshot && snapshotContention_ < kRegionCounterSaturationCap) {
+    ++snapshotContention_;
+  }
+  return snapshot;
+}
+
+LaneStatus PoseLaneWorker::statusMirror() const noexcept {
+  return state_->slot_.statusMirror();
+}
+
+LaneTerminalOutcome PoseLaneWorker::terminalOutcomeMirror() const noexcept {
+  return state_->slot_.terminalOutcomeMirror();
+}
+
+void PoseLaneWorker::requestStop() noexcept {
+  state_->stopRequested_.store(true, std::memory_order_release);
+  state_->mailbox_.close();
+  state_->slot_.beginStopping();
+}
+
+bool PoseLaneWorker::waitForCompletion(
+    std::chrono::steady_clock::time_point deadline) {
+  State& s = *state_;
+  std::unique_lock<std::mutex> lock(s.completionMutex_);
+  return s.completionCv_.wait_until(lock, deadline, [&s] { return s.done_; });
+}
+
+bool PoseLaneWorker::completionSignaled() {
+  std::lock_guard<std::mutex> lock(state_->completionMutex_);
+  return state_->done_;
+}
+
+PoseLaneJoinResult PoseLaneWorker::timedJoin(
+    std::chrono::milliseconds remaining) noexcept {
+  return state_->join(remaining);
+}
+
+PoseLaneJoinResult PoseLaneWorker::State::join(
+    std::chrono::milliseconds remaining) noexcept {
+  if (!started_) {
+    return PoseLaneJoinResult::NotStarted;
+  }
+  if (joined_) {
+    return PoseLaneJoinResult::Joined;
+  }
+  bool injectedFailure = false;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  injectedFailure = nextJoinFault_ == JoinFault::NativeJoinFailure;
+  nextJoinFault_ = JoinFault::None;
+#endif
+  const long long requested = remaining.count() < 0 ? 0 : remaining.count();
+#ifdef _WIN32
+  // Strictly below INFINITE, so the wait is always bounded.
+  const DWORD waitMs =
+      requested >= static_cast<long long>(INFINITE - 1)
+          ? static_cast<DWORD>(INFINITE - 1)
+          : static_cast<DWORD>(requested);
+  const HANDLE handle = static_cast<HANDLE>(threadHandle_);
+  const DWORD waited =
+      injectedFailure ? WAIT_FAILED : WaitForSingleObject(handle, waitMs);
+  if (waited == WAIT_TIMEOUT) {
+    return PoseLaneJoinResult::TimedOut;
+  }
+  if (waited != WAIT_OBJECT_0) {
+    // Not a confirmation: the handle stays open and owned.
+    return PoseLaneJoinResult::JoinError;
+  }
+  // Confirmed termination: only now is the handle released.
+  CloseHandle(handle);
+  threadHandle_ = nullptr;
+  joined_ = true;
+  return PoseLaneJoinResult::Joined;
+#elif defined(__linux__) && defined(__GLIBC__)
+  // pthread_timedjoin_np takes an absolute CLOCK_REALTIME deadline (GNU
+  // extension; Phase C-R2 R2-R8).
+  timespec deadline{};
+  if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+    return PoseLaneJoinResult::JoinError;
+  }
+  const long long capped =
+      requested > 24LL * 3600LL * 1000LL ? 24LL * 3600LL * 1000LL : requested;
+  deadline.tv_sec += static_cast<time_t>(capped / 1000);
+  deadline.tv_nsec += static_cast<long>((capped % 1000) * 1000000L);
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec += 1;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  const int joinedStatus =
+      injectedFailure ? EINVAL
+                      : pthread_timedjoin_np(thread_, nullptr, &deadline);
+  if (joinedStatus == ETIMEDOUT) {
+    return PoseLaneJoinResult::TimedOut;
+  }
+  if (joinedStatus != 0) {
+    // Not a confirmation: the thread stays owned (never detached).
+    return PoseLaneJoinResult::JoinError;
+  }
+  joined_ = true;
+  return PoseLaneJoinResult::Joined;
+#else
+  (void)requested;
+  (void)injectedFailure;
+  return PoseLaneJoinResult::JoinError;  // unreachable: create() refuses
+#endif
+}
+
+bool PoseLaneWorker::terminationConfirmed() const noexcept {
+  return state_->joined_;
+}
+
+std::optional<UpperBodyRegionCounters> PoseLaneWorker::workerCountersAfterJoin()
+    const noexcept {
+  if (!state_->joined_) {
+    return std::nullopt;
+  }
+  return state_->workerCounters_;
+}
+
+const HelperSessionConfig& PoseLaneWorker::authorizedConfig() const noexcept {
+  return state_->authorizedConfig_;
+}
+
+const UpperBodySchedulePolicy& PoseLaneWorker::policy() const noexcept {
+  return state_->policy_;
+}
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+bool PoseLaneWorker::testOnlyInstallHook(PoseLaneTestHook hook) {
+  if (state_->started_) {
+    return false;
+  }
+  state_->hook_ = hook;
+  state_->slot_.testOnlySetHook(std::move(hook));
+  return true;
+}
+
+bool PoseLaneWorker::testOnlyInstallClock(PoseLaneClock clock, void* context) {
+  if (state_->started_ || clock == nullptr) {
+    return false;
+  }
+  state_->clock_ = clock;
+  state_->clockContext_ = context;
+  return true;
+}
+
+bool PoseLaneWorker::testOnlyPresetCounters(
+    const UpperBodyRegionCounters& capture,
+    const UpperBodyRegionCounters& worker) {
+  if (state_->started_) {
+    return false;
+  }
+  captureCounters_ = capture;
+  state_->workerCounters_ = worker;
+  return true;
+}
+
+UpperBodyFrameMailbox& PoseLaneWorker::testOnlyMailbox() noexcept {
+  return state_->mailbox_;
+}
+
+SynchronizedUpperBodySlot& PoseLaneWorker::testOnlySlot() noexcept {
+  return state_->slot_;
+}
+
+void PoseLaneWorker::testOnlyInjectNextJoinFault(JoinFault fault) noexcept {
+  state_->nextJoinFault_ = fault;
+}
+
+bool PoseLaneWorker::testOnlyNativeThreadOwned() const noexcept {
+  if (!state_->started_ || state_->joined_) {
+    return false;
+  }
+#ifdef _WIN32
+  DWORD flags = 0;
+  return state_->threadHandle_ != nullptr &&
+         GetHandleInformation(static_cast<HANDLE>(state_->threadHandle_),
+                              &flags) != 0;
+#else
+  return true;
+#endif
+}
+
+std::size_t PoseLaneWorker::testOnlyRetainedUnconfirmedCount() noexcept {
+  return retainedCount().load();
+}
+
+std::size_t PoseLaneWorker::testOnlyStatesDestroyed() noexcept {
+  return statesDestroyed().load();
+}
+
+std::size_t PoseLaneWorker::testOnlyReclaimRetained(
+    std::chrono::milliseconds perWorker) noexcept {
+  State* list = static_cast<State*>(retainedHead().exchange(nullptr));
+  std::size_t remaining = 0;
+  while (list != nullptr) {
+    State* const next = list->retainedNext_;
+    list->retainedNext_ = nullptr;
+    if (list->join(perWorker) == PoseLaneJoinResult::Joined) {
+      retainedCount().fetch_sub(1);
+      delete list;
+    } else {
+      retainUnconfirmed(list);
+      retainedCount().fetch_sub(1);  // re-retained, not a new retention
+      ++remaining;
+    }
+    list = next;
+  }
+  return remaining;
+}
+#endif
+
+}  // namespace lvk::tracker
