@@ -1,0 +1,2207 @@
+// v0.16.0 Phase E / E5 (dormant, AL-0): native Pose lane worker
+// qualification.
+//
+// Usage:
+//   lvk-pose-lane-worker-smoke <synthetic-helper> --case <name>
+//
+// Every case runs in its own process (the E0d containment decision is
+// process-wide and final); tools/check-native-pose-lane-worker.mjs runs each
+// one under a finite watchdog. Component cases drive the mailbox and the
+// synchronized slot directly. Integrated cases establish the real E0d
+// decision, build the real E4c Pose route configuration with this executable
+// as the route "interpreter" (a self-exec, synthetic-only Pose child: it reads
+// the private LVKF packet, computes the real FNV-1a32 checksum, and answers
+// with a private poseResult line), and run the real worker, session, registry,
+// and containment launch. No camera, OpenCV, model, network, or MotionFrame.
+//
+// Output: one summary line on stdout per case,
+//   [pose-lane-worker] case=<name> ok checks=<n> <key>=<value> ...
+// and "[pose-lane-worker-smoke] FAILED: <label>" lines on stderr for failed
+// assertions. Exit 0 (pass), 1 (failed assertion), 3 (not applicable on this
+// host). No path, pid, handle, frame byte, or helper output is ever printed.
+
+#include "captured_frame.h"
+#include "containment_setup.h"
+#include "helper_frame_packet.h"
+#include "helper_message.h"
+#include "helper_process_cleanup_registry.h"
+#include "helper_process_session.h"
+#include "mediapipe_helper_route_config.h"
+#include "pose_lane_worker.h"
+#include "region_fusion.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace lvk::tracker;
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+constexpr const char* kFailPrefix = "[pose-lane-worker-smoke] FAILED: ";
+constexpr const char* kReportPrefix = "[pose-lane-worker] ";
+constexpr int kExitNotApplicable = 3;
+
+// Bounded waits used by every case (watchdogs inside the smoke; the checker
+// adds an outer one).
+constexpr int kWaitMs = 20000;
+constexpr int kShortWaitMs = 5000;
+
+// ---------------------------------------------------------------------------
+// Assertions (thread-safe: hooks run on the worker thread).
+
+std::mutex gExpectMutex;
+long long gChecks = 0;
+long long gFailures = 0;
+
+void expect(bool condition, const std::string& label) {
+  std::lock_guard<std::mutex> lock(gExpectMutex);
+  ++gChecks;
+  if (!condition) {
+    ++gFailures;
+    std::cerr << kFailPrefix << label << "\n";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Frame lifetime accounting. Each CapturedFrame is owned by exactly one
+// holder, and every FrameRef handed out aliases that holder, so the holder's
+// destructor runs exactly when the CapturedFrame is destroyed (on whichever
+// thread releases the last reference). Thread-safe; E1's single-threaded
+// test seam is not used.
+
+std::atomic<long long> gFramesLive{0};
+std::atomic<long long> gFramesPeak{0};
+std::atomic<long long> gFramesCreated{0};
+std::atomic<long long> gFramesDestroyed{0};
+std::mutex gDestroyedMutex;
+std::set<std::uint64_t> gDestroyedSequences;
+
+struct FrameHolder {
+  FrameRef inner;
+  std::uint64_t sequence = 0;
+  ~FrameHolder() {
+    {
+      std::lock_guard<std::mutex> lock(gDestroyedMutex);
+      gDestroyedSequences.insert(sequence);
+    }
+    gFramesDestroyed.fetch_add(1);
+    gFramesLive.fetch_sub(1);
+  }
+};
+
+constexpr std::uint32_t kFrameWidth = 8;
+constexpr std::uint32_t kFrameHeight = 6;
+
+FrameRef makeFrame(std::uint64_t sequence, std::int64_t readDoneNs,
+                   long long legacyTimestampMs) {
+  std::vector<std::uint8_t> pixels(
+      static_cast<std::size_t>(kFrameWidth) * kFrameHeight * 3u);
+  for (std::size_t i = 0; i < pixels.size(); ++i) {
+    pixels[i] = static_cast<std::uint8_t>((i + sequence) & 0xFF);
+  }
+  CaptureIdentity identity;
+  identity.captureSeq = sequence;
+  identity.captureReadDoneNs = readDoneNs;
+  identity.legacyTimestampMs = legacyTimestampMs;
+  Bgr24SourceRows rows;
+  rows.data = pixels.data();
+  rows.width = kFrameWidth;
+  rows.height = kFrameHeight;
+  rows.rowStrideBytes = static_cast<std::size_t>(kFrameWidth) * 3u;
+  CapturedFrameResult created = createCapturedFrame(identity, rows);
+  if (created.status != CapturedFrameStatus::Ok || !created.frame) {
+    expect(false, "fixture: a synthetic captured frame is created");
+    return nullptr;
+  }
+  auto holder = std::make_shared<FrameHolder>();
+  holder->inner = std::move(created.frame);
+  holder->sequence = sequence;
+  const long long live = gFramesLive.fetch_add(1) + 1;
+  gFramesCreated.fetch_add(1);
+  long long peak = gFramesPeak.load();
+  while (live > peak && !gFramesPeak.compare_exchange_weak(peak, live)) {
+  }
+  const CapturedFrame* frame = holder->inner.get();
+  return FrameRef(holder, frame);
+}
+
+bool frameDestroyed(std::uint64_t sequence) {
+  std::lock_guard<std::mutex> lock(gDestroyedMutex);
+  return gDestroyedSequences.count(sequence) != 0;
+}
+
+// ---------------------------------------------------------------------------
+// Synchronization helpers (bounded).
+
+class Event {
+ public:
+  void signal() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      set_ = true;
+    }
+    cv_.notify_all();
+  }
+  bool wait(int timeoutMs) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return cv_.wait_for(lock, milliseconds(timeoutMs), [this] { return set_; });
+  }
+  bool isSet() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return set_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool set_ = false;
+};
+
+template <typename Predicate>
+bool waitUntil(Predicate predicate, int timeoutMs) {
+  const auto deadline = Clock::now() + milliseconds(timeoutMs);
+  while (!predicate()) {
+    if (Clock::now() >= deadline) {
+      return predicate();
+    }
+    std::this_thread::sleep_for(milliseconds(1));
+  }
+  return true;
+}
+
+std::int64_t steadyNow() { return steadyClockNanoseconds(Clock::now()); }
+
+struct TestClock {
+  std::atomic<std::int64_t> now{0};
+};
+
+std::int64_t testClockNow(void* context) noexcept {
+  return static_cast<TestClock*>(context)->now.load(std::memory_order_acquire);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot audit (Phase C-R2 section 7.2 coherence; T-R2-05-7 invariant).
+
+bool coherent(const UpperBodyConsumption& c) {
+  const bool hasRecord = c.record.has_value();
+  if (hasRecord && c.laneStatus != LaneStatus::Available) return false;
+  if (hasRecord != (c.detection != RegionDetection::None)) return false;
+  if (c.availability != regionAvailabilityFromLaneStatus(c.laneStatus)) {
+    return false;
+  }
+  if ((c.laneStatus == LaneStatus::NotStarted ||
+       c.laneStatus == LaneStatus::Starting ||
+       c.laneStatus == LaneStatus::Available) &&
+      c.terminalOutcome != LaneTerminalOutcome::None) {
+    return false;
+  }
+  if (c.usablePartMask != 0) {
+    if (!hasRecord) return false;
+    if (c.freshness != RegionFreshness::Fresh &&
+        c.freshness != RegionFreshness::Retained) {
+      return false;
+    }
+    if ((c.usablePartMask & ~presentUpperBodyPartMask(*c.record)) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct SnapshotAudit {
+  long long checked = 0;
+  long long violations = 0;
+  void check(const std::optional<UpperBodyConsumption>& snapshot) {
+    if (!snapshot) return;
+    ++checked;
+    if (!coherent(*snapshot)) ++violations;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Fixed synthetic content.
+
+UpperBodyObservation observedObservation(std::uint64_t sequence,
+                                         std::int64_t readDoneNs,
+                                         std::int64_t completedNs) {
+  UpperBodyObservation o;
+  o.laneGeneration = PoseLaneWorker::kLaneGeneration;
+  o.captureSequence = sequence;
+  o.captureReadDoneNs = readDoneNs;
+  o.completedNs = completedNs;
+  o.detection = RegionDetection::Observed;
+  o.parts[0] = UnitDirection3{1.0, 0.0, 0.0};
+  o.parts[1] = UnitDirection3{0.0, -1.0, 0.0};
+  o.parts[2] = UnitDirection3{0.0, 0.0, 1.0};
+  o.parts[3] = UnitDirection3{0.0, -1.0, 0.0};
+  o.parts[4] = UnitDirection3{-1.0, 0.0, 0.0};
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+// Self-exec synthetic Pose child.
+//
+// createMediaPipePoseHelperRouteConfig() yields
+//   <interpreter> -B <script> --model-asset-path <model>
+//       --native-fnv-library-path <library>
+// This executable is the interpreter; the script marker selects a mode. The
+// marker, model, and library paths are compared as text only and never
+// opened or loaded.
+
+#ifdef _WIN32
+#define LVK_E5_MARKER_ROOT "C:\\lvk-e5-synthetic\\"
+#else
+#define LVK_E5_MARKER_ROOT "/lvk-e5-synthetic/"
+#endif
+constexpr const char* kScriptNormal = LVK_E5_MARKER_ROOT "e5-normal.py";
+constexpr const char* kScriptSlow = LVK_E5_MARKER_ROOT "e5-slow.py";
+constexpr const char* kScriptExitBeforeReady =
+    LVK_E5_MARKER_ROOT "e5-exit-before-ready.py";
+constexpr const char* kScriptFailOnSecond =
+    LVK_E5_MARKER_ROOT "e5-fail-on-second.py";
+constexpr const char* kScriptIgnoreStop = LVK_E5_MARKER_ROOT "e5-ignore-stop.py";
+constexpr const char* kModelMarker = LVK_E5_MARKER_ROOT "pose.task";
+
+constexpr int kSlowResultMs = 500;
+constexpr int kIgnoreStopMaxLingerMs = 120000;
+
+// Legacy timestamps select the child's answer (mod 10).
+constexpr long long kTsObserved = 5000001;
+constexpr long long kTsPartial = 5000002;
+constexpr long long kTsNoDetection = 5000003;
+
+#ifdef _WIN32
+using FrameHandle = HANDLE;
+const FrameHandle kInvalidFrameHandle = nullptr;
+
+FrameHandle resolveFrameHandle() {
+  char* value = nullptr;
+  std::size_t valueLength = 0;
+  if (_dupenv_s(&value, &valueLength, "LVK_FRAME_PIPE_HANDLE") != 0 ||
+      value == nullptr) {
+    free(value);
+    return kInvalidFrameHandle;
+  }
+  char* end = nullptr;
+  const long long raw = std::strtoll(value, &end, 10);
+  const bool valid = end != value && *end == '\0';
+  free(value);
+  if (!valid) {
+    return kInvalidFrameHandle;
+  }
+  return reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(raw));
+}
+
+bool readExactFrameBytes(FrameHandle handle, std::uint8_t* buffer,
+                         std::size_t length) {
+  std::size_t readTotal = 0;
+  while (readTotal < length) {
+    DWORD chunk = 0;
+    const DWORD toRead = static_cast<DWORD>(length - readTotal);
+    if (!ReadFile(handle, buffer + readTotal, toRead, &chunk, nullptr) ||
+        chunk == 0) {
+      return false;
+    }
+    readTotal += chunk;
+  }
+  return true;
+}
+#else
+using FrameHandle = int;
+const FrameHandle kInvalidFrameHandle = -1;
+
+FrameHandle resolveFrameHandle() { return 3; }
+
+bool readExactFrameBytes(FrameHandle handle, std::uint8_t* buffer,
+                         std::size_t length) {
+  std::size_t readTotal = 0;
+  while (readTotal < length) {
+    const ssize_t chunk = read(handle, buffer + readTotal, length - readTotal);
+    if (chunk > 0) {
+      readTotal += static_cast<std::size_t>(chunk);
+      continue;
+    }
+    if (chunk < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+#endif
+
+bool extractSignedField(const std::string& line, const std::string& key,
+                        long long& out) {
+  const std::string token = "\"" + key + "\":";
+  const std::size_t position = line.find(token);
+  if (position == std::string::npos) {
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const char* begin = line.c_str() + position + token.size();
+  const long long value = std::strtoll(begin, &end, 10);
+  if (end == begin || errno == ERANGE) {
+    return false;
+  }
+  out = value;
+  return true;
+}
+
+void writeLine(const std::string& line) {
+  std::cout << line << "\n";
+  std::cout.flush();
+}
+
+const char* const kObservedParts =
+    "{\"shoulderLine\":{\"x\":1.000000,\"y\":0.000000,\"z\":0.000000},"
+    "\"leftUpperArm\":{\"x\":0.000000,\"y\":-1.000000,\"z\":0.000000},"
+    "\"leftForearm\":{\"x\":0.000000,\"y\":0.000000,\"z\":1.000000},"
+    "\"rightUpperArm\":{\"x\":0.000000,\"y\":-1.000000,\"z\":0.000000},"
+    "\"rightForearm\":{\"x\":-1.000000,\"y\":0.000000,\"z\":0.000000}}";
+
+const char* const kPartialParts =
+    "{\"shoulderLine\":{\"x\":1.000000,\"y\":0.000000,\"z\":0.000000},"
+    "\"rightUpperArm\":{\"x\":0.000000,\"y\":-1.000000,\"z\":0.000000}}";
+
+bool endsWithText(const std::string& value, const std::string& suffix) {
+  return value.size() >= suffix.size() &&
+         value.compare(value.size() - suffix.size(), suffix.size(), suffix) ==
+             0;
+}
+
+int runChild(char** argv) {
+  if (std::string(argv[3]) != "--model-asset-path" ||
+      std::string(argv[4]) != kModelMarker ||
+      std::string(argv[5]) != "--native-fnv-library-path" ||
+      !endsWithText(argv[6], kMediaPipeHelperNativeFnvLibraryFileName)) {
+    return 2;
+  }
+  const std::string script = argv[2];
+  const bool slow = script == kScriptSlow;
+  const bool failOnSecond = script == kScriptFailOnSecond;
+  const bool ignoreStop = script == kScriptIgnoreStop;
+  if (script == kScriptExitBeforeReady) {
+    return 1;
+  }
+  if (!slow && !failOnSecond && !ignoreStop && script != kScriptNormal) {
+    return 2;
+  }
+  const FrameHandle frameHandle = resolveFrameHandle();
+  if (frameHandle == kInvalidFrameHandle) {
+    return 1;
+  }
+  writeLine(std::string("{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\"") +
+            kMediaPipePoseLandmarkerReadySource + "\"}");
+
+  long long received = 0;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line.empty()) {
+      continue;
+    }
+    if (line.find("\"type\":\"stop\"") != std::string::npos) {
+      if (ignoreStop) {
+        // Never acknowledge; outlive stdin EOF until terminated (bounded so
+        // an uncontained leak could never be permanent).
+        while (std::getline(std::cin, line)) {
+        }
+        std::this_thread::sleep_for(milliseconds(kIgnoreStopMaxLingerMs));
+        return 0;
+      }
+      writeLine(
+          "{\"type\":\"stopping\",\"schemaVersion\":1,\"reason\":"
+          "\"session-stop\"}");
+      writeLine(
+          "{\"type\":\"stopped\",\"schemaVersion\":1,\"reason\":"
+          "\"session-stop\"}");
+      return 0;
+    }
+    if (line.find("\"type\":\"request\"") == std::string::npos) {
+      continue;
+    }
+    long long requestId = 0;
+    long long ts = 0;
+    if (!extractSignedField(line, "requestId", requestId) ||
+        !extractSignedField(line, "frameTimestampMs", ts)) {
+      return 1;
+    }
+    std::uint8_t headerBytes[kFramePacketHeaderBytes];
+    if (!readExactFrameBytes(frameHandle, headerBytes, sizeof(headerBytes))) {
+      return 1;
+    }
+    FramePacketHeader header;
+    if (decodeFramePacketHeader(headerBytes, sizeof(headerBytes), header) !=
+        FramePacketDecodeStatus::Ok) {
+      return 1;
+    }
+    std::vector<std::uint8_t> payload(
+        static_cast<std::size_t>(header.payloadBytes));
+    if (!payload.empty() &&
+        !readExactFrameBytes(frameHandle, payload.data(), payload.size())) {
+      return 1;
+    }
+    ++received;
+    if (failOnSecond && received == 2) {
+      return 1;  // exits with the request outstanding (ChildExit)
+    }
+    if (slow) {
+      std::this_thread::sleep_for(milliseconds(kSlowResultMs));
+    }
+    const std::uint32_t checksum = fnv1a32(payload.data(), payload.size());
+    const std::string ack = "{\"sequence\":" + std::to_string(requestId) +
+                            ",\"payloadBytes\":" +
+                            std::to_string(payload.size()) +
+                            ",\"checksum\":" + std::to_string(checksum) + "}";
+    std::string outcome = "observed";
+    std::string parts = kObservedParts;
+    if (ts % 10 == 2) {
+      outcome = "partialObserved";
+      parts = kPartialParts;
+    } else if (ts % 10 == 3) {
+      outcome = "noDetection";
+      parts.clear();
+    }
+    std::string response =
+        "{\"type\":\"poseResult\",\"schemaVersion\":1,\"requestId\":" +
+        std::to_string(requestId) +
+        ",\"frameTimestampMs\":" + std::to_string(ts) + ",\"outcome\":\"" +
+        outcome + "\"";
+    if (!parts.empty()) {
+      response += ",\"parts\":" + parts;
+    }
+    response += ",\"frameAck\":" + ack + ",\"diag\":{\"inferenceMs\":" +
+                std::to_string(received) + ".000}}";
+    writeLine(response);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Parent fixtures.
+
+std::string selfExecutablePath() {
+#ifdef _WIN32
+  char buffer[MAX_PATH * 4];
+  const DWORD length =
+      GetModuleFileNameA(nullptr, buffer, static_cast<DWORD>(sizeof(buffer)));
+  if (length == 0 || length >= sizeof(buffer)) {
+    return std::string();
+  }
+  return std::string(buffer, length);
+#else
+  char buffer[4096];
+  const ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+  if (length <= 0) {
+    return std::string();
+  }
+  return std::string(buffer, static_cast<std::size_t>(length));
+#endif
+}
+
+struct Harness {
+  std::string self;
+  std::string syntheticHelper;
+};
+
+std::optional<HelperSessionConfig> poseRoute(const Harness& h,
+                                             const char* script) {
+  const std::optional<std::string> library =
+      resolveMediaPipeHelperNativeFnvLibraryPath();
+  if (!library) {
+    return std::nullopt;
+  }
+  MediaPipeHelperRouteConfigInput input;
+  input.pythonInterpreterPath = h.self;
+  input.helperScriptPath = script;
+  input.modelAssetPath = kModelMarker;
+  input.nativeFnvLibraryPath = *library;
+  return createMediaPipePoseHelperRouteConfig(input);
+}
+
+bool hostHasContainment() {
+#if defined(_WIN32) || defined(__linux__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+std::optional<ContainmentDecision> establishContained() {
+  ContainmentQualification qualification;
+  qualification.platformQualified = true;
+  qualification.platformPrerequisiteMet = true;
+  const ContainmentDecision decision = establishContainmentDecision(
+      ContainmentStartupRequest::MultiRegion, qualification);
+  expect(decision.kind() == ContainmentDecisionKind::Contained,
+         "fixture: the qualification decision is Contained");
+  if (decision.kind() != ContainmentDecisionKind::Contained) {
+    return std::nullopt;
+  }
+  return decision;
+}
+
+std::unique_ptr<PoseLaneWorker> createWorker(
+    const ContainmentDecision& decision, const Harness& h, const char* script,
+    const std::string& label,
+    const UpperBodySchedulePolicy& policy = UpperBodySchedulePolicy::nominal()) {
+  const std::optional<HelperSessionConfig> config = poseRoute(h, script);
+  expect(config.has_value(), label + ": Pose route configuration");
+  if (!config) {
+    return nullptr;
+  }
+  PoseLaneWorker::CreateResult created =
+      PoseLaneWorker::create(decision, *config, policy);
+  expect(created.worker != nullptr &&
+             created.refusal == PoseLaneWorkerRefusal::None,
+         label + ": worker created under a Contained decision");
+  return std::move(created.worker);
+}
+
+bool waitStatus(PoseLaneWorker& worker, LaneStatus status,
+                const std::string& label) {
+  const bool reached = waitUntil(
+      [&] { return worker.statusMirror() == status; }, kWaitMs);
+  expect(reached, label);
+  return reached;
+}
+
+bool stopAndJoin(PoseLaneWorker& worker, const std::string& label) {
+  worker.requestStop();
+  const bool done =
+      worker.waitForCompletion(Clock::now() + milliseconds(kWaitMs));
+  expect(done, label + ": completion signaled after stop");
+  const PoseLaneJoinResult joined = worker.timedJoin(milliseconds(kWaitMs));
+  expect(joined == PoseLaneJoinResult::Joined,
+         label + ": OS thread termination confirmed by timed join");
+  return joined == PoseLaneJoinResult::Joined;
+}
+
+bool isAccepted(const std::optional<MailboxOfferOutcome>& outcome) {
+  return outcome && (*outcome == MailboxOfferOutcome::Accepted ||
+                     *outcome == MailboxOfferOutcome::AcceptedDisplacingPending);
+}
+
+// Real-clock capture: offers fresh frames until the grid gate offers one and
+// the mailbox accepts it. Returns its capture sequence, or 0.
+std::uint64_t offerUntilAccepted(PoseLaneWorker& worker,
+                                 std::uint64_t& nextSequence,
+                                 long long legacyTimestampMs,
+                                 SnapshotAudit& audit) {
+  const auto deadline = Clock::now() + milliseconds(kWaitMs);
+  while (Clock::now() < deadline) {
+    const std::uint64_t sequence = nextSequence++;
+    const PoseLaneWorker::CaptureOffer offer = worker.offerCapturedFrame(
+        makeFrame(sequence, steadyNow(), legacyTimestampMs));
+    audit.check(worker.trySnapshot());
+    if (isAccepted(offer.mailbox)) {
+      return sequence;
+    }
+    std::this_thread::sleep_for(milliseconds(5));
+  }
+  return 0;
+}
+
+std::optional<UpperBodyConsumption> waitForRecord(PoseLaneWorker& worker,
+                                                  std::uint64_t sequence,
+                                                  SnapshotAudit& audit) {
+  std::optional<UpperBodyConsumption> found;
+  waitUntil(
+      [&] {
+        std::optional<UpperBodyConsumption> s = worker.trySnapshot();
+        audit.check(s);
+        if (s && s->record && s->record->captureSequence == sequence) {
+          found = s;
+          return true;
+        }
+        return false;
+      },
+      kWaitMs);
+  return found;
+}
+
+// The worker has taken every offered frame and is waiting in take() again,
+// so the last frame's dispatch decision is complete.
+bool waitWorkerIdle(PoseLaneWorker& worker) {
+  return waitUntil(
+      [&] {
+        UpperBodyFrameMailbox& box = worker.testOnlyMailbox();
+        return !box.testOnlyHasPending() && box.testOnlyWaitingTakers() == 1;
+      },
+      kWaitMs);
+}
+
+const char* statusName(LaneStatus status) {
+  switch (status) {
+    case LaneStatus::NotStarted: return "NotStarted";
+    case LaneStatus::Starting: return "Starting";
+    case LaneStatus::Available: return "Available";
+    case LaneStatus::Failed: return "Failed";
+    case LaneStatus::Stopping: return "Stopping";
+    case LaneStatus::Stopped: return "Stopped";
+    case LaneStatus::StopDeferred: return "StopDeferred";
+    case LaneStatus::StopUnknown: return "StopUnknown";
+  }
+  return "Invalid";
+}
+
+const char* terminalName(LaneTerminalOutcome outcome) {
+  switch (outcome) {
+    case LaneTerminalOutcome::None: return "None";
+    case LaneTerminalOutcome::OrdinaryFailure: return "Ordinary";
+    case LaneTerminalOutcome::ContainmentIntegrityFailure: return "Integrity";
+  }
+  return "Invalid";
+}
+
+// ===========================================================================
+// Component case: mailbox (Phase C-R2 section 7.3; T-R2-05-1, T-R2-05-2, T-F05-1,
+// T-F05-4).
+
+void mailboxWakeOnOffer() {
+  UpperBodyFrameMailbox box;
+  std::atomic<bool> returned{false};
+  FrameRef got;
+  std::thread taker([&] {
+    got = box.take();
+    returned.store(true);
+  });
+  const bool waiting =
+      waitUntil([&] { return box.testOnlyWaitingTakers() == 1; }, kShortWaitMs);
+  expect(waiting, "mailbox: the taker waits on an empty mailbox");
+  const MailboxOfferOutcome outcome = box.offer(makeFrame(1, 1000, kTsObserved));
+  expect(outcome == MailboxOfferOutcome::Accepted,
+         "mailbox: an offer to an empty mailbox is Accepted");
+  const bool woke = waitUntil([&] { return returned.load(); }, kShortWaitMs);
+  expect(woke, "t-r2-05-1: a waiting taker wakes after an accepted offer");
+  if (!woke) {
+    box.close();  // close notifies all, so the taker always returns
+  }
+  taker.join();
+  expect(woke && got && got->captureSeq() == 1,
+         "t-r2-05-1: the woken taker receives the offered frame");
+  got.reset();
+}
+
+void mailboxCloseWakesAndDrains() {
+  {
+    UpperBodyFrameMailbox box;
+    std::atomic<bool> returned{false};
+    FrameRef got = makeFrame(9, 1, kTsObserved);  // overwritten by take()
+    std::thread taker([&] {
+      got = box.take();
+      returned.store(true);
+    });
+    expect(waitUntil([&] { return box.testOnlyWaitingTakers() == 1; },
+                     kShortWaitMs),
+           "mailbox: the taker waits before close");
+    expect(box.close(), "t-f05-4: the first close closes");
+    const bool woke = waitUntil([&] { return returned.load(); }, kShortWaitMs);
+    expect(woke, "t-r2-05-2: close wakes a waiting taker");
+    taker.join();
+    expect(!got, "t-r2-05-2: the woken taker receives null after close");
+  }
+  {
+    UpperBodyFrameMailbox box;
+    const long long before = gFramesLive.load();
+    expect(box.offer(makeFrame(10, 1, kTsObserved)) ==
+               MailboxOfferOutcome::Accepted,
+           "mailbox: pending frame placed");
+    expect(gFramesLive.load() == before + 1, "mailbox: pending frame is live");
+    expect(box.close(), "t-f05-4: close with a pending frame closes");
+    expect(gFramesLive.load() == before && frameDestroyed(10),
+           "t-r2-05-2: close drains and destroys the pending frame");
+    expect(!box.close(), "t-f05-4: a second close is idempotent");
+    expect(!box.take(), "t-f05-4: no take returns a frame after close");
+    const long long beforeOffer = gFramesLive.load();
+    expect(box.offer(makeFrame(11, 1, kTsObserved)) ==
+               MailboxOfferOutcome::SkippedClosed,
+           "t-f05-4: an offer after close is SkippedClosed");
+    expect(gFramesLive.load() == beforeOffer && frameDestroyed(11),
+           "t-f05-4: a frame offered after close is released");
+    expect(!box.testOnlyHasPending(), "t-f05-4: nothing pending after close");
+  }
+}
+
+void mailboxContention() {
+  UpperBodyFrameMailbox box;
+  Event locked;
+  Event release;
+  std::atomic<bool> unlocked{false};
+  std::thread holder([&] {
+    std::unique_lock<std::mutex> lock(box.testOnlyMutex());
+    locked.signal();
+    release.wait(3000);  // bounded: a blocking offer is released here
+    unlocked.store(true);
+    lock.unlock();
+  });
+  expect(locked.wait(kShortWaitMs), "mailbox: the seam holds the mailbox lock");
+  const long long before = gFramesLive.load();
+  const MailboxOfferOutcome outcome =
+      box.offer(makeFrame(20, 1, kTsObserved));
+  const bool stillHeld = !unlocked.load();
+  release.signal();
+  holder.join();
+  expect(stillHeld,
+         "t-f05-1: offer returns without waiting while the mailbox lock is held");
+  expect(outcome == MailboxOfferOutcome::SkippedContention,
+         "t-f05-1: a contended offer is SkippedContention");
+  expect(gFramesLive.load() == before && frameDestroyed(20),
+         "t-f05-1: the contended frame is released by the capture thread");
+  expect(!box.testOnlyHasPending(), "t-f05-1: a contended offer places nothing");
+}
+
+void mailboxReplacement() {
+  UpperBodyFrameMailbox box;
+  const long long before = gFramesLive.load();
+  expect(box.offer(makeFrame(30, 1, kTsObserved)) ==
+             MailboxOfferOutcome::Accepted,
+         "replace: first offer Accepted");
+  expect(box.offer(makeFrame(31, 2, kTsObserved)) ==
+             MailboxOfferOutcome::AcceptedDisplacingPending,
+         "replace: second offer displaces the pending frame");
+  expect(frameDestroyed(30) && gFramesLive.load() == before + 1,
+         "replace: the displaced frame is released when offer returns "
+         "(pending capacity is one)");
+  expect(box.offer(makeFrame(32, 3, kTsObserved)) ==
+             MailboxOfferOutcome::AcceptedDisplacingPending,
+         "replace: third offer displaces again");
+  expect(frameDestroyed(31) && gFramesLive.load() == before + 1,
+         "replace: at most one frame is ever pending (pending capacity is one)");
+  FrameRef taken = box.take();
+  expect(taken && taken->captureSeq() == 32,
+         "replace: take returns the newest frame (no queueing)");
+  expect(!box.testOnlyHasPending(),
+         "replace: nothing remains pending after one take (pending capacity "
+         "is one)");
+  taken.reset();
+  expect(gFramesLive.load() == before, "replace: every frame released");
+  box.close();
+}
+
+void mailboxRaces(int iterations) {
+  std::atomic<long long> violations{0};
+  std::atomic<long long> taken{0};
+  std::atomic<long long> closeWins{0};
+  const long long liveBefore = gFramesLive.load();
+  std::atomic<std::uint64_t> sequence{100000};
+  for (int i = 0; i < iterations; ++i) {
+    UpperBodyFrameMailbox box;
+    std::atomic<bool> closeReturned{false};
+    std::atomic<int> wins{0};
+    const unsigned seed = 0xE5000u + static_cast<unsigned>(i);
+    std::thread taker([&] {
+      std::minstd_rand rng(seed);
+      for (;;) {
+        const bool closedBefore = closeReturned.load(std::memory_order_acquire);
+        FrameRef frame = box.take();
+        if (!frame) break;
+        taken.fetch_add(1);
+        if (closedBefore) violations.fetch_add(1);
+        if (rng() % 2) std::this_thread::yield();
+      }
+    });
+    std::thread offerer([&] {
+      std::minstd_rand rng(seed * 7u + 1u);
+      const int offers = 1 + static_cast<int>(rng() % 6);
+      for (int k = 0; k < offers; ++k) {
+        const bool closedBefore = closeReturned.load(std::memory_order_acquire);
+        const MailboxOfferOutcome outcome =
+            box.offer(makeFrame(sequence.fetch_add(1), 1, kTsObserved));
+        if (closedBefore &&
+            (outcome == MailboxOfferOutcome::Accepted ||
+             outcome == MailboxOfferOutcome::AcceptedDisplacingPending)) {
+          violations.fetch_add(1);
+        }
+        if (rng() % 2) std::this_thread::yield();
+      }
+    });
+    auto closer = [&](unsigned salt) {
+      std::minstd_rand rng(seed * 13u + salt);
+      const int spins = static_cast<int>(rng() % 4);
+      for (int s = 0; s < spins; ++s) std::this_thread::yield();
+      if (box.close()) wins.fetch_add(1);
+      closeReturned.store(true, std::memory_order_release);
+    };
+    std::thread closerA(closer, 1u);
+    std::thread closerB(closer, 2u);
+    closerA.join();
+    closerB.join();
+    offerer.join();
+    taker.join();
+    if (wins.load() != 1) violations.fetch_add(1);
+    closeWins.fetch_add(wins.load());
+    if (box.take()) violations.fetch_add(1);
+  }
+  expect(violations.load() == 0,
+         "t-f05-4: close/offer/take races: no take or acceptance after close, "
+         "exactly one closing call");
+  expect(gFramesLive.load() == liveBefore,
+         "t-f05-4: close/offer/take races: every frame released (no leak)");
+  expect(closeWins.load() == iterations, "t-f05-4: close is idempotent");
+  (void)taken;
+}
+
+int caseMailbox() {
+  mailboxWakeOnOffer();
+  mailboxCloseWakesAndDrains();
+  mailboxContention();
+  mailboxReplacement();
+  mailboxRaces(2000);
+  expect(gFramesLive.load() == 0, "mailbox: no frame outlives the case");
+  std::ostringstream report;
+  report << "frames-created=" << gFramesCreated.load()
+         << " frames-live=" << gFramesLive.load() << " race-iterations=2000";
+  std::cout << kReportPrefix << "case=mailbox "
+            << (gFailures == 0 ? "ok" : "failed") << " checks=" << gChecks
+            << " " << report.str() << "\n";
+  return gFailures == 0 ? 0 : 1;
+}
+
+// ===========================================================================
+// Component case: synchronized slot (Phase C-R2 section 7.2, section 7.5; Phase D-R2 section 6.3;
+// T-R2-05-4/5/7 component form, T-F05-7, terminal latch).
+
+SynchronizedUpperBodySlot* makeAvailableSlot(
+    std::unique_ptr<SynchronizedUpperBodySlot>& owner) {
+  owner.reset(new SynchronizedUpperBodySlot(*UpperBodyObservationSlot::create(
+      UpperBodySchedulePolicy::nominal(), PoseLaneWorker::kLaneGeneration)));
+  owner->markStarting();
+  owner->markAvailable();
+  return owner.get();
+}
+
+void slotTransitionsAndLatch() {
+  std::unique_ptr<SynchronizedUpperBodySlot> owner(new SynchronizedUpperBodySlot(
+      *UpperBodyObservationSlot::create(UpperBodySchedulePolicy::nominal(), 1)));
+  SynchronizedUpperBodySlot& slot = *owner;
+  TestClock clock;
+  clock.now = 1000000000;
+  UpperBodyRegionCounters w;
+  UpperBodyRegionCounters c;
+  expect(slot.statusMirror() == LaneStatus::NotStarted, "slot: mirror NotStarted");
+  slot.markStarting();
+  expect(slot.statusMirror() == LaneStatus::Starting, "slot: mirror Starting");
+  slot.markAvailable();
+  expect(slot.statusMirror() == LaneStatus::Available, "slot: mirror Available");
+  expect(slot.publish(observedObservation(1, 999999000, 999999500),
+                      &testClockNow, &clock, w) == PublishResult::Replaced,
+         "slot: publication replaces the record");
+  std::optional<UpperBodyConsumption> s =
+      slot.trySnapshot(&testClockNow, &clock, c);
+  expect(s && s->record && s->usablePartMask == kAllUpperBodyPartsMask,
+         "slot: published record usable while fresh");
+  expect(slot.fail(LaneFailureKind::ContainmentIntegrityFailure, w) ==
+             LaneTransitionResult::Applied,
+         "slot: integrity failure applied");
+  expect(slot.statusMirror() == LaneStatus::Failed &&
+             slot.terminalOutcomeMirror() ==
+                 LaneTerminalOutcome::ContainmentIntegrityFailure,
+         "latch: ContainmentIntegrityFailure kept distinct in the mirror");
+  s = slot.trySnapshot(&testClockNow, &clock, c);
+  expect(s && !s->record && s->laneStatus == LaneStatus::Failed,
+         "slot: failure clears the record together with the status");
+  expect(slot.fail(LaneFailureKind::OrdinaryFailure, w) ==
+             LaneTransitionResult::AlreadyApplied,
+         "latch: a later failure is idempotent");
+  expect(slot.terminalOutcomeMirror() ==
+             LaneTerminalOutcome::ContainmentIntegrityFailure,
+         "latch: first writer wins (mirror never overwritten)");
+  expect(w.sessionFailed == 1, "latch: sessionFailed counted once");
+  slot.beginStopping();
+  slot.finishStopping(LaneStopDisposition::Unknown);
+  expect(slot.statusMirror() == LaneStatus::StopUnknown,
+         "slot: Unknown disposition yields StopUnknown");
+  expect(slot.terminalOutcomeMirror() ==
+             LaneTerminalOutcome::ContainmentIntegrityFailure,
+         "latch: never reset by stop (mirror persists)");
+  s = slot.trySnapshot(&testClockNow, &clock, c);
+  expect(s && s->terminalOutcome ==
+                  LaneTerminalOutcome::ContainmentIntegrityFailure,
+         "latch: snapshot carries the persisted terminal outcome");
+
+  std::unique_ptr<SynchronizedUpperBodySlot> second;
+  SynchronizedUpperBodySlot& ordinary = *makeAvailableSlot(second);
+  ordinary.fail(LaneFailureKind::OrdinaryFailure, w);
+  ordinary.fail(LaneFailureKind::ContainmentIntegrityFailure, w);
+  expect(ordinary.terminalOutcomeMirror() ==
+             LaneTerminalOutcome::OrdinaryFailure,
+         "latch: first writer wins (Ordinary then Integrity stays Ordinary)");
+  ordinary.beginStopping();
+  ordinary.finishStopping(LaneStopDisposition::ConfirmedRelease);
+  expect(ordinary.terminalOutcomeMirror() == LaneTerminalOutcome::OrdinaryFailure,
+         "latch: never reset by stop (Ordinary persists)");
+}
+
+void slotLatchRace(int iterations) {
+  long long violations = 0;
+  long long integrityFirst = 0;
+  for (int i = 0; i < iterations; ++i) {
+    std::unique_ptr<SynchronizedUpperBodySlot> owner;
+    SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+    UpperBodyRegionCounters a;
+    UpperBodyRegionCounters b;
+    std::atomic<int> ready{0};
+    LaneTransitionResult ra = LaneTransitionResult::Rejected;
+    LaneTransitionResult rb = LaneTransitionResult::Rejected;
+    std::thread ta([&] {
+      ready.fetch_add(1);
+      while (ready.load() < 2) std::this_thread::yield();
+      ra = slot.fail(LaneFailureKind::OrdinaryFailure, a);
+    });
+    std::thread tb([&] {
+      ready.fetch_add(1);
+      while (ready.load() < 2) std::this_thread::yield();
+      rb = slot.fail(LaneFailureKind::ContainmentIntegrityFailure, b);
+    });
+    ta.join();
+    tb.join();
+    const LaneTerminalOutcome latched = slot.terminalOutcomeMirror();
+    const bool oneApplied =
+        (ra == LaneTransitionResult::Applied) != (rb == LaneTransitionResult::Applied);
+    const LaneTerminalOutcome expected =
+        ra == LaneTransitionResult::Applied
+            ? LaneTerminalOutcome::OrdinaryFailure
+            : LaneTerminalOutcome::ContainmentIntegrityFailure;
+    if (!oneApplied || latched != expected ||
+        a.sessionFailed + b.sessionFailed != 1) {
+      ++violations;
+    }
+    if (latched == LaneTerminalOutcome::ContainmentIntegrityFailure) {
+      ++integrityFirst;
+    }
+    slot.beginStopping();
+    slot.finishStopping(LaneStopDisposition::DeferredRegistryTransfer);
+    if (slot.terminalOutcomeMirror() != latched) ++violations;
+  }
+  expect(violations == 0,
+         "latch: concurrent failures latch exactly the first writer and persist");
+  (void)integrityFirst;
+}
+
+void slotPublishAfterStop() {
+  std::unique_ptr<SynchronizedUpperBodySlot> owner;
+  SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+  TestClock clock;
+  clock.now = 2000000000;
+  UpperBodyRegionCounters w;
+  slot.beginStopping();
+  const PublishResult result = slot.publish(
+      observedObservation(1, 1999999000, 1999999500), &testClockNow, &clock, w);
+  expect(result == PublishResult::RejectedAfterStop &&
+             w.publishRejectedAfterStop == 1,
+         "t-r2-05-4 (component): publication after beginStopping is rejected");
+  UpperBodyRegionCounters c;
+  std::optional<UpperBodyConsumption> s =
+      slot.trySnapshot(&testClockNow, &clock, c);
+  expect(s && !s->record && s->laneStatus == LaneStatus::Stopping,
+         "t-r2-05-4 (component): the record stays cleared");
+}
+
+void slotExpiryAtPublication() {
+  const UpperBodySchedulePolicy policy = UpperBodySchedulePolicy::nominal();
+  const std::int64_t e = policy.expiryNs();
+  std::unique_ptr<SynchronizedUpperBodySlot> owner;
+  SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+  TestClock clock;
+  const std::int64_t t = 3000000000;
+  clock.now = t;  // the completion-time age is 0
+  std::atomic<std::int64_t> atPublication{t + e + 1};
+  slot.testOnlySetHook([&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+    if (point == PoseLaneTestPoint::PublishLocked) {
+      clock.now.store(atPublication.load());
+    }
+  });
+  UpperBodyRegionCounters w;
+  expect(slot.publish(observedObservation(1, t, t), &testClockNow, &clock, w) ==
+                 PublishResult::RejectedExpired &&
+             w.expiredAtPublication == 1,
+         "t-r2-05-5: expiry is judged at the actual publication time "
+         "(completion age 0, publication age E+1)");
+  clock.now = t + 10;
+  atPublication = t + 10 + e;
+  expect(slot.publish(observedObservation(2, t + 10, t + 10), &testClockNow,
+                      &clock, w) == PublishResult::Replaced &&
+             w.lateAccepted == 1,
+         "t-r2-05-5: publication age exactly E is accepted (late)");
+}
+
+void slotContention() {
+  std::unique_ptr<SynchronizedUpperBodySlot> owner;
+  SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+  TestClock clock;
+  clock.now = 4000000000;
+  UpperBodyRegionCounters w;
+  slot.publish(observedObservation(1, 3999999000, 3999999500), &testClockNow,
+               &clock, w);
+  Event locked;
+  Event release;
+  std::atomic<bool> unlocked{false};
+  std::thread holder([&] {
+    std::unique_lock<std::mutex> lock(slot.testOnlyMutex());
+    locked.signal();
+    release.wait(3000);
+    unlocked.store(true);
+    lock.unlock();
+  });
+  expect(locked.wait(kShortWaitMs), "slot: the seam holds the slot lock");
+  UpperBodyRegionCounters c;
+  const std::optional<UpperBodyConsumption> s =
+      slot.trySnapshot(&testClockNow, &clock, c);
+  const bool stillHeld = !unlocked.load();
+  release.signal();
+  holder.join();
+  expect(!s && stillHeld,
+         "t-f05-7: a contended snapshot returns without waiting");
+  const std::optional<UpperBodyConsumption> after =
+      slot.trySnapshot(&testClockNow, &clock, c);
+  expect(after && after->record && after->record->captureSequence == 1,
+         "t-f05-7: the slot is unchanged by a contended snapshot");
+}
+
+void slotSnapshotRacingStop() {
+  std::unique_ptr<SynchronizedUpperBodySlot> owner;
+  SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+  TestClock clock;
+  clock.now = 5000000000;
+  UpperBodyRegionCounters w;
+  slot.publish(observedObservation(1, 4999999000, 4999999500), &testClockNow,
+               &clock, w);
+  bool fired = false;
+  slot.testOnlySetHook([&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+    if (point == PoseLaneTestPoint::SnapshotReleased && !fired) {
+      fired = true;
+      slot.beginStopping();  // a stop that lands right after the snapshot
+    }
+  });
+  UpperBodyRegionCounters c;
+  const std::optional<UpperBodyConsumption> s =
+      slot.trySnapshot(&testClockNow, &clock, c);
+  expect(fired && s && coherent(*s),
+         "t-r2-05-7: a snapshot is one critical section (stop racing the "
+         "snapshot never yields a record with a non-Available status)");
+  expect(s && s->laneStatus == LaneStatus::Available && s->record,
+         "t-r2-05-7: the snapshot reflects the state before the stop");
+  expect(slot.statusMirror() == LaneStatus::Stopping,
+         "slot: the racing stop applied afterwards");
+}
+
+void slotRandomized(int iterations, long long& checked, long long& contended) {
+  long long violations = 0;
+  TestClock clock;
+  clock.now = 6000000000;
+  for (int i = 0; i < iterations; ++i) {
+    std::unique_ptr<SynchronizedUpperBodySlot> owner;
+    SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+    std::atomic<bool> writerDone{false};
+    const unsigned seed = 0x7E5u + static_cast<unsigned>(i) * 31u;
+    std::thread writer([&] {
+      std::minstd_rand rng(seed);
+      UpperBodyRegionCounters w;
+      std::uint64_t sequence = 1;
+      const int steps = 1 + static_cast<int>(rng() % 8);
+      for (int s = 0; s < steps; ++s) {
+        switch (rng() % 10) {
+          case 6:
+            slot.fail(rng() % 2 ? LaneFailureKind::OrdinaryFailure
+                                : LaneFailureKind::ContainmentIntegrityFailure,
+                      w);
+            break;
+          case 7:
+            slot.beginStopping();
+            break;
+          case 8:
+            slot.finishStopping(static_cast<LaneStopDisposition>(rng() % 3));
+            break;
+          case 9:
+            std::this_thread::yield();
+            break;
+          default:
+            slot.publish(observedObservation(sequence++, clock.now - 1000,
+                                             clock.now - 500),
+                         &testClockNow, &clock, w);
+            break;
+        }
+        if (rng() % 2) std::this_thread::yield();
+      }
+      writerDone.store(true, std::memory_order_release);
+    });
+    UpperBodyRegionCounters c;
+    bool finalTaken = false;
+    while (!finalTaken) {
+      const bool doneBefore = writerDone.load(std::memory_order_acquire);
+      const std::optional<UpperBodyConsumption> s =
+          slot.trySnapshot(&testClockNow, &clock, c);
+      if (s) {
+        ++checked;
+        if (!coherent(*s)) ++violations;
+        if (doneBefore) finalTaken = true;
+      } else {
+        ++contended;
+      }
+    }
+    writer.join();
+  }
+  expect(violations == 0,
+         "t-r2-05-7: coherent snapshots across randomized interleavings "
+         "(no record with a non-Available status)");
+}
+
+int caseSlot() {
+  slotTransitionsAndLatch();
+  slotLatchRace(2000);
+  slotPublishAfterStop();
+  slotExpiryAtPublication();
+  slotContention();
+  slotSnapshotRacingStop();
+  long long checked = 0;
+  long long contended = 0;
+  slotRandomized(10000, checked, contended);
+  expect(checked >= 10000, "t-r2-05-7: at least one snapshot per iteration");
+  // Disposition mapping (Phase C-R2 section 7.4).
+  expect(laneStopDispositionFromCleanup(
+             HelperChildCleanupDisposition::ConfirmedRelease) ==
+             LaneStopDisposition::ConfirmedRelease,
+         "mapping: ConfirmedRelease -> Stopped");
+  expect(laneStopDispositionFromCleanup(
+             HelperChildCleanupDisposition::DeferredRegistryTransfer) ==
+             LaneStopDisposition::DeferredRegistryTransfer,
+         "mapping: DeferredRegistryTransfer -> StopDeferred");
+  expect(laneStopDispositionFromCleanup(HelperChildCleanupDisposition::Unknown) ==
+             LaneStopDisposition::Unknown,
+         "t-r2-05-6: mapping Unknown -> StopUnknown (never Stopped)");
+  expect(laneStopDispositionFromCleanup(
+             HelperChildCleanupDisposition::NotApplicable) ==
+             LaneStopDisposition::Unknown,
+         "t-r2-05-6: mapping NotApplicable -> StopUnknown (never Stopped)");
+  std::cout << kReportPrefix << "case=slot "
+            << (gFailures == 0 ? "ok" : "failed") << " checks=" << gChecks
+            << " interleavings=10000 snapshots=" << checked
+            << " contended=" << contended << " latch-races=2000\n";
+  return gFailures == 0 ? 0 : 1;
+}
+
+// ===========================================================================
+// Integrated cases (real decision, route, session, containment launch).
+
+int notApplicable(const char* name) {
+  std::cout << kReportPrefix << "case=" << name
+            << " not-applicable (no containment primitive on this host)\n";
+  return kExitNotApplicable;
+}
+
+int report(const char* name, const std::string& details) {
+  std::cout << kReportPrefix << "case=" << name << " "
+            << (gFailures == 0 ? "ok" : "failed") << " checks=" << gChecks
+            << " " << details << "\n";
+  return gFailures == 0 ? 0 : 1;
+}
+
+int caseLifecycle(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("lifecycle");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("lifecycle", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "lifecycle");
+  if (!worker) return report("lifecycle", "worker=none");
+
+  const HelperSessionConfig& authorized = worker->authorizedConfig();
+  expect(decision->launchContainment().has_value() &&
+             authorized.launchContainment == *decision->launchContainment() &&
+             authorized.launchContainment != HelperLaunchContainment::None,
+         "containment: the authorized Pose policy is the decided policy (never "
+         "None)");
+  expect(authorized.transportLane == CleanupLane::UpperBody &&
+             authorized.resultKind == HelperResultKind::Pose,
+         "containment: UpperBody lane and Pose result kind kept");
+  expect(worker->statusMirror() == LaneStatus::NotStarted,
+         "lane: NotStarted before start");
+  expect(worker->timedJoin(milliseconds(10)) == PoseLaneJoinResult::NotStarted,
+         "lane: no thread before start");
+
+  std::atomic<int> inJob{-1};
+  std::atomic<int> exchanges{0};
+  std::atomic<int> releasedBeforePublish{0};
+  std::atomic<int> startThreadMatches{-1};
+  std::atomic<std::uint64_t> startThreadHash{0};
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+        const std::uint64_t self = static_cast<std::uint64_t>(
+            std::hash<std::thread::id>()(std::this_thread::get_id()));
+        if (point == PoseLaneTestPoint::AfterSessionStart && context.session) {
+          startThreadHash.store(self);
+#ifdef _WIN32
+          inJob.store(context.session->testOnlyChildInWindowsJob() ? 1 : 0);
+#endif
+        } else if (point == PoseLaneTestPoint::AfterExchange) {
+          exchanges.fetch_add(1);
+          if (frameDestroyed(context.captureSequence)) {
+            releasedBeforePublish.fetch_add(1);
+          }
+        } else if (point == PoseLaneTestPoint::BeforeCleanup) {
+          startThreadMatches.store(startThreadHash.load() == self ? 1 : 0);
+        }
+      });
+  const std::uint64_t mainHash = static_cast<std::uint64_t>(
+      std::hash<std::thread::id>()(std::this_thread::get_id()));
+
+  expect(worker->start(), "lane: native worker thread started");
+  expect(!worker->start(), "lane: start is not repeatable");
+  waitStatus(*worker, LaneStatus::Available, "lane: Starting -> Available");
+  expect(startThreadHash.load() != 0 && startThreadHash.load() != mainHash,
+         "ownership: the session is launched on the worker thread");
+
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  const std::uint64_t s1 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(s1 != 0, "lifecycle: observed frame offered");
+  const std::optional<UpperBodyConsumption> r1 = waitForRecord(*worker, s1, audit);
+  expect(r1 && r1->detection == RegionDetection::Observed &&
+             r1->usablePartMask == kAllUpperBodyPartsMask,
+         "lifecycle: Observed record published and usable");
+  const std::uint64_t s2 = offerUntilAccepted(*worker, next, kTsPartial, audit);
+  const std::optional<UpperBodyConsumption> r2 = waitForRecord(*worker, s2, audit);
+  expect(r2 && r2->detection == RegionDetection::PartialObserved &&
+             r2->usablePartMask == presentUpperBodyPartMask(*r2->record) &&
+             r2->usablePartMask != kAllUpperBodyPartsMask,
+         "lifecycle: PartialObserved replaces the record whole (no part merge)");
+  const std::uint64_t s3 =
+      offerUntilAccepted(*worker, next, kTsNoDetection, audit);
+  const std::optional<UpperBodyConsumption> r3 = waitForRecord(*worker, s3, audit);
+  expect(r3 && r3->detection == RegionDetection::NoDetection &&
+             r3->usablePartMask == 0,
+         "lifecycle: NoDetection replaces the record; no stale body motion");
+  expect(r3 && r3->record && r3->record->captureReadDoneNs > 0 &&
+             r3->record->completedNs >= r3->record->captureReadDoneNs,
+         "t-f05-2: the record carries the copied capture identity and timing");
+  const std::optional<UpperBodyConsumption> again = waitForRecord(*worker, s3, audit);
+  expect(r3 && again && again->record &&
+             again->record->captureReadDoneNs == r3->record->captureReadDoneNs &&
+             again->record->completedNs == r3->record->completedNs,
+         "consumption: no timestamp renewal across snapshots");
+
+  stopAndJoin(*worker, "lifecycle");
+  expect(worker->statusMirror() == LaneStatus::Stopped,
+         "lifecycle: clean stop ends Stopped (ConfirmedRelease)");
+  expect(worker->terminalOutcomeMirror() == LaneTerminalOutcome::None,
+         "lifecycle: no terminal failure latched");
+  expect(startThreadMatches.load() == 1,
+         "ownership: cleanup runs on the thread that launched the session");
+  expect(exchanges.load() == 3 && releasedBeforePublish.load() == 3,
+         "t-f05-2: every frame is released before its publication");
+#ifdef _WIN32
+  expect(inJob.load() == 1,
+         "containment: the Pose child is a member of the decided Job");
+#endif
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(wc && wc->dispatched == 3 && wc->completedObserved == 1 &&
+             wc->completedPartial == 1 && wc->completedNoDetection == 1 &&
+             wc->onTime + wc->lateAccepted == 3 && wc->sessionFailed == 0,
+         "lifecycle: worker counters match three exchanges");
+  expect(audit.violations == 0 && audit.checked > 0,
+         "t-r2-05-7: every integrated snapshot is coherent");
+  const std::optional<UpperBodyConsumption> last = worker->trySnapshot();
+  expect(last && !last->record && last->laneStatus == LaneStatus::Stopped,
+         "lifecycle: no record after stop");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "lifecycle: no frame outlives the worker");
+  std::ostringstream details;
+  details << "policy=" << (authorized.launchContainment ==
+                                   HelperLaunchContainment::WindowsJobObject
+                               ? "WindowsJobObject"
+                               : "LinuxParentDeathSignal")
+          << " exchanges=" << exchanges.load()
+          << " snapshots=" << audit.checked;
+  return report("lifecycle", details.str());
+}
+
+int caseStopBeforeDispatch(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("stop-before-dispatch");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("stop-before-dispatch", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "stop-before-dispatch");
+  if (!worker) return report("stop-before-dispatch", "worker=none");
+  Event paused;
+  Event go;
+  std::atomic<int> takes{0};
+  std::atomic<unsigned long long> exchangesAtCleanup{999};
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+        if (point == PoseLaneTestPoint::AfterTake && takes.fetch_add(1) == 1) {
+          paused.signal();
+          expect(go.wait(kWaitMs), "stop-before-dispatch: pause released");
+        } else if (point == PoseLaneTestPoint::BeforeCleanup && context.session) {
+          exchangesAtCleanup.store(context.session->timingSnapshot().exchanges);
+        }
+      });
+  expect(worker->start(), "stop-before-dispatch: started");
+  waitStatus(*worker, LaneStatus::Available, "stop-before-dispatch: Available");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  const std::uint64_t s1 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(waitForRecord(*worker, s1, audit).has_value(),
+         "stop-before-dispatch: first exchange published");
+  const std::uint64_t s2 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(s2 != 0 && paused.wait(kWaitMs),
+         "stop-before-dispatch: worker paused between take and dispatch");
+  worker->requestStop();
+  go.signal();
+  stopAndJoin(*worker, "stop-before-dispatch");
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(wc && wc->unfinishedAtStop == 1 && wc->dispatched == 1,
+         "t-r2-05-3: a frame taken before stop is counted unfinishedAtStop, "
+         "not dispatched");
+  expect(exchangesAtCleanup.load() == 1,
+         "t-r2-05-3: no exchange after stop was observed (session exchange "
+         "count unchanged)");
+  expect(frameDestroyed(s2), "t-r2-05-3: the undispatched frame is released");
+  expect(worker->statusMirror() == LaneStatus::Stopped,
+         "stop-before-dispatch: Stopped");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "stop-before-dispatch: no frame leaked");
+  std::ostringstream details;
+  details << "unfinished=" << (wc ? wc->unfinishedAtStop : 0)
+          << " dispatched=" << (wc ? wc->dispatched : 0)
+          << " exchanges=" << exchangesAtCleanup.load();
+  return report("stop-before-dispatch", details.str());
+}
+
+int casePublishAfterStop(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("publish-after-stop");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("publish-after-stop", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "publish-after-stop");
+  if (!worker) return report("publish-after-stop", "worker=none");
+  Event exchanged;
+  Event go;
+  std::atomic<int> outcomeOk{-1};
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+        if (point == PoseLaneTestPoint::AfterExchange && !exchanged.isSet()) {
+          outcomeOk.store(context.outcome && context.outcome->ok ? 1 : 0);
+          exchanged.signal();
+          expect(go.wait(kWaitMs), "publish-after-stop: pause released");
+        }
+      });
+  expect(worker->start(), "publish-after-stop: started");
+  waitStatus(*worker, LaneStatus::Available, "publish-after-stop: Available");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  const std::uint64_t s1 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(s1 != 0 && exchanged.wait(kWaitMs),
+         "publish-after-stop: exchange completed, publication pending");
+  worker->requestStop();
+  const std::optional<UpperBodyConsumption> during = worker->trySnapshot();
+  expect(during && during->laneStatus == LaneStatus::Stopping && !during->record,
+         "publish-after-stop: the coordinator stop closed the slot first");
+  go.signal();
+  stopAndJoin(*worker, "publish-after-stop");
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(outcomeOk.load() == 1 && wc && wc->publishRejectedAfterStop == 1 &&
+             wc->completedObserved == 0 && wc->dispatched == 1,
+         "t-r2-05-4: a publication after beginStopping is rejected "
+         "(publishRejectedAfterStop +1)");
+  const std::optional<UpperBodyConsumption> after = worker->trySnapshot();
+  expect(after && !after->record, "t-r2-05-4: the record stays cleared");
+  expect(worker->statusMirror() == LaneStatus::Stopped,
+         "publish-after-stop: Stopped");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "publish-after-stop: no frame leaked");
+  std::ostringstream details;
+  details << "rejected-after-stop=" << (wc ? wc->publishRejectedAfterStop : 0);
+  return report("publish-after-stop", details.str());
+}
+
+int casePublicationExpiry(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("publication-expiry");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("publication-expiry", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "publication-expiry");
+  if (!worker) return report("publication-expiry", "worker=none");
+  const UpperBodySchedulePolicy& policy = worker->policy();
+  const std::int64_t p = policy.periodNs();
+  const std::int64_t e = policy.expiryNs();
+  TestClock clock;
+  const std::int64_t t0 = 1000000000000LL;
+  clock.now = t0;
+  // Publication time for each capture sequence (0: leave the clock alone).
+  std::mutex targetMutex;
+  std::uint64_t targetSequence = 0;
+  std::int64_t targetNow = 0;
+  std::atomic<std::uint64_t> lastExchanged{0};
+  std::atomic<unsigned long long> exchangesAtCleanup{0};
+  expect(worker->testOnlyInstallClock(&testClockNow, &clock),
+         "publication-expiry: injected clock installed");
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+        if (point == PoseLaneTestPoint::AfterExchange) {
+          lastExchanged.store(context.captureSequence);
+        } else if (point == PoseLaneTestPoint::PublishLocked) {
+          std::lock_guard<std::mutex> lock(targetMutex);
+          if (targetSequence != 0 && lastExchanged.load() == targetSequence) {
+            clock.now.store(targetNow);
+          }
+        } else if (point == PoseLaneTestPoint::BeforeCleanup && context.session) {
+          exchangesAtCleanup.store(context.session->timingSnapshot().exchanges);
+        }
+      });
+  auto setTarget = [&](std::uint64_t sequence, std::int64_t at) {
+    std::lock_guard<std::mutex> lock(targetMutex);
+    targetSequence = sequence;
+    targetNow = at;
+  };
+  expect(worker->start(), "publication-expiry: started");
+  waitStatus(*worker, LaneStatus::Available, "publication-expiry: Available");
+  SnapshotAudit audit;
+
+  // Frame 1: completion age 0, publication age E + 1 -> expired.
+  setTarget(1, t0 + e + 1);
+  PoseLaneWorker::CaptureOffer o1 =
+      worker->offerCapturedFrame(makeFrame(1, t0, kTsObserved));
+  expect(isAccepted(o1.mailbox), "publication-expiry: frame 1 offered");
+  expect(waitUntil([&] { return lastExchanged.load() == 1; }, kWaitMs),
+         "publication-expiry: frame 1 exchanged");
+  // Frame 2 (after frame 1's publication): publication age exactly E.
+  const std::int64_t t2 = t0 + e + 1 + p;
+  expect(waitUntil([&] { return clock.now.load() == t0 + e + 1; }, kWaitMs),
+         "publication-expiry: frame 1 publication sampled");
+  clock.now = t2;
+  setTarget(2, t2 + e);
+  PoseLaneWorker::CaptureOffer o2 =
+      worker->offerCapturedFrame(makeFrame(2, t2, kTsObserved));
+  expect(isAccepted(o2.mailbox), "publication-expiry: frame 2 offered");
+  const std::optional<UpperBodyConsumption> r2 = waitForRecord(*worker, 2, audit);
+  expect(r2.has_value(),
+         "t-r2-05-5: frame 1 (completion age 0) was not published; frame 2 at "
+         "publication age exactly E was");
+  expect(r2 && r2->freshness == RegionFreshness::Retained &&
+             r2->usablePartMask == kAllUpperBodyPartsMask,
+         "consumption: age E is Retained and usable");
+  clock.now = t2 + e + 1;
+  std::optional<UpperBodyConsumption> stale = worker->trySnapshot();
+  expect(stale && stale->freshness == RegionFreshness::Stale &&
+             stale->usablePartMask == 0 && stale->record &&
+             stale->record->captureSequence == 2 &&
+             stale->record->captureReadDoneNs == t2,
+         "consumption: past E the record is Stale and unusable, never "
+         "re-stamped");
+  clock.now = t2 + e - 1;  // earlier than the accepted publication time
+  std::optional<UpperBodyConsumption> early = worker->trySnapshot();
+  expect(early && early->freshness == RegionFreshness::InconsistentTime &&
+             early->usablePartMask == 0,
+         "consumption: before publication is InconsistentTime, never usable");
+
+  // Frame 3: expired before dispatch (age E + 1 at dispatch).
+  const std::int64_t t3 = t2 + 4 * p;
+  clock.now = t3 + e + 1;
+  setTarget(0, 0);
+  PoseLaneWorker::CaptureOffer o3 =
+      worker->offerCapturedFrame(makeFrame(3, t3, kTsObserved));
+  expect(isAccepted(o3.mailbox), "publication-expiry: frame 3 offered");
+  // Frame 4 (normal) proves frame 3 was processed (single FIFO worker).
+  const std::int64_t t4 = t3 + e + 1 + p;
+  expect(waitWorkerIdle(*worker),
+         "publication-expiry: frame 3 decided (worker back in take)");
+  clock.now = t4;
+  PoseLaneWorker::CaptureOffer o4 =
+      worker->offerCapturedFrame(makeFrame(4, t4, kTsObserved));
+  expect(isAccepted(o4.mailbox), "publication-expiry: frame 4 offered");
+  expect(waitForRecord(*worker, 4, audit).has_value(),
+         "publication-expiry: frame 4 published");
+  // Frame 5: capture time later than the worker clock (inconsistent time).
+  const std::int64_t t5 = t4 + p;
+  clock.now = t5 - 10;
+  PoseLaneWorker::CaptureOffer o5 =
+      worker->offerCapturedFrame(makeFrame(5, t5, kTsObserved));
+  expect(isAccepted(o5.mailbox), "publication-expiry: frame 5 offered");
+  expect(waitWorkerIdle(*worker),
+         "publication-expiry: frame 5 decided (worker back in take)");
+  const std::int64_t t6 = t5 + p;
+  clock.now = t6;
+  PoseLaneWorker::CaptureOffer o6 =
+      worker->offerCapturedFrame(makeFrame(6, t6, kTsObserved));
+  expect(isAccepted(o6.mailbox), "publication-expiry: frame 6 offered");
+  expect(waitForRecord(*worker, 6, audit).has_value(),
+         "publication-expiry: frame 6 published");
+
+  stopAndJoin(*worker, "publication-expiry");
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(wc && wc->expiredAtPublication == 1,
+         "t-r2-05-5: expiry is evaluated at actual publication, not at "
+         "exchange completion (expiredAtPublication == 1)");
+  expect(wc && wc->expiredBeforeDispatch == 1,
+         "expiry: a frame older than E at dispatch is not dispatched");
+  expect(wc && wc->dispatched == 4 && exchangesAtCleanup.load() == 4,
+         "expiry: dispatches 1, 2, 4, 6 only (no counter double counting)");
+  expect(wc && wc->lateAccepted >= 1 && wc->completedObserved == 3,
+         "expiry: frames 2, 4, 6 published");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "publication-expiry: no frame leaked");
+  std::ostringstream details;
+  details << "expired-at-publication=" << (wc ? wc->expiredAtPublication : 0)
+          << " expired-before-dispatch=" << (wc ? wc->expiredBeforeDispatch : 0)
+          << " dispatched=" << (wc ? wc->dispatched : 0);
+  return report("publication-expiry", details.str());
+}
+
+int caseCleanupUnknown(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("cleanup-unknown");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("cleanup-unknown", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "cleanup-unknown");
+  if (!worker) return report("cleanup-unknown", "worker=none");
+  expect(worker->start(), "cleanup-unknown: started");
+  waitStatus(*worker, LaneStatus::Available, "cleanup-unknown: Available");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  const std::uint64_t s1 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(waitForRecord(*worker, s1, audit).has_value(),
+         "cleanup-unknown: one exchange published");
+  test_seam::setForceNextCleanupResolveThrow(true);
+  stopAndJoin(*worker, "cleanup-unknown");
+  expect(worker->statusMirror() == LaneStatus::StopUnknown,
+         "t-r2-05-6: cleanup Unknown produces StopUnknown, never Stopped");
+  expect(worker->terminalOutcomeMirror() == LaneTerminalOutcome::None,
+         "cleanup-unknown: Unknown cleanup is not a terminal failure");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "cleanup-unknown: no frame leaked");
+  return report("cleanup-unknown", "final=StopUnknown");
+}
+
+int caseLaunchFailure(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("launch-failure");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("launch-failure", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptExitBeforeReady, "launch-failure");
+  if (!worker) return report("launch-failure", "worker=none");
+  std::atomic<int> sawAvailable{0};
+  expect(worker->start(), "launch-failure: started");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  long long laneUnavailableSkips = 0;
+  const bool done = waitUntil(
+      [&] {
+        if (worker->statusMirror() == LaneStatus::Available) sawAvailable = 1;
+        const PoseLaneWorker::CaptureOffer offer = worker->offerCapturedFrame(
+            makeFrame(next++, steadyNow(), kTsObserved));
+        if (offer.gate.decision == GridGateDecision::SkipLaneUnavailable) {
+          ++laneUnavailableSkips;
+        }
+        audit.check(worker->trySnapshot());
+        return worker->completionSignaled();
+      },
+      kWaitMs);
+  expect(done, "launch-failure: the lane finished after a failed start");
+  stopAndJoin(*worker, "launch-failure");
+  expect(sawAvailable.load() == 0, "launch-failure: never Available");
+  expect(worker->terminalOutcomeMirror() == LaneTerminalOutcome::OrdinaryFailure,
+         "failure: a launch failure latches OrdinaryFailure");
+  const LaneStatus final = worker->statusMirror();
+  expect(final == LaneStatus::Stopped || final == LaneStatus::StopDeferred,
+         "launch-failure: the exited child is released or transferred");
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(wc && wc->sessionFailed == 1 && wc->dispatched == 0,
+         "launch-failure: one session failure, no dispatch");
+  expect(worker->captureCounters().offered == 0 && laneUnavailableSkips > 0,
+         "launch-failure: the gate never offers to an unavailable lane");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "launch-failure: no frame leaked");
+  std::ostringstream details;
+  details << "final=" << statusName(final)
+          << " terminal=" << terminalName(LaneTerminalOutcome::OrdinaryFailure);
+  return report("launch-failure", details.str());
+}
+
+int caseExchangeFailure(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("exchange-failure");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("exchange-failure", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptFailOnSecond, "exchange-failure");
+  if (!worker) return report("exchange-failure", "worker=none");
+  expect(worker->start(), "exchange-failure: started");
+  waitStatus(*worker, LaneStatus::Available, "exchange-failure: Available");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  const std::uint64_t s1 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(waitForRecord(*worker, s1, audit).has_value(),
+         "exchange-failure: first exchange published");
+  const std::uint64_t s2 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(s2 != 0, "exchange-failure: second frame offered");
+  const bool failed = waitUntil(
+      [&] {
+        audit.check(worker->trySnapshot());
+        return worker->terminalOutcomeMirror() != LaneTerminalOutcome::None;
+      },
+      kWaitMs);
+  expect(failed, "exchange-failure: the session failure latched");
+  std::optional<UpperBodyConsumption> afterFailure;
+  waitUntil(
+      [&] {
+        afterFailure = worker->trySnapshot();
+        return afterFailure.has_value();
+      },
+      kShortWaitMs);
+  expect(afterFailure && !afterFailure->record &&
+             afterFailure->availability != RegionAvailability::Available,
+         "failure: the record is cleared with the failed status");
+  stopAndJoin(*worker, "exchange-failure");
+  expect(worker->terminalOutcomeMirror() == LaneTerminalOutcome::OrdinaryFailure,
+         "latch: OrdinaryFailure persists after stop");
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(wc && wc->sessionFailed == 1 && wc->dispatched == 2 &&
+             wc->completedObserved == 1,
+         "exchange-failure: one success, one failed exchange");
+  const LaneStatus final = worker->statusMirror();
+  expect(final == LaneStatus::Stopped || final == LaneStatus::StopDeferred,
+         "exchange-failure: the exited child is released or transferred");
+  expect(frameDestroyed(s2), "exchange-failure: the failed frame is released");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "exchange-failure: no frame leaked");
+  std::ostringstream details;
+  details << "final=" << statusName(final) << " terminal="
+          << terminalName(LaneTerminalOutcome::OrdinaryFailure);
+  return report("exchange-failure", details.str());
+}
+
+int caseCompletionTermination(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("completion-termination");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("completion-termination", "decision=unavailable");
+  {
+    // No launch after stop; no thread before start.
+    std::unique_ptr<PoseLaneWorker> idle =
+        createWorker(*decision, h, kScriptNormal, "completion-termination");
+    if (idle) {
+      idle->requestStop();
+      expect(!idle->start(), "lane: no thread is created after requestStop");
+      expect(idle->timedJoin(milliseconds(10)) == PoseLaneJoinResult::NotStarted &&
+                 idle->statusMirror() == LaneStatus::NotStarted,
+             "lane: never started, nothing to join");
+    }
+  }
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "completion-termination");
+  if (!worker) return report("completion-termination", "worker=none");
+  Event entered;
+  Event release;
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+        if (point == PoseLaneTestPoint::AfterCompletion) {
+          entered.signal();
+          expect(release.wait(kWaitMs), "completion-termination: released");
+        }
+      });
+  expect(worker->start(), "completion-termination: started");
+  waitStatus(*worker, LaneStatus::Available, "completion-termination: Available");
+  worker->requestStop();
+  expect(worker->waitForCompletion(Clock::now() + milliseconds(kWaitMs)),
+         "completion-termination: completion notified");
+  expect(entered.wait(kWaitMs),
+         "completion-termination: the thread is still running after completion");
+  const PoseLaneJoinResult early = worker->timedJoin(milliseconds(200));
+  expect(early == PoseLaneJoinResult::TimedOut && !worker->terminationConfirmed(),
+         "termination: completion notification is not confirmed thread "
+         "termination");
+  expect(!worker->workerCountersAfterJoin().has_value(),
+         "counters: worker counters are unreadable before a confirmed join");
+  release.signal();
+  const PoseLaneJoinResult joined = worker->timedJoin(milliseconds(kWaitMs));
+  expect(joined == PoseLaneJoinResult::Joined && worker->terminationConfirmed(),
+         "termination: a later bounded join confirms termination");
+  expect(worker->workerCountersAfterJoin().has_value(),
+         "counters: worker counters readable after the confirmed join");
+  expect(worker->timedJoin(milliseconds(0)) == PoseLaneJoinResult::Joined,
+         "termination: join is idempotent after confirmation");
+  worker.reset();
+  return report("completion-termination", "early-join=TimedOut join=Joined");
+}
+
+int caseFrameLifetime(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("frame-lifetime");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("frame-lifetime", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptSlow, "frame-lifetime");
+  if (!worker) return report("frame-lifetime", "worker=none");
+  expect(worker->start(), "frame-lifetime: started");
+  waitStatus(*worker, LaneStatus::Available, "frame-lifetime: Available");
+  SnapshotAudit audit;
+  gFramesPeak.store(gFramesLive.load());
+  constexpr int kIterations = 10000;
+  for (int i = 0; i < kIterations; ++i) {
+    // Unpaced capture: the capture side never waits for the worker; a short
+    // busy delay spreads the run over several result delays.
+    worker->offerCapturedFrame(makeFrame(static_cast<std::uint64_t>(i + 1),
+                                         steadyNow(), kTsObserved));
+    audit.check(worker->trySnapshot());
+    const auto until = Clock::now() + std::chrono::microseconds(300);
+    while (Clock::now() < until) {
+    }
+  }
+  stopAndJoin(*worker, "frame-lifetime");
+  const long long peak = gFramesPeak.load();
+  expect(peak <= 3,
+         "t-f05-3: at most three live CapturedFrames (capture, pending, "
+         "in-flight)");
+  const UpperBodyRegionCounters& cc = worker->captureCounters();
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(cc.superseded > 0, "t-f05-3: pending replacement was exercised");
+  expect(wc && wc->dispatched >= 2, "t-f05-3: exchanges overlapped capture");
+  expect(wc && wc->expiredAtPublication >= 1,
+         "t-f05-3: a 500 ms result exceeds E and is expired at publication");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "t-f05-3: zero live frames after join");
+  std::ostringstream details;
+  details << "iterations=" << kIterations << " peak-live=" << peak
+          << " offered=" << cc.offered << " superseded=" << cc.superseded
+          << " dispatched=" << (wc ? wc->dispatched : 0)
+          << " expired-at-publication=" << (wc ? wc->expiredAtPublication : 0)
+          << " scope=component(no-camera-mat)";
+  return report("frame-lifetime", details.str());
+}
+
+// Independent reference of the literal E3 gate formula (Phase C original
+// section 8.2) for small non-negative offsets.
+struct ReferenceGate {
+  std::int64_t origin;
+  std::int64_t period;
+  std::int64_t nextDue;
+  bool evaluate(std::int64_t t, std::uint64_t& missed) {
+    if (t < nextDue) return false;
+    missed = static_cast<std::uint64_t>((t - nextDue) / period);
+    nextDue = origin + ((t - origin) / period + 1) * period;
+    return true;
+  }
+};
+
+int caseGrid(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("grid");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("grid", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "grid");
+  if (!worker) return report("grid", "worker=none");
+  TestClock clock;
+  const std::int64_t t0 = 2000000000000LL;
+  clock.now = t0;
+  worker->testOnlyInstallClock(&testClockNow, &clock);
+  expect(worker->start(), "grid: started");
+  waitStatus(*worker, LaneStatus::Available, "grid: Available");
+  const std::int64_t p = worker->policy().periodNs();
+  // The worker fixes the grid origin at the first evaluated capture.
+  std::optional<ReferenceGate> reference;
+  std::minstd_rand rng(0x6E1Du);
+  std::int64_t t = t0;
+  std::uint64_t expectedMissed = 0;
+  std::uint64_t expectedOffers = 0;
+  std::uint64_t expectedRateSkips = 0;
+  long long mismatches = 0;
+  long long multiOfferIntervals = 0;
+  long long shortIntervals = 0;
+  std::optional<std::int64_t> lastOffer;
+  std::set<std::int64_t> offeredIntervals;
+  SnapshotAudit audit;
+  for (std::uint64_t i = 1; i <= 2000; ++i) {
+    // Bursty capture: mostly small steps, sometimes long gaps (missed ticks),
+    // and offers straddling a grid point.
+    const unsigned r = rng() % 100;
+    std::int64_t step = 1000000 + static_cast<std::int64_t>(rng() % 30000000);
+    if (r < 5) step = p * (2 + static_cast<std::int64_t>(rng() % 4)) + 7;
+    t += step;
+    clock.now = t;
+    if (!reference) reference = ReferenceGate{t, p, t};
+    std::uint64_t missed = 0;
+    const bool referenceOffer = reference->evaluate(t, missed);
+    const PoseLaneWorker::CaptureOffer offer =
+        worker->offerCapturedFrame(makeFrame(i, t, kTsObserved));
+    audit.check(worker->trySnapshot());
+    const bool offered = offer.gate.decision == GridGateDecision::Offer;
+    if (offered != referenceOffer ||
+        (offered && offer.gate.missedTicks != missed)) {
+      ++mismatches;
+    }
+    if (offered) {
+      ++expectedOffers;
+      expectedMissed += missed;
+      const std::int64_t interval = (t - reference->origin) / p;
+      if (!offeredIntervals.insert(interval).second) ++multiOfferIntervals;
+      if (lastOffer && t - *lastOffer < p) ++shortIntervals;
+      lastOffer = t;
+    } else {
+      ++expectedRateSkips;
+    }
+  }
+  const UpperBodyRegionCounters& cc = worker->captureCounters();
+  expect(mismatches == 0,
+         "t-f05-5: every gate decision and missedTicks equals the literal "
+         "grid formula");
+  expect(multiOfferIntervals == 0,
+         "t-f05-5: at most one offer per grid interval (no catch-up)");
+  expect(shortIntervals > 0,
+         "t-f05-5: offers closer than P occur (no minimum spacing is "
+         "asserted)");
+  expect(cc.missedTicks == expectedMissed && cc.skippedRate == expectedRateSkips,
+         "t-f05-5: missedTicks and skippedRate counted exactly");
+  expect(cc.offered + cc.skippedContention + cc.skippedLaneUnavailable ==
+             expectedOffers,
+         "t-f05-5: every gate offer reaches exactly one mailbox outcome");
+  stopAndJoin(*worker, "grid");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "grid: no frame leaked");
+  std::ostringstream details;
+  details << "evaluations=2000 offers=" << expectedOffers
+          << " missed-ticks=" << expectedMissed
+          << " short-intervals=" << shortIntervals;
+  return report("grid", details.str());
+}
+
+int caseSaturation(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("saturation");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("saturation", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, "saturation");
+  if (!worker) return report("saturation", "worker=none");
+  constexpr std::uint64_t cap = kRegionCounterSaturationCap;
+  static_assert(kRegionCounterSaturationCap == kHelperTimingSaturationCap,
+                "E3 cap equals the #616 cap");
+  UpperBodyRegionCounters capture;
+  capture.offered = cap - 1;
+  capture.skippedRate = cap - 1;
+  capture.missedTicks = cap - 2;
+  UpperBodyRegionCounters workerPreset;
+  workerPreset.dispatched = cap - 1;
+  workerPreset.completedObserved = cap - 1;
+  workerPreset.onTime = cap - 1;
+  workerPreset.lateAccepted = cap - 1;
+  expect(worker->testOnlyPresetCounters(capture, workerPreset),
+         "saturation: counters preset before start");
+  expect(worker->start(), "saturation: started");
+  expect(!worker->testOnlyPresetCounters(capture, workerPreset),
+         "saturation: counters cannot be preset after start");
+  waitStatus(*worker, LaneStatus::Available, "saturation: Available");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  for (int i = 0; i < 3; ++i) {
+    const std::uint64_t s = offerUntilAccepted(*worker, next, kTsObserved, audit);
+    expect(waitForRecord(*worker, s, audit).has_value(),
+           "saturation: exchange published");
+  }
+  stopAndJoin(*worker, "saturation");
+  const UpperBodyRegionCounters& cc = worker->captureCounters();
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  expect(cc.offered == cap && cc.skippedRate == cap,
+         "t-f05-6: capture counters saturate at the cap (single writer)");
+  expect(cc.missedTicks <= cap, "t-f05-6: missedTicks never exceeds the cap");
+  expect(wc && wc->dispatched == cap && wc->completedObserved == cap &&
+             wc->onTime + wc->lateAccepted >= cap && wc->onTime <= cap &&
+             wc->lateAccepted <= cap,
+         "t-f05-6: worker counters saturate at the cap (single writer)");
+  worker.reset();
+  return report("saturation", "cap=999999999");
+}
+
+int caseFacePoseIsolation(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("face-pose-isolation");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("face-pose-isolation", "decision=unavailable");
+  HelperSessionConfig face;
+  face.executablePath = h.syntheticHelper;
+  face.enableFrameTransport = true;
+  const std::optional<HelperSessionConfig> faceAuthorized =
+      decision->authorizeLaunch(face);
+  expect(faceAuthorized && faceAuthorized->transportLane == CleanupLane::Face &&
+             faceAuthorized->launchContainment ==
+                 *decision->launchContainment(),
+         "isolation: Face authorized under the same decision");
+  if (!faceAuthorized) return report("face-pose-isolation", "face=none");
+  HelperProcessSession faceSession(*faceAuthorized, 1);
+  expect(faceSession.start(), "isolation: Face session started");
+
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptIgnoreStop, "face-pose-isolation");
+  if (!worker) return report("face-pose-isolation", "worker=none");
+  expect(worker->start(), "isolation: Pose worker started");
+  waitStatus(*worker, LaneStatus::Available, "isolation: Pose Available");
+
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  long long faceOkConcurrent = 0;
+  std::uint64_t lastAccepted = 0;
+  for (int i = 0; i < 50; ++i) {
+    FrameRef frame = makeFrame(next++, steadyNow(), 7000000 + i);
+    FramePixelView view;
+    view.data = frame->pixels();
+    view.width = frame->width();
+    view.height = frame->height();
+    const HelperTrackOutcome out =
+        faceSession.trackWithFrame(frame->legacyTimestampMs(), view);
+    if (out.ok) ++faceOkConcurrent;
+    const PoseLaneWorker::CaptureOffer offer =
+        worker->offerCapturedFrame(std::move(frame));
+    if (isAccepted(offer.mailbox)) lastAccepted = next - 1;
+    audit.check(worker->trySnapshot());
+    std::this_thread::sleep_for(milliseconds(10));
+  }
+  expect(faceOkConcurrent == 50,
+         "isolation: Face exchanges succeed while the Pose lane exchanges");
+  expect(lastAccepted != 0, "isolation: Pose frames offered concurrently");
+
+  HelperProcessCleanupRegistry& registry = HelperProcessCleanupRegistry::instance();
+  registry.holdCleanupForTest(CleanupLane::UpperBody, true);
+  test_seam::setForceNextChildCleanupTimeout(true);
+  stopAndJoin(*worker, "isolation");
+  expect(worker->statusMirror() == LaneStatus::StopDeferred,
+         "t-f02-3: an unresolved Pose child is transferred (StopDeferred)");
+  expect(registry.pendingCountForTest(CleanupLane::UpperBody,
+                                      CleanupKind::ChildProcess,
+                                      PoseLaneWorker::kLaneGeneration) == 1,
+         "t-f02-3: the pending Pose child is an UpperBody ChildProcess entry");
+
+  long long faceOkAfter = 0;
+  for (int i = 0; i < 100; ++i) {
+    FrameRef frame = makeFrame(next++, steadyNow(), 7100000 + i);
+    FramePixelView view;
+    view.data = frame->pixels();
+    view.width = frame->width();
+    view.height = frame->height();
+    if (faceSession.trackWithFrame(frame->legacyTimestampMs(), view).ok) {
+      ++faceOkAfter;
+    }
+  }
+  expect(faceOkAfter == 100,
+         "t-f02-3: 100 Face exchanges succeed with a pending Pose child");
+  expect(registry.pendingCountForTest(CleanupLane::Face, CleanupKind::Writer, 1) ==
+                 0 &&
+             registry.pendingCountForTest(CleanupLane::Face,
+                                          CleanupKind::ChildProcess, 1) == 0,
+         "t-f02-3: the Face lane has no pending entry");
+  registry.holdCleanupForTest(CleanupLane::UpperBody, false);
+  const bool resolved = waitUntil(
+      [&] {
+        registry.pump();
+        return registry.pendingCountForTest(CleanupLane::UpperBody,
+                                            CleanupKind::ChildProcess,
+                                            PoseLaneWorker::kLaneGeneration) ==
+               0;
+      },
+      kWaitMs);
+  expect(resolved, "isolation: the Pose registry entry resolves after release");
+  const HelperChildCleanupDisposition faceCleanup =
+      faceSession.resolveChildCleanup();
+  expect(faceCleanup == HelperChildCleanupDisposition::ConfirmedRelease,
+         "isolation: Face stops with confirmed release");
+  expect(audit.violations == 0, "t-r2-05-7: snapshots coherent");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "isolation: no frame leaked");
+  std::ostringstream details;
+  details << "face-concurrent=" << faceOkConcurrent
+          << " face-after=" << faceOkAfter << " pose-final=StopDeferred";
+  return report("face-pose-isolation", details.str());
+}
+
+// T-F04-4 at the worker level: a Pose child that never acknowledges stop.
+// The worker's cleanup resolves the child (confirmed or transferred), and its
+// completion falls within J_lane (Phase C-R1 section 6.5; coordinator-side
+// enforcement and fast exit are E6-D). Windows also asserts the session stop
+// bound S_run + 250 ms; POSIX records elapsed only (sleep-count path).
+int caseStopIgnored(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("stop-ignored");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("stop-ignored", "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptIgnoreStop, "stop-ignored");
+  if (!worker) return report("stop-ignored", "worker=none");
+  expect(worker->start(), "stop-ignored: started");
+  waitStatus(*worker, LaneStatus::Available, "stop-ignored: Available");
+  SnapshotAudit audit;
+  std::uint64_t next = 1;
+  const std::uint64_t s1 = offerUntilAccepted(*worker, next, kTsObserved, audit);
+  expect(waitForRecord(*worker, s1, audit).has_value(),
+         "stop-ignored: one exchange published");
+#ifdef _WIN32
+  constexpr long long kLaneJoinDeadlineMs = 15000;
+  constexpr long long kStopRunBoundMs = 4000 + 250;
+#else
+  constexpr long long kLaneJoinDeadlineMs = 17000;
+#endif
+  const auto stopAt = Clock::now();
+  worker->requestStop();
+  const bool done = worker->waitForCompletion(
+      stopAt + milliseconds(kLaneJoinDeadlineMs));
+  const long long elapsedMs = static_cast<long long>(
+      std::chrono::duration_cast<milliseconds>(Clock::now() - stopAt).count());
+  expect(done, "t-f04-4: worker completion within J_lane after stop");
+#ifdef _WIN32
+  expect(elapsedMs <= kStopRunBoundMs,
+         "t-f04-4: Windows stop of an ignoring child within S_run + 250 ms");
+#endif
+  expect(worker->timedJoin(milliseconds(kWaitMs)) == PoseLaneJoinResult::Joined,
+         "stop-ignored: termination confirmed");
+  const LaneStatus final = worker->statusMirror();
+  expect(final == LaneStatus::Stopped || final == LaneStatus::StopDeferred,
+         "t-f04-4: an ignoring child is confirmed released or transferred");
+  expect(worker->terminalOutcomeMirror() == LaneTerminalOutcome::None,
+         "stop-ignored: an ignored stop is not a lane failure");
+  worker.reset();
+  expect(gFramesLive.load() == 0, "stop-ignored: no frame leaked");
+  std::ostringstream details;
+  details << "final=" << statusName(final) << " elapsed-ms=" << elapsedMs;
+  return report("stop-ignored", details.str());
+}
+
+int caseContainmentRefusal(const Harness& h, bool legacy) {
+  const char* name = legacy ? "containment-legacy" : "containment-rejected";
+  ContainmentDecision decision =
+      legacy ? establishContainmentDecision(ContainmentStartupRequest::FaceOnly,
+                                            ContainmentQualification{})
+             : establishContainmentDecision(
+                   ContainmentStartupRequest::MultiRegion,
+                   ContainmentQualification{});
+  expect(decision.kind() == (legacy ? ContainmentDecisionKind::LegacyFaceOnly
+                                    : ContainmentDecisionKind::Rejected),
+         std::string(name) + ": fixture decision");
+  const std::optional<HelperSessionConfig> config = poseRoute(h, kScriptNormal);
+  expect(config.has_value(), std::string(name) + ": Pose route configuration");
+  if (!config) return report(name, "route=none");
+  const PoseLaneWorker::CreateResult created = PoseLaneWorker::create(
+      decision, *config, UpperBodySchedulePolicy::nominal());
+  expect(created.worker == nullptr,
+         legacy ? "containment: no Pose worker is created under LegacyFaceOnly"
+                : "containment: no Pose worker is created under a Rejected "
+                  "decision");
+  expect(created.refusal == PoseLaneWorkerRefusal::DecisionNotContained,
+         std::string(name) + ": refused as not Contained");
+  return report(name, "worker=none");
+}
+
+int caseContainmentRoute(const Harness& h) {
+  if (!hostHasContainment()) return notApplicable("containment-route");
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report("containment-route", "decision=unavailable");
+  const std::optional<HelperSessionConfig> pose = poseRoute(h, kScriptNormal);
+  if (!pose) return report("containment-route", "route=none");
+  HelperSessionConfig faceConfig;
+  faceConfig.executablePath = h.syntheticHelper;
+  PoseLaneWorker::CreateResult faceResult = PoseLaneWorker::create(
+      *decision, faceConfig, UpperBodySchedulePolicy::nominal());
+  expect(!faceResult.worker &&
+             faceResult.refusal == PoseLaneWorkerRefusal::NotPoseRoute,
+         "containment: a Face configuration is never a Pose worker");
+  HelperSessionConfig wrongLane = *pose;
+  wrongLane.transportLane = CleanupLane::Face;
+  PoseLaneWorker::CreateResult laneResult = PoseLaneWorker::create(
+      *decision, wrongLane, UpperBodySchedulePolicy::nominal());
+  expect(!laneResult.worker &&
+             laneResult.refusal == PoseLaneWorkerRefusal::NotPoseRoute,
+         "containment: the Pose worker keeps the UpperBody lane");
+  HelperSessionConfig preset = *pose;
+  preset.launchContainment = HelperLaunchContainment::None;
+  PoseLaneWorker::CreateResult presetResult = PoseLaneWorker::create(
+      *decision, preset, UpperBodySchedulePolicy::nominal());
+  expect(presetResult.worker &&
+             presetResult.worker->authorizedConfig().launchContainment ==
+                 *decision->launchContainment(),
+         "containment: a caller-chosen None policy is overwritten by the "
+         "decision (never downgraded)");
+  return report("containment-route", "refusals=2");
+}
+
+int usage() {
+  std::cerr << "usage: lvk-pose-lane-worker-smoke <synthetic-helper> --case "
+               "<name>\n";
+  return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 7 && std::string(argv[1]) == "-B") {
+    return runChild(argv);
+  }
+  if (argc != 4 || std::string(argv[2]) != "--case") {
+    return usage();
+  }
+  Harness h;
+  h.self = selfExecutablePath();
+  h.syntheticHelper = argv[1];
+  if (h.self.empty()) {
+    std::cerr << kFailPrefix << "fixture: own executable path\n";
+    return 1;
+  }
+  const std::string name = argv[3];
+  int status = 2;
+  if (name == "mailbox") status = caseMailbox();
+  else if (name == "slot") status = caseSlot();
+  else if (name == "lifecycle") status = caseLifecycle(h);
+  else if (name == "stop-before-dispatch") status = caseStopBeforeDispatch(h);
+  else if (name == "publish-after-stop") status = casePublishAfterStop(h);
+  else if (name == "publication-expiry") status = casePublicationExpiry(h);
+  else if (name == "cleanup-unknown") status = caseCleanupUnknown(h);
+  else if (name == "launch-failure") status = caseLaunchFailure(h);
+  else if (name == "exchange-failure") status = caseExchangeFailure(h);
+  else if (name == "completion-termination") status = caseCompletionTermination(h);
+  else if (name == "frame-lifetime") status = caseFrameLifetime(h);
+  else if (name == "grid") status = caseGrid(h);
+  else if (name == "saturation") status = caseSaturation(h);
+  else if (name == "face-pose-isolation") status = caseFacePoseIsolation(h);
+  else if (name == "stop-ignored") status = caseStopIgnored(h);
+  else if (name == "containment-legacy") status = caseContainmentRefusal(h, true);
+  else if (name == "containment-rejected") status = caseContainmentRefusal(h, false);
+  else if (name == "containment-route") status = caseContainmentRoute(h);
+  else return usage();
+  std::cout.flush();
+  return status;
+}

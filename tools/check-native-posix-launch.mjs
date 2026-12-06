@@ -1302,6 +1302,11 @@ function runStatic(root) {
       `${SRC}/containment_setup.h`,
       `${SRC}/containment_setup.cpp`,
       `${SRC}/helper_containment_setup_smoke.cpp`,
+      // E5: the dormant Pose lane worker and its qualification smoke (exact
+      // files; compiled only into lvk-pose-lane-worker-smoke).
+      `${SRC}/pose_lane_worker.h`,
+      `${SRC}/pose_lane_worker.cpp`,
+      `${SRC}/pose_lane_worker_smoke.cpp`,
     ]);
     const roots = [
       "native/tracker-core/src",

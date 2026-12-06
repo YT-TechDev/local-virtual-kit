@@ -1,0 +1,388 @@
+#pragma once
+
+// v0.16.0 Phase E / E5 (dormant, AL-0): the native Pose lane worker.
+//
+// Composes the existing units without changing their contracts:
+//   - E1 FrameRef (captured_frame.h): the only cross-thread frame handle;
+//   - E3 region model (region_fusion.h): the grid gate, dispatch predicate,
+//     observation slot, transition predicates, and saturated counters;
+//   - E4 Pose session (HelperProcessSession::trackPoseWithFrame) and route
+//     configuration (createMediaPipePoseHelperRouteConfig);
+//   - E0d ContainmentDecision::authorizeLaunch (containment_setup.h);
+//   - E2 lanes: the authorized configuration keeps CleanupLane::UpperBody.
+//
+// E5 owns only what Phase C-R2 section 6.4 and section 7 assign to it: the
+// mailbox, the synchronized observation slot with its atomic mirrors, the
+// dispatch and publication linearization, per-thread counter ownership, and a
+// worker on a native thread (never std::thread) that launches, exchanges with,
+// cleans up, and destroys its Pose session on that thread.
+//
+// AL-0: no production source includes this header and lvk-tracker-core does
+// not compile pose_lane_worker.cpp. Only the qualification target
+// lvk-pose-lane-worker-smoke does. There is no CLI flag, environment
+// variable, Electron setting, protocol field, or MotionFrame field for any of
+// it. Coordinator integration, shutdown checkpoints, fast exit, the
+// process-integrity latch, and platform qualification belong to E6-D/E6-Q.
+//
+// Nothing here holds pixels beyond the FrameRef it owns, and nothing exposes
+// frames, raw landmarks, helper output, paths, pids, or handles.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+#include <functional>
+#endif
+
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
+#include "captured_frame.h"
+#include "containment_setup.h"
+#include "helper_process_session.h"
+#include "region_fusion.h"
+
+namespace lvk::tracker {
+
+// ---------------------------------------------------------------------------
+// Mailbox (Phase C-R2 section 7.3): at most one pending FrameRef.
+//
+//   offer (capture thread)  try_lock; on failure SkippedContention (never
+//                           waits). Closed: SkippedClosed. Otherwise swap the
+//                           new frame into the single pending slot, unlock,
+//                           notify_one, and only then destroy any displaced
+//                           frame (AcceptedDisplacingPending).
+//   take  (worker)          lock; wait until pending || closed. Closed
+//                           returns null; otherwise moves the pending frame
+//                           out while the lock is held and closed == false
+//                           (the take linearization point).
+//   close (coordinator)     lock; closed = true; move pending to a local;
+//                           unlock; notify_all; destroy the local. Idempotent.
+//                           After close no take returns a frame.
+//
+// Critical sections contain pointer moves and flag writes only: no frame is
+// ever destroyed, and nothing is allocated or written, while the lock is
+// held.
+class UpperBodyFrameMailbox {
+ public:
+  UpperBodyFrameMailbox() = default;
+  UpperBodyFrameMailbox(const UpperBodyFrameMailbox&) = delete;
+  UpperBodyFrameMailbox& operator=(const UpperBodyFrameMailbox&) = delete;
+
+  MailboxOfferOutcome offer(FrameRef frame) noexcept;
+  FrameRef take();
+  // True only for the call that closed the mailbox.
+  bool close() noexcept;
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // Test-only observability and contention control. Compiled out of every
+  // production target.
+  std::mutex& testOnlyMutex() noexcept { return mutex_; }
+  std::size_t testOnlyWaitingTakers();
+  bool testOnlyHasPending();
+  bool testOnlyClosed();
+#endif
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  FrameRef pending_;
+  bool closed_ = false;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  std::size_t waitingTakers_ = 0;
+#endif
+};
+
+// Native Core steady-clock source used by the worker. Production always uses
+// std::chrono::steady_clock; qualification may inject a clock (test seam).
+using PoseLaneClock = std::int64_t (*)(void* context) noexcept;
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+// Deterministic pause points (qualification only). Each is invoked on the
+// thread that reaches it; a hook may block to order an interleaving.
+enum class PoseLaneTestPoint : std::uint8_t {
+  AfterSessionStart,  // worker: start() returned true, before Available
+  AfterTake,          // worker: frame taken and metadata copied
+  AfterExchange,      // worker: exchange returned, frame released
+  PublishLocked,      // worker: slot locked, before the publication time
+  SnapshotReleased,   // capture: slot unlocked after a snapshot
+  BeforeCleanup,      // worker: after Stopping, before resolveChildCleanup
+  AfterCompletion,    // worker: completion signaled, before thread return
+};
+
+struct PoseLaneTestContext {
+  // Worker-thread points only; never retained by a hook.
+  const HelperProcessSession* session = nullptr;
+  const HelperPoseTrackOutcome* outcome = nullptr;
+  std::uint64_t captureSequence = 0;
+};
+
+using PoseLaneTestHook =
+    std::function<void(PoseLaneTestPoint, const PoseLaneTestContext&)>;
+#endif
+
+// ---------------------------------------------------------------------------
+// Synchronized observation slot (Phase C-R2 section 7.1, section 7.2, section
+// 7.5; Phase D-R2 section 6.3): one E3 UpperBodyObservationSlot behind one
+// mutex.
+//
+//   - Status, record, and terminal outcome change only inside one critical
+//     section (E3 transition predicates), and the atomic mirrors are stored
+//     inside that same critical section.
+//   - The terminal outcome is E3's first-writer-wins latch; its mirror is
+//     copied from the latch and is never reset.
+//   - publish() samples the publication time inside the critical section and
+//     passes it to E3, so expiry is judged at the actual publication.
+//   - trySnapshot() never waits: try_lock, and on failure "no new
+//     observation this tick". The consumption time is sampled inside the
+//     critical section; consumption never re-stamps the record.
+class SynchronizedUpperBodySlot {
+ public:
+  explicit SynchronizedUpperBodySlot(const UpperBodyObservationSlot& slot);
+  SynchronizedUpperBodySlot(const SynchronizedUpperBodySlot&) = delete;
+  SynchronizedUpperBodySlot& operator=(const SynchronizedUpperBodySlot&) =
+      delete;
+
+  LaneTransitionResult markStarting() noexcept;
+  LaneTransitionResult markAvailable() noexcept;
+  LaneTransitionResult fail(LaneFailureKind kind,
+                            UpperBodyRegionCounters& counters) noexcept;
+  LaneTransitionResult beginStopping() noexcept;
+  LaneTransitionResult finishStopping(LaneStopDisposition disposition) noexcept;
+
+  PublishResult publish(const UpperBodyObservation& observation,
+                        PoseLaneClock clock, void* clockContext,
+                        UpperBodyRegionCounters& counters) noexcept;
+
+  // Empty when the slot lock was contended (never waits).
+  std::optional<UpperBodyConsumption> trySnapshot(
+      PoseLaneClock clock, void* clockContext,
+      UpperBodyRegionCounters& counters) noexcept;
+
+  // Lock-free mirrors (acquire). The gate may read a stale status; that only
+  // decides an offer (Phase C-R2 section 7.1).
+  LaneStatus statusMirror() const noexcept {
+    return statusMirror_.load(std::memory_order_acquire);
+  }
+  LaneTerminalOutcome terminalOutcomeMirror() const noexcept {
+    return terminalMirror_.load(std::memory_order_acquire);
+  }
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  std::mutex& testOnlyMutex() noexcept { return mutex_; }
+  // Installed before any concurrent use; never changed afterwards.
+  void testOnlySetHook(PoseLaneTestHook hook) { hook_ = std::move(hook); }
+#endif
+
+ private:
+  void storeMirrorsLocked() noexcept;
+
+  std::mutex mutex_;
+  UpperBodyObservationSlot slot_;
+  std::atomic<LaneStatus> statusMirror_;
+  std::atomic<LaneTerminalOutcome> terminalMirror_;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  PoseLaneTestHook hook_;
+#endif
+};
+
+// The session cleanup disposition mapped onto the lane (Phase C-R2 section
+// 7.4): ConfirmedRelease -> ConfirmedRelease (Stopped),
+// DeferredRegistryTransfer -> DeferredRegistryTransfer (StopDeferred), and
+// Unknown, NotApplicable, or any other value -> Unknown (StopUnknown). Unknown
+// is never a release.
+LaneStopDisposition laneStopDispositionFromCleanup(
+    HelperChildCleanupDisposition disposition) noexcept;
+
+// Why create() refused. Nothing is launched and no thread exists after a
+// refusal.
+enum class PoseLaneWorkerRefusal : std::uint8_t {
+  None,
+  DecisionNotContained,   // LegacyFaceOnly or Rejected: never a Pose launch
+  NotPoseRoute,           // not an UpperBody-lane Pose configuration
+  LaunchNotAuthorized,    // ContainmentDecision::authorizeLaunch refused
+  ContainmentMismatch,    // authorized policy is None or not the decided one
+  PlatformUnsupported,    // no native timed join on this platform
+};
+
+enum class PoseLaneJoinResult : std::uint8_t {
+  Joined,      // OS thread termination confirmed; handle released
+  TimedOut,    // still running (completion may already be signaled)
+  NotStarted,  // no thread was ever created
+  JoinError,   // the join call failed; the thread stays owned, never detached
+};
+
+// The single native Pose worker of the dormant multi-region path.
+//
+// Thread roles (each API is documented with its only caller):
+//   coordinator  create, start, requestStop, waitForCompletion, timedJoin,
+//                workerCountersAfterJoin, destruction
+//   capture      offerCapturedFrame, trySnapshot, captureCounters
+//   any          statusMirror, terminalOutcomeMirror, completionSignaled
+//
+// Counter ownership (Phase C-R1 section 7.1): capture counters are written only
+// by the capture thread (gate, mailbox offer, consumption); worker counters
+// only by the worker thread (dispatch, failure, publication). Worker counters
+// are readable only after a confirmed join.
+//
+// Ownership: the worker thread exclusively owns its HelperProcessSession and
+// its in-flight FrameRef. Completion notification is not termination; only
+// timedJoin() == Joined is. The object is non-movable and must outlive the
+// thread: its destructor never detaches and never destroys live
+// worker-owned state; if no join was confirmed it requests stop and then
+// joins without a deadline (a last resort that the E6-D coordinator replaces
+// with its timed join and fast exit).
+class PoseLaneWorker {
+ public:
+  // The adopted Pose lane generation (always 1 in Phase E; recovery is
+  // Disabled, OD-3).
+  static constexpr std::uint32_t kLaneGeneration = 1;
+
+  struct CreateResult {
+    std::unique_ptr<PoseLaneWorker> worker;
+    PoseLaneWorkerRefusal refusal = PoseLaneWorkerRefusal::None;
+  };
+
+  // Validates and authorizes before any thread or launch exists:
+  //   - the decision is Contained (LegacyFaceOnly and Rejected never launch
+  //     Pose);
+  //   - the configuration is the Pose route (HelperResultKind::Pose on
+  //     CleanupLane::UpperBody);
+  //   - decision.authorizeLaunch() accepts it, and the authorized policy is
+  //     the decided policy and is not None.
+  // The worker never establishes or prepares containment and never retries
+  // with a weaker policy.
+  static CreateResult create(const ContainmentDecision& decision,
+                             const HelperSessionConfig& poseRouteConfig,
+                             const UpperBodySchedulePolicy& policy);
+
+  ~PoseLaneWorker();
+  PoseLaneWorker(const PoseLaneWorker&) = delete;
+  PoseLaneWorker& operator=(const PoseLaneWorker&) = delete;
+  PoseLaneWorker(PoseLaneWorker&&) = delete;
+  PoseLaneWorker& operator=(PoseLaneWorker&&) = delete;
+
+  // Coordinator: creates the native thread once. False when already started,
+  // after requestStop(), or when thread creation failed (then nothing was
+  // launched and the lane stays NotStarted).
+  bool start() noexcept;
+
+  // Capture: one captured frame through the E3 grid gate (origin: the first
+  // frame this worker evaluates) and, on Offer, the mailbox. A null frame is
+  // ignored. Never waits for a Pose-side lock.
+  struct CaptureOffer {
+    GridGateEvaluation gate;
+    std::optional<MailboxOfferOutcome> mailbox;
+  };
+  CaptureOffer offerCapturedFrame(FrameRef frame) noexcept;
+
+  // Capture: a coherent {status, record, terminal outcome} snapshot, or
+  // empty under contention (counted in snapshotContention()).
+  std::optional<UpperBodyConsumption> trySnapshot() noexcept;
+  const UpperBodyRegionCounters& captureCounters() const noexcept {
+    return captureCounters_;
+  }
+  std::uint64_t snapshotContention() const noexcept {
+    return snapshotContention_;
+  }
+
+  LaneStatus statusMirror() const noexcept { return slot_.statusMirror(); }
+  LaneTerminalOutcome terminalOutcomeMirror() const noexcept {
+    return slot_.terminalOutcomeMirror();
+  }
+
+  // Coordinator (Phase C-R2 section 6.3 C0): stopRequested (release), then the
+  // mailbox close, then the slot close (Stopping). The slot close is refused
+  // by E3 while the lane is NotStarted or Starting; the worker then closes
+  // the slot itself when its start step returns. Idempotent.
+  void requestStop() noexcept;
+
+  // Completion notification only (Phase C-R2 section 6.4).
+  bool waitForCompletion(std::chrono::steady_clock::time_point deadline);
+  bool completionSignaled();
+
+  // Confirmed termination with a deadline (WaitForSingleObject /
+  // pthread_timedjoin_np). Never detaches; on TimedOut or JoinError the
+  // thread stays owned. A later call may retry with a new deadline.
+  PoseLaneJoinResult timedJoin(std::chrono::milliseconds remaining) noexcept;
+  bool terminationConfirmed() const noexcept { return joined_; }
+
+  std::optional<UpperBodyRegionCounters> workerCountersAfterJoin()
+      const noexcept;
+
+  const HelperSessionConfig& authorizedConfig() const noexcept {
+    return authorizedConfig_;
+  }
+  const UpperBodySchedulePolicy& policy() const noexcept { return policy_; }
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // Qualification only, before start(); false afterwards.
+  bool testOnlyInstallHook(PoseLaneTestHook hook);
+  bool testOnlyInstallClock(PoseLaneClock clock, void* context);
+  bool testOnlyPresetCounters(const UpperBodyRegionCounters& capture,
+                              const UpperBodyRegionCounters& worker);
+  UpperBodyFrameMailbox& testOnlyMailbox() noexcept { return mailbox_; }
+  SynchronizedUpperBodySlot& testOnlySlot() noexcept { return slot_; }
+#endif
+
+ private:
+  PoseLaneWorker(HelperSessionConfig authorizedConfig,
+                 const UpperBodySchedulePolicy& policy,
+                 const UpperBodyObservationSlot& slot);
+
+#ifdef _WIN32
+  static unsigned __stdcall threadEntry(void* self);
+#else
+  static void* threadEntry(void* self);
+#endif
+  void run() noexcept;
+  void runSession(HelperProcessSession& session);
+  void signalCompletion() noexcept;
+  std::int64_t now() noexcept { return clock_(clockContext_); }
+
+  const HelperSessionConfig authorizedConfig_;
+  const UpperBodySchedulePolicy policy_;
+  PoseLaneClock clock_;
+  void* clockContext_ = nullptr;
+
+  UpperBodyFrameMailbox mailbox_;
+  SynchronizedUpperBodySlot slot_;
+  std::atomic<bool> stopRequested_{false};
+
+  // Capture-thread state.
+  std::optional<UpperBodyGridGate> gate_;
+  UpperBodyRegionCounters captureCounters_;
+  std::uint64_t snapshotContention_ = 0;
+
+  // Worker-thread state.
+  UpperBodyRegionCounters workerCounters_;
+
+  // Completion notification (worker sets, coordinator waits).
+  std::mutex completionMutex_;
+  std::condition_variable completionCv_;
+  bool done_ = false;
+
+  // Native thread (coordinator-owned).
+  bool started_ = false;
+  bool joined_ = false;
+#ifdef _WIN32
+  void* threadHandle_ = nullptr;
+#else
+  pthread_t thread_{};
+#endif
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  PoseLaneTestHook hook_;
+  void hit(PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+    if (hook_) hook_(point, context);
+  }
+#endif
+};
+
+}  // namespace lvk::tracker

@@ -861,6 +861,39 @@ else()
   target_compile_options(lvk-helper-pose-session-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# v0.16.0 Phase E / E5 (dormant, AL-0): native Pose lane worker qualification
+# (one case per process, driven by tools/check-native-pose-lane-worker.mjs).
+# pose_lane_worker.cpp composes E1 (FrameRef), E3 (region model), E4 (Pose
+# session and route), E0d (containment decision), and E2 (UpperBody lane) on
+# a native thread. It is compiled into this target only; lvk-tracker-core does
+# not contain it. LVK_HELPER_LIFECYCLE_TEST_SEAM is target-local. The Pose
+# child is this executable itself (synthetic-only): no camera, OpenCV, model,
+# network, or MotionFrame. See docs/TRACKING_SPEC.md section 18.
+add_executable(lvk-pose-lane-worker-smoke
+  src/captured_frame.cpp
+  src/containment_setup.cpp
+  src/helper_frame_packet.cpp
+  src/helper_message.cpp
+  src/helper_process_cleanup_registry.cpp
+  src/helper_process_session.cpp
+  src/mediapipe_helper_route_config.cpp
+  src/pose_lane_worker.cpp
+  src/pose_lane_worker_smoke.cpp
+  src/region_fusion.cpp
+)
+
+target_compile_features(lvk-pose-lane-worker-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-pose-lane-worker-smoke PRIVATE Threads::Threads)
+target_compile_definitions(lvk-pose-lane-worker-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+# Runtime-only dependency: the Face isolation case launches lvk-synthetic-helper.
+add_dependencies(lvk-pose-lane-worker-smoke lvk-synthetic-helper)
+
+if(MSVC)
+  target_compile_options(lvk-pose-lane-worker-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-pose-lane-worker-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): explicit immediate binding for
 # every Linux executable that compiles helper_process_session.cpp, i.e. that
 # contains the forked helper child's startup path. With "-z now" every PLT
@@ -881,6 +914,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       lvk-captured-frame-opencv-smoke
       lvk-helper-pose-session-smoke
       lvk-helper-containment-setup-smoke
+      lvk-pose-lane-worker-smoke
       # E0c-W: Windows-only target (never defined on Linux; skipped by the
       # if(TARGET) guard). Listed so the list keeps equal to the set of
       # executables compiling helper_process_session.cpp.

@@ -575,3 +575,125 @@ jobs:
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "candidate sources unchanged by the negative controls"
+
+  # v0.16.0 Phase E / E5 (dormant, AL-0): native Pose lane worker
+  # qualification (Phase C-R2 sections 6.4 and 7; T-R2-05-1..7, T-F05-1..7,
+  # T-F02-3, T-F04-4). Every case runs in a fresh process under a finite
+  # watchdog. Linux adds ThreadSanitizer (races) and ASan/UBSan (frame
+  # lifetime) builds of the same smoke in isolated build directories, each
+  # preceded by a runtime control proving the sanitizer is active.
+  pose-lane-worker:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      LVK_TSAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
+      LVK_ASAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v4
+      - name: Structural checks and oracle self-test
+        run: |
+          set -euo pipefail
+          node tools/check-native-pose-lane-worker.mjs --static
+          node tools/check-native-pose-lane-worker.mjs --oracle-self-test
+      - name: Build
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --target lvk-pose-lane-worker-smoke lvk-synthetic-helper --parallel
+      - name: Qualification cases and acceptance matrix
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then bin=native/tracker-core/build/Release; ext=.exe; else bin=native/tracker-core/build; ext=; fi
+          node tools/check-native-pose-lane-worker.mjs "$bin/lvk-pose-lane-worker-smoke$ext" "$bin/lvk-synthetic-helper$ext"
+      - name: Sanitizer runtime controls (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          # Ubuntu runner kernels use 32 bits of mmap randomization, which
+          # the ThreadSanitizer runtime does not support (runner VM only).
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          ctl="$RUNNER_TEMP/pose-lane-sanitizer-controls"
+          mkdir -p "$ctl"
+          cat > "$ctl/tsan_race.cpp" <<'CPP'
+          #include <thread>
+          int shared = 0;
+          int main() {
+            std::thread a([] { for (int i = 0; i < 100000; ++i) ++shared; });
+            std::thread b([] { for (int i = 0; i < 100000; ++i) ++shared; });
+            a.join();
+            b.join();
+            return shared == 0;
+          }
+          CPP
+          cat > "$ctl/asan_use_after_free.cpp" <<'CPP'
+          int main() {
+            int* values = new int[4]{1, 2, 3, 4};
+            volatile int* alias = values;
+            delete[] values;
+            return alias[1];
+          }
+          CPP
+          g++ -std=c++17 $LVK_TSAN_FLAGS -pthread -o "$ctl/tsan_race" "$ctl/tsan_race.cpp"
+          g++ -std=c++17 $LVK_ASAN_FLAGS -o "$ctl/asan_use_after_free" "$ctl/asan_use_after_free.cpp"
+          if TSAN_OPTIONS=halt_on_error=1 "$ctl/tsan_race" 2> "$ctl/tsan.log"; then echo "TSan control was not detected"; exit 1; fi
+          grep -q 'WARNING: ThreadSanitizer: data race' "$ctl/tsan.log"
+          if ASAN_OPTIONS=halt_on_error=1 "$ctl/asan_use_after_free" 2> "$ctl/asan.log"; then echo "ASan control was not detected"; exit 1; fi
+          grep -q 'ERROR: AddressSanitizer: heap-use-after-free' "$ctl/asan.log"
+          echo "sanitizer runtime controls: tsan=data-race-detected asan=heap-use-after-free-detected"
+      - name: ThreadSanitizer cases (Linux, isolated build directory)
+        if: runner.os == 'Linux'
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build-tsan -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON "-DCMAKE_CXX_FLAGS=$LVK_TSAN_FLAGS" "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"
+          cmake --build native/tracker-core/build-tsan --target lvk-pose-lane-worker-smoke --parallel
+          nm native/tracker-core/build-tsan/lvk-pose-lane-worker-smoke | grep -q '__tsan_init'
+          node tools/check-native-pose-lane-worker.mjs native/tracker-core/build-tsan/lvk-pose-lane-worker-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+      - name: ASan/UBSan cases (Linux, isolated build directory)
+        if: runner.os == 'Linux'
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build-asan -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON "-DCMAKE_CXX_FLAGS=$LVK_ASAN_FLAGS" "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+          cmake --build native/tracker-core/build-asan --target lvk-pose-lane-worker-smoke --parallel
+          nm native/tracker-core/build-asan/lvk-pose-lane-worker-smoke | grep -q '__asan_init'
+          nm native/tracker-core/build-asan/lvk-pose-lane-worker-smoke | grep -q '__ubsan_handle_'
+          node tools/check-native-pose-lane-worker.mjs native/tracker-core/build-asan/lvk-pose-lane-worker-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+      - name: Negative controls (isolated copies)
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=native/tracker-core/build/Release; ext=.exe; mbin=build/Release
+            # GNU tar (Git Bash) reads "D:..." as a remote host: use the POSIX form.
+            tmp="$(cygpath -u "$RUNNER_TEMP")"
+          else
+            bin=native/tracker-core/build; ext=; mbin=build; tmp="$RUNNER_TEMP"
+          fi
+          helper="$bin/lvk-synthetic-helper$ext"
+          candidate="native/tracker-core/src/pose_lane_worker.cpp native/tracker-core/src/pose_lane_worker.h native/tracker-core/src/pose_lane_worker_smoke.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-native-pose-lane-worker.mjs"
+          before=$(sha256sum $candidate)
+          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09 MW10 MW11 MW12 MW13 MW14 MW15 MW16; do
+            work="$tmp/pose-lane-worker-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-native-pose-lane-worker.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-native-pose-lane-worker.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
+            # Structural-only controls (production activation, detach).
+            if [ "$mutation" = MW14 ] || [ "$mutation" = MW15 ] || [ "$mutation" = MW16 ]; then continue; fi
+            cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+            cmake --build "$work/build" --config Release --target lvk-pose-lane-worker-smoke --parallel > /dev/null
+            node tools/check-native-pose-lane-worker.mjs "$work/$mbin/lvk-pose-lane-worker-smoke$ext" "$helper" --expect-detected $mutation
+          done
+          after=$(sha256sum $candidate)
+          test "$before" = "$after"
+          git diff --exit-code -- native/tracker-core tools
+          echo "candidate sources unchanged by the negative controls"

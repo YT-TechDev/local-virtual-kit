@@ -898,7 +898,17 @@ function runStatic(root) {
   // source; main.cpp and tracking_backend.cpp are untouched by it; no
   // qualified-platform set exists yet (E6-D).
   {
-    const allowed = new Set([FILES.header, FILES.source, FILES.smoke]);
+    const allowed = new Set([
+      FILES.header,
+      FILES.source,
+      FILES.smoke,
+      // E5: the dormant Pose lane worker consumes the decision
+      // (authorizeLaunch only) and its qualification smoke establishes one;
+      // both compile only into lvk-pose-lane-worker-smoke.
+      `${SRC}/pose_lane_worker.h`,
+      `${SRC}/pose_lane_worker.cpp`,
+      `${SRC}/pose_lane_worker_smoke.cpp`,
+    ]);
     const offenders = [];
     for (const dir of [
       "native/tracker-core/src",
@@ -934,7 +944,10 @@ function runStatic(root) {
         tracker.length > 0 &&
         !tracker.includes("containment_setup") &&
         JSON.stringify(selectorTargets) ===
-          JSON.stringify(["lvk-helper-containment-setup-smoke"]) &&
+          JSON.stringify([
+            "lvk-helper-containment-setup-smoke",
+            "lvk-pose-lane-worker-smoke",
+          ]) &&
         !/containment|Containment/.test(main) &&
         !/ContainmentDecision|containment_setup|establishContainment/.test(
           backend,
