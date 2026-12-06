@@ -254,6 +254,22 @@ const MUTATIONS = {
       },
     ],
   },
+  // E0c-W-R3 report-parser control: restores the earlier numeric-prefix
+  // reader (first match, no duplicate or whole-token check) in an isolated
+  // copy of this checker. Detected when that copy's own --report-self-test
+  // fails on the numeric-token vectors (`selfTest`).
+  MR01: {
+    property: "report numeric tokens are validated whole, once, and in range",
+    selfTest: true,
+    edits: [
+      {
+        file: "tools/check-native-windows-job.mjs",
+        find: '    const hits = tokens.filter((token) => token.startsWith(prefix));\n    if (hits.length === 0) return { error: "missing-field" };\n    if (hits.length > 1) return { error: "duplicate-field" };\n    const text = hits[0].slice(prefix.length);\n    if (!DECIMAL_TOKEN.test(text)) return { error: "malformed-field" };\n    const value = Number(text);\n    if (!Number.isSafeInteger(value)) return { error: "out-of-range-field" };\n    values[key] = value;\n',
+        replace:
+          '    const match = line.match(new RegExp(` ${key}=(\\\\d+)`));\n    if (!match) return { error: "missing-field" };\n    values[key] = Number(match[1]);\n',
+      },
+    ],
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -919,16 +935,36 @@ async function runPositive(smoke, helper, selected, iterations) {
   return passed;
 }
 
+// E0c-W-R3: strict numeric report tokens. Every required key must occur as
+// exactly one space-separated `key=value` token whose complete value is a
+// nonnegative decimal integer without sign, prefix, fraction, exponent, or
+// leading zero, within Number.MAX_SAFE_INTEGER. Anything else is rejected
+// before conversion; nothing is read from a numeric prefix.
+const DECIMAL_TOKEN = /^(?:0|[1-9][0-9]*)$/;
+
+function reportNumericFields(line, keys) {
+  const tokens = line.split(" ");
+  const values = {};
+  for (const key of keys) {
+    const prefix = `${key}=`;
+    const hits = tokens.filter((token) => token.startsWith(prefix));
+    if (hits.length === 0) return { error: "missing-field" };
+    if (hits.length > 1) return { error: "duplicate-field" };
+    const text = hits[0].slice(prefix.length);
+    if (!DECIMAL_TOKEN.test(text)) return { error: "malformed-field" };
+    const value = Number(text);
+    if (!Number.isSafeInteger(value)) return { error: "out-of-range-field" };
+    values[key] = value;
+  }
+  return { values };
+}
+
 // F02: the campaign report must use the marker vocabulary, account for
 // every iteration exactly once, and show every observation as successful.
 function campaignConsistency(reports, requested) {
   const line = reports.find((r) => r.startsWith(`${REPORT_PREFIX}t-r2-01-8 `));
   if (!line) return "missing";
   if (/kills-inside|kills-elsewhere/.test(line)) return "legacy-wording";
-  const field = (key) => {
-    const match = line.match(new RegExp(` ${key}=(\\d+)`));
-    return match ? Number(match[1]) : null;
-  };
   const keys = [
     "requested",
     "completed",
@@ -947,8 +983,9 @@ function campaignConsistency(reports, requested) {
     "unresolved",
     "cleanup-failures",
   ];
-  const v = Object.fromEntries(keys.map((k) => [k, field(k)]));
-  if (keys.some((k) => v[k] === null)) return "missing-field";
+  const parsed = reportNumericFields(line, keys);
+  if (parsed.error) return parsed.error;
+  const v = parsed.values;
   const markers =
     v["kills-with-pre-call-marker-same-attempt"] +
     v["kills-with-pre-call-marker-changed-attempt"] +
@@ -978,6 +1015,10 @@ function campaignConsistency(reports, requested) {
 async function runDetection(smoke, helper, id) {
   const mutation = MUTATIONS[id] ?? OBSERVATION_CONTROLS[id];
   if (!mutation) fail(`unknown mutation ${id}`);
+  if (mutation.selfTest)
+    fail(
+      `mutation ${id} is detected by the isolated copy's own --report-self-test`,
+    );
   if (!mutation.runtime)
     fail(`mutation ${id} is detected structurally; use --static --root`);
   for (const name of mutation.runtime) {
@@ -1038,11 +1079,75 @@ if (args[0] === "--list-mutations") {
     ...OBSERVATION_CONTROLS,
   })) {
     console.log(
-      `${id} ${mutation.static ? `static=${mutation.static}` : `runtime=${mutation.runtime.join(",")}`} (${mutation.property})`,
+      `${id} ${mutation.static ? `static=${mutation.static}` : mutation.selfTest ? "self-test=--report-self-test" : `runtime=${mutation.runtime.join(",")}`} (${mutation.property})`,
     );
   }
   process.exit(0);
 }
+// E0c-W-R3 numeric-token regression vectors on the valid report `good`
+// (requested=4). Legitimate zero and positive tokens are accepted; every
+// malformed, signed, out-of-range, or duplicated token is rejected.
+function NUMERIC_TOKEN_VECTORS(good) {
+  const cf = (value) =>
+    good.replace("containment-failures=0", `containment-failures=${value}`);
+  const big = "9007199254740992"; // Number.MAX_SAFE_INTEGER + 1
+  return [
+    [cf("0x1"), 4, "malformed-field"],
+    [cf("0.5"), 4, "malformed-field"],
+    [cf("0abc"), 4, "malformed-field"],
+    [cf("0e1"), 4, "malformed-field"],
+    [cf("-1"), 4, "malformed-field"],
+    [cf("-0"), 4, "malformed-field"],
+    [cf("+0"), 4, "malformed-field"],
+    [cf("00"), 4, "malformed-field"],
+    [cf(""), 4, "malformed-field"],
+    [cf(big), 4, "out-of-range-field"],
+    [cf("1".repeat(400)), 4, "out-of-range-field"],
+    [`${good} containment-failures=0`, 4, "duplicate-field"],
+    [`${good} containment-failures=1`, 4, "duplicate-field"],
+    [
+      good.replace(
+        "containment-failures=0",
+        "containment-failures=1 containment-failures=0",
+      ),
+      4,
+      "duplicate-field",
+    ],
+    [good.replace("observed=4", "observed=4x"), 4, "malformed-field"],
+    [good.replace("completed=4", "completed=4.0"), 4, "malformed-field"],
+    [good.replace("survivors=0", "survivors=0x0"), 4, "malformed-field"],
+    [good.replace("requested=4", "requested=+4"), 4, "malformed-field"],
+    [good.replace("requested=4", `requested=${big}`), 4, "out-of-range-field"],
+    [`${good} survivors=1`, 4, "duplicate-field"],
+    // Legitimate tokens stay accepted: zero, and positive integers up to
+    // the safe limit where reconciliation allows them.
+    [
+      good
+        .replace("targeting-timeouts=0", "targeting-timeouts=7")
+        .replace(
+          "job-association-count-increased=1",
+          "job-association-count-increased=9007199254740991",
+        ),
+      4,
+      "consistent",
+    ],
+    // Required fields at Number.MAX_SAFE_INTEGER, still reconciled.
+    [
+      good
+        .replace("requested=4", "requested=9007199254740991")
+        .replace("completed=4", "completed=9007199254740991")
+        .replace("same-attempt=1", "same-attempt=9007199254740988")
+        .replace("observed=4", "observed=9007199254740991")
+        .replace(
+          "containment-successes=4",
+          "containment-successes=9007199254740991",
+        ),
+      Number.MAX_SAFE_INTEGER,
+      "consistent",
+    ],
+  ];
+}
+
 if (args[0] === "--report-self-test") {
   // F02: the campaign-report classification on fixed synthetic lines.
   const good = `${REPORT_PREFIX}t-r2-01-8 requested=4 completed=4 seed=1 kills-with-pre-call-marker-same-attempt=1 kills-with-pre-call-marker-changed-attempt=1 kills-with-post-call-marker=1 kills-with-other-marker=1 targeting-timeouts=0 job-association-count-increased=1 observed=4 failed-observations=0 failed-queries=0 parent-unconfirmed=0 containment-successes=4 containment-failures=0 survivors=0 unexpected-live=0 unresolved=0 cleanup-failures=0 (empirical, not a proof)`;
@@ -1072,13 +1177,16 @@ if (args[0] === "--report-self-test") {
     [
       good.replace("containment-failures=0", "containment-failures=x"),
       4,
-      "missing-field",
+      "malformed-field",
     ],
     [
       good.replace("containment-successes=4", "containment-successes=3"),
       4,
       "verdict-accounting",
     ],
+    // E0c-W-R3: strict numeric tokens (R3: these vectors were all
+    // misread as valid numbers by the earlier prefix match).
+    ...NUMERIC_TOKEN_VECTORS(good),
   ];
   let failures = 0;
   for (const [line, requested, expected] of vectors) {
