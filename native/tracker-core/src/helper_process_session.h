@@ -179,6 +179,25 @@ enum class HelperResultKind {
   Pose,
 };
 
+// v0.16.0 Phase E / E0b (Phase C R5/R6, OD-11/OD-13): closed, Native Core-
+// internal child-containment launch policy, fixed for the session's lifetime.
+// None is the default: the existing launch lifecycle, unchanged. Under
+// LinuxParentDeathSignal the POSIX launch first rejects, before fork, an
+// executable with S_ISUID/S_ISGID or a security.capability attribute, and the
+// child then arms PR_SET_PDEATHSIG(SIGKILL) and re-checks its parent identity
+// before exec (Phase C-R2 §5.1-§5.3). A failure of any required step fails
+// the launch closed; it never continues without containment. start() rejects
+// a value outside the closed set (MalformedMessage) and an unavailable policy
+// (LaunchFailure; the policy exists only on Linux) before any child exists.
+// At AL-0 only qualification configurations select LinuxParentDeathSignal:
+// no CLI flag, environment variable, Electron setting, or production route
+// selects it. Mode selection belongs to E0d. Never serialized into
+// MotionFrame.
+enum class HelperLaunchContainment {
+  None,
+  LinuxParentDeathSignal,
+};
+
 struct HelperSessionConfig {
   std::string executablePath;
   // Extra helper arguments appended after "--session" (and after
@@ -255,6 +274,10 @@ struct HelperSessionConfig {
   // HelperResultKind). Defaults to FaceV1, so every existing caller is
   // source- and behavior-compatible.
   HelperResultKind resultKind = HelperResultKind::FaceV1;
+  // v0.16.0 Phase E / E0b: the child-containment launch policy (see
+  // HelperLaunchContainment). Defaults to None, so every existing caller is
+  // source- and behavior-compatible.
+  HelperLaunchContainment launchContainment = HelperLaunchContainment::None;
 };
 
 struct HelperTrackOutcome {
@@ -691,6 +714,176 @@ void setForceNextCleanupResolveThrow(bool enabled);
 // child, registry entry, or reservation. Always returns true on Windows (no
 // pid claim there). Exposes no raw pid value; compiled out of production.
 bool exercisePidClaimReuseForTest(long long pidValue);
+
+// v0.16.0 Phase E / E0b (Phase C R5/R6, OD-11/OD-13) qualification seams.
+// POSIX-only in effect; the Windows definitions are inert stubs (counters stay
+// zero, the plan probe reports built == false). A lane-scoped one-shot is
+// consumed only by the next launch whose transportLane matches, so a
+// concurrent launch on the other lane can never consume it; every existing
+// global one-shot above keeps its semantics unchanged.
+
+// Lane-scoped variant of setNextExecStatusInjection.
+void setNextExecStatusInjectionForLane(
+    ExecStatusInjection injection, CleanupLane lane);
+
+// Lane-scoped variant of setForceNextPidClaimPreparationFailure: the next
+// launch on `lane` fails exactly where a failed PidCleanup::prepareClaim()
+// fails, before any descriptor or child exists.
+void setForceNextPidClaimPreparationFailureForLane(CleanupLane lane);
+
+// Forces one required Linux child setup step of the next contained launch on
+// `lane` to fail: PR_SET_PDEATHSIG reports failure, or the parent identity
+// recheck observes a mismatch. The child reports through the private
+// exec-status pipe exactly like a real failure.
+enum class ChildSetupFault {
+  None,
+  ParentDeathSignalFailure,
+  ParentIdentityMismatch,
+};
+void setNextChildSetupFault(ChildSetupFault fault, CleanupLane lane);
+
+// Stalls the next child on `lane` for stallMs, with an async-signal-safe
+// poll(), after descriptor setup and immediately before exec. The parent's
+// exec-status wait then demonstrably runs outside the launch critical section.
+void setNextPreExecStall(int stallMs, CleanupLane lane);
+
+// Forces the next launch-descriptor creation step to fail. One-shot.
+enum class LaunchDescriptorFailure {
+  None,
+  StdinPipe,
+  StdoutPipe,
+  StderrPipe,
+  ExecStatusPipe,
+  FramePipe,
+  Relocation,
+};
+void setNextLaunchDescriptorFailure(LaunchDescriptorFailure stage);
+
+// E0b-R1 (F07): substitutes the (result, errno) pair of the next contained
+// launch's security.capability inspection, which then goes through the
+// production classification and decision unchanged. One-shot. The file-type,
+// mode-bit, and executable-format checks still run on the real file.
+//   CapabilityPresent      -> result >= 0            (attribute present)
+//   CapabilityAbsent       -> -1 / ENODATA           (attribute absent)
+//   AttributesUnsupported  -> -1 / ENOTSUP           (no xattr support)
+//   InspectionError        -> -1 / EIO               (unexpected error)
+//   PermissionDenied       -> -1 / EACCES            (unexpected error)
+enum class ExecutableInspectionFault {
+  None,
+  CapabilityPresent,
+  InspectionError,
+  CapabilityAbsent,
+  AttributesUnsupported,
+  PermissionDenied,
+};
+void setNextExecutableInspectionFault(ExecutableInspectionFault fault);
+
+// E0b-R1 (F01): the next durable-registry transfer of an unresolved child
+// (launch failure or stop) reports an unconfirmed result. One-shot.
+//   CommitUnconfirmed -> the commit happens, but the call reports false (the
+//                        registry still owns and reaps the child).
+//   ClaimUnavailable  -> a temporary rejection with the prepared claim node
+//                        INTACT: nothing is committed and the pid and fallback
+//                        stay with the caller; a later transfer can still
+//                        commit. Production cannot produce this outcome (with
+//                        an intact node a transfer is always Claimed or
+//                        DuplicateActive); it models no real failure.
+//   MissingClaimNode  -> E0b-R2: the actual invariant breach. The prepared
+//                        entry is replaced by an unprepared one, so the real
+//                        activateClaim() reports NoPreparedNode for this and
+//                        EVERY later transfer of the same child (permanent).
+enum class RegistryTransferFault {
+  None,
+  CommitUnconfirmed,
+  ClaimUnavailable,
+  MissingClaimNode,
+};
+void setNextRegistryTransferFault(RegistryTransferFault fault);
+
+// E0b-R1 (F02): fault injection for the next launch child's private failure
+// notification on `lane` (exec-status pipe). Applied only when the child
+// reports a failure.
+//   InterruptFirstAttempt    -> the first write() fails with EINTR
+//   ShortFirstWrite          -> the first write() transfers one byte
+//   ShortWriteThenFailure    -> one byte, then every later write() fails
+//   PermanentFailure         -> every write() fails (EPIPE)
+//   InterruptEveryAttempt    -> every write() fails with EINTR (bound)
+enum class ChildNotificationFault {
+  None,
+  InterruptFirstAttempt,
+  ShortFirstWrite,
+  ShortWriteThenFailure,
+  PermanentFailure,
+  InterruptEveryAttempt,
+};
+void setNextChildNotificationFault(
+    ChildNotificationFault fault, CleanupLane lane);
+
+// E0b-R1 (F04) negative control: the parent keeps a close-on-exec duplicate
+// of the next launch's child stdout write end on `lane`, so the helper's
+// exit cannot produce stdout EOF. Released (closed) only by
+// releaseRetainedChildStdoutWriter(). Returns whether a writer was retained.
+void setRetainNextChildStdoutWriter(CleanupLane lane);
+bool releaseRetainedChildStdoutWriter();
+
+// Forces the next bounded child termination to report TerminateFailed
+// WITHOUT issuing any kill, modelling a failed termination request. Unlike
+// setForceNextChildCleanupTimeout, the child is not signalled, so a durable
+// entry taking it over must retry the kill. One-shot.
+void setForceNextChildTerminateFailure(bool enabled);
+
+// Process-wide monotonic launch counters (tests compare deltas). No pid, fd
+// number, path, or errno is exposed.
+struct PosixLaunchCounters {
+  long long forkAttempts = 0;
+  long long forksInsideCriticalSection = 0;
+  long long descriptorSetupsOutsideCriticalSection = 0;
+  long long descriptorsWithoutCloexec = 0;
+  long long relocatedDescriptors = 0;
+  long long lowDescriptorsAfterSetup = 0;
+  long long execWaitsEntered = 0;
+  long long execWaitsInsideCriticalSection = 0;
+  long long failureCleanupsInsideCriticalSection = 0;
+  // E0b-R1 (F02): a zero-byte EOF on the exec-status pipe. The child did not
+  // report a failure; this alone does not prove exec (READY does).
+  long long execNoFailureReported = 0;
+  long long execChildReportedFailure = 0;
+  long long execAmbiguous = 0;
+  long long containedLaunches = 0;
+  long long credentialRejections = 0;
+  long long durableKillRetries = 0;
+  // E0b-R1 (F01): launch-failure ownership outcomes.
+  long long launchFailuresReleased = 0;
+  long long launchFailuresTransferred = 0;
+  long long launchFailuresUnconfirmed = 0;
+  long long launchFailuresRetained = 0;
+  // E0b-R1 (F03/F07): executable eligibility classification.
+  long long executableFormatRejections = 0;
+  long long capabilityPresent = 0;
+  long long capabilityAbsent = 0;
+  long long capabilityUnsupported = 0;
+  long long capabilityInspectionErrors = 0;
+  // E0b-R1 (F04): how stdout ended and where ChildExit was decided.
+  long long stdoutZeroByteEof = 0;
+  long long stdoutReadErrorEof = 0;
+  long long requestWriteFailures = 0;
+  long long readPathChildExits = 0;
+};
+PosixLaunchCounters posixLaunchCountersForTest();
+// True while the calling thread holds the POSIX launch mutex.
+bool posixLaunchMutexHeldByThisThreadForTest();
+
+// The pre-fork launch plan the session would build for `config` (argument
+// selection plus argv storage), without creating any descriptor or child.
+struct PosixLaunchPlanProbe {
+  bool built = false;
+  std::vector<std::string> argv;  // argv[0 .. argc-1], copied
+  bool terminated = false;        // argv[argc] is the null terminator
+  bool executableIsArgvZero = false;
+  bool parentDeathSignal = false;
+};
+PosixLaunchPlanProbe inspectPosixLaunchPlanForTest(
+    const HelperSessionConfig& config);
 
 // v0.13.0 (#534 final-ownership hardening): count of Windows child
 // process/thread HANDLE pairs currently adopted by a durable

@@ -501,3 +501,298 @@ Status: AL-0. E0a fixes a pre-existing POSIX defect (Phase C R7, OD-16). It is i
 - A test-only lifetime witness, compiled into seam targets only, records construction of the pid state, construction completion and teardown steps of the registry, final-drain polls, residual destruction, registry destruction completion, and the start of pid-state destruction. Its storage is constant-initialized and trivially destructible. It reports fixed tokens and counts only.
 - The Linux Native CI job `linux-pid-claim-lifetime` runs the cases uninstrumented and with ASan/UBSan (fail-fast, LeakSanitizer enabled), after sanitizer runtime controls. It then builds isolated copies of the committed tree with three mutations, which must be detected: no initialization (M01), distinct session claim state (M02), and initialization only after registry construction (M03).
 - Not claimed: E0b–E0d, AG-CN01, G-L1, C-N04, AG-C, containment, termination of an unresolved child at parent exit, or any activation level above AL-0.
+
+## 15. POSIX launch hardening and Linux child contract (v0.16.0 E0b)
+
+Status: AL-0. E0b implements Phase C R5 (OD-13) and the bounded E0b part of R6 / C-R2 §5 (OD-11). No production route, CLI flag, environment variable, Electron setting, or public API selects containment, and `kMultiRegionQualifiedPlatforms` is neither introduced nor changed (it does not exist on the base). Platform qualification stays with E6-Q.
+
+E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership of a child whose launch-time transfer failed, conditional on completing the whole ownership lifecycle; §15.3), OD-E0b-R2-02 (an undelivered child notification stays `NoFailureReported`; §15.2), OD-E0b-R2-03 (native ELF only, on the containment-enabled path only; §15.2), and OD-E0b-R2-04 (explicit target-scoped immediate binding; §15.6). E0b-R2-C closeout: OD-E0b-R2-C-01 (bounded residual-risk acceptance for four invariant-breaking ownership outcomes; §15.3). E0b-R closeout: OD-E0b-R-01 (combined G-L1 evidence accepted for the reference libc, for the current E0b merge gate only; §15.6). The independent runtime qualification is recorded in §15.8.
+
+### 15.1 Launch hardening (R5)
+
+- Linux creates every session pipe (stdin, stdout, stderr, exec status, and the optional frame pipe) with `pipe2(O_CLOEXEC)`. A failure fails the launch before fork; there is no fallback. Other POSIX platforms keep the checked `pipe()` + `FD_CLOEXEC` path, which runs inside the launch critical section.
+- Every session pipe end is moved to a descriptor ≥ 4 with `F_DUPFD_CLOEXEC` when it lands on 0–3. No `dup2` source can then be overwritten by an earlier `dup2`, and the exec-status write end can never be overwritten by stdio or frame setup, whatever descriptors were closed when the launch began. A failed relocation closes everything and fails before fork.
+- `PosixLaunchPlan` holds the complete null-terminated argv (pointing into strings the parent keeps alive), every child descriptor, the containment flag, and the launching pid, all prepared before fork. The child runs only `runPosixLaunchChild(const PosixLaunchPlan&) noexcept`, between the `LVK-E0B-CHILD-PATH` markers: no allocation, container, logging, exception, or lock.
+- One process-wide `std::mutex` (constant-initialized) is acquired before the first pipe is created and released after the parent has closed its child-side ends. The exec-status wait, READY, I/O, bounded child cleanup, and registry transfer all run after release. No registry or pid-claim lock is taken inside it, so it adds no lock-order edge. Windows has no launch mutex. No fairness, lock-freedom, or wall-clock bound is claimed.
+- Accepted residual (R1 §5.3): a concurrent child may transiently hold another launch's close-on-exec parent-side descriptors between its own fork and exec.
+
+### 15.2 Linux child contract (C-R2 §5.1–§5.4)
+
+- `HelperSessionConfig::launchContainment` is a closed internal policy: `None` (default) or `LinuxParentDeathSignal`. `start()` rejects an out-of-range value as `MalformedMessage` and an unavailable value (any non-Linux platform) as `LaunchFailure`, before any reservation, descriptor, or child. A containment request is never downgraded to an uncontained launch.
+- With `LinuxParentDeathSignal`, the parent checks the executable before fork (E0b-R1 F03, F07). The kernel clears the parent-death signal when exec changes credentials, so only a file that runs with its own unchanged credentials is eligible:
+  - `stat(path)` must name a regular file. The file is then opened once (`O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY`, following symbolic links as `execv` does), and `fstat` must report the same regular file (device and inode) without `S_ISUID` or `S_ISGID`.
+  - The first 64 bytes must be a complete native ELF executable header: `ELFCLASS64`, `ELFDATA2LSB`, `EV_CURRENT`, `ET_EXEC` or `ET_DYN`, and the build's `e_machine` (`EM_X86_64` or `EM_AARCH64`; any other build accepts no file). Scripts (`#!`), non-ELF files, foreign or truncated ELF files, directories, and missing paths are rejected. A Python helper stays supported in the usual form: the native interpreter is the executable and the script is an argument. A shell-script shim (pyenv, asdf, or a wrapper script) is rejected under containment.
+  - `fgetxattr(fd, "security.capability")` is classified: a size ≥ 0 is Present (reject), `ENODATA` is Absent, `ENOTSUP` is Unsupported (the file system cannot hold the attribute), and every other result is an inspection error (reject). Only Absent and Unsupported are eligible.
+  - Adopted as OD-E0b-R2-03. It applies only when containment is requested; the default `None` path keeps every executable form, including a Python interpreter with a script argument. No universal executable-identity claim is made.
+  - A rejection is `LaunchFailure` before any fork. Accepted residuals (R2-R3): the path is resolved again by `execv`, so the file or a path component can change after the check (paths are local and owner-supplied); host `binfmt_misc` registrations that claim native ELF images, LSM exec transitions, and the ELF's `PT_INTERP` loader are outside the check.
+- The child then runs, in order: a checked `prctl(PR_SET_PDEATHSIG, SIGKILL)`, a `getppid()` recheck against the launching pid, `dup2` of the stdio (and frame) descriptors, and `execv`. A failure at any step is reported as one `int` on the private exec-status pipe (E0b-R1 F02): at most 8 `write` calls, retrying `EINTR` and continuing after a short count; any other error stops. The child exits 127 when every byte was written and 126 otherwise.
+- The parent classifies only what it reads. A complete value is `ChildReportedFailure` and a partial value is `Ambiguous`; both fail `start()` as `LaunchFailure`. EOF with zero bytes is `NoFailureReported`. That is not proof of exec, because an undelivered notification looks the same. Startup is proven only by the unchanged READY handshake. A child whose notification was lost exits before READY, which is the existing `ChildExit` (or the applicable READY failure). Bounded retry is not claimed to guarantee delivery. Adopted as OD-E0b-R2-02: no new handshake or diagnostic category, and a session never reports a successful start without the existing READY contract.
+- `PR_SET_PDEATHSIG` is tied to the thread that forked. A helper launched from a worker thread receives `SIGKILL` when that thread exits. Registry ownership is unaffected: only the registry's reap confirms release.
+- No Job Objects (E0c-W), cgroups, supervisor, or E0d `ContainmentSetup`. Containment covers the direct helper only; a process-group observation is not universal descendant containment.
+
+### 15.3 Launch-failure ownership (E0b-R1 F01, E0b-R2)
+
+A failed `start()` keeps the public `LaunchFailure` (or `ChildExit`) result and now records the cleanup disposition that `resolveChildCleanup()` returns:
+
+| Launch result                | When                                                                                                             | Disposition                |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| `FailedBeforeChild`          | Before fork: policy, plan, pipes, relocation, pid-claim preparation, executable eligibility.                     | `NotApplicable`            |
+| `FailedChildReleased`        | After fork: the bounded `failAfterChild` cleanup confirmed the reap.                                             | `ConfirmedRelease`         |
+| `FailedOwnershipTransferred` | Not reaped, and `transferPidToRegistry` reported a committed claim.                                              | `DeferredRegistryTransfer` |
+| `FailedOwnershipUnconfirmed` | Not reaped, and the transfer did not report a commit (or the pid was dropped as a duplicate of an active owner). | `Unknown`                  |
+
+- A delivered kill, a transfer attempt, or a release of the launch mutex never yields `ConfirmedRelease` or `DeferredRegistryTransfer` on its own.
+- When no claim was committed and the pid is still held (`NoPreparedNode`), the session keeps sole ownership of the child and its fallback reservation (OD-E0b-R2-01). The disposition is `Unknown` until a later resolution. No second owner is created.
+
+E0b-R2 ownership states of a created child:
+
+| State                                       | Session holds                                           | Registry holds                                                   | Disposition                                                  |
+| ------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------ |
+| No child created                            | nothing                                                 | nothing                                                          | `NotApplicable`                                              |
+| Conclusively released                       | nothing (the reap was confirmed)                        | nothing                                                          | `ConfirmedRelease`                                           |
+| Transfer confirmed                          | nothing                                                 | the entry, its activated claim, and the consumed reservation     | `DeferredRegistryTransfer`                                   |
+| Transfer unconfirmed, direct ownership gone | nothing                                                 | the committed entry, or the already active owner (duplicate pid) | `Unknown`                                                    |
+| Direct ownership remains                    | the pid, `launched`, the fallback entry and reservation | nothing                                                          | `Unknown` until `stop()`, the emergency path, or destruction |
+
+From "direct ownership remains", `stop()`, the emergency path, and the destructor run the existing bounded sequence: wait, force termination and reap, and otherwise a registry transfer. A confirmed reap gives `ConfirmedRelease` and a committed transfer gives `DeferredRegistryTransfer`. The real missing claim node is permanent: `activateClaim()` reports `NoPreparedNode` for this and every later transfer of the same child. The test seam `ClaimUnavailable` models only a temporary rejection with the prepared node intact. Production cannot produce that rejection, and it proves nothing about recoverability.
+
+#### Accepted residual risk (OD-E0b-R2-C-01, adopted)
+
+OD-E0b-R2-C-01 replaces the owner decision that was pending in E0b-R2.
+
+**Decision.** The existing PID ownership architecture is retained (Alternative 1). The owner accepts the residual risk only when both of these hold:
+
+1. The prepared claim-node invariant is violated after a successful preparation.
+2. The existing bounded cleanup sequence does not conclusively terminate or reap the directly owned child.
+
+Under that invariant-breaking condition, the session's cleanup and destruction may complete without establishing another durable owner of the child.
+
+**Observed behavior (unchanged by the decision).** `stop()` and the emergency path report `Unknown`, release the fallback reservation, clear `launched`, and mark cleanup complete while the pid is still recorded. Neither the session nor the registry waits for that child again, and destruction drops the pid.
+
+**Why no other owner exists.** In this case the existing design cannot keep both bounded destruction and durable ownership:
+
+- The #592 contract runs `stop()` once, and later calls and destruction are inert.
+- Every step is bounded and `noexcept`.
+- No registry entry is committed without an activated claim (the E0a exact-once `waitpid` invariant).
+
+**Alternatives not adopted.**
+
+- Session-lifetime retention would change the #592 lifecycle contract and still leave a residual at destruction.
+- A registry entry without a pid claim would change the E0a/E2 ownership invariant.
+- Terminating the process as a fallback is not authorized.
+
+The E0a, E2, and #592 semantics are unchanged.
+
+The accepted outcomes are reproduced only with the `MissingClaimNode` test seam. Recorded by Native CI runs 47547460805 (`6508f46`) and 47547963518 (`b7d8bf5`), uninstrumented and with ASan/UBSan:
+
+| Outcome                      | Condition                                                                 | Recorded consequence                                                                                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `r2-o03-terminate-failed`    | Missing claim node, and the bounded termination request in `stop()` fails | `Unknown`. Reservation released, cleanup complete, pid still recorded. The child was still running after a second resolution, and no durable owner remains. |
+| `r2-o03-reap-timeout`        | Missing claim node; `SIGKILL` delivered, reap unconfirmed                 | `Unknown`. Reservation released, and the killed child stays unreaped. No durable owner remains.                                                             |
+| `r2-o04-emergency-permanent` | Missing claim node, and the emergency path's termination fails            | `Unknown`. Reservation released, the child is still running, and no durable owner remains.                                                                  |
+| `r2-o08-destructor`          | Missing claim node, and termination fails during destruction              | Reservation released, the child is still running after destruction, and no durable owner remains.                                                           |
+
+In every run the test fixture itself killed and reaped the child within a bound (`fixture=fixture-reaped`).
+
+These outcomes are **not**:
+
+- fixed defects;
+- recovered ownership;
+- passed ownership-resolution requirements;
+- a confirmed release or a confirmed transfer;
+- evidence of general cleanup safety.
+
+**Outside the acceptance.** Each of the following remains a defect:
+
+- claim-node loss on a reachable production path;
+- abandoning a child during an ordinary launch or shutdown failure;
+- reporting an unconfirmed transfer as confirmed;
+- duplicate pid ownership;
+- a registry entry without a pid claim;
+- weaker pre-fork preparation;
+- unbounded cleanup;
+- any general resource leak;
+- removing or weakening a regression test;
+- any other invariant violation.
+
+**Ownership with its invariants intact.** When the invariants hold, allocation failures, termination failures, reap timeouts, and registry transfers stay within the existing contract. Evidence:
+
+- R2-O01: confirmed release for both models.
+- R2-O02: durable transfer.
+- R2-O04: the emergency reap, and `stop()` throwing.
+- R2-O06: the committed-but-unconfirmed and retained cases are told apart.
+- R2-O07: accounting at each step.
+- R2-O08: bounded destruction.
+- MB20 and MB21 detect premature completion and an early reservation release.
+
+**Reachability.** This is a source-grounded assessment, not a formal proof:
+
+- The fallback entry is created and its node prepared strictly before fork. A failed preparation fails the launch before any child exists.
+- The node is assigned only by `prepareClaim()` and the duplicate-claim recovery.
+- The single production `activateClaim()` call is the registry transfer.
+- Only the `MissingClaimNode` test seam replaces the entry.
+- S20 anchors all four points.
+- No production path that loses the prepared node before its use was found.
+
+**Reassess the decision if any of these occur:**
+
+- A reachable production path can lose or invalidate a prepared claim node.
+- An ordinary launch or cleanup failure abandons ownership.
+- A pid ownership duplication or reuse defect is found.
+- E5/E6 integration introduces new ownership transitions.
+- Runtime evidence contradicts the invariant assumptions.
+- A future change modifies registry ownership or session destruction.
+
+The intended follow-up is an evidence-driven reassessment during integrated lifecycle qualification and later stabilization. A speculative redesign is not intended.
+
+Unchanged: the meaning of every disposition, `ChildReportedFailure`, `Ambiguous`, the `TerminateFailed` versus confirmed-kill distinction, every timeout, registry accounting, E0a lifetime semantics, the Windows launch path, Python inference, public protocols, Electron, and Web Preview.
+
+### 15.5 Qualification
+
+- `lvk-helper-posix-launch-smoke <helper> --case <name>` (seams compiled into this target only) runs one case per process under the watchdog of `tools/check-native-posix-launch.mjs`. Cases: `plan` (T-F03-3, A01), `concurrent-fd-inheritance` (T-F03-1: 200 barrier iterations, A02, A10), `concurrent-exit-isolation` (T-F03-2, F04), `allocator-contention` (T-F03-3 stress, 1000 launches, probabilistic), `concurrent-failure-isolation` (T-F03-5, A09, A13), `launch-serialization` (A07, A08), `descriptor-failure` (A03), `low-descriptors` (A03–A05), `termination-outcomes` (T-R2-03-7), `launch-disposition` (F01: before fork, post-fork release, confirmed and unconfirmed transfer, retained child with the intact-node model, repeated resolution, destruction after a failed start), `ownership-resolution` (E0b-R2 R2-O01–O08 with a live blocking helper and both the missing-node and intact-node models: confirmed release, later durable transfer, repeated rejection, the emergency path, repeated resolution, committed-unconfirmed versus retained, reservation, claim, and lane accounting at each step, and destruction, with `unresolved` lines for the four accepted residual outcomes of §15.3), `deadline-boundary` (E0b-R2; every platform), `notification-delivery` (F02: complete, interrupted, short-then-complete, short-then-failure, permanent failure, interruption bound exhausted), `containment-setup-failure` (T-R2-03-1, A12), `containment-parent-mismatch` (T-R2-03-2, A12), `containment-thread-lifetime` (T-R2-03-3), `containment-credentials` (T-R2-03-4, F03, F07), `containment-parent-exit` (T-R2-03-5, F05), and `containment-policy` (A11, A16; also on Windows).
+- The synthetic helper gains three test-only session modes: `--session-expect-open-fds N` (POSIX; reports the count of open descriptors ≥ 3 on one `[helper] ` line and exits before ready on a mismatch), `--session-native-block` (after ready it ignores stop and stdin EOF, bounded to 20 s), and `--session-kill-on-request` (terminates itself with `SIGKILL` on the first request; `TerminateProcess` on Windows).
+- Structural checks S01–S20 cover atomic close-on-exec creation, relocation, the child-path signature and call allow-list (A06), the child order, the critical-section scope, the single mutex, the pre-fork plan, executable eligibility (S09), the closed policy, dormancy (A17), helper sources (T-R2-03-6), E0a anchors (A14), the runtime-smoke exclusion (T-F03-6), termination semantics, timeouts, the launch-failure disposition (S17), the checked child notification (S18), the immediate-binding scope (S19), and the claim-node invariant (S20). `--tracker` adds the T-F03-6 CLI run against every helper-session backend.
+- T-F03-2 observes EOF directly (F04). In 20 exit-on-request and 20 kill-on-request iterations of an `UpperBody`-lane helper beside a healthy Face lane, each iteration must show the request written, a zero-byte stdout EOF (not a read error) on the result read path, and `ChildExit` within the 2000 ms result timeout. A negative control keeps a duplicate of the child's stdout writer open, and the same assertion must reject it.
+- T-R2-03-5 uses one absolute 2000 ms deadline (F05). E0b-R2:
+  - One monotonic time point is taken immediately before the `SIGKILL` request to the intermediate parent, and the deadline is that point plus 2000 ms.
+  - The time points at which the parent's and the helper's reaps were observed are each compared with it (`completedByDeadline`: at or before). Whole milliseconds are only reported.
+  - The parent's termination by `SIGKILL`, and the helper's termination by `SIGKILL` and its reap, must all meet it. A control that starts observing 2300 ms late must fail the same decision.
+  - `deadline-boundary` applies the same function to synthetic time points, with no scheduling dependence: 1 ns before and exactly at the deadline are accepted, and 1 ns, 1 µs, and 999 µs after are rejected. A truncated millisecond comparison would accept those later points (MB19). A missing observation never meets the deadline.
+  - An intermediate parent that was not observed terminating is killed and reaped with a bounded `WNOHANG` poll (5 s), never a blocking wait.
+  - The uncontained control must find the helper still alive at the deadline (`waitpid` `WNOHANG` and `kill(pid, 0)`, observation errors reported separately). This is a fixture qualification on the CI runner, not an operating-system termination bound.
+- Comparison (F08): `--compare-baseline <baseline-tracker> <baseline-helper> <candidate-tracker> <candidate-helper>` runs six Face (MotionFrame v1) and helper-failure cases for baseline+baseline (the reference), candidate+candidate, and both cross combinations. Termination (exit status or signal) is compared exactly. Stdout (public MotionFrame) and stderr (private diagnostics) are compared as the original bytes; `raw-equal` means byte equality only. The single approved normalization is the integer value of `timestampMs` in a stdout line that starts `{"schemaVersion":1,`, reported as `equal-after-normalization(timestampMs)`; stderr is never normalized. Each helper is staged in turn at one private path, so argv bytes match without substitution. `--compare-self-test` (12 fixtures, including CRLF, a trailing empty line, field order, numbers other than `timestampMs`, and exit and signal differences) and `--g-l1-self-test` (10 fixtures) check the checker itself.
+- The Linux Native CI job `linux-posix-launch` records the G-L1 platform evidence and the caller binding (§15.6), runs every case uninstrumented and with ASan/UBSan, runs the comparison against baseline `8f5d10e`, and runs mutations MB01–MB22 on isolated copies of the committed tree with controls before and after. E0b-R2 adds:
+  - MB19, deadline truncation.
+  - MB20, premature ownership completion after a failed transfer.
+  - MB21, release of the reservation that retained ownership needs.
+  - MB22, lazy binding (structural S19, plus an isolated ELF build whose link command must lack the option).
+
+  Reporting categories:
+  - PASS: `OK` and `cases-passed`.
+  - FAIL: exit 1 with the reason.
+  - ACCEPTED RESIDUAL RISK: `ACCEPTED-RESIDUAL-RISK` and `cases-with-accepted-residual`. Such a case is never counted as passed, and the run never ends `OK`.
+  - ENVIRONMENT-BLOCKED: `environment-blocked`, never a pass.
+  - NOT RUN: `cases-skipped`, for cases limited to another platform.
+
+  The residual outcomes are matched against OD-E0b-R2-C-01 (`--accepted-residual OD-E0b-R2-C-01`): exactly the four ids of `ownership-resolution`, each with every recorded observation (`reason`, `disposition`, reservation, child state, `durable-owner=none`, `fixture=fixture-reaped`).
+  - An unexpected, missing, duplicate, or differently observed outcome fails the run.
+  - A run without the flag fails on any such outcome.
+  - Ordinary failures (exit, signal, assertion, sanitizer, survivor, watchdog) stay blocking.
+  - `--accepted-residual-self-test` checks the matcher and the case gate.
+
+  The E0b-R2 runs before the decision (47547460805 and 47547963518) used the count-only `--declared-unresolved 4` and ended `NOT-QUALIFIED`. That record stands as evidence of the reproduced condition and is not relabeled.
+
+  Each mutation names its category and intended assertion. It counts as detected only when that assertion fails with no signal and no sanitizer report. A watchdog expiry, an unrelated assertion, a missing binary, a build failure, or an environment block is never a detection. An environment-blocked case is never a pass.
+
+- T-F03-4 belongs to E0c-W and is not part of E0b.
+
+### 15.6 Gate G-L1 evidence (T-R2-03-8)
+
+Recorded by Native CI `linux-posix-launch` (run 47519432054, commit `bf6bbda`; the caller binding and the libc build identity by run 47539484574, commit `5c25fdc`, with the same loaded libc sha256). The gate applies to this exact libc build only (identified by its sha256 and build ID, not its version string). Any other distribution, libc version, build variant, or architecture needs its own record (E6-Q).
+
+| Item                         | Value                                                                                                                                                                                                                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Distribution / arch / kernel | Ubuntu 26.04.1 LTS (resolute), x86_64, 7.0.0-1020-azure (GitHub-hosted `ubuntu-latest`)                                                                                                                                                                                                  |
+| Compiler / build tool        | g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0; CMake 4.5.1                                                                                                                                                                                                                                        |
+| libc                         | glibc 2.43, package `libc6` 2.43-2ubuntu2.7 amd64 (source package `glibc`), installed from archive file `libc6_2.43-2ubuntu2.7_amd64v3.deb` (the x86-64-v3 build variant); GNU build ID `86304dcc94791043688c314c38955023b3ccc64a`                                                       |
+| Loaded libc                  | `/usr/lib/x86_64-linux-gnu/libc.so.6`, sha256 `883d187bcffe07c648cc89570f75fc7fccbedb56bc2b960b070271ae7b191126`                                                                                                                                                                         |
+| Build / link                 | `CMAKE_BUILD_TYPE` empty, no extra compile or link flags; `c++ -DLVK_HELPER_LIFECYCLE_TEST_SEAM=1 -Wall -Wextra -Wpedantic` (no `-std` flag: GCC 15 defaults to gnu++17, satisfying `cxx_std_17`); PIE, dynamically linked (`libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`) |
+
+- Definition: glibc 2.43 has no `prctl.c` or `prctl.S` on the x86_64 sysdeps path (the only ones are `sysdeps/unix/sysv/linux/or1k/prctl.c` and `sysdeps/unix/sysv/linux/x86_64/x32/prctl.S`, neither applicable). `prctl` is generated from `sysdeps/unix/sysv/linux/syscalls.list:50` (`prctl EXTRA prctl i:iiiii __prctl prctl __prctl_time64`) through `sysdeps/unix/syscall-template.S` (`T_PSEUDO` … `ret` … `T_PSEUDO_END`). Errors are handled by the x86_64 `SYSCALL_SET_ERRNO` (`sysdeps/unix/sysv/linux/x86_64/sysdep.h:142-145`: `movq SYSCALL_ERROR_ERRNO@GOTTPOFF(%rip), %rcx; neg %eax; movl %eax, %fs:(%rcx)`).
+- Source identity: `glibc_2.43.orig.tar.xz` sha256 `d9c86c6b5dbddb43a3e08270c5844fc5177d19442cf5b8df4be7c07cd5fa3831`; `syscalls.list` `03f686b820b2bff6b4e19ca0463267148ab2e49386ea58abca6dc7fcd0725660`; `syscall-template.S` `93d2c8438888861ecbf31a8038fc6ef475f91ceec505ec038a15702d15f9e85c`; x86_64 `sysdep.h` `aaef8552a67a3ddec15707ec70cb74197c6b25bb34f319756b74e9a090d64d79`. No Ubuntu patch touches the prctl definition.
+- Disassembly of the loaded `prctl@@GLIBC_2.2.5` (0x13fc20, 40 bytes, 12 instructions): `endbr64`; `mov %rcx,%r10`; `mov $0x9d,%eax` (`SYS_prctl` 157); `syscall`; `cmp $-4095,%rax`; `jae`; `ret`; then the error path `mov <errno TLS offset>(%rip),%rcx`; `neg %eax`; `mov %eax,%fs:(%rcx)`; `or $-1,%rax`; `ret`.
+- Findings: no allocation, no lock or atomic instruction, no call or indirect jump, and exactly one system call. The only state written is the calling thread's TLS `errno`, and only on failure. No process-wide shared state is read or written.
+- The `errno` check is positive (E0b-R1 F06): the definition must contain exactly one `%fs` access, a `mov %eax,%fs:(%reg)` preceded by `neg %eax` and a RIP-relative load of the TLS offset into the same register. The earlier check accepted the absence of any store. The self-test fixtures cover a missing store, a missing offset load, a missing `neg`, an extra `%fs` read, an added call, a `lock` prefix, a second `syscall`, an indirect jump, and empty input.
+- Caller binding (F06): `--g-l1-caller` checks the production `lvk-tracker-core` (no test seam) and the instrumented smoke. The four child functions must exist, call only each other and the allow-listed PLT symbols (`prctl`, `getppid`, `dup2`, `fcntl`, `execv`, `write`, `_exit`, `__errno_location`, `__stack_chk_fail`, and `poll` in the seam build only), and make no indirect call. `prctl@plt` must be called exactly once. Every called symbol must have a GOT relocation, `prctl` versioned `GLIBC_2.2.5`, and the `prctl` PLT stub must jump through that slot. The dynamic section must request immediate binding (`BIND_NOW` or `FLAGS_1 NOW`) with a `GNU_RELRO` segment. An `LD_DEBUG=bindings` run that exits before any launch must show every called symbol bound at startup to the loaded libc. With immediate binding, the forked child never enters the dynamic linker's lazy resolver. The loader environment (`LD_PRELOAD`, `LD_AUDIT`, `LD_BIND_NOW`, `LD_BIND_NOT`, `LD_LIBRARY_PATH`, `/etc/ld.so.preload`), the libc build ID, the ISA level selected by the loader, and the libc6 archive record are logged. The ASan/UBSan build is recorded as report-only: its instrumentation is not a qualified child path.
+- Caller binding record (run 47539484574). Both `lvk-tracker-core` and the instrumented smoke have `FLAGS BIND_NOW`, `FLAGS_1 NOW PIE`, `GNU_RELRO`, and interpreter `/lib64/ld-linux-x86-64.so.2`. The child functions call `prctl` once, plus `getppid`, `dup2`, `fcntl`, `execv`, `write`, `_exit`, and `__errno_location` (and `poll` in the instrumented build only). Every call goes through a `R_X86_64_JUMP_SLOT` versioned `GLIBC_2.2.5`, and every symbol was bound at startup to the loaded libc. The `prctl` stub uses its own slot. There are no indirect calls. The loader environment was clean (no preload, audit, or binding overrides; no `/etc/ld.so.preload`). In that R1 record, immediate binding came from the toolchain default: the project set no link flag, and `CMAKE_EXE_LINKER_FLAGS` was empty. The ASan/UBSan smoke (`-O1`) inlines the child path and calls sanitizer runtime functions in it (including `__asan_stack_malloc_0`); it is recorded, not qualified.
+- Explicit immediate binding (E0b-R2, OD-E0b-R2-04):
+  - Scope. `target_link_options(<target> PRIVATE "LINKER:-z,now")` applies on Linux only, to each executable that compiles `helper_process_session.cpp` and so contains the forked child's startup path: `lvk-tracker-core`, `lvk-helper-frame-transport-smoke`, `lvk-helper-posix-launch-smoke`, `lvk-mediapipe-helper-frame-bridge-smoke`, `lvk-tracking-backend-terminal-failure-smoke`, `lvk-tracking-backend-result-timeout-recovery-smoke` (OpenCV only), `lvk-captured-frame-opencv-smoke` (OpenCV only), and `lvk-helper-pose-session-smoke`. Each is guarded by `if(TARGET)`, so a target that is not configured is skipped.
+  - Unchanged. No global linker flag, no other target, no Windows or macOS change, and no dependency.
+  - Rationale. The child must never enter the lazy resolver, and that should not depend on a toolchain default.
+  - Checks. S19 requires the list to equal the set of child-path executables and forbids global link flags. `--immediate-binding <build>` checks the actual link command (`CMakeFiles/<target>.dir/link.txt`, Unix Makefiles), the ELF dynamic flags, `GNU_RELRO`, and every GOT section inside `GNU_RELRO`, and reports the jump-slot relocation count. It also requires that no other target's link command carries the option.
+  - Limits. The option alone does not establish G-L1. The startup binding to the identified libc is still `--g-l1-caller`. The sanitizer build stays report-only.
+  - Record (Native CI run 47547460805, commit `6508f46`; same loaded libc sha256 and build ID as above):
+    - `native` full build: 6 child-path targets configured, all 6 linked with `-Wl,-z,now`, and all 6 ELF files with `BIND_NOW`, `FLAGS_1 NOW`, and `GNU_RELRO` covering the only GOT section (`.got`). None of the 13 other targets carries the option.
+    - OpenCV build: 8 configured and linked with the option; the 3 that were built pass the ELF checks.
+    - `linux-posix-launch`: `lvk-tracker-core` (86 jump-slot relocations) and the smoke (96) pass. The caller binding (production and instrumented) is OK.
+    - MB22 negative control: the isolated copy's link command carried `-Wl,-z,lazy`, and both ELF files lost `BIND_NOW` and `FLAGS_1 NOW` and gained a `.got.plt` outside `GNU_RELRO`. An explicit link option overrides the toolchain default, so immediate binding now rests on the project's explicit option.
+- Owner decision OD-E0b-R-01 (adopted, E0b-R closeout):
+  - The owner accepts combined G-L1 evidence for the exact reference libc above (Ubuntu 26.04.1, GCC 15.2, glibc `2.43-2ubuntu2.7`, x86-64-v3 variant, sha256 `883d187b…191126`, build ID `86304dcc…b3ccc64a`). It replaces an additional independent runtime execution against that libc, for the current E0b merge gate only.
+  - The combined evidence consists of five parts:
+    1. GitHub-hosted Linux CI qualification of the reference libc: source, disassembly, explicit immediate binding, and actual caller binding. Candidate `a2c2241`, Native CI run 47550823759, observed the exact libc identity, the G-L1 source and disassembly checks, the production and uninstrumented test-seam caller binding, and explicit immediate binding all OK.
+    2. Independent verification that the reference libc binary and its distribution source are identical, retrieved through signed archive metadata.
+    3. Independent reproduction of the static G-L1 checker result for the reference libc (the unmodified checker exited 0).
+    4. Independent caller-binding qualification in a separate Cloud Linux environment.
+    5. Independent execution of the remaining Linux runtime requirements (§15.8).
+  - The reference libc was not loaded or executed in the independent environment. Independent end-to-end runtime qualification of the reference libc was not performed.
+  - The decision does not establish G-L1 for glibc 2.39 or for any other unqualified libc. It does not establish general POSIX async-signal-safety, and it does not authorize production containment. AL-0 remains mandatory.
+- Independent environment, G-L1 NOT ESTABLISHED (E0b-R):
+  - Environment: Ubuntu 24.04.5 LTS, x86_64, kernel `6.18.44-fc-v1252`, GCC 13.3.0, GNU ld 2.42, CMake 3.28.3, Node.js v22.23.5, glibc `2.39-0ubuntu8.12` (build ID `8cebda42d140fc2b09639f8b13a5d5f2e617ef09`).
+  - Its loaded `prctl` is a different wrapper from the reference syscall-template implementation, and it includes a stack-protector failure call path.
+  - The unmodified `--g-l1` exited 1, with `no-call` and `errno-single-tls-store-present` both FAILED. This is recorded as G-L1 NOT ESTABLISHED, not as a pass.
+  - The failure alone does not show that the wrapper is unsafe. Equally, passing caller binding and runtime smoke tests does not qualify it.
+  - No production defect was established.
+- Not claimed: async-signal-safety of `prctl` in general (POSIX does not list it), or any property of another libc build. `tools/check-native-posix-launch.mjs --g-l1` re-derives the definition in sysdeps search order and re-checks the disassembly on every CI run.
+
+### 15.7 Limits
+
+- A real `security.capability` fixture needs privilege. Unprivileged `setxattr` failing with `EPERM` is reported as `environment-blocked` (`insufficient-permission`), and `ENOTSUP` as `fs-unsupported`. Any other error fails the case, and a blocked fixture is never a pass.
+  - On GitHub-hosted CI the case stays ENVIRONMENT-BLOCKED (`EPERM`). That record is not relabeled.
+  - The E0b-R requirement for real-attribute rejection is closed as PASS by the independent Cloud execution (§15.8).
+- The real classifier is exercised with injected inspection results (a size, `EIO`, `EACCES`, `ENODATA`, `ENOTSUP`). Set-user-ID, set-group-ID, script, non-ELF, foreign ELF, truncated ELF, symbolic link, directory, and missing-path fixtures are real. A set-user-ID or set-group-ID fixture that cannot be created fails the case.
+- Accepted residual risk (OD-E0b-R2-C-01, §15.3): four ownership outcomes occur under a broken claim-node invariant combined with a failed bounded termination or reap. They remain reproduced, visible, and not passed. Reassess the decision on any trigger listed in §15.3.
+- T-F03-2 and T-R2-03-3 use an `UpperBody`-lane synthetic helper as the Pose stand-in. T-R2-03-5 uses a Face-lane helper launched by a separate intermediate process; the lane does not affect parent-death delivery. Integration with the E5 lane worker and the E6 coordinator is deferred to those units.
+- The allocator-contention stress (1000 launches, zero `Ambiguous`) is probabilistic evidence, not proof. Removing the launch mutex (MB05) is detected by the critical-section counters; with atomic `O_CLOEXEC` no inheritance difference was observed in 200 iterations.
+- Containment covers the direct helper only. Descendants, third-party native libraries (R2-R4), an `execv` of a file changed after the eligibility check (R2-R3), `binfmt_misc` registrations that claim native ELF, and LSM exec transitions are accepted residuals.
+- Linux evidence comes from two sources: GitHub-hosted CI, and the independent E0b-R Cloud execution (§15.8). No local Linux runtime was used. The only G-L1 records are the reference libc under OD-E0b-R-01 and glibc 2.39, which is NOT ESTABLISHED (§15.6).
+- Platform qualification is deferred to E6-Q. The owner's sequence is:
+  1. Establish the necessary safety invariants.
+  2. Complete the component implementation.
+  3. Integrate the complete system.
+  4. Reassess the guarantee boundaries against actual integrated behavior.
+  5. Complete the applicable platform qualification before production activation and stable release.
+- Before the production containment path is enabled, E6-Q requires:
+  - identification of the actual supported libc and platform;
+  - matching libc source and binary evidence;
+  - actual caller-binding qualification;
+  - integrated lifecycle and ownership evidence;
+  - resolution of any newly identified production defects.
+- No distribution or platform support commitment is made here. This deferral does not apply to known ordinary-path safety defects.
+
+### 15.8 Independent runtime qualification (E0b-R)
+
+The results below were reported by the independent E0b-R Cloud Linux session (environment in §15.6) for candidate `a2c2241`. They are not GitHub-hosted CI records, and the implementing session did not execute them. Candidate source integrity was reported unchanged.
+
+- Structure and build:
+  - S01–S20: 20/20.
+  - Self-tests: G-L1 10/10, compatibility 12/12, immediate binding 13/13, accepted residual 21/21.
+  - The uninstrumented build passed, with the production test seams absent.
+  - Explicit immediate binding and the relevant ELF protections: PASS.
+- Runtime:
+  - Concurrent launch 400/400.
+  - Direct stdout EOF 40/40.
+  - Concurrent failure isolation 80/80.
+  - Allocator contention: 1000 launches, 0 `Ambiguous`.
+  - Deadline boundary: 6 cases correct.
+  - Containment parent exit: within the 2000 ms deadline. The retained-writer and delayed-observation negative controls were detected.
+  - CLI exclusion: 3/3.
+  - No owned fixture process or directory remained.
+- Sanitizers:
+  - The ASan and UBSan positive controls were detected.
+  - The uninstrumented and ASan/UBSan suites each gave 18 cases passed, 1 accepted-residual case, and 0 environment-blocked, with 0 sanitizer reports.
+  - The four accepted outcomes of OD-E0b-R2-C-01 (`r2-o03-terminate-failed`, `r2-o03-reap-timeout`, `r2-o04-emergency-permanent`, `r2-o08-destructor`) matched their ids and observations exactly. They remain ACCEPTED RESIDUAL RISK, never PASS. The decision and its reassessment triggers are unchanged.
+- Compatibility: 6 cases × 3 combinations, 18/18 `raw-equal`, 0 normalized, termination equal.
+- Mutation and regression:
+  - MB01–MB22: 22/22 detected, with the controls passing before and after.
+  - E0a: 10/10, and 10/10 sanitized; M01–M03 detected.
+  - E2: 1206 checks in each of the uninstrumented and sanitized runs.
+  - The existing helper-lifecycle and Face focused checks: 10/10, exit 0.
+- Real `security.capability` (PASS):
+  - The environment already had the fixture capability; no privilege escalation was performed. A disposable synthetic fixture received the real attribute (`setxattr` returned 0; 20 bytes, empty capability set).
+  - The real eligibility inspection returned `fgetxattr` = 20, and the classifier reported `Present`. Syscall tracing distinguished this from an inspection error.
+  - The launch was rejected before fork:
+    - the fork count was unchanged;
+    - `credentialRejections` increased by 1;
+    - the cleanup disposition stayed `NotApplicable`.
+  - The normal control returned `ENODATA` and launched. Fixture cleanup was confirmed.
+- G-L1 is limited as described in §15.6. Any qualification outside OD-E0b-R-01 needs E6-Q.
