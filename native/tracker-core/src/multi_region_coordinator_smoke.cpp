@@ -630,6 +630,11 @@ int caseClassification(const ClassCase& c) {
     return notApplicable(c.name);
   }
 #endif
+  // Deterministic release ordering: no background registry worker; entries
+  // are resolved only by this thread's explicit pump() calls (and session
+  // operations), so "pending" and "EE false before release" are observed
+  // without racing an asynchronous reap (seen under ThreadSanitizer).
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
   std::optional<HelperSessionConfig> config;
   if (c.contained) {
     const std::optional<ContainmentDecision> decision = establishContained();
