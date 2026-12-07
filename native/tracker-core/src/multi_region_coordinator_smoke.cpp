@@ -768,6 +768,10 @@ struct CaseControl {
   bool blockAfterCompletion = false;
   bool joinFault = false;
   std::atomic<bool> releaseCompletion{false};
+  // completion-not-termination: the completion is signaled (the worker is
+  // blocked after it) before C3, deterministically (bounded wait at C2).
+  std::atomic<bool> completionReached{false};
+  bool awaitCompletionAtC2 = false;
 };
 CaseControl gControl;
 
@@ -807,6 +811,12 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
         gControl.worker->statusMirror() == LaneStatus::Available))) {
     gControl.stop = 1;
   }
+  if (point == seam::Point::C2 && gControl.awaitCompletionAtC2) {
+    const auto deadline = Clock::now() + milliseconds(kWaitMs);
+    while (!gControl.completionReached.load() && Clock::now() < deadline) {
+      std::this_thread::sleep_for(milliseconds(1));
+    }
+  }
   if (point == seam::Point::C0Done && gControl.worker != nullptr) {
     gControl.laneTerminalAtC0 = gControl.worker->terminalOutcomeMirror();
   }
@@ -838,6 +848,7 @@ void onWorkerCreated(PoseLaneWorker& worker, void*) {
                                   const PoseLaneTestContext&) {
       if (point == PoseLaneTestPoint::AfterCompletion) {
         rawOut("[mr-event] PoseCompletionBlocked -1\n");
+        gControl.completionReached.store(true);
         const auto deadline = Clock::now() + milliseconds(kWaitMs);
         while (!gControl.releaseCompletion.load() && Clock::now() < deadline) {
           std::this_thread::sleep_for(milliseconds(1));
@@ -1299,6 +1310,11 @@ int caseDeadline(const char* name, seam::Point exhaustAt, bool compromise,
   if (compromise) {
     gControl.injectAt = seam::Point::ShutdownT0;
     gControl.confirmAfterHoldSlices = 4;
+    // Deterministic C3 on every platform: the Pose thread stays alive
+    // (blocked after its completion notification) until the hold begins,
+    // so the zero-budget join at C3 is unconfirmed rather than racing the
+    // thread's exit. (ee-false-c3 keeps the thread alive by its script.)
+    if (exhaustAt != seam::Point::C3) gControl.blockAfterCompletion = true;
   }
   if (fillStderr) {
 #ifdef _WIN32
@@ -1357,6 +1373,7 @@ int caseJoinFault(const char* name, bool joinFault, bool blockCompletion) {
     // The completion is signaled but the thread is held; the remaining
     // budget is exhausted at C3, so the join cannot confirm termination.
     gControl.exhaustBudgetAt = seam::Point::C3;
+    gControl.awaitCompletionAtC2 = true;
   }
   runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
   rawOut("[mr-event] Returned -1\n");

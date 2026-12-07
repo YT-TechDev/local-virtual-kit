@@ -1187,9 +1187,14 @@ function checkEvents(spec, events, holdSlices, diagCount) {
     }
     from = at + 1;
   }
+  // Adjacency is judged on the coordinator thread's events only: the Pose
+  // worker thread prints PoseCompletionBlocked asynchronously.
+  const coordinatorEvents = events.filter(
+    (name) => name !== "PoseCompletionBlocked",
+  );
   for (const [a, b] of spec.adjacent ?? []) {
-    const at = events.indexOf(a);
-    if (at < 0 || events[at + 1] !== b) {
+    const at = coordinatorEvents.indexOf(a);
+    if (at < 0 || coordinatorEvents[at + 1] !== b) {
       findings.push(`${label} (${b} must immediately follow ${a})`);
     }
   }
