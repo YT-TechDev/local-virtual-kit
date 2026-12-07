@@ -1,0 +1,521 @@
+#include "multi_region_coordinator.h"
+
+#include "containment_integrity.h"
+#include "helper_process_cleanup_registry.h"
+#include "mediapipe_helper_route_config.h"
+#include "motion_frame_writer.h"
+#include "pose_lane_worker.h"
+
+#include <algorithm>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <sstream>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace lvk::tracker {
+
+// ---------------------------------------------------------------------------
+// Activation boundary.
+
+bool isMultiRegionQualifiedPlatform(ContainmentPlatform platform) noexcept {
+  for (const ContainmentPlatform qualified : kMultiRegionQualifiedPlatforms) {
+    if (qualified == platform) {
+      return true;
+    }
+  }
+  return false;
+}
+
+ContainmentQualification multiRegionQualificationForHost() noexcept {
+  ContainmentQualification qualification;
+  qualification.platformQualified =
+      isMultiRegionQualifiedPlatform(hostContainmentPlatform());
+  // E6-Q(p) owns the runtime prerequisite predicate (Windows 10 / Server 2016
+  // or newer; G-L1 libc identity). Until then it denies.
+  qualification.platformPrerequisiteMet = false;
+  return qualification;
+}
+
+// ---------------------------------------------------------------------------
+// J_lane (Phase C-R1 section 6.5): max(R_ok + S_run, R_fail, W + S_failed,
+// W_ok + S_run) + margin, from the session and route constants. Kept in step
+// with HelperSessionConfig defaults by the qualification smoke (T-F04-1).
+
+namespace {
+
+struct BudgetInputs {
+  int launchMs;          // POSIX exec-status bound; 0 on Windows
+  int readyMs;           // MediaPipe route ready budget
+  int resultMs;          // result wait
+  int frameMs;           // frame write
+  int frameCancelMs;     // Windows cancel confirmation; 0 on POSIX
+  int stopMs;            // stop drain and exit wait (each)
+  int cleanupMs;         // bounded force terminate / reap
+  int marginMs;
+};
+
+constexpr int maxOf(int a, int b) { return a > b ? a : b; }
+
+constexpr std::int64_t jointBudgetMs(const BudgetInputs& in) {
+  const int stopRunning = in.stopMs + in.stopMs + in.cleanupMs;  // S_run
+  const int stopFailed = in.stopMs + in.cleanupMs;               // S_failed
+  const int readyOk = in.launchMs + in.readyMs;                  // R_ok
+  const int readyFail = readyOk + stopFailed;                    // R_fail
+  const int exchange = maxOf(in.frameMs + in.frameCancelMs + in.cleanupMs,
+                             in.frameMs + in.resultMs);  // W
+  const int exchangeOk = in.frameMs + in.resultMs;       // W_ok
+  return static_cast<std::int64_t>(
+             maxOf(maxOf(readyOk + stopRunning, readyFail),
+                   maxOf(exchange + stopFailed, exchangeOk + stopRunning))) +
+         in.marginMs;
+}
+
+constexpr BudgetInputs kWindowsBudget{0,    kMediaPipeHelperRouteReadyTimeoutMs,
+                                      2000, 2000, 2000, 1000, 2000, 1000};
+constexpr BudgetInputs kPosixBudget{2000, kMediaPipeHelperRouteReadyTimeoutMs,
+                                    2000, 2000, 0,    1000, 2000, 1000};
+static_assert(jointBudgetMs(kWindowsBudget) == 15000,
+              "Phase C-R2 section 6.2: J_lane is 15000 ms on Windows");
+static_assert(jointBudgetMs(kPosixBudget) == 17000,
+              "Phase C-R2 section 6.2: J_lane is 17000 ms on POSIX");
+
+}  // namespace
+
+std::int64_t multiRegionShutdownBudgetMs() noexcept {
+#ifdef _WIN32
+  return jointBudgetMs(kWindowsBudget);
+#else
+  return jointBudgetMs(kPosixBudget);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Production capture owner.
+
+#if LVK_HAS_OPENCV_CAMERA
+namespace {
+
+class PreparedCoordinatorCapture final : public CoordinatorCaptureSource {
+ public:
+  explicit PreparedCoordinatorCapture(CameraSource& camera) : camera_(camera) {}
+
+  bool start() override { return camera_.start(); }
+
+  bool next(CoordinatorFrame& out) override {
+    CameraFrame cameraFrame{};
+    if (!camera_.nextFrame(cameraFrame)) {
+      return false;
+    }
+    // E1: issues this read's capture identity, normalizes once into an
+    // immutable frame, and releases the camera-owned image before
+    // publication; no camera-owned Mat is retained or shared.
+    out.preprocessed =
+        preparer_.prepare(cameraFrame, std::chrono::steady_clock::now());
+    out.frame = out.preprocessed.capturedFrame;
+    return true;
+  }
+
+  void stop() override { camera_.stop(); }
+
+ private:
+  CameraSource& camera_;
+  CapturedFramePreparer preparer_;
+};
+
+}  // namespace
+
+std::unique_ptr<CoordinatorCaptureSource> createPreparedCoordinatorCapture(
+    CameraSource& camera) {
+  return std::make_unique<PreparedCoordinatorCapture>(camera);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Test seam (qualification targets only).
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+namespace multi_region_test_seam {
+namespace {
+Hook g_hook = nullptr;
+void* g_hookUser = nullptr;
+ClockNs g_clock = nullptr;
+void* g_clockUser = nullptr;
+WorkerCreated g_workerCreated = nullptr;
+Counters g_counters;
+}  // namespace
+
+void install(Hook hook, void* hookUser, ClockNs clock, void* clockUser,
+             WorkerCreated workerCreated) {
+  g_hook = hook;
+  g_hookUser = hookUser;
+  g_clock = clock;
+  g_clockUser = clockUser;
+  g_workerCreated = workerCreated;
+}
+
+Counters counters() noexcept { return g_counters; }
+
+}  // namespace multi_region_test_seam
+#endif
+
+namespace {
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+using multi_region_test_seam::Point;
+void hit(Point point, long long frameIndex = -1, bool written = false) {
+  if (multi_region_test_seam::g_hook != nullptr) {
+    multi_region_test_seam::Context context;
+    context.frameIndex = frameIndex;
+    context.frameWritten = written;
+    multi_region_test_seam::g_hook(point, context,
+                                   multi_region_test_seam::g_hookUser);
+  }
+}
+#define LVK_MR_HIT(...) hit(__VA_ARGS__)
+#define LVK_MR_COUNT(field) (++multi_region_test_seam::g_counters.field)
+#else
+#define LVK_MR_HIT(...) static_cast<void>(0)
+#define LVK_MR_COUNT(field) static_cast<void>(0)
+#endif
+
+std::int64_t nowNs() noexcept {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (multi_region_test_seam::g_clock != nullptr) {
+    return multi_region_test_seam::g_clock(multi_region_test_seam::g_clockUser);
+  }
+#endif
+  return steadyClockNanoseconds(std::chrono::steady_clock::now());
+}
+
+// Phase C-R2 section 6.6: at most one fixed line, attempted only if it
+// cannot block. The exit status is the authoritative signal.
+void writeNonBlockingDiagnostic(const char* text, std::size_t length) noexcept {
+#ifdef _WIN32
+  HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
+  if (handle == nullptr || handle == INVALID_HANDLE_VALUE ||
+      GetFileType(handle) != FILE_TYPE_PIPE) {
+    return;  // only an anonymous pipe can be switched to PIPE_NOWAIT
+  }
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (!SetNamedPipeHandleState(handle, &mode, nullptr, nullptr)) {
+    return;
+  }
+  DWORD written = 0;
+  WriteFile(handle, text, static_cast<DWORD>(length), &written, nullptr);
+#else
+  const int flags = fcntl(STDERR_FILENO, F_GETFL, 0);
+  if (flags < 0 || fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) != 0) {
+    return;
+  }
+  const ssize_t ignored = write(STDERR_FILENO, text, length);
+  static_cast<void>(ignored);
+#endif
+}
+
+constexpr char kFastExitDiagnostic[] =
+    "[multi-region] shutdown budget exceeded; fast exit\n";
+
+// Phase C-R2 section 6.5 (OD-12), reachable only from contained execution
+// and only after tryAdmitContainedExit() succeeded (EE). Skips static
+// destructors and atexit handlers. Exit status 1.
+[[noreturn]] void fastExitAdmitted() noexcept {
+  LVK_MR_HIT(Point::FastExit);
+  writeNonBlockingDiagnostic(kFastExitDiagnostic,
+                             sizeof(kFastExitDiagnostic) - 1);
+#ifdef _WIN32
+  TerminateProcess(GetCurrentProcess(), 1);
+#endif
+  _exit(1);
+}
+
+// Phase D-R2 section 4.5 ownership hold: only the existing registry pump; no
+// kill, no watchdog, no new mechanism, and no output (every further
+// MotionFrame and diagnostic is suppressed while EE is false). Returns only
+// once EE holds (the exit is then admitted). Remains here for the life of the
+// process otherwise.
+void ownershipHold() noexcept {
+  LVK_MR_HIT(Point::HoldEnter);
+  constexpr auto kHoldSlice = std::chrono::milliseconds(25);
+  for (;;) {
+    try {
+      HelperProcessCleanupRegistry::instance().pump();
+    } catch (...) {
+      // pump() takes a mutex; any failure leaves ownership unchanged.
+    }
+    if (tryAdmitContainedExit()) {
+      break;
+    }
+    LVK_MR_COUNT(holdSlices);
+    LVK_MR_HIT(Point::HoldSlice);
+    std::this_thread::sleep_for(kHoldSlice);
+  }
+  LVK_MR_HIT(Point::HoldExit);
+}
+
+// An EE-gated fast-exit edge: taken only when the exit is admitted.
+void fastExitIfEligible() noexcept {
+  if (tryAdmitContainedExit()) {
+    fastExitAdmitted();
+  }
+}
+
+class Coordinator {
+ public:
+  Coordinator(const MultiRegionCoordinatorInputs& in,
+              const MultiRegionCoordinatorOptions& options)
+      : in_(in), options_(options) {}
+
+  int run();
+
+ private:
+  enum class EndReason { Completed, Stop, CaptureFailure, Integrity };
+
+  bool admitFrame(const TrackingSample& sample, long long frameIndex);
+  int shutdown(EndReason reason);
+  int exitAfterHoldIfNeeded(int status);
+
+  const MultiRegionCoordinatorInputs& in_;
+  const MultiRegionCoordinatorOptions& options_;
+  // Exactly one Pose worker (E5-R1). Destroyed only after a confirmed join.
+  std::unique_ptr<PoseLaneWorker> pose_;
+  bool poseThreadStarted_ = false;
+  bool cameraStarted_ = false;
+};
+
+bool Coordinator::admitFrame(const TrackingSample& sample,
+                             long long frameIndex) {
+  // Phase D-R2 section 4.4, steps 1-5.
+  static_cast<void>(frameIndex);  // test-seam context only
+  LVK_MR_HIT(Point::WriteBeforeP1, frameIndex);
+  if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {  // R-0
+    LVK_MR_COUNT(framesSuppressedP1);
+    return false;
+  }
+  LVK_MR_HIT(Point::WriteAfterP1, frameIndex);
+  if (pose_) {
+    // LP-PUB: a non-blocking private snapshot (v1 does not serialize it).
+    const std::optional<UpperBodyConsumption> snapshot = pose_->trySnapshot();
+    const LaneTerminalOutcome terminal =
+        snapshot ? snapshot->terminalOutcome : pose_->terminalOutcomeMirror();
+    if (!snapshot) {
+      LVK_MR_COUNT(snapshotsContended);
+    }
+    if (terminal == LaneTerminalOutcome::ContainmentIntegrityFailure) {
+      LVK_MR_COUNT(framesSuppressedSnapshot);  // R-1 / R-4
+      return false;
+    }
+  }
+  LVK_MR_HIT(Point::WriteAfterSnapshot, frameIndex);
+  std::ostringstream serialized;
+  writeMotionFrameJson(serialized, sample);
+  const std::string line = serialized.str();
+  LVK_MR_HIT(Point::WriteAfterSerialize, frameIndex);
+  if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {  // LP-INT
+    LVK_MR_COUNT(framesSuppressedP2);
+    return false;
+  }
+  LVK_MR_HIT(Point::WriteAfterP2, frameIndex);
+  // Admitted: the single writer completes the whole line (never aborted).
+  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));
+  in_.out->flush();
+  LVK_MR_COUNT(framesAdmitted);
+  LVK_MR_HIT(Point::WriteAfterFlush, frameIndex, true);
+  return true;
+}
+
+int Coordinator::exitAfterHoldIfNeeded(int status) {
+  // C4 / every startup exit: a normal return is self-initiated too.
+  if (!tryAdmitContainedExit()) {
+    ownershipHold();
+  }
+  return status;
+}
+
+int Coordinator::run() {
+  std::ostream& err = *in_.err;
+  // 1. The immutable decision was established by the caller (Contained).
+  // 2-3. Authorized contained Face start, before the camera (existing order).
+  const bool faceStarted = in_.face->start();
+  LVK_MR_HIT(Point::FaceStartReturned);
+  if (!faceStarted) {
+    if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {
+      // Phase D-R2 section 4.5: no camera; ownership hold; exit 1.
+      ownershipHold();
+      return 1;
+    }
+    err << "Failed to start tracking backend: " << in_.faceBackendLabel
+        << ".\n";
+    return exitAfterHoldIfNeeded(1);
+  }
+  // 4. Exactly one Pose worker, authorized by the same decision. A refusal,
+  // a failed thread start, or a later ordinary Pose failure is lane-local:
+  // Face continues contained (OD-2). There is no Pose recovery and no retry
+  // with weaker containment.
+  {
+    PoseLaneWorker::CreateResult created = PoseLaneWorker::create(
+        *in_.decision, in_.poseRouteConfig, in_.posePolicy);
+    pose_ = std::move(created.worker);
+    if (pose_) {
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      if (multi_region_test_seam::g_workerCreated != nullptr) {
+        multi_region_test_seam::g_workerCreated(
+            *pose_, multi_region_test_seam::g_hookUser);
+      }
+#endif
+      poseThreadStarted_ = pose_->start();
+    }
+  }
+  LVK_MR_HIT(Point::PoseStarted);
+  // 5. Camera only after the startup decisions (the existing backend-first
+  // order). A failure ends through the shutdown checkpoints, which stop and
+  // confirm the lanes already started.
+  if (!in_.capture->start()) {
+    err << "Failed to start local camera source: " << in_.cameraSourceLabel
+        << ".\n";
+    return shutdown(EndReason::CaptureFailure);
+  }
+  cameraStarted_ = true;
+  LVK_MR_HIT(Point::CameraStarted);
+
+  auto nextFrameTime = std::chrono::steady_clock::now();
+  EndReason reason = EndReason::Completed;
+  for (long long frameIndex = 0;; ++frameIndex) {
+    // Iteration boundary: stop, integrity, completion (T0 observations).
+    LVK_MR_HIT(Point::IterationBoundary, frameIndex);
+    if (options_.stopFlag != nullptr && *options_.stopFlag != 0) {
+      reason = EndReason::Stop;
+      break;
+    }
+    if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {
+      reason = EndReason::Integrity;
+      break;
+    }
+    if (!options_.continuous && frameIndex >= options_.frameCount) {
+      reason = EndReason::Completed;
+      break;
+    }
+    CoordinatorFrame captured;
+    if (!in_.capture->next(captured)) {
+      err << "Local camera source stopped before all frames were emitted.\n";
+      reason = EndReason::CaptureFailure;
+      break;
+    }
+    // OD-6: one synchronous Face exchange per captured frame; never waits
+    // for Pose. The #589 replacement (if any) runs inside this call.
+    const TrackingSample sample = in_.face->track(captured.preprocessed);
+    LVK_MR_COUNT(faceExchanges);
+    LVK_MR_HIT(Point::FaceTrackReturned, frameIndex);
+    if (pose_ && poseThreadStarted_ && captured.frame) {
+      // The same immutable frame; the grid gate and mailbox never wait.
+      pose_->offerCapturedFrame(captured.frame);
+      LVK_MR_COUNT(poseOffers);
+    }
+    LVK_MR_HIT(Point::PoseOffered, frameIndex);
+    admitFrame(sample, frameIndex);
+    const double nominalFps = captured.preprocessed.cameraFrame.nominalFps;
+    // Release this iteration's frame references before pacing or the next
+    // read (capture holds at most one CapturedFrame).
+    captured = CoordinatorFrame{};
+    if (options_.realtime && nominalFps > 0.0 &&
+        (options_.continuous || frameIndex + 1 < options_.frameCount)) {
+      nextFrameTime +=
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(1.0 / nominalFps));
+      std::this_thread::sleep_until(nextFrameTime);
+    }
+  }
+  return shutdown(reason);
+}
+
+int Coordinator::shutdown(EndReason reason) {
+  // T0: the main thread's first observation, read immediately.
+  const std::int64_t t0 = nowNs();
+  const std::int64_t deadline = t0 + multiRegionShutdownBudgetMs() * 1000000;
+  LVK_MR_HIT(Point::ShutdownT0);
+  // C0: stopRequested, mailbox close, slot close.
+  if (pose_) {
+    pose_->requestStop();
+  }
+  LVK_MR_HIT(Point::C0Done);
+  // C1.
+  LVK_MR_HIT(Point::C1);
+  if (nowNs() >= deadline) {
+    fastExitIfEligible();
+  }
+  if (cameraStarted_) {
+    in_.capture->stop();
+  }
+  LVK_MR_HIT(Point::CameraStopReturned);
+  // C2.
+  LVK_MR_HIT(Point::C2);
+  if (nowNs() >= deadline) {
+    fastExitIfEligible();
+  }
+  in_.face->stop();
+  LVK_MR_HIT(Point::FaceStopReturned);
+  // C3: confirmed native termination within the remaining budget. The
+  // completion notification is never consulted; a join error is not a
+  // confirmation; the deadline is never restarted or extended.
+  LVK_MR_HIT(Point::C3);
+  bool joined = true;
+  if (pose_ && poseThreadStarted_) {
+    const std::int64_t remainingNs = std::max<std::int64_t>(0, deadline - nowNs());
+    const PoseLaneJoinResult result = pose_->timedJoin(
+        std::chrono::milliseconds((remainingNs + 999999) / 1000000));
+    joined = result == PoseLaneJoinResult::Joined;
+  }
+  if (!joined) {
+    LVK_MR_HIT(Point::C3NotJoined);
+    fastExitIfEligible();
+    // EE false: no fast exit; hold ownership until EE, then the now
+    // eligible fast exit (the Pose thread is still unconfirmed, so main must
+    // not return into static destruction).
+    ownershipHold();
+    fastExitAdmitted();
+  }
+  LVK_MR_HIT(Point::C3Joined);
+  // A compromise observed at any point (including during shutdown) makes
+  // the exit status 1.
+  const int status =
+      reason == EndReason::CaptureFailure || reason == EndReason::Integrity ||
+              loadProcessIntegrity() == ProcessIntegrity::Compromised
+          ? 1
+          : 0;
+  const int result = exitAfterHoldIfNeeded(status);
+  // C4: normal destruction only after confirmed termination.
+  pose_.reset();
+  LVK_MR_HIT(Point::NormalReturn);
+  return result;
+}
+
+}  // namespace
+
+int runMultiRegionCoordinator(const MultiRegionCoordinatorInputs& inputs,
+                              const MultiRegionCoordinatorOptions& options) {
+  if (inputs.decision == nullptr ||
+      inputs.decision->kind() != ContainmentDecisionKind::Contained ||
+      inputs.capture == nullptr || inputs.face == nullptr ||
+      inputs.out == nullptr || inputs.err == nullptr) {
+    // Never reached by a valid caller; nothing has been launched.
+    if (inputs.err != nullptr) {
+      *inputs.err << kContainmentStartupAbortDiagnostic << "\n";
+    }
+    return kContainmentStartupAbortExitCode;
+  }
+  Coordinator coordinator(inputs, options);
+  return coordinator.run();
+}
+
+}  // namespace lvk::tracker

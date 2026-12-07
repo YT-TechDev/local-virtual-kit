@@ -182,6 +182,9 @@ function runStaticSourceGuard() {
     .map((entry) => entry.trim())
     .filter(Boolean);
   const expectedSources = [
+    // E6-D: the containment integrity latch (helper_process_session.cpp's
+    // launch classification records into it).
+    "src/containment_integrity.cpp",
     "src/helper_frame_packet.cpp",
     "src/helper_message.cpp",
     "src/helper_process_cleanup_registry.cpp",

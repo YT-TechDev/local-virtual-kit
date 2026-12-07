@@ -14,6 +14,8 @@
 
 namespace lvk::tracker {
 
+class CompromisedChildWitness;  // containment_integrity.h
+
 // An OS resource whose bounded cancellation or reap was inconclusive.
 // poll() is non-blocking and idempotent; true confirms release.
 class PendingCleanup {
@@ -22,11 +24,22 @@ class PendingCleanup {
   virtual bool poll() = 0;
   CleanupKind kind() const noexcept { return kind_; }
 
+  // v0.16.0 Phase E / E6-D (Phase D-R2 section 4.3): exact release evidence
+  // for a child classified ContainmentCompromise. Attached by the launching
+  // session before the entry can be committed; the registry confirms it only
+  // after this entry's own poll() confirmed release. Transfer, a termination
+  // request, and this entry's destructor never confirm it.
+  void attachCompromiseWitness(CompromisedChildWitness* witness) noexcept {
+    compromiseWitness_ = witness;
+  }
+  void confirmCompromiseWitness() noexcept;
+
  protected:
   explicit PendingCleanup(CleanupKind kind) noexcept : kind_(kind) {}
 
  private:
   const CleanupKind kind_;
+  CompromisedChildWitness* compromiseWitness_ = nullptr;
 };
 
 class HelperProcessCleanupRegistry;

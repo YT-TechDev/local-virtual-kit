@@ -131,6 +131,42 @@ enum class HelperChildCleanupDisposition {
 const char* helperChildCleanupDispositionLabel(
     HelperChildCleanupDisposition disposition);
 
+// v0.16.0 Phase E / E6-D (Phase D-R2 section 4.2): the containment
+// classification of this session's launch, recorded by start() from the
+// exact launch path (never inferred from the generic LaunchFailure category,
+// a registry count, or a termination request). Native Core-internal; never
+// serialized into MotionFrame.
+//
+//   NotContained          policy None, or no launch was attempted
+//   FailedBeforeChild     contained launch failed before any child existed
+//   Verified              the child's containment was verified (Windows:
+//                         IsProcessInJob succeeded and reported membership;
+//                         Linux: the child exec'd, which requires its checked
+//                         PR_SET_PDEATHSIG and parent re-check); any later
+//                         failure is an ordinary contained-session failure
+//   UnverifiedReleased    membership unverified or unknown, release
+//                         confirmed: an ordinary launch failure
+//   UnverifiedUnresolved  membership unverified or unknown, child committed
+//                         to the durable registry: ContainmentCompromise
+//   UnverifiedUnknown     membership unverified or unknown, the transfer did
+//                         not confirm a commit: ContainmentCompromise
+//
+// For the two compromise values, start() has already stored the process
+// integrity latch (containment_integrity.h) before returning.
+enum class HelperLaunchIntegrity {
+  NotContained,
+  FailedBeforeChild,
+  Verified,
+  UnverifiedReleased,
+  UnverifiedUnresolved,
+  UnverifiedUnknown,
+};
+
+constexpr bool isContainmentCompromise(HelperLaunchIntegrity value) noexcept {
+  return value == HelperLaunchIntegrity::UnverifiedUnresolved ||
+         value == HelperLaunchIntegrity::UnverifiedUnknown;
+}
+
 // Opaque per-platform process/pipe handles, defined in helper_process_session.cpp.
 struct HelperSessionHandles;
 
@@ -491,6 +527,8 @@ class HelperProcessSession {
 
   HelperSessionState state() const { return state_; }
   HelperDiagnosticCategory lastDiagnostic() const { return lastDiagnostic_; }
+  // v0.16.0 Phase E / E6-D: see HelperLaunchIntegrity.
+  HelperLaunchIntegrity launchIntegrity() const { return launchIntegrity_; }
 
   // Set by stop() when a session that reached Ready/Running did not shut down
   // cleanly (no strictly-valid stopped line and/or the child did not exit within
@@ -648,6 +686,8 @@ class HelperProcessSession {
   // MotionFrame.
   HelperChildCleanupDisposition childCleanupDisposition_ =
       HelperChildCleanupDisposition::NotApplicable;
+  // v0.16.0 Phase E / E6-D: recorded once by start().
+  HelperLaunchIntegrity launchIntegrity_ = HelperLaunchIntegrity::NotContained;
   std::string stdoutBuffer_;
   std::string stderrBuffer_;
   bool stdoutEof_ = false;
@@ -712,6 +752,11 @@ void setForceFrameWriteUnresolvedTransfer(bool enabled);
 // registry entry can later reap/close it. One-shot: consumed by the next
 // termination attempt.
 void setForceNextChildCleanupTimeout(bool enabled);
+// v0.16.0 Phase E / E6-D: the same unconfirmed-termination model, armed only
+// for the next launch-failure cleanup (post-create verification failure or a
+// failed child startup) on `lane`. Earlier generations' cleanups never
+// consume it. One-shot.
+void setForceNextLaunchFailureCleanupTimeout(CleanupLane lane);
 
 // Force the classification of the next POSIX launch's exec-status read.
 // One-shot. No-op on Windows.

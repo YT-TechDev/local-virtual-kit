@@ -1,0 +1,1512 @@
+// v0.16.0 Phase E / E6-D (dormant, AL-0): multi-region coordinator and
+// containment-integrity qualification.
+//
+// Usage:
+//   lvk-multi-region-coordinator-smoke <synthetic-helper> --case <name>
+//
+// Every case runs in its own process (the E0d decision and the integrity
+// latch P are process-wide and final); tools/check-multi-region-coordinator.mjs
+// runs each one under a finite watchdog and checks the event stream.
+//
+// Evidence classes:
+//   component   EE admission, the activation boundary (no launch at all)
+//   session     real contained HelperProcessSession launches of the synthetic
+//               helper with the existing launch fault seams (classification)
+//   integrated  runMultiRegionCoordinator() with a real contained Face
+//               session (synthetic helper), the real E5 Pose worker (this
+//               executable self-execs as a synthetic Pose child), synthetic
+//               E1 frames, the real write-admission path, and the injected
+//               coordinator clock. No camera, OpenCV, model, or network.
+//
+// Output (stdout, unbuffered, written before any fast exit):
+//   [mr-event] <point> <frameIndex>
+//   [mr-coordinator] case=<name> ok checks=<n> <key>=<value> ...
+// Failed assertions: "[mr-coordinator-smoke] FAILED: <label>" on stderr.
+// Exit 0 (pass), 1 (failed assertion, or the coordinator's own exit 1 where
+// the case expects it; the checker distinguishes them by the event stream),
+// 3 (not applicable on this host). No path, pid, handle, frame byte, or
+// helper output is printed.
+
+#include "captured_frame.h"
+#include "containment_integrity.h"
+#include "containment_setup.h"
+#include "helper_frame_packet.h"
+#include "helper_process_cleanup_registry.h"
+#include "helper_process_session.h"
+#include "mediapipe_helper_route_config.h"
+#include "multi_region_coordinator.h"
+#include "pose_lane_worker.h"
+#include "region_fusion.h"
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace lvk::tracker;
+namespace seam = lvk::tracker::multi_region_test_seam;
+namespace integrity_seam = lvk::tracker::containment_integrity_test_seam;
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+constexpr const char* kFailPrefix = "[mr-coordinator-smoke] FAILED: ";
+constexpr int kExitNotApplicable = 3;
+constexpr int kWaitMs = 20000;
+
+// ---------------------------------------------------------------------------
+// Unbuffered event output (survives _exit / TerminateProcess).
+
+void rawOut(const std::string& text) {
+#ifdef _WIN32
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD written = 0;
+  WriteFile(out, text.data(), static_cast<DWORD>(text.size()), &written,
+            nullptr);
+#else
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const ssize_t n = write(STDOUT_FILENO, text.data() + offset,
+                            text.size() - offset);
+    if (n > 0) {
+      offset += static_cast<std::size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+#endif
+}
+
+std::mutex gExpectMutex;
+long long gChecks = 0;
+long long gFailures = 0;
+
+void expect(bool condition, const std::string& label) {
+  std::lock_guard<std::mutex> lock(gExpectMutex);
+  ++gChecks;
+  if (!condition) {
+    ++gFailures;
+    std::cerr << kFailPrefix << label << "\n";
+    std::cerr.flush();
+  }
+}
+
+// Fast exit skips both; the checker asserts their presence or absence.
+struct StaticTeardownWitness {
+  ~StaticTeardownWitness() { rawOut("[mr-event] StaticDestructor -1\n"); }
+};
+StaticTeardownWitness gStaticTeardownWitness;
+
+void atexitWitness() { rawOut("[mr-event] AtExit -1\n"); }
+
+const char* pointName(seam::Point point) {
+  switch (point) {
+    case seam::Point::FaceStartReturned: return "FaceStartReturned";
+    case seam::Point::PoseStarted: return "PoseStarted";
+    case seam::Point::CameraStarted: return "CameraStarted";
+    case seam::Point::IterationBoundary: return "IterationBoundary";
+    case seam::Point::FaceTrackReturned: return "FaceTrackReturned";
+    case seam::Point::PoseOffered: return "PoseOffered";
+    case seam::Point::WriteBeforeP1: return "WriteBeforeP1";
+    case seam::Point::WriteAfterP1: return "WriteAfterP1";
+    case seam::Point::WriteAfterSnapshot: return "WriteAfterSnapshot";
+    case seam::Point::WriteAfterSerialize: return "WriteAfterSerialize";
+    case seam::Point::WriteAfterP2: return "WriteAfterP2";
+    case seam::Point::WriteAfterFlush: return "WriteAfterFlush";
+    case seam::Point::ShutdownT0: return "ShutdownT0";
+    case seam::Point::C0Done: return "C0Done";
+    case seam::Point::C1: return "C1";
+    case seam::Point::CameraStopReturned: return "CameraStopReturned";
+    case seam::Point::C2: return "C2";
+    case seam::Point::FaceStopReturned: return "FaceStopReturned";
+    case seam::Point::C3: return "C3";
+    case seam::Point::C3Joined: return "C3Joined";
+    case seam::Point::C3NotJoined: return "C3NotJoined";
+    case seam::Point::HoldEnter: return "HoldEnter";
+    case seam::Point::HoldSlice: return "HoldSlice";
+    case seam::Point::HoldExit: return "HoldExit";
+    case seam::Point::FastExit: return "FastExit";
+    case seam::Point::NormalReturn: return "NormalReturn";
+  }
+  return "Unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Frames (thread-safe live accounting, as in the E5 smoke).
+
+std::atomic<long long> gFramesLive{0};
+std::atomic<long long> gFramesPeak{0};
+
+struct FrameHolder {
+  FrameRef inner;
+  ~FrameHolder() { gFramesLive.fetch_sub(1); }
+};
+
+constexpr std::uint32_t kFrameWidth = 8;
+constexpr std::uint32_t kFrameHeight = 6;
+
+FrameRef makeFrame(std::uint64_t sequence, long long legacyTimestampMs) {
+  std::vector<std::uint8_t> pixels(
+      static_cast<std::size_t>(kFrameWidth) * kFrameHeight * 3u);
+  for (std::size_t i = 0; i < pixels.size(); ++i) {
+    pixels[i] = static_cast<std::uint8_t>((i + sequence) & 0xFF);
+  }
+  CaptureIdentity identity;
+  identity.captureSeq = sequence;
+  identity.captureReadDoneNs = steadyClockNanoseconds(Clock::now());
+  identity.legacyTimestampMs = legacyTimestampMs;
+  Bgr24SourceRows rows;
+  rows.data = pixels.data();
+  rows.width = kFrameWidth;
+  rows.height = kFrameHeight;
+  rows.rowStrideBytes = static_cast<std::size_t>(kFrameWidth) * 3u;
+  CapturedFrameResult created = createCapturedFrame(identity, rows);
+  if (created.status != CapturedFrameStatus::Ok || !created.frame) {
+    expect(false, "fixture: a synthetic captured frame is created");
+    return nullptr;
+  }
+  auto holder = std::make_shared<FrameHolder>();
+  holder->inner = std::move(created.frame);
+  const long long live = gFramesLive.fetch_add(1) + 1;
+  long long peak = gFramesPeak.load();
+  while (live > peak && !gFramesPeak.compare_exchange_weak(peak, live)) {
+  }
+  const CapturedFrame* frame = holder->inner.get();
+  return FrameRef(holder, frame);
+}
+
+// ---------------------------------------------------------------------------
+// Self-exec synthetic Pose child (the E5 smoke's contract).
+
+#ifdef _WIN32
+#define LVK_E6_MARKER_ROOT "C:\\lvk-e6-synthetic\\"
+#else
+#define LVK_E6_MARKER_ROOT "/lvk-e6-synthetic/"
+#endif
+constexpr const char* kScriptNormal = LVK_E6_MARKER_ROOT "e6-normal.py";
+constexpr const char* kScriptSlow = LVK_E6_MARKER_ROOT "e6-slow.py";
+constexpr const char* kScriptExitBeforeReady =
+    LVK_E6_MARKER_ROOT "e6-exit-before-ready.py";
+constexpr const char* kScriptIgnoreStop = LVK_E6_MARKER_ROOT "e6-ignore-stop.py";
+constexpr const char* kModelMarker = LVK_E6_MARKER_ROOT "pose.task";
+constexpr int kSlowResultMs = 500;
+constexpr int kIgnoreStopMaxLingerMs = 60000;
+
+#ifdef _WIN32
+using FrameHandle = HANDLE;
+const FrameHandle kInvalidFrameHandle = nullptr;
+FrameHandle resolveFrameHandle() {
+  char* value = nullptr;
+  std::size_t valueLength = 0;
+  if (_dupenv_s(&value, &valueLength, "LVK_FRAME_PIPE_HANDLE") != 0 ||
+      value == nullptr) {
+    free(value);
+    return kInvalidFrameHandle;
+  }
+  char* end = nullptr;
+  const long long raw = std::strtoll(value, &end, 10);
+  const bool valid = end != value && *end == '\0';
+  free(value);
+  return valid ? reinterpret_cast<HANDLE>(static_cast<std::intptr_t>(raw))
+               : kInvalidFrameHandle;
+}
+bool readExactFrameBytes(FrameHandle handle, std::uint8_t* buffer,
+                         std::size_t length) {
+  std::size_t total = 0;
+  while (total < length) {
+    DWORD chunk = 0;
+    if (!ReadFile(handle, buffer + total, static_cast<DWORD>(length - total),
+                  &chunk, nullptr) ||
+        chunk == 0) {
+      return false;
+    }
+    total += chunk;
+  }
+  return true;
+}
+#else
+using FrameHandle = int;
+const FrameHandle kInvalidFrameHandle = -1;
+FrameHandle resolveFrameHandle() { return 3; }
+bool readExactFrameBytes(FrameHandle handle, std::uint8_t* buffer,
+                         std::size_t length) {
+  std::size_t total = 0;
+  while (total < length) {
+    const ssize_t chunk = read(handle, buffer + total, length - total);
+    if (chunk > 0) {
+      total += static_cast<std::size_t>(chunk);
+    } else if (chunk < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+#endif
+
+bool extractField(const std::string& line, const std::string& key,
+                  long long& out) {
+  const std::string token = "\"" + key + "\":";
+  const std::size_t at = line.find(token);
+  if (at == std::string::npos) return false;
+  char* end = nullptr;
+  const char* begin = line.c_str() + at + token.size();
+  out = std::strtoll(begin, &end, 10);
+  return end != begin;
+}
+
+void childLine(const std::string& line) {
+  std::cout << line << "\n";
+  std::cout.flush();
+}
+
+bool endsWith(const std::string& value, const std::string& suffix) {
+  return value.size() >= suffix.size() &&
+         value.compare(value.size() - suffix.size(), suffix.size(), suffix) ==
+             0;
+}
+
+int runPoseChild(char** argv) {
+  if (std::string(argv[3]) != "--model-asset-path" ||
+      std::string(argv[4]) != kModelMarker ||
+      std::string(argv[5]) != "--native-fnv-library-path" ||
+      !endsWith(argv[6], kMediaPipeHelperNativeFnvLibraryFileName)) {
+    return 2;
+  }
+  const std::string script = argv[2];
+  if (script == kScriptExitBeforeReady) return 1;
+  const bool slow = script == kScriptSlow;
+  const bool ignoreStop = script == kScriptIgnoreStop;
+  if (!slow && !ignoreStop && script != kScriptNormal) return 2;
+  const FrameHandle frameHandle = resolveFrameHandle();
+  if (frameHandle == kInvalidFrameHandle) return 1;
+  childLine(std::string("{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\"") +
+            kMediaPipePoseLandmarkerReadySource + "\"}");
+  long long received = 0;
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (line.find("\"type\":\"stop\"") != std::string::npos) {
+      if (ignoreStop) {
+        while (std::getline(std::cin, line)) {
+        }
+        std::this_thread::sleep_for(milliseconds(kIgnoreStopMaxLingerMs));
+        return 0;
+      }
+      childLine("{\"type\":\"stopping\",\"schemaVersion\":1,\"reason\":"
+                "\"session-stop\"}");
+      childLine("{\"type\":\"stopped\",\"schemaVersion\":1,\"reason\":"
+                "\"session-stop\"}");
+      return 0;
+    }
+    if (line.find("\"type\":\"request\"") == std::string::npos) continue;
+    long long requestId = 0;
+    long long ts = 0;
+    if (!extractField(line, "requestId", requestId) ||
+        !extractField(line, "frameTimestampMs", ts)) {
+      return 1;
+    }
+    std::uint8_t headerBytes[kFramePacketHeaderBytes];
+    if (!readExactFrameBytes(frameHandle, headerBytes, sizeof(headerBytes))) {
+      return 1;
+    }
+    FramePacketHeader header;
+    if (decodeFramePacketHeader(headerBytes, sizeof(headerBytes), header) !=
+        FramePacketDecodeStatus::Ok) {
+      return 1;
+    }
+    std::vector<std::uint8_t> payload(
+        static_cast<std::size_t>(header.payloadBytes));
+    if (!payload.empty() &&
+        !readExactFrameBytes(frameHandle, payload.data(), payload.size())) {
+      return 1;
+    }
+    ++received;
+    if (slow) std::this_thread::sleep_for(milliseconds(kSlowResultMs));
+    const std::uint32_t checksum = fnv1a32(payload.data(), payload.size());
+    childLine(
+        "{\"type\":\"poseResult\",\"schemaVersion\":1,\"requestId\":" +
+        std::to_string(requestId) + ",\"frameTimestampMs\":" +
+        std::to_string(ts) +
+        ",\"outcome\":\"observed\",\"parts\":{\"shoulderLine\":{\"x\":1.0,"
+        "\"y\":0.0,\"z\":0.0},\"leftUpperArm\":{\"x\":0.0,\"y\":-1.0,\"z\":0.0},"
+        "\"leftForearm\":{\"x\":0.0,\"y\":0.0,\"z\":1.0},\"rightUpperArm\":{"
+        "\"x\":0.0,\"y\":-1.0,\"z\":0.0},\"rightForearm\":{\"x\":-1.0,\"y\":"
+        "0.0,\"z\":0.0}},\"frameAck\":{\"sequence\":" +
+        std::to_string(requestId) + ",\"payloadBytes\":" +
+        std::to_string(payload.size()) + ",\"checksum\":" +
+        std::to_string(checksum) + "},\"diag\":{\"inferenceMs\":" +
+        std::to_string(received) + ".000}}");
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures.
+
+std::string selfExecutablePath() {
+#ifdef _WIN32
+  char buffer[MAX_PATH * 4];
+  const DWORD length =
+      GetModuleFileNameA(nullptr, buffer, static_cast<DWORD>(sizeof(buffer)));
+  if (length == 0 || length >= sizeof(buffer)) return std::string();
+  return std::string(buffer, length);
+#else
+  char buffer[4096];
+  const ssize_t length = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+  if (length <= 0) return std::string();
+  return std::string(buffer, static_cast<std::size_t>(length));
+#endif
+}
+
+struct Harness {
+  std::string self;
+  std::string syntheticHelper;
+};
+Harness gHarness;
+
+bool hostHasContainment() {
+#if defined(_WIN32) || defined(__linux__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+std::optional<ContainmentDecision> establishContained() {
+  ContainmentQualification qualification;
+  qualification.platformQualified = true;
+  qualification.platformPrerequisiteMet = true;
+  const ContainmentDecision decision = establishContainmentDecision(
+      ContainmentStartupRequest::MultiRegion, qualification);
+  expect(decision.kind() == ContainmentDecisionKind::Contained,
+         "fixture: the qualification decision is Contained");
+  if (decision.kind() != ContainmentDecisionKind::Contained) {
+    return std::nullopt;
+  }
+  return decision;
+}
+
+std::optional<HelperSessionConfig> poseRoute(const char* script) {
+  const std::optional<std::string> library =
+      resolveMediaPipeHelperNativeFnvLibraryPath();
+  if (!library) return std::nullopt;
+  MediaPipeHelperRouteConfigInput input;
+  input.pythonInterpreterPath = gHarness.self;
+  input.helperScriptPath = script;
+  input.modelAssetPath = kModelMarker;
+  input.nativeFnvLibraryPath = *library;
+  return createMediaPipePoseHelperRouteConfig(input);
+}
+
+HelperSessionConfig plainFaceConfig(bool frames) {
+  HelperSessionConfig face;
+  face.executablePath = gHarness.syntheticHelper;
+  face.enableFrameTransport = frames;
+  return face;
+}
+
+const char* integrityName(HelperLaunchIntegrity value) {
+  switch (value) {
+    case HelperLaunchIntegrity::NotContained: return "NotContained";
+    case HelperLaunchIntegrity::FailedBeforeChild: return "FailedBeforeChild";
+    case HelperLaunchIntegrity::Verified: return "Verified";
+    case HelperLaunchIntegrity::UnverifiedReleased: return "UnverifiedReleased";
+    case HelperLaunchIntegrity::UnverifiedUnresolved:
+      return "UnverifiedUnresolved";
+    case HelperLaunchIntegrity::UnverifiedUnknown: return "UnverifiedUnknown";
+  }
+  return "Invalid";
+}
+
+bool integrityIntact() {
+  return loadProcessIntegrity() == ProcessIntegrity::Intact;
+}
+
+// Arms the platform's "membership unverified" evidence for the next contained
+// launch on `lane` (Windows: IsProcessInJob reports not-in-job; Linux: the
+// exec status is ambiguous, so the child never proved it armed its checked
+// PR_SET_PDEATHSIG).
+void armUnverifiedMembership(CleanupLane lane) {
+#ifdef _WIN32
+  test_seam::setNextWindowsJobMembershipFault(
+      test_seam::WindowsJobMembershipFault::NotInJob, lane);
+#else
+  test_seam::setNextExecStatusInjectionForLane(
+      test_seam::ExecStatusInjection::Timeout, lane);
+#endif
+}
+
+bool pumpUntilReleased(std::size_t released) {
+  const auto deadline = Clock::now() + milliseconds(kWaitMs);
+  while (Clock::now() < deadline) {
+    HelperProcessCleanupRegistry::instance().pump();
+    if (integrity_seam::snapshot().releasedChildren >= released) return true;
+    std::this_thread::sleep_for(milliseconds(5));
+  }
+  return integrity_seam::snapshot().releasedChildren >= released;
+}
+
+int report(const char* name, const std::string& details) {
+  std::cout << "[mr-coordinator] case=" << name << (gFailures == 0 ? " ok" : " failed")
+            << " checks=" << gChecks << " " << details << "\n";
+  std::cout.flush();
+  return gFailures == 0 ? 0 : 1;
+}
+
+int notApplicable(const char* name) {
+  std::cout << "[mr-coordinator] case=" << name << " not-applicable\n";
+  std::cout.flush();
+  return kExitNotApplicable;
+}
+
+// ---------------------------------------------------------------------------
+// Component: activation boundary (AL-0) and EE admission.
+
+int caseActivation() {
+  const char* name = "activation";
+  expect(kMultiRegionQualifiedPlatforms.size() == 0,
+         "activation: the compiled qualified-platform set is empty");
+  for (const ContainmentPlatform platform :
+       {ContainmentPlatform::Windows, ContainmentPlatform::Linux,
+        ContainmentPlatform::MacOS, ContainmentPlatform::Unsupported}) {
+    expect(!isMultiRegionQualifiedPlatform(platform),
+           "activation: no platform is qualified");
+  }
+  const ContainmentQualification host = multiRegionQualificationForHost();
+  expect(!host.platformQualified && !host.platformPrerequisiteMet,
+         "activation: host qualification evidence denies");
+  const ContainmentDecision decision = establishContainmentDecision(
+      ContainmentStartupRequest::MultiRegion, host);
+  expect(decision.kind() == ContainmentDecisionKind::Rejected,
+         "activation: the production decision is Rejected");
+  const auto abort = decision.startupAbort();
+  expect(abort && std::string(abort->diagnostic) ==
+                      kContainmentStartupAbortDiagnostic &&
+             abort->exitCode == 1,
+         "activation: the OD-17(b) abort is the fixed line and exit 1");
+  expect(!decision.authorizeLaunch(plainFaceConfig(false)).has_value(),
+         "activation: a Rejected decision authorizes no launch");
+  // The coordinator refuses a non-Contained decision before any lane.
+  std::ostringstream out;
+  std::ostringstream err;
+  MultiRegionCoordinatorInputs inputs;
+  inputs.decision = &decision;
+  inputs.out = &out;
+  inputs.err = &err;
+  MultiRegionCoordinatorOptions options;
+  const int status = runMultiRegionCoordinator(inputs, options);
+  expect(status == 1 && out.str().empty() &&
+             err.str() == std::string(kContainmentStartupAbortDiagnostic) +
+                              "\n",
+         "activation: the coordinator never runs without Contained");
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(s.launchesInFlight == 0 && s.compromisedChildren == 0 &&
+             s.integrity == ProcessIntegrity::Intact,
+         "activation: no launch and no integrity change");
+  expect(multiRegionShutdownBudgetMs() ==
+#ifdef _WIN32
+             15000,
+#else
+             17000,
+#endif
+         "activation: J_lane derives to the adopted platform value");
+  return report(name, "qualified=0");
+}
+
+int caseEeAdmission() {
+  const char* name = "ee-admission";
+  // Deterministic linearization.
+  expect(containedExitEligible(), "ee: eligible with nothing recorded");
+  expect(beginContainedLaunch(), "ee: a launch is admitted before exit");
+  expect(!tryAdmitContainedExit(),
+         "ee: an in-flight launch blocks exit admission");
+  endContainedLaunch();
+  CompromisedChildWitness* witness = recordContainmentCompromise();
+  expect(loadProcessIntegrity() == ProcessIntegrity::Compromised,
+         "ee: recording a compromise stores P");
+  expect(!tryAdmitContainedExit(),
+         "ee: an unreleased compromised child blocks exit admission");
+  witness->confirmRelease();
+  expect(loadProcessIntegrity() == ProcessIntegrity::Compromised,
+         "ee: P never resets after release");
+  // Randomized race: launch admission vs. exit admission.
+  std::atomic<bool> go{false};
+  std::atomic<bool> admitted{false};
+  std::atomic<long long> launchesAfterAdmission{0};
+  std::atomic<long long> launches{0};
+  std::atomic<int> launchersDone{0};
+  std::vector<std::thread> launchers;
+  for (int t = 0; t < 4; ++t) {
+    launchers.emplace_back([&] {
+      while (!go.load()) {
+      }
+      for (int i = 0; i < 20000; ++i) {
+        const bool exitSeenBefore = admitted.load(std::memory_order_acquire);
+        if (beginContainedLaunch()) {
+          if (exitSeenBefore) launchesAfterAdmission.fetch_add(1);
+          launches.fetch_add(1);
+          endContainedLaunch();
+        }
+      }
+      launchersDone.fetch_add(1);
+    });
+  }
+  go.store(true);
+  // Let launches run before contending for exit admission. Bounded by the
+  // launchers finishing, so a broken admission (every launch refused)
+  // fails the race assertion below instead of hanging.
+  while (launches.load() < 2000 && launchersDone.load() < 4) {
+  }
+  long long attempts = 0;
+  while (!admitted.load()) {
+    ++attempts;
+    if (tryAdmitContainedExit()) {
+      // At the admission instant no launch was in flight; every later launch
+      // must be refused.
+      admitted.store(true, std::memory_order_release);
+    }
+  }
+  for (std::thread& thread : launchers) thread.join();
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(launchesAfterAdmission.load() == 0,
+         "ee: no contained launch is admitted after exit admission");
+  expect(s.exitAdmitted && s.launchesInFlight == 0,
+         "ee: admission recorded with nothing in flight");
+  expect(!beginContainedLaunch(), "ee: launch admission stays closed");
+  expect(launches.load() >= 2000 && attempts >= 1,
+         "ee: the race exercised concurrent launches");
+  return report(name, "launches=" + std::to_string(launches.load()) +
+                          " refusedAfterExit=" +
+                          std::to_string(s.launchesRefusedAfterExit));
+}
+
+// ---------------------------------------------------------------------------
+// Session: Phase D-R2 section 4.2 classification (T-R2-04 / tests 52, 54).
+
+struct ClassCase {
+  const char* name;
+  bool contained;
+  bool unverified;
+  bool cleanupTimeout;
+  bool transferFault;  // POSIX only
+  bool beforeChild;
+  HelperLaunchIntegrity expected;
+  bool compromise;
+};
+
+int caseClassification(const ClassCase& c) {
+  if (!hostHasContainment()) return notApplicable(c.name);
+#ifdef _WIN32
+  if (c.transferFault) {
+    // Windows: a prepared entry makes the transfer infallible; the unknown
+    // disposition is unreachable (helper_process_session.cpp).
+    return notApplicable(c.name);
+  }
+#endif
+  std::optional<HelperSessionConfig> config;
+  if (c.contained) {
+    const std::optional<ContainmentDecision> decision = establishContained();
+    if (!decision) return report(c.name, "decision=unavailable");
+    config = decision->authorizeLaunch(plainFaceConfig(false));
+  } else {
+    const ContainmentDecision legacy = establishContainmentDecision(
+        ContainmentStartupRequest::FaceOnly, ContainmentQualification{});
+    config = legacy.authorizeLaunch(plainFaceConfig(false));
+  }
+  expect(config.has_value(), std::string(c.name) + ": authorized config");
+  if (!config) return report(c.name, "config=none");
+
+  // Multiple registry entries and unrelated cleanup: an ordinary contained
+  // child transferred to the registry before the classified launch.
+  std::size_t unrelated = 0;
+  if (c.contained && c.compromise) {
+    HelperSessionConfig ignoring = *config;
+    ignoring.extraArgs = {"--session-ignore-stop"};
+    HelperProcessSession ordinary(ignoring, 7);
+    expect(ordinary.start(), std::string(c.name) + ": unrelated session");
+    test_seam::setForceNextChildCleanupTimeout(true);
+    ordinary.stop();
+    unrelated = HelperProcessCleanupRegistry::instance().pendingCount();
+    expect(unrelated >= 1, std::string(c.name) + ": unrelated entry pending");
+    expect(ordinary.launchIntegrity() == HelperLaunchIntegrity::Verified &&
+               integrityIntact(),
+           std::string(c.name) + ": an ordinary transfer is never compromise");
+  }
+
+  if (c.unverified) armUnverifiedMembership(CleanupLane::Face);
+  if (c.cleanupTimeout) {
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  }
+#ifndef _WIN32
+  if (c.transferFault) {
+    test_seam::setNextRegistryTransferFault(
+        test_seam::RegistryTransferFault::CommitUnconfirmed);
+  }
+  if (c.beforeChild) {
+    test_seam::setNextLaunchDescriptorFailure(
+        test_seam::LaunchDescriptorFailure::StdoutPipe);
+  }
+#else
+  if (c.beforeChild) {
+    test_seam::setNextWindowsAttributeListFault(
+        test_seam::WindowsAttributeListFault::InitializeFailure,
+        CleanupLane::Face);
+  }
+#endif
+  auto session = std::make_unique<HelperProcessSession>(*config, 9);
+  const bool started = session->start();
+  // Linearization: the classification (and any P store) is complete when
+  // the launching call returns.
+  const HelperLaunchIntegrity got = session->launchIntegrity();
+  const bool compromisedAtReturn = !integrityIntact();
+  const integrity_seam::IntegritySnapshot atReturn = integrity_seam::snapshot();
+  expect(got == c.expected, std::string(c.name) + ": classified " +
+                                integrityName(got) + ", expected " +
+                                integrityName(c.expected));
+  expect(started == (c.expected == HelperLaunchIntegrity::Verified ||
+                     c.expected == HelperLaunchIntegrity::NotContained),
+         std::string(c.name) + ": launch outcome");
+  expect(compromisedAtReturn == c.compromise,
+         std::string(c.name) + ": P is stored exactly for a compromise, "
+                               "before the launching call returns");
+  expect(atReturn.compromisedChildren == (c.compromise ? 1u : 0u),
+         std::string(c.name) + ": one witness per compromised child");
+  expect(atReturn.launchesInFlight == 0,
+         std::string(c.name) + ": the launch is no longer in flight");
+  std::string extra;
+  if (c.compromise) {
+    expect(atReturn.releasedChildren == 0,
+           std::string(c.name) +
+               ": registry transfer or retention is never release");
+    expect(!containedExitEligible(),
+           std::string(c.name) + ": EE is false before release");
+    if (c.transferFault) {
+      // Exact ownership: the session still owns the child; pumping the
+      // registry (which resolves the unrelated entry) must not confirm it.
+      pumpUntilReleased(1);
+      HelperProcessCleanupRegistry::instance().pump();
+      expect(integrity_seam::snapshot().releasedChildren == 0 &&
+                 !containedExitEligible(),
+             std::string(c.name) +
+                 ": unrelated registry cleanup never confirms this child");
+      session->stop();
+      expect(integrity_seam::snapshot().releasedChildren == 1,
+             std::string(c.name) +
+                 ": the owning session's confirmed exit releases it");
+    } else {
+      expect(pumpUntilReleased(1),
+             std::string(c.name) +
+                 ": the registry entry's confirmed release is recorded");
+    }
+    expect(containedExitEligible(),
+           std::string(c.name) + ": EE holds only after confirmed release");
+    expect(!integrityIntact(), std::string(c.name) + ": P never resets");
+    extra = " released=" +
+            std::to_string(integrity_seam::snapshot().releasedChildren);
+  } else {
+    expect(containedExitEligible(),
+           std::string(c.name) + ": EE holds without a compromise");
+  }
+  session.reset();
+  HelperProcessCleanupRegistry::instance().pump();
+  return report(c.name, std::string("integrity=") + integrityName(got) +
+                            " P=" + (integrityIntact() ? "Intact" : "Compromised") +
+                            extra);
+}
+
+// ---------------------------------------------------------------------------
+// Integrated coordinator.
+
+struct CaseControl {
+  // Compromise injection at a coordinator point (frame-qualified).
+  std::optional<seam::Point> injectAt;
+  long long injectFrame = -1;
+  bool injected = false;
+  CompromisedChildWitness* witness = nullptr;
+  int confirmAfterHoldSlices = -1;  // -1: never confirm
+  long long holdSlices = 0;
+  // Clock: offset added to the real steady clock.
+  std::atomic<std::int64_t> clockOffsetNs{0};
+  std::optional<seam::Point> exhaustBudgetAt;
+  // Stop flag.
+  volatile std::sig_atomic_t stop = 0;
+  long long stopAtFrame = -1;
+  // Stop only once the Pose lane is Available (its launch classified), so a
+  // case observes the intended checkpoint rather than an in-flight launch.
+  bool stopWhenPoseAvailable = false;
+  PoseLaneWorker* worker = nullptr;
+  // The lane terminal outcome and P as observed at C0 (worker still alive).
+  LaneTerminalOutcome laneTerminalAtC0 = LaneTerminalOutcome::None;
+  // Bookkeeping.
+  std::vector<seam::Point> points;
+  long long writtenAfterInject = 0;
+  // Worker hook installation.
+  bool blockAfterCompletion = false;
+  bool joinFault = false;
+  std::atomic<bool> releaseCompletion{false};
+};
+CaseControl gControl;
+
+std::int64_t controlledClock(void*) noexcept {
+  return steadyClockNanoseconds(Clock::now()) +
+         gControl.clockOffsetNs.load(std::memory_order_acquire);
+}
+
+void exhaustBudget() {
+  gControl.clockOffsetNs.fetch_add(
+      (multiRegionShutdownBudgetMs() + 1) * 1000000);
+}
+
+void onPoint(seam::Point point, const seam::Context& context, void*) {
+  gControl.points.push_back(point);
+  if (point != seam::Point::HoldSlice) {
+    rawOut(std::string("[mr-event] ") + pointName(point) + " " +
+           std::to_string(context.frameIndex) + "\n");
+  }
+  if (gControl.injected && point == seam::Point::WriteAfterFlush) {
+    ++gControl.writtenAfterInject;
+  }
+  if (gControl.injectAt && !gControl.injected && point == *gControl.injectAt &&
+      (gControl.injectFrame < 0 || context.frameIndex == gControl.injectFrame)) {
+    gControl.injected = true;
+    gControl.witness = recordContainmentCompromise();
+    rawOut("[mr-event] Inject " + std::to_string(context.frameIndex) + "\n");
+  }
+  if (gControl.exhaustBudgetAt && point == *gControl.exhaustBudgetAt) {
+    gControl.exhaustBudgetAt.reset();
+    exhaustBudget();
+  }
+  if (point == seam::Point::IterationBoundary && gControl.stopAtFrame >= 0 &&
+      context.frameIndex >= gControl.stopAtFrame &&
+      (!gControl.stopWhenPoseAvailable ||
+       (gControl.worker != nullptr &&
+        gControl.worker->statusMirror() == LaneStatus::Available))) {
+    gControl.stop = 1;
+  }
+  if (point == seam::Point::C0Done && gControl.worker != nullptr) {
+    gControl.laneTerminalAtC0 = gControl.worker->terminalOutcomeMirror();
+  }
+  if (point == seam::Point::HoldSlice) {
+    ++gControl.holdSlices;
+    if (gControl.witness != nullptr &&
+        gControl.holdSlices == gControl.confirmAfterHoldSlices) {
+      rawOut("[mr-event] ConfirmWitness -1\n");
+      gControl.witness->confirmRelease();
+    }
+    if (gControl.holdSlices % 20 == 0) {
+      rawOut("[mr-event] HoldSlice " + std::to_string(gControl.holdSlices) +
+             "\n");
+    }
+    if (gControl.blockAfterCompletion) {
+      gControl.releaseCompletion.store(true);
+    }
+  }
+}
+
+void onWorkerCreated(PoseLaneWorker& worker, void*) {
+  gControl.worker = &worker;
+  if (gControl.joinFault) {
+    worker.testOnlyInjectNextJoinFault(
+        PoseLaneWorker::JoinFault::NativeJoinFailure);
+  }
+  if (gControl.blockAfterCompletion) {
+    worker.testOnlyInstallHook([](PoseLaneTestPoint point,
+                                  const PoseLaneTestContext&) {
+      if (point == PoseLaneTestPoint::AfterCompletion) {
+        rawOut("[mr-event] PoseCompletionBlocked -1\n");
+        const auto deadline = Clock::now() + milliseconds(kWaitMs);
+        while (!gControl.releaseCompletion.load() && Clock::now() < deadline) {
+          std::this_thread::sleep_for(milliseconds(1));
+        }
+      }
+    });
+  }
+}
+
+// The Face lane: a real contained HelperProcessSession (synthetic helper,
+// frame transport) behind the existing TrackingBackend interface. The frame
+// it exchanges is the same immutable FrameRef the coordinator offers to Pose
+// (handed over by the capture fixture). Optionally performs one replacement
+// launch (#589 shape) with armed faults.
+FrameRef gFaceFrame;  // capture thread only (the coordinator thread)
+
+class SessionFace final : public TrackingBackend {
+ public:
+  explicit SessionFace(std::optional<HelperSessionConfig> config)
+      : config_(std::move(config)) {}
+
+  bool start() override {
+    ++starts;
+    if (!config_) return false;
+    session_ = std::make_unique<HelperProcessSession>(*config_, 1);
+    return session_->start();
+  }
+  void stop() override {
+    ++stops;
+    if (session_) session_->stop();
+  }
+  TrackingSample track(const PreprocessedFrame& frame) override {
+    const long long index = frame.cameraFrame.sequenceNumber;
+    FrameRef captured = std::move(gFaceFrame);
+    if (index == replaceAtFrame && session_) {
+      session_->stop();
+      if (replacementUnverified) {
+        armUnverifiedMembership(CleanupLane::Face);
+        test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+      }
+      session_ = std::make_unique<HelperProcessSession>(*config_, 2);
+      replacementStarted = session_->start();
+      replacementIntegrity = session_->launchIntegrity();
+      replacementPolicy = config_->launchContainment;
+    }
+    TrackingSample sample{};
+    sample.timestampMs = frame.cameraFrame.timestampMs;
+    sample.status = TrackingStatus::Lost;
+    if (session_ && captured) {
+      FramePixelView view;
+      view.data = captured->pixels();
+      view.width = captured->width();
+      view.height = captured->height();
+      const auto began = Clock::now();
+      const HelperTrackOutcome out =
+          session_->trackWithFrame(captured->legacyTimestampMs(), view);
+      const auto took = Clock::now() - began;
+      if (took > maxTrack) maxTrack = took;
+      if (out.ok) {
+        ++faceOk;
+        sample.status = TrackingStatus::Tracking;
+        sample.confidence = 1.0;
+      }
+    }
+    return sample;
+  }
+  const FaceDetectionDiagnostics& lastDetectionDiagnostics() const override {
+    return diagnostics_;
+  }
+
+  int starts = 0;
+  int stops = 0;
+  long long faceOk = 0;
+  Clock::duration maxTrack{};
+  long long replaceAtFrame = -1;
+  bool replacementUnverified = false;
+  bool replacementStarted = false;
+  HelperLaunchIntegrity replacementIntegrity = HelperLaunchIntegrity::NotContained;
+  HelperLaunchContainment replacementPolicy = HelperLaunchContainment::None;
+
+ private:
+  std::optional<HelperSessionConfig> config_;
+  std::unique_ptr<HelperProcessSession> session_;
+  FaceDetectionDiagnostics diagnostics_{};
+};
+
+class SyntheticCapture final : public CoordinatorCaptureSource {
+ public:
+  bool start() override {
+    ++starts;
+    return startOk;
+  }
+  bool next(CoordinatorFrame& out) override {
+    if (failAtFrame >= 0 && produced == failAtFrame) return false;
+    if (periodMs > 0) std::this_thread::sleep_for(milliseconds(periodMs));
+    const long long index = produced++;
+    out.preprocessed.cameraFrame.sequenceNumber = static_cast<int>(index);
+    out.preprocessed.cameraFrame.timestampMs = 1000 + index * 16;
+    out.preprocessed.cameraFrame.width = static_cast<int>(kFrameWidth);
+    out.preprocessed.cameraFrame.height = static_cast<int>(kFrameHeight);
+    out.preprocessed.cameraFrame.nominalFps = 60.0;
+    out.preprocessed.width = static_cast<int>(kFrameWidth);
+    out.preprocessed.height = static_cast<int>(kFrameHeight);
+    out.frame = makeFrame(static_cast<std::uint64_t>(index) + 1,
+                          7000000 + index);
+    gFaceFrame = out.frame;  // the same immutable frame for Face
+    return true;
+  }
+  void stop() override {
+    ++stops;
+    if (exhaustBudgetInStop) exhaustBudget();  // "blocked past the deadline"
+  }
+
+  bool startOk = true;
+  long long failAtFrame = -1;
+  int periodMs = 0;
+  bool exhaustBudgetInStop = false;
+  int starts = 0;
+  int stops = 0;
+  long long produced = 0;
+};
+
+struct RunSetup {
+  const char* poseScript = kScriptNormal;
+  bool faceValid = true;
+  int frames = 20;
+  bool poseUnverified = false;  // compromise on the Pose launch
+};
+
+struct RunResult {
+  int status = -1;
+  std::vector<std::string> lines;
+  std::string err;
+};
+
+bool allLinesComplete(const std::vector<std::string>& lines) {
+  for (const std::string& line : lines) {
+    if (line.empty() || line.front() != '{' || line.back() != '}') {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<std::string> splitLines(const std::string& text) {
+  std::vector<std::string> lines;
+  std::string current;
+  for (const char ch : text) {
+    if (ch == '\n') {
+      lines.push_back(current);
+      current.clear();
+    } else {
+      current.push_back(ch);
+    }
+  }
+  expect(current.empty(), "output: no partial trailing line");
+  return lines;
+}
+
+std::optional<ContainmentDecision> gDecision;
+
+RunResult runCoordinator(const RunSetup& setup, SessionFace& face,
+                         SyntheticCapture& capture,
+                         const std::optional<HelperSessionConfig>& pose) {
+  std::ostringstream out;
+  std::ostringstream err;
+  MultiRegionCoordinatorInputs inputs;
+  inputs.decision = &*gDecision;
+  inputs.capture = &capture;
+  inputs.face = &face;
+  inputs.faceBackendLabel = "synthetic-face";
+  inputs.cameraSourceLabel = "synthetic";
+  if (pose) inputs.poseRouteConfig = *pose;
+  inputs.out = &out;
+  inputs.err = &err;
+  MultiRegionCoordinatorOptions options;
+  options.frameCount = setup.frames;
+  options.stopFlag = &gControl.stop;
+  seam::install(&onPoint, nullptr, &controlledClock, nullptr,
+                &onWorkerCreated);
+  if (setup.poseUnverified) {
+    armUnverifiedMembership(CleanupLane::UpperBody);
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::UpperBody);
+  }
+  RunResult result;
+  result.status = runMultiRegionCoordinator(inputs, options);
+  result.lines = splitLines(out.str());
+  result.err = err.str();
+  return result;
+}
+
+std::optional<HelperSessionConfig> containedFaceConfig() {
+  return gDecision->authorizeLaunch(plainFaceConfig(true));
+}
+
+std::size_t indexOf(seam::Point point) {
+  for (std::size_t i = 0; i < gControl.points.size(); ++i) {
+    if (gControl.points[i] == point) return i;
+  }
+  return static_cast<std::size_t>(-1);
+}
+
+bool reached(seam::Point point) {
+  return indexOf(point) != static_cast<std::size_t>(-1);
+}
+
+std::string countsText(const RunResult& r) {
+  const seam::Counters c = seam::counters();
+  return "status=" + std::to_string(r.status) +
+         " lines=" + std::to_string(r.lines.size()) +
+         " admitted=" + std::to_string(c.framesAdmitted) +
+         " faceExchanges=" + std::to_string(c.faceExchanges) +
+         " poseOffers=" + std::to_string(c.poseOffers) +
+         " framesPeak=" + std::to_string(gFramesPeak.load());
+}
+
+bool setupIntegrated(const char* name) {
+  if (!hostHasContainment()) return false;
+  gDecision = establishContained();
+  expect(gDecision.has_value(), std::string(name) + ": Contained decision");
+  return gDecision.has_value();
+}
+
+// Test 50 / T-R2-01-3 / T-F05-3 / flag-on v1 equality.
+int caseStartupOrder() {
+  const char* name = "startup-order";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 5;
+  RunSetup setup;
+  const RunResult r = runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  expect(r.status == 0, "startup: normal completion returns 0");
+  expect(indexOf(seam::Point::FaceStartReturned) <
+                 indexOf(seam::Point::PoseStarted) &&
+             indexOf(seam::Point::PoseStarted) <
+                 indexOf(seam::Point::CameraStarted) &&
+             indexOf(seam::Point::CameraStarted) <
+                 indexOf(seam::Point::IterationBoundary),
+         "startup: Face start -> Pose worker -> camera -> capture");
+  expect(face.starts == 1 && capture.starts == 1 && face.stops == 1 &&
+             capture.stops == 1,
+         "startup: one start and one stop per lane");
+  expect(static_cast<int>(r.lines.size()) == setup.frames &&
+             allLinesComplete(r.lines),
+         "startup: one complete v1 line per captured frame");
+  expect(face.faceOk == setup.frames,
+         "startup: one synchronous Face exchange per frame");
+  // Flag-on v1 equality: every line is exactly what the v1 writer produces
+  // for the Face sample (no added field).
+  for (const std::string& line : r.lines) {
+    expect(line.find("upperBody") == std::string::npos &&
+               line.find("integrity") == std::string::npos &&
+               line.find("\"schemaVersion\":1") != std::string::npos,
+           "startup: MotionFrame v1 only, no new public field");
+  }
+  expect(gFramesPeak.load() <= 3, "capture: at most three live CapturedFrames");
+  const seam::Counters c = seam::counters();
+  expect(c.poseOffers == setup.frames && c.faceExchanges == setup.frames,
+         "capture: the same frame is offered to Pose after each Face exchange");
+  expect(reached(seam::Point::C3Joined) && reached(seam::Point::NormalReturn) &&
+             !reached(seam::Point::HoldEnter) && !reached(seam::Point::FastExit),
+         "shutdown: confirmed join, normal return, no hold");
+  expect(indexOf(seam::Point::C0Done) < indexOf(seam::Point::C1) &&
+             indexOf(seam::Point::C1) < indexOf(seam::Point::CameraStopReturned) &&
+             indexOf(seam::Point::CameraStopReturned) < indexOf(seam::Point::C2) &&
+             indexOf(seam::Point::C2) < indexOf(seam::Point::FaceStopReturned) &&
+             indexOf(seam::Point::FaceStopReturned) < indexOf(seam::Point::C3),
+         "shutdown: C0 -> C1 -> camera stop -> C2 -> Face stop -> C3");
+  expect(integrityIntact() && integrity_seam::snapshot().exitAdmitted,
+         "startup: EE admitted with P intact");
+  return report(name, countsText(r));
+}
+
+int caseFaceStartFailure() {
+  const char* name = "face-start-failure";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(std::nullopt);
+  SyntheticCapture capture;
+  const RunResult r = runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  expect(r.status == 1, "face-start: exit 1");
+  expect(capture.starts == 0 && !reached(seam::Point::PoseStarted),
+         "face-start: no Pose worker and no camera after a Face failure");
+  expect(r.lines.empty(), "face-start: no MotionFrame");
+  expect(r.err == "Failed to start tracking backend: synthetic-face.\n",
+         "face-start: the existing fixed diagnostic");
+  return report(name, countsText(r));
+}
+
+int caseCameraStartFailure() {
+  const char* name = "camera-start-failure";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.startOk = false;
+  const RunResult r = runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  expect(r.status == 1 && r.lines.empty(), "camera-start: exit 1, no output");
+  expect(capture.stops == 0 && face.stops == 1,
+         "camera-start: Face stopped, the unstarted camera not stopped");
+  expect(reached(seam::Point::C3Joined) && reached(seam::Point::NormalReturn),
+         "camera-start: the Pose worker is confirmed before return");
+  expect(r.err == "Failed to start local camera source: synthetic.\n",
+         "camera-start: the existing fixed diagnostic");
+  return report(name, countsText(r));
+}
+
+int caseCaptureFailure() {
+  const char* name = "capture-failure";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.failAtFrame = 5;
+  const RunResult r = runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  expect(r.status == 1 && r.lines.size() == 5,
+         "capture-failure: exit 1 after the frames already emitted");
+  expect(capture.stops == 1 && face.stops == 1 &&
+             reached(seam::Point::C3Joined),
+         "capture-failure: ordered shutdown with a confirmed join");
+  return report(name, countsText(r));
+}
+
+// OD-2: an ordinary Pose failure never stops healthy contained Face.
+int casePoseOrdinaryFailure() {
+  const char* name = "pose-ordinary-failure";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  RunSetup setup;
+  setup.frames = 30;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptExitBeforeReady));
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames,
+         "pose-ordinary: Face output continues for every frame");
+  expect(face.faceOk == setup.frames, "pose-ordinary: Face healthy");
+  expect(integrityIntact() && integrity_seam::snapshot().compromisedChildren == 0,
+         "pose-ordinary: an ordinary failure is never a compromise");
+  return report(name, countsText(r));
+}
+
+// Test 52 (Pose path): unverified membership + unresolved release on the Pose
+// launch.
+int casePoseCompromise() {
+  const char* name = "pose-compromise";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  RunSetup setup;
+  setup.frames = 200;
+  setup.poseUnverified = true;
+  const RunResult r = runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(r.status == 1, "pose-compromise: exit 1");
+  expect(!integrityIntact() && s.compromisedChildren == 1,
+         "pose-compromise: P stored, one compromised child");
+  expect(gControl.laneTerminalAtC0 ==
+             LaneTerminalOutcome::ContainmentIntegrityFailure,
+         "pose-compromise: the worker latches ContainmentIntegrityFailure "
+         "(never OrdinaryFailure) for its compromised launch");
+  expect(s.releasedChildren == 1 && s.exitAdmitted,
+         "pose-compromise: return only after the child's confirmed release");
+  expect(static_cast<int>(r.lines.size()) < setup.frames &&
+             allLinesComplete(r.lines),
+         "pose-compromise: output stops, no partial line");
+  return report(name, countsText(r));
+}
+
+// Ordinary Pose latch first, later Face compromise (#589 replacement shape):
+// the lane latch never conceals P.
+int caseOrdinaryThenFaceCompromise() {
+  const char* name = "ordinary-then-face-compromise";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  face.replaceAtFrame = 15;
+  face.replacementUnverified = true;
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  RunSetup setup;
+  setup.frames = 40;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptExitBeforeReady));
+  expect(gControl.laneTerminalAtC0 == LaneTerminalOutcome::OrdinaryFailure,
+         "face-compromise: the Pose lane latched OrdinaryFailure first");
+  expect(face.replacementIntegrity == HelperLaunchIntegrity::UnverifiedUnresolved,
+         "face-compromise: the replacement is classified unresolved");
+  expect(face.replacementPolicy == *gDecision->launchContainment(),
+         "face-compromise: the replacement keeps the decided policy");
+  expect(!integrityIntact(), "face-compromise: P stored");
+  expect(r.lines.size() == 15u,
+         "face-compromise: the affected frame and every later frame are "
+         "suppressed despite the earlier ordinary Pose latch");
+  expect(r.status == 1 && integrity_seam::snapshot().releasedChildren == 1,
+         "face-compromise: exit 1 after confirmed release");
+  return report(name, countsText(r));
+}
+
+// Test 61 (E6-D portion): P stored at each of six publication positions.
+int caseLpInt(seam::Point position, const char* name, bool frameWritten) {
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  RunSetup setup;
+  setup.frames = 20;
+  gControl.injectAt = position;
+  gControl.injectFrame = 7;
+  gControl.confirmAfterHoldSlices = 3;
+  const RunResult r = runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  const seam::Counters c = seam::counters();
+  expect(gControl.injected, std::string(name) + ": injected");
+  expect(allLinesComplete(r.lines), std::string(name) + ": no line aborted");
+  expect(r.lines.size() == (frameWritten ? 8u : 7u),
+         std::string(name) + ": frames 0-6 written; frame 7 " +
+             (frameWritten ? "completes (admitted before the store)"
+                           : "is discarded"));
+  expect(gControl.writtenAfterInject <= 1,
+         std::string(name) + ": at most one admitted frame completes after "
+                             "the store");
+  expect(c.framesAdmitted == static_cast<long long>(r.lines.size()),
+         std::string(name) + ": admitted == written");
+  expect(r.status == 1 && reached(seam::Point::HoldEnter) &&
+             indexOf(seam::Point::HoldExit) < indexOf(seam::Point::NormalReturn),
+         std::string(name) + ": EE false holds, then returns 1 after release");
+  return report(name, countsText(r));
+}
+
+// Ownership hold that never confirms: the process must stay alive (the
+// checker's watchdog ends it and observes the hold).
+int caseHoldForever() {
+  const char* name = "hold-forever";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  std::atexit(&atexitWitness);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  RunSetup setup;
+  setup.frames = 10;
+  gControl.injectAt = seam::Point::WriteBeforeP1;
+  gControl.injectFrame = 3;
+  gControl.confirmAfterHoldSlices = -1;
+  runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  expect(false, "hold-forever: the coordinator returned without release");
+  return report(name, "returned");
+}
+
+// Shutdown: deadline exhausted at the given point with EE true -> fast exit.
+int caseDeadline(const char* name, seam::Point exhaustAt, bool compromise,
+                 const char* poseScript, bool stallCamera, bool fillStderr) {
+  if (!setupIntegrated(name)) return notApplicable(name);
+  std::atexit(&atexitWitness);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.exhaustBudgetInStop = stallCamera;
+  capture.periodMs = 5;
+  RunSetup setup;
+  setup.frames = 1000000;
+  gControl.stopAtFrame = 5;
+  gControl.stopWhenPoseAvailable = true;
+  if (!stallCamera) gControl.exhaustBudgetAt = exhaustAt;
+  if (compromise) {
+    gControl.injectAt = seam::Point::ShutdownT0;
+    gControl.confirmAfterHoldSlices = 4;
+  }
+  if (fillStderr) {
+#ifdef _WIN32
+    HANDLE readEnd = nullptr;
+    HANDLE writeEnd = nullptr;
+    if (CreatePipe(&readEnd, &writeEnd, nullptr, 4096)) {
+      SetStdHandle(STD_ERROR_HANDLE, writeEnd);
+      DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+      SetNamedPipeHandleState(writeEnd, &mode, nullptr, nullptr);
+      char block[512];
+      std::memset(block, 'x', sizeof(block));
+      for (int i = 0; i < 4096; ++i) {
+        DWORD written = 0;
+        if (!WriteFile(writeEnd, block, sizeof(block), &written, nullptr) ||
+            written == 0) {
+          break;
+        }
+      }
+      mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+      SetNamedPipeHandleState(writeEnd, &mode, nullptr, nullptr);
+      rawOut("[mr-event] StderrFull -1\n");
+    }
+#else
+    int fds[2];
+    if (pipe(fds) == 0) {
+      dup2(fds[1], STDERR_FILENO);
+      const int flags = fcntl(STDERR_FILENO, F_GETFL, 0);
+      fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK);
+      char block[512];
+      std::memset(block, 'x', sizeof(block));
+      while (write(STDERR_FILENO, block, sizeof(block)) > 0) {
+      }
+      fcntl(STDERR_FILENO, F_SETFL, flags);  // blocking again
+      rawOut("[mr-event] StderrFull -1\n");
+    }
+#endif
+  }
+  runCoordinator(setup, face, capture, poseRoute(poseScript));
+  rawOut("[mr-event] Returned -1\n");
+  return report(name, "returned");
+}
+
+int caseJoinFault(const char* name, bool joinFault, bool blockCompletion) {
+  if (!setupIntegrated(name)) return notApplicable(name);
+  std::atexit(&atexitWitness);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 5;
+  RunSetup setup;
+  setup.frames = 1000000;
+  gControl.stopAtFrame = 5;
+  gControl.stopWhenPoseAvailable = true;
+  gControl.joinFault = joinFault;
+  gControl.blockAfterCompletion = blockCompletion;
+  if (blockCompletion) {
+    // The completion is signaled but the thread is held; the remaining
+    // budget is exhausted at C3, so the join cannot confirm termination.
+    gControl.exhaustBudgetAt = seam::Point::C3;
+  }
+  runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  rawOut("[mr-event] Returned -1\n");
+  return report(name, "returned");
+}
+
+// Concurrent Pose startup vs. shutdown with a late compromise classification.
+int caseLateClassification() {
+  const char* name = "late-classification";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  RunSetup setup;
+  setup.frames = 1000;
+  setup.poseUnverified = true;
+#ifndef _WIN32
+  test_seam::setNextPreExecStall(300, CleanupLane::UpperBody);
+#endif
+  gControl.stopAtFrame = 0;  // stop observed while the Pose launch is in flight
+  const RunResult r = runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(s.compromisedChildren == 1 && s.releasedChildren == 1,
+         "late: the late compromise is recorded and released before return");
+  expect(s.exitAdmitted && s.launchesInFlight == 0,
+         "late: exit admitted only with no launch in flight");
+  expect(r.status == 1, "late: exit 1");
+  return report(name, countsText(r));
+}
+
+// T-F02-3 / Pose stall: Face never waits for Pose.
+int casePoseStall() {
+  const char* name = "pose-stall";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 10;
+  RunSetup setup;
+  setup.frames = 60;
+  const auto began = Clock::now();
+  const RunResult r = runCoordinator(setup, face, capture, poseRoute(kScriptSlow));
+  const auto loopMs =
+      std::chrono::duration_cast<milliseconds>(Clock::now() - began).count();
+  const seam::Counters c = seam::counters();
+  expect(static_cast<int>(r.lines.size()) == setup.frames &&
+             face.faceOk == setup.frames,
+         "stall: every frame tracked and written");
+  expect(std::chrono::duration_cast<milliseconds>(face.maxTrack).count() <
+             kSlowResultMs,
+         "stall: no Face exchange waited for a Pose result");
+  expect(c.poseOffers == setup.frames,
+         "stall: every frame offered without waiting (gate/mailbox)");
+  expect(gFramesPeak.load() <= 3, "stall: at most three live CapturedFrames");
+  expect(loopMs < static_cast<long long>(setup.frames) * kSlowResultMs / 2,
+         "stall: capture progresses at its own cadence");
+  return report(name, countsText(r) + " loopMs=" + std::to_string(loopMs));
+}
+
+int usage() {
+  std::cerr << "usage: lvk-multi-region-coordinator-smoke <synthetic-helper> "
+               "--case <name>\n";
+  return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 7 && std::string(argv[1]) == "-B") {
+    return runPoseChild(argv);
+  }
+  if (argc != 4 || std::string(argv[2]) != "--case") return usage();
+  gHarness.self = selfExecutablePath();
+  gHarness.syntheticHelper = argv[1];
+  if (gHarness.self.empty()) {
+    std::cerr << kFailPrefix << "fixture: own executable path\n";
+    return 1;
+  }
+  const std::string name = argv[3];
+  using P = seam::Point;
+  using I = HelperLaunchIntegrity;
+  int status = 2;
+  if (name == "activation") status = caseActivation();
+  else if (name == "ee-admission") status = caseEeAdmission();
+  else if (name == "class-verified")
+    status = caseClassification({"class-verified", true, false, false, false,
+                                 false, I::Verified, false});
+  else if (name == "class-not-contained")
+    status = caseClassification({"class-not-contained", false, false, false,
+                                 false, false, I::NotContained, false});
+  else if (name == "class-before-child")
+    status = caseClassification({"class-before-child", true, false, false,
+                                 false, true, I::FailedBeforeChild, false});
+  else if (name == "class-unverified-released")
+    status = caseClassification({"class-unverified-released", true, true,
+                                 false, false, false, I::UnverifiedReleased,
+                                 false});
+  else if (name == "class-unverified-unresolved")
+    status = caseClassification({"class-unverified-unresolved", true, true,
+                                 true, false, false, I::UnverifiedUnresolved,
+                                 true});
+  else if (name == "class-unverified-unknown")
+    status = caseClassification({"class-unverified-unknown", true, true, true,
+                                 true, false, I::UnverifiedUnknown, true});
+  else if (name == "startup-order") status = caseStartupOrder();
+  else if (name == "face-start-failure") status = caseFaceStartFailure();
+  else if (name == "camera-start-failure") status = caseCameraStartFailure();
+  else if (name == "capture-failure") status = caseCaptureFailure();
+  else if (name == "pose-ordinary-failure") status = casePoseOrdinaryFailure();
+  else if (name == "pose-compromise") status = casePoseCompromise();
+  else if (name == "ordinary-then-face-compromise")
+    status = caseOrdinaryThenFaceCompromise();
+  else if (name == "lp-int-before-p1")
+    status = caseLpInt(P::WriteBeforeP1, "lp-int-before-p1", false);
+  else if (name == "lp-int-after-p1")
+    status = caseLpInt(P::WriteAfterP1, "lp-int-after-p1", false);
+  else if (name == "lp-int-after-snapshot")
+    status = caseLpInt(P::WriteAfterSnapshot, "lp-int-after-snapshot", false);
+  else if (name == "lp-int-after-serialize")
+    status = caseLpInt(P::WriteAfterSerialize, "lp-int-after-serialize", false);
+  else if (name == "lp-int-after-p2")
+    status = caseLpInt(P::WriteAfterP2, "lp-int-after-p2", true);
+  else if (name == "lp-int-after-flush")
+    status = caseLpInt(P::WriteAfterFlush, "lp-int-after-flush", true);
+  else if (name == "hold-forever") status = caseHoldForever();
+  else if (name == "deadline-c1")
+    status = caseDeadline("deadline-c1", P::C1, false, kScriptNormal, false, false);
+  else if (name == "deadline-c2-camera-blocked")
+    status = caseDeadline("deadline-c2-camera-blocked", P::C2, false,
+                          kScriptNormal, true, false);
+  else if (name == "deadline-c3-join-timeout")
+    status = caseDeadline("deadline-c3-join-timeout", P::C3, false,
+                          kScriptIgnoreStop, false, false);
+  else if (name == "deadline-full-stderr")
+    status = caseDeadline("deadline-full-stderr", P::C1, false, kScriptNormal,
+                          false, true);
+  else if (name == "ee-false-c1")
+    status = caseDeadline("ee-false-c1", P::C1, true, kScriptNormal, false, false);
+  else if (name == "ee-false-c2")
+    status = caseDeadline("ee-false-c2", P::C2, true, kScriptNormal, false, false);
+  else if (name == "ee-false-c3")
+    status = caseDeadline("ee-false-c3", P::C3, true, kScriptIgnoreStop, false,
+                          false);
+  else if (name == "join-error") status = caseJoinFault("join-error", true, false);
+  else if (name == "completion-not-termination")
+    status = caseJoinFault("completion-not-termination", false, true);
+  else if (name == "late-classification") status = caseLateClassification();
+  else if (name == "pose-stall") status = casePoseStall();
+  else return usage();
+  std::cout.flush();
+  return status;
+}

@@ -440,7 +440,14 @@ void PoseLaneWorker::State::run() noexcept {
 
 void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
   if (!session.start()) {
-    slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
+    // E6-D (Phase D-R2 section 4.3, 6.3): the session's own classification of
+    // this exact launch decides the lane-local kind. For a compromise, start()
+    // already stored the process integrity latch before returning, so P
+    // precedes this lane marking; the lane latch never substitutes for P.
+    slot_.fail(isContainmentCompromise(session.launchIntegrity())
+                   ? LaneFailureKind::ContainmentIntegrityFailure
+                   : LaneFailureKind::OrdinaryFailure,
+               workerCounters_);
     return;
   }
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM

@@ -165,6 +165,16 @@ class FrameHelperTrackingBackend final : public TrackingBackend {
   }
   bool testOnlyHasSession() const { return static_cast<bool>(session_); }
   int testOnlyRemainingRecoveryBudget() const { return recoveryBudget_; }
+  // v0.16.0 Phase E / E6-D: the retained (authorized) policy every
+  // generation is constructed from, and the current generation's own launch
+  // classification (NotContained only for policy None).
+  HelperLaunchContainment testOnlyRetainedContainment() const {
+    return retainedConfig_.launchContainment;
+  }
+  HelperLaunchIntegrity testOnlySessionLaunchIntegrity() const {
+    return session_ ? session_->launchIntegrity()
+                    : HelperLaunchIntegrity::NotContained;
+  }
 #endif
 
  private:
@@ -313,6 +323,12 @@ class MediaPipeFaceLandmarkerHelperTrackingBackend final : public TrackingBacken
   }
   int testOnlyRemainingRecoveryBudget() const {
     return backend_.testOnlyRemainingRecoveryBudget();
+  }
+  HelperLaunchContainment testOnlyRetainedContainment() const {
+    return backend_.testOnlyRetainedContainment();
+  }
+  HelperLaunchIntegrity testOnlySessionLaunchIntegrity() const {
+    return backend_.testOnlySessionLaunchIntegrity();
   }
 
   // Test-target-only fixed enum + forwarder selecting deterministic

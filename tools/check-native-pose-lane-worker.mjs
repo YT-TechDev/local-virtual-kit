@@ -61,6 +61,9 @@ const FILES = {
 const TARGET = "lvk-pose-lane-worker-smoke";
 const TARGET_SOURCES = [
   "src/captured_frame.cpp",
+  // E6-D: the containment integrity latch (helper_process_session.cpp's
+  // classification records into it).
+  "src/containment_integrity.cpp",
   "src/containment_setup.cpp",
   "src/helper_frame_packet.cpp",
   "src/helper_message.cpp",
@@ -465,15 +468,18 @@ const MUTATIONS = {
       },
     ],
   },
+  // E6-D: the production target compiles the worker only together with its
+  // sole production owner, the coordinator.
   MW14: {
-    property: "the production tracker target does not compile the worker",
+    property:
+      "the production tracker target compiles the worker only with the coordinator",
     static: "PW04",
     edits: [
       {
         file: FILES.cmake,
-        find: "  src/helper_tracking_result.cpp\n  src/main.cpp\n",
+        find: "  # decision, which the empty compiled qualified-platform set never yields.\n  src/multi_region_coordinator.cpp\n",
         replace:
-          "  src/helper_tracking_result.cpp\n  src/pose_lane_worker.cpp\n  src/main.cpp\n",
+          "  # decision, which the empty compiled qualified-platform set never yields.\n",
       },
     ],
   },
@@ -758,7 +764,16 @@ function runStatic(root) {
       ...cmake.matchAll(/add_executable\(\s*([A-Za-z0-9_-]+)([^)]*)\)/g),
     ]
       .filter((m) => m[2].includes("src/pose_lane_worker.cpp"))
-      .map((m) => m[1]);
+      .map((m) => m[1])
+      .sort();
+    // E6-D: besides this qualification target, only the coordinator's
+    // targets compile the worker (lvk-tracker-core only together with
+    // multi_region_coordinator.cpp; see PW04).
+    const expectedWorkerTargets = [
+      TARGET,
+      "lvk-multi-region-coordinator-smoke",
+      "lvk-tracker-core",
+    ].sort();
     const zNow = cmake.match(
       /foreach\(lvk_child_path_target IN ITEMS\n([\s\S]*?)\)\n/,
     );
@@ -767,7 +782,8 @@ function runStatic(root) {
       "qualification-target",
       JSON.stringify([...sources].sort()) ===
         JSON.stringify([...TARGET_SOURCES].sort()) &&
-        JSON.stringify(workerTargets) === JSON.stringify([TARGET]) &&
+        JSON.stringify(workerTargets) ===
+          JSON.stringify(expectedWorkerTargets) &&
         cmake.includes(
           `target_compile_definitions(${TARGET} PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)`,
         ) &&
@@ -932,7 +948,17 @@ function runStatic(root) {
   // tracking_backend.cpp are untouched; no qualified-platform set or
   // activation flag exists (E6-D/E6-Q).
   {
-    const allowed = new Set([FILES.header, FILES.source, FILES.smoke]);
+    const allowed = new Set([
+      FILES.header,
+      FILES.source,
+      FILES.smoke,
+      // E6-D: the dormant coordinator (the worker's only production owner)
+      // and its qualification smoke. AL-0 reachability is proven by
+      // tools/check-multi-region-activation.mjs.
+      `${SRC}/multi_region_coordinator.h`,
+      `${SRC}/multi_region_coordinator.cpp`,
+      `${SRC}/multi_region_coordinator_smoke.cpp`,
+    ]);
     const offenders = [];
     for (const dir of [
       "native/tracker-core/src",
@@ -960,7 +986,8 @@ function runStatic(root) {
       "worker-dormant",
       offenders.length === 0 &&
         tracker.length > 0 &&
-        !tracker.includes("pose_lane_worker") &&
+        (!tracker.includes("pose_lane_worker") ||
+          tracker.includes("src/multi_region_coordinator.cpp")) &&
         !/pose_lane_worker|PoseLaneWorker/.test(main + backend) &&
         !/kMultiRegionQualifiedPlatforms|multi-region|LVK_MULTI_REGION|getenv|argv/.test(
           source + header,

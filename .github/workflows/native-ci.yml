@@ -107,6 +107,12 @@ jobs:
       # is built in CI. Same OpenCV-enabled build directory as above.
       - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-captured-frame-opencv-smoke lvk-tracker-core
       - run: native/tracker-core/build-recovery-opencv/lvk-captured-frame-opencv-smoke native/tracker-core/build-recovery-opencv/lvk-synthetic-helper
+      # v0.16.0 Phase E / E6-D: #589 replacement under containment
+      # (T-R2-01-5, T-R2-01-7, test 53 replacement compromise), and the AL-0
+      # activation guard against the OpenCV-enabled production binary.
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement inherit
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement compromise
+      - run: node tools/check-multi-region-activation.mjs native/tracker-core/build-recovery-opencv/lvk-tracker-core
       # E0b-R2 (OD-E0b-R2-04): the OpenCV-only child-path targets.
       - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build-recovery-opencv
 
@@ -692,6 +698,101 @@ jobs:
             cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
             cmake --build "$work/build" --config Release --target lvk-pose-lane-worker-smoke --parallel > /dev/null
             node tools/check-native-pose-lane-worker.mjs "$work/$mbin/lvk-pose-lane-worker-smoke$ext" "$helper" --expect-detected $mutation
+          done
+          after=$(sha256sum $candidate)
+          test "$before" = "$after"
+          git diff --exit-code -- native/tracker-core tools
+          echo "candidate sources unchanged by the negative controls"
+
+  # v0.16.0 Phase E / E6-D (AL-0, dormant): multi-region coordinator and
+  # containment-integrity qualification, plus the AL-0 activation guard.
+  multi-region-coordinator:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      LVK_TSAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
+      LVK_ASAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v4
+      - name: Structural checks and oracle self-test
+        run: |
+          set -euo pipefail
+          node tools/check-multi-region-coordinator.mjs --static
+          node tools/check-multi-region-coordinator.mjs --oracle-self-test
+          node tools/check-multi-region-activation.mjs --static
+      - name: Build
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --target lvk-multi-region-coordinator-smoke lvk-synthetic-helper lvk-tracker-core --parallel
+      - name: Qualification cases, acceptance matrix, and production AL-0 run
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then bin=native/tracker-core/build/Release; ext=.exe; else bin=native/tracker-core/build; ext=; fi
+          node tools/check-multi-region-coordinator.mjs "$bin/lvk-multi-region-coordinator-smoke$ext" "$bin/lvk-synthetic-helper$ext"
+          node tools/check-multi-region-activation.mjs "$bin/lvk-tracker-core$ext"
+      - name: ThreadSanitizer cases (Linux, isolated build directory)
+        if: runner.os == 'Linux'
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -euo pipefail
+          # Ubuntu runner kernels use 32 bits of mmap randomization, which
+          # the ThreadSanitizer runtime does not support (runner VM only).
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          cmake -S native/tracker-core -B native/tracker-core/build-tsan -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON "-DCMAKE_CXX_FLAGS=$LVK_TSAN_FLAGS" "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"
+          cmake --build native/tracker-core/build-tsan --target lvk-multi-region-coordinator-smoke --parallel
+          nm native/tracker-core/build-tsan/lvk-multi-region-coordinator-smoke | grep -q '__tsan_init'
+          node tools/check-multi-region-coordinator.mjs native/tracker-core/build-tsan/lvk-multi-region-coordinator-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+      - name: ASan/UBSan cases (Linux, isolated build directory)
+        if: runner.os == 'Linux'
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1:detect_stack_use_after_return=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build-asan -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON "-DCMAKE_CXX_FLAGS=$LVK_ASAN_FLAGS" "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+          cmake --build native/tracker-core/build-asan --target lvk-multi-region-coordinator-smoke --parallel
+          nm native/tracker-core/build-asan/lvk-multi-region-coordinator-smoke | grep -q '__asan_init'
+          nm native/tracker-core/build-asan/lvk-multi-region-coordinator-smoke | grep -q '__ubsan_handle_'
+          node tools/check-multi-region-coordinator.mjs native/tracker-core/build-asan/lvk-multi-region-coordinator-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+      - name: Negative controls (isolated copies)
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin=native/tracker-core/build/Release; ext=.exe; mbin=build/Release
+            # GNU tar (Git Bash) reads "D:..." as a remote host: use the POSIX form.
+            tmp="$(cygpath -u "$RUNNER_TEMP")"
+          else
+            bin=native/tracker-core/build; ext=; mbin=build; tmp="$RUNNER_TEMP"
+          fi
+          helper="$bin/lvk-synthetic-helper$ext"
+          candidate="native/tracker-core/src/multi_region_coordinator.cpp native/tracker-core/src/multi_region_coordinator.h native/tracker-core/src/multi_region_coordinator_smoke.cpp native/tracker-core/src/containment_integrity.cpp native/tracker-core/src/helper_process_session.cpp native/tracker-core/src/pose_lane_worker.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-multi-region-coordinator.mjs tools/check-multi-region-activation.mjs"
+          before=$(sha256sum $candidate)
+          for mutation in MA01 MA02 MA03 MA04 MA05 MA06; do
+            work="$tmp/multi-region-activation-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-multi-region-activation.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-multi-region-activation.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
+          done
+          for mutation in MR01 MR02 MR03 MR04 MR05 MR06 MR07 MR08 MR09 MR10 MR11 MR12 MR13 MR14 MR15 MR16 MR17 MR18; do
+            work="$tmp/multi-region-coordinator-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-multi-region-coordinator.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-multi-region-coordinator.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
+            # Structural-only controls (startup order, thread, fast-exit gate).
+            if [ "$mutation" = MR16 ] || [ "$mutation" = MR17 ] || [ "$mutation" = MR18 ]; then continue; fi
+            cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+            cmake --build "$work/build" --config Release --target lvk-multi-region-coordinator-smoke --parallel > /dev/null
+            node tools/check-multi-region-coordinator.mjs "$work/$mbin/lvk-multi-region-coordinator-smoke$ext" "$helper" --expect-detected $mutation
           done
           after=$(sha256sum $candidate)
           test "$before" = "$after"

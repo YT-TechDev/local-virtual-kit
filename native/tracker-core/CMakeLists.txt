@@ -53,12 +53,14 @@ endif()
 add_executable(lvk-tracker-core
   src/camera_source.cpp
   src/captured_frame.cpp
+  src/containment_setup.cpp
   src/face_detector.cpp
   src/face_tracking_pipeline.cpp
   src/frame_preprocessor.cpp
   src/helper_frame_packet.cpp
   src/helper_message.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
   src/helper_process_supervisor.cpp
   src/helper_runtime_smoke.cpp
@@ -66,6 +68,12 @@ add_executable(lvk-tracker-core
   src/main.cpp
   src/mediapipe_helper_route_config.cpp
   src/motion_frame_writer.cpp
+  # v0.16.0 Phase E / E6-D, dormant at AL-0: the multi-region coordinator
+  # and the E3/E5 sources it composes. Reachable only through a Contained
+  # decision, which the empty compiled qualified-platform set never yields.
+  src/multi_region_coordinator.cpp
+  src/pose_lane_worker.cpp
+  src/region_fusion.cpp
   src/tracker.cpp
   src/tracking_backend.cpp
   src/tracking_sample_factory.cpp
@@ -413,6 +421,7 @@ add_executable(lvk-helper-frame-transport-smoke
   src/helper_frame_transport_smoke.cpp
   src/helper_message.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
 )
 
@@ -437,6 +446,7 @@ add_executable(lvk-helper-posix-launch-smoke
   src/helper_message.cpp
   src/helper_posix_launch_smoke.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
   src/mediapipe_helper_route_config.cpp
 )
@@ -460,6 +470,7 @@ if(WIN32)
     src/helper_frame_packet.cpp
     src/helper_message.cpp
     src/helper_process_cleanup_registry.cpp
+    src/containment_integrity.cpp
     src/helper_process_session.cpp
     src/helper_windows_job_smoke.cpp
   )
@@ -483,6 +494,7 @@ add_executable(lvk-helper-containment-setup-smoke
   src/helper_frame_packet.cpp
   src/helper_message.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
 )
 
@@ -500,6 +512,7 @@ endif()
 add_executable(lvk-helper-cleanup-lane-smoke
   src/helper_cleanup_lane_smoke.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
 )
 
 target_compile_features(lvk-helper-cleanup-lane-smoke PRIVATE cxx_std_17)
@@ -543,6 +556,7 @@ add_executable(lvk-mediapipe-helper-frame-bridge-smoke
   src/helper_frame_packet.cpp
   src/helper_message.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
   src/mediapipe_helper_route_config.cpp
   src/mediapipe_helper_frame_bridge_smoke.cpp
@@ -573,6 +587,7 @@ add_executable(lvk-tracking-backend-terminal-failure-smoke
   src/helper_frame_packet.cpp
   src/helper_message.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
   src/helper_tracking_result.cpp
   src/tracking_backend.cpp
@@ -609,11 +624,13 @@ endif()
 if(LVK_HAS_OPENCV_CAMERA)
   add_executable(lvk-tracking-backend-result-timeout-recovery-smoke
     src/captured_frame.cpp
+    src/containment_setup.cpp
     src/face_tracking_pipeline.cpp
     src/frame_preprocessor.cpp
     src/helper_frame_packet.cpp
     src/helper_message.cpp
     src/helper_process_cleanup_registry.cpp
+    src/containment_integrity.cpp
     src/helper_process_session.cpp
     src/helper_tracking_result.cpp
     src/tracking_backend.cpp
@@ -785,6 +802,7 @@ if(LVK_HAS_OPENCV_CAMERA)
     src/helper_frame_packet.cpp
     src/helper_message.cpp
     src/helper_process_cleanup_registry.cpp
+    src/containment_integrity.cpp
     src/helper_process_session.cpp
     src/helper_tracking_result.cpp
     src/motion_frame_writer.cpp
@@ -844,6 +862,7 @@ add_executable(lvk-helper-pose-session-smoke
   src/helper_message.cpp
   src/helper_pose_session_smoke.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
   src/mediapipe_helper_route_config.cpp
 )
@@ -875,6 +894,7 @@ add_executable(lvk-pose-lane-worker-smoke
   src/helper_frame_packet.cpp
   src/helper_message.cpp
   src/helper_process_cleanup_registry.cpp
+  src/containment_integrity.cpp
   src/helper_process_session.cpp
   src/mediapipe_helper_route_config.cpp
   src/pose_lane_worker.cpp
@@ -892,6 +912,42 @@ if(MSVC)
   target_compile_options(lvk-pose-lane-worker-smoke PRIVATE /W4)
 else()
   target_compile_options(lvk-pose-lane-worker-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# v0.16.0 Phase E / E6-D (dormant, AL-0): multi-region coordinator and
+# containment-integrity qualification. Composes the real E0d decision, E1
+# frames, E3/E5 Pose worker, contained sessions, the cleanup registry, the
+# integrity latch, and the coordinator's write-admission and shutdown paths
+# with a synthetic Face helper and a self-exec synthetic Pose child. The
+# lifecycle test seam is enabled for this target only (never for
+# lvk-tracker-core). See tools/check-multi-region-coordinator.mjs.
+add_executable(lvk-multi-region-coordinator-smoke
+  src/captured_frame.cpp
+  src/containment_integrity.cpp
+  src/containment_setup.cpp
+  src/helper_frame_packet.cpp
+  src/helper_message.cpp
+  src/helper_process_cleanup_registry.cpp
+  src/helper_process_session.cpp
+  src/mediapipe_helper_route_config.cpp
+  src/motion_frame_writer.cpp
+  src/multi_region_coordinator.cpp
+  src/multi_region_coordinator_smoke.cpp
+  src/pose_lane_worker.cpp
+  src/region_fusion.cpp
+)
+
+target_compile_features(lvk-multi-region-coordinator-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-multi-region-coordinator-smoke PRIVATE Threads::Threads)
+target_compile_definitions(lvk-multi-region-coordinator-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+# Runtime-only dependency: the Face lane launches lvk-synthetic-helper. The
+# Pose route's library path is compared as text only (never loaded).
+add_dependencies(lvk-multi-region-coordinator-smoke lvk-synthetic-helper)
+
+if(MSVC)
+  target_compile_options(lvk-multi-region-coordinator-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-multi-region-coordinator-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): explicit immediate binding for
@@ -915,6 +971,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       lvk-helper-pose-session-smoke
       lvk-helper-containment-setup-smoke
       lvk-pose-lane-worker-smoke
+      lvk-multi-region-coordinator-smoke
       # E0c-W: Windows-only target (never defined on Linux; skipped by the
       # if(TARGET) guard). Listed so the list keeps equal to the set of
       # executables compiling helper_process_session.cpp.

@@ -1,9 +1,11 @@
 #include "camera_source.h"
+#include "containment_setup.h"
 #include "face_detector.h"
 #include "frame_preprocessor.h"
 #include "helper_runtime_smoke.h"
 #include "mediapipe_helper_route_config.h"
 #include "motion_frame_writer.h"
+#include "multi_region_coordinator.h"
 #include "tracker.h"
 #include "tracking_backend.h"
 
@@ -88,7 +90,26 @@ struct TrackerOptions {
       lvk::tracker::HelperRuntimeSmokeCase::Normal;
   bool helperRuntimeSmokeCaseSet = false;
   std::string faceCascadePath;
+  // v0.16.0 Phase E / E6-D (dormant, AL-0): the development-only multi-region
+  // request and its private Pose route values. Recognized only when
+  // --dev-multi-region is present on the command line; every other parse is
+  // unchanged. Undocumented in --help (flag-off output stays identical).
+  bool devMultiRegion = false;
+  std::optional<std::string> devPoseHelperScriptPath;
+  std::optional<std::string> devPoseModelAssetPath;
 };
+
+constexpr const char *kDevMultiRegionFlag = "--dev-multi-region";
+
+// E6-D: a lexical scan only; no value is interpreted here.
+bool requestsDevMultiRegion(int argc, char *argv[]) {
+  for (int argIndex = 1; argIndex < argc; ++argIndex) {
+    if (std::string(argv[argIndex]) == kDevMultiRegionFlag) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool parseFrameCount(const std::string &value, int &frameCount) {
   char *end = nullptr;
@@ -355,8 +376,29 @@ void writePipelineStatus(
 }
 
 bool parseTrackerOptions(int argc, char *argv[], TrackerOptions &options) {
+  const bool devMultiRegionRequested = requestsDevMultiRegion(argc, argv);
   for (int argIndex = 1; argIndex < argc; ++argIndex) {
     const std::string argument = argv[argIndex];
+
+    if (devMultiRegionRequested) {
+      if (argument == kDevMultiRegionFlag) {
+        options.devMultiRegion = true;
+        continue;
+      }
+      if (argument == "--dev-pose-helper-script" ||
+          argument == "--dev-pose-model-asset") {
+        if (argIndex + 1 >= argc) {
+          std::cerr << "Missing value for " << argument << ".\n";
+          return false;
+        }
+        (argument == "--dev-pose-helper-script"
+             ? options.devPoseHelperScriptPath
+             : options.devPoseModelAssetPath) =
+            std::string(argv[argIndex + 1]);
+        ++argIndex;
+        continue;
+      }
+    }
 
     if (argument == "--realtime") {
       options.realtime = true;
@@ -930,11 +972,111 @@ void paceNextFrame(std::chrono::steady_clock::time_point &nextFrameTime,
   std::this_thread::sleep_until(nextFrameTime);
 }
 
+// v0.16.0 Phase E / E6-D: contained multi-region execution. Reached only
+// with a Contained decision, which AL-0 never produces (the compiled
+// qualified-platform set is empty). Every requirement is checked before any
+// helper or camera starts.
+int runDevMultiRegion(int argc, char *argv[],
+                      const lvk::tracker::ContainmentDecision &decision) {
+  TrackerOptions options;
+  if (!parseTrackerOptions(argc, argv, options)) {
+    return 1;
+  }
+#if LVK_HAS_OPENCV_CAMERA
+  const bool routeSupplied =
+      options.trackingBackendName == "mediapipe-face-landmarker" &&
+      options.camera.sourceName == "opencv" &&
+      options.mediapipePythonPath.has_value() &&
+      options.mediapipeHelperScriptPath.has_value() &&
+      options.mediapipeModelAssetPath.has_value() &&
+      options.devPoseHelperScriptPath.has_value() &&
+      options.devPoseModelAssetPath.has_value() &&
+      !options.printRuntimeCapabilities &&
+      options.helperRuntimeSmokePath.empty();
+  std::optional<std::string> nativeFnvLibraryPath =
+      lvk::tracker::resolveMediaPipeHelperNativeFnvLibraryPath();
+  std::optional<lvk::tracker::HelperSessionConfig> faceConfig;
+  std::optional<lvk::tracker::HelperSessionConfig> poseConfig;
+  if (routeSupplied && nativeFnvLibraryPath.has_value()) {
+    lvk::tracker::MediaPipeHelperRouteConfigInput faceInput;
+    faceInput.nativeFnvLibraryPath = *nativeFnvLibraryPath;
+    faceInput.pythonInterpreterPath = *options.mediapipePythonPath;
+    faceInput.helperScriptPath = *options.mediapipeHelperScriptPath;
+    faceInput.modelAssetPath = *options.mediapipeModelAssetPath;
+    if (auto face =
+            lvk::tracker::createMediaPipeHelperRouteConfig(faceInput)) {
+      faceConfig = decision.authorizeLaunch(std::move(*face));
+    }
+    lvk::tracker::MediaPipeHelperRouteConfigInput poseInput;
+    poseInput.nativeFnvLibraryPath = *nativeFnvLibraryPath;
+    poseInput.pythonInterpreterPath = *options.mediapipePythonPath;
+    poseInput.helperScriptPath = *options.devPoseHelperScriptPath;
+    poseInput.modelAssetPath = *options.devPoseModelAssetPath;
+    poseConfig = lvk::tracker::createMediaPipePoseHelperRouteConfig(poseInput);
+  }
+  auto cameraSource = routeSupplied
+                          ? lvk::tracker::createCameraSource(options.camera)
+                          : nullptr;
+  if (!faceConfig.has_value() || !poseConfig.has_value() || !cameraSource) {
+    std::cerr << "--dev-multi-region requires --tracking-backend "
+                 "mediapipe-face-landmarker, --camera-source opencv, valid "
+                 "MediaPipe route values, --dev-pose-helper-script, and "
+                 "--dev-pose-model-asset.\n";
+    return 1;
+  }
+  lvk::tracker::MediaPipeFaceLandmarkerHelperTrackingBackend face(
+      std::move(*faceConfig));
+  const std::unique_ptr<lvk::tracker::CoordinatorCaptureSource> capture =
+      lvk::tracker::createPreparedCoordinatorCapture(*cameraSource);
+  lvk::tracker::MultiRegionCoordinatorInputs inputs;
+  inputs.decision = &decision;
+  inputs.capture = capture.get();
+  inputs.face = &face;
+  inputs.faceBackendLabel = options.trackingBackendName;
+  inputs.cameraSourceLabel = options.camera.sourceName;
+  inputs.poseRouteConfig = std::move(*poseConfig);
+  inputs.out = &std::cout;
+  inputs.err = &std::cerr;
+  lvk::tracker::MultiRegionCoordinatorOptions run;
+  run.frameCount = options.frameCount;
+  run.continuous = options.continuous;
+  run.realtime = options.realtime;
+  run.stopFlag = &gShouldStop;
+  return lvk::tracker::runMultiRegionCoordinator(inputs, run);
+#else
+  static_cast<void>(argc);
+  static_cast<void>(argv);
+  static_cast<void>(decision);
+  std::cerr << "--dev-multi-region requires OpenCV camera support, which is "
+               "not enabled in this build.\n";
+  return 1;
+#endif
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
   std::signal(SIGINT, handleStopSignal);
   std::signal(SIGTERM, handleStopSignal);
+
+  // v0.16.0 Phase E / E6-D activation gate (Phase D-R2 section 3.2, OD-17(b)):
+  // a multi-region request is decided before anything else, from the
+  // compiled qualified-platform set only (no environment, file, or remote
+  // input). At AL-0 the set is empty, so every platform writes the single
+  // fixed diagnostic and exits 1 here: no option is interpreted further, and
+  // no helper, camera, or MotionFrame exists. Without the flag this block is
+  // skipped and the existing startup below is unchanged.
+  if (requestsDevMultiRegion(argc, argv)) {
+    const lvk::tracker::ContainmentDecision decision =
+        lvk::tracker::establishContainmentDecision(
+            lvk::tracker::ContainmentStartupRequest::MultiRegion,
+            lvk::tracker::multiRegionQualificationForHost());
+    if (decision.kind() != lvk::tracker::ContainmentDecisionKind::Contained) {
+      std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\n";
+      return lvk::tracker::kContainmentStartupAbortExitCode;
+    }
+    return runDevMultiRegion(argc, argv, decision);
+  }
 
   if (argc == 2 &&
       (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
