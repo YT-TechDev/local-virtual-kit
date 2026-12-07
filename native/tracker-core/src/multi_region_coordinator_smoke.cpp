@@ -1183,6 +1183,22 @@ class SyntheticCapture final : public CoordinatorCaptureSource {
  public:
   bool start() override {
     ++starts;
+    if (awaitPoseAvailable) {
+      // Fixture precondition (bounded), before any end observation: the
+      // Pose lane's contained launch has been classified and left flight,
+      // so exit admission is decided by the case's own scenario and not by
+      // the helper's READY timing (E6-D-R1: a POSIX launch stays in flight
+      // through READY).
+      const auto deadline = Clock::now() + milliseconds(kWaitMs);
+      while (!(gControl.worker != nullptr &&
+               gControl.worker->statusMirror() == LaneStatus::Available) &&
+             Clock::now() < deadline) {
+        std::this_thread::sleep_for(milliseconds(1));
+      }
+      expect(gControl.worker != nullptr &&
+                 gControl.worker->statusMirror() == LaneStatus::Available,
+             "fixture: the Pose lane is Available before the camera starts");
+    }
     return startOk;
   }
   bool next(CoordinatorFrame& out) override {
@@ -1207,6 +1223,7 @@ class SyntheticCapture final : public CoordinatorCaptureSource {
   }
 
   bool startOk = true;
+  bool awaitPoseAvailable = false;
   long long failAtFrame = -1;
   int periodMs = 0;
   bool exhaustBudgetInStop = false;
@@ -1894,6 +1911,7 @@ int caseT0(const char* name, EndKind kind) {
   SessionFace face(containedFaceConfig());
   SyntheticCapture capture;
   capture.periodMs = 5;
+  capture.awaitPoseAvailable = true;
   RunSetup setup;
   setup.frames = 1000000;
   switch (kind) {
