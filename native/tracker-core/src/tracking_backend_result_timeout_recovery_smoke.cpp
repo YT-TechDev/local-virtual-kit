@@ -39,6 +39,8 @@
 
 #include "tracking_backend.h"
 
+#include "containment_integrity.h"
+#include "containment_setup.h"
 #include "helper_frame_packet.h"
 #include "helper_message.h"
 #include "helper_process_cleanup_registry.h"
@@ -52,6 +54,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1893,6 +1896,164 @@ void testGen1CleanupDeferredRegistryTransfer(const std::string& selfPath) {
 }
 #endif
 
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+// v0.16.0 Phase E / E6-D (Phase D-R2 test 53): the #589 replacement under a
+// Contained decision. Each mode runs in its own process (the E0d decision and
+// the integrity latch are process-wide and final); the default run above is
+// unchanged and never establishes a decision.
+constexpr const char* kContainedModeArg = "--e6d-contained-replacement";
+
+using lvk::tracker::CleanupLane;
+using lvk::tracker::containedExitEligible;
+using lvk::tracker::ContainmentDecision;
+using lvk::tracker::ContainmentDecisionKind;
+using lvk::tracker::ContainmentQualification;
+using lvk::tracker::ContainmentStartupRequest;
+using lvk::tracker::establishContainmentDecision;
+using lvk::tracker::HelperLaunchContainment;
+using lvk::tracker::HelperLaunchIntegrity;
+using lvk::tracker::loadProcessIntegrity;
+using lvk::tracker::ProcessIntegrity;
+namespace test_seam = lvk::tracker::test_seam;
+
+std::optional<HelperSessionConfig> containedChildConfig(
+    const std::string& selfPath) {
+  ContainmentQualification qualification;
+  qualification.platformQualified = true;
+  qualification.platformPrerequisiteMet = true;
+  const ContainmentDecision decision = establishContainmentDecision(
+      ContainmentStartupRequest::MultiRegion, qualification);
+  expect(decision.kind() == ContainmentDecisionKind::Contained,
+         "contained: the qualification decision is Contained");
+  return decision.authorizeLaunch(baseChildConfig(selfPath));
+}
+
+void armReplacementUnverified() {
+#ifdef _WIN32
+  test_seam::setNextWindowsJobMembershipFault(
+      test_seam::WindowsJobMembershipFault::NotInJob, CleanupLane::Face);
+#else
+  test_seam::setNextExecStatusInjectionForLane(
+      test_seam::ExecStatusInjection::Timeout, CleanupLane::Face);
+#endif
+  test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+}
+
+int runContainedReplacement(const std::string& selfPath,
+                            const std::string& mode) {
+  const bool compromise = mode == "compromise";
+  // E6-D-R2: the replacement's start throws at READY; the existing #589
+  // catch contains it (session_ reset, budget spent). Linux: the release is
+  // unconfirmed, so the start() scope guard stored P and the child's witness
+  // before the exception reached that catch. Windows: membership was affirmed
+  // before READY, so P stays intact.
+  const bool exception = mode == "exception";
+  if (!compromise && !exception && mode != "inherit") return 2;
+  const std::optional<HelperSessionConfig> config =
+      containedChildConfig(selfPath);
+  expect(config.has_value() &&
+             config->launchContainment != HelperLaunchContainment::None,
+         "contained: the Face configuration is authorized with a policy");
+  if (!config) return 1;
+  const HelperLaunchContainment policy = config->launchContainment;
+  MediaPipeFaceLandmarkerHelperTrackingBackend backend(*config);
+  expect(backend.start(), "contained: initial Face starts");
+  expect(backend.testOnlySessionLaunchIntegrity() ==
+             HelperLaunchIntegrity::Verified,
+         "contained: initial Face containment verified");
+  {
+    StreamCapture stderrCapture(std::cerr);
+    expect(backend.track(makeValidFrame(1000)).status ==
+               TrackingStatus::Tracking,
+           "contained: gen1 healthy");
+    expect(backend.track(makeValidFrame(kSlowFrameTs)).status ==
+               TrackingStatus::Lost,
+           "contained: gen1 times out");
+  }
+  if (compromise) armReplacementUnverified();
+  if (exception) {
+    test_seam::setNextReadyWaitException(CleanupLane::Face);
+#ifndef _WIN32
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+#endif
+  }
+  TrackingSample replacementFrame{};
+  {
+    StreamCapture stderrCapture(std::cerr);
+    replacementFrame = backend.track(makeValidFrame(1001));
+  }
+  expect(backend.testOnlyRemainingRecoveryBudget() == 0,
+         "contained: exactly one replacement attempt");
+  expect(backend.testOnlyRetainedContainment() == policy,
+         "contained: the replacement inherits the decided policy (no "
+         "downgrade to None)");
+  if (exception) {
+    expect(replacementFrame.status == TrackingStatus::Lost,
+           "contained-exception: the replacement exception is contained by "
+           "the #589 catch; the affected frame falls back to LOST");
+    {
+      StreamCapture stderrCapture(std::cerr);
+      expect(backend.track(makeValidFrame(1002)).status ==
+                 TrackingStatus::Lost,
+             "contained-exception: no second recovery attempt");
+    }
+#ifdef _WIN32
+    expect(loadProcessIntegrity() == ProcessIntegrity::Intact &&
+               containedExitEligible(),
+           "contained-exception: an affirmed replacement's exception keeps P "
+           "intact and EE");
+#else
+    expect(loadProcessIntegrity() == ProcessIntegrity::Compromised,
+           "contained-exception: P is stored before the replacement's "
+           "exception reaches the #589 catch");
+    expect(!containedExitEligible(),
+           "contained-exception: EE false until the replacement child's "
+           "release");
+    pumpRegistryUntilEmptyOrDeadline(20000);
+    expect(containedExitEligible(),
+           "contained-exception: EE after the registry confirms the release");
+#endif
+  } else if (!compromise) {
+    expect(replacementFrame.status == TrackingStatus::Tracking,
+           "contained: the replacement exchanges");
+    expect(backend.testOnlySessionLaunchIntegrity() ==
+               HelperLaunchIntegrity::Verified,
+           "contained: the replacement launch is contained and verified");
+    expect(loadProcessIntegrity() == ProcessIntegrity::Intact,
+           "contained: P intact after a verified replacement");
+  } else {
+    expect(replacementFrame.status == TrackingStatus::Lost,
+           "contained: the affected frame falls back to LOST");
+    expect(backend.testOnlySessionLaunchIntegrity() ==
+               HelperLaunchIntegrity::UnverifiedUnresolved,
+           "contained: replacement verification failure is classified by "
+           "the integrity contract");
+    expect(loadProcessIntegrity() == ProcessIntegrity::Compromised,
+           "contained: P is stored by the replacement launch");
+    {
+      StreamCapture stderrCapture(std::cerr);
+      expect(backend.track(makeValidFrame(1002)).status ==
+                 TrackingStatus::Lost,
+             "contained: no second recovery attempt");
+    }
+    expect(!containedExitEligible(),
+           "contained: EE false until the replacement child's release");
+    pumpRegistryUntilEmptyOrDeadline(20000);
+    expect(containedExitEligible(),
+           "contained: EE after the registry confirms the release");
+  }
+  backend.stop();
+  if (gFailures != 0) {
+    std::cerr << "[recovery-smoke] " << gFailures
+              << " assertion(s) failed.\n";
+    return 1;
+  }
+  std::cout << "tracking-backend contained replacement (" << mode
+            << ") OK\n";
+  return 0;
+}
+#endif
+
 int runTests(const std::string& selfPath) {
   testHealthyBaseline(selfPath);
   testExactOneTimeRecovery(selfPath);
@@ -1931,5 +2092,10 @@ int main(int argc, char** argv) {
   if (argc >= 2 && std::string(argv[1]) == kRecoveryChildArg) {
     return runRecoveryTestChild();
   }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (argc == 3 && std::string(argv[1]) == kContainedModeArg) {
+    return runContainedReplacement(argv[0], argv[2]);
+  }
+#endif
   return runTests(argv[0]);
 }

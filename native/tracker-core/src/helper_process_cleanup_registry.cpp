@@ -1,5 +1,7 @@
 #include "helper_process_cleanup_registry.h"
 
+#include "containment_integrity.h"
+
 #include <algorithm>
 #include <chrono>
 #include <exception>
@@ -36,6 +38,12 @@ std::size_t laneIndex(CleanupLane lane) noexcept {
   return static_cast<std::size_t>(lane);
 }
 }  // namespace
+
+void PendingCleanup::confirmCompromiseWitness() noexcept {
+  if (compromiseWitness_ != nullptr) {
+    compromiseWitness_->confirmRelease();
+  }
+}
 
 RegistryReservation::RegistryReservation(HelperProcessCleanupRegistry& registry,
                                          CleanupLane lane, CleanupKind kind,
@@ -106,6 +114,9 @@ std::size_t HelperProcessCleanupRegistry::pumpLocked(std::optional<CleanupLane> 
       ++it;
       continue;
     }
+    // E6-D: this exact entry's release is confirmed; publish it to the
+    // compromised child's witness (if any) before the entry is erased.
+    it->cleanup->confirmCompromiseWitness();
     auto& account = lanes_[index];
     auto& count = it->kind == CleanupKind::Writer ? account.pendingWriters
                                                  : account.pendingChildren;

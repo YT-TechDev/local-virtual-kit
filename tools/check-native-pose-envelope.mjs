@@ -90,6 +90,9 @@ const privatePoseOwners = new Set([
   // target lvk-pose-lane-worker-smoke) and its qualification smoke.
   "pose_lane_worker.cpp",
   "pose_lane_worker_smoke.cpp",
+  // E6-D: the coordinator qualification smoke (test-only target
+  // lvk-multi-region-coordinator-smoke) self-execs a synthetic Pose child.
+  "multi_region_coordinator_smoke.cpp",
 ]);
 // Production files that must stay Pose-free at AL-0 even if the owner set
 // above ever grows. The route-config header only declares the Pose factory;
@@ -112,6 +115,14 @@ const poseFactoryOwners = new Set([
   // E5: the worker qualification smoke builds its synthetic Pose route with
   // the factory (the worker itself takes an authorized configuration).
   "pose_lane_worker_smoke.cpp",
+  // E6-D: the coordinator qualification smoke, and main.cpp's contained
+  // multi-region branch (runDevMultiRegion), reachable only after the
+  // activation gate yields Contained, which the empty compiled
+  // qualified-platform set never does at AL-0
+  // (tools/check-multi-region-activation.mjs). main.cpp is further limited
+  // to exactly one call inside runDevMultiRegion (checked below).
+  "multi_region_coordinator_smoke.cpp",
+  "main.cpp",
 ]);
 // Electron, Web Preview, and the public protocol package must never name the
 // Pose route factory or the private Pose ready identity.
@@ -156,6 +167,24 @@ function checkPoseFactoryCallers() {
       fail(`${name} calls the Pose route factory (AL-0)`);
     }
     ownersNamingFactory += 1;
+  }
+  {
+    const mainCode = stripCppComments(
+      readFileSync(join(srcRoot, "main.cpp"), "utf8"),
+    );
+    const branchAt = mainCode.indexOf("int runDevMultiRegion(");
+    const mainAt = mainCode.indexOf("int main(");
+    const callAt = mainCode.indexOf(poseFactoryToken);
+    if (
+      mainCode.split(poseFactoryToken).length - 1 !== 1 ||
+      branchAt < 0 ||
+      mainAt < 0 ||
+      !(branchAt < callAt && callAt < mainAt)
+    ) {
+      fail(
+        "main.cpp may name the Pose route factory only once, inside the contained multi-region branch",
+      );
+    }
   }
   if (ownersNamingFactory !== poseFactoryOwners.size) {
     fail(

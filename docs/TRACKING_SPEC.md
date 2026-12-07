@@ -1070,7 +1070,7 @@ Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 an
 
 - One mutex holds the E3 slot (status, record, and terminal outcome together). The atomic `statusMirror` and `terminalOutcomeMirror` are stored inside the critical section and are for gating only.
 - `trySnapshot` uses `try_lock`. It samples the consumption time inside the critical section, never blocks, never re-stamps, and counts contention.
-- The terminal latch is the E3 first-writer-wins `fail()`. The worker records only `OrdinaryFailure` (launch failure, exchange failure, unexpected exception). `ContainmentIntegrityFailure` is kept distinct by the slot but is not classified here: the E6-D integrity classifier and emission authority are not invented. The latch is never reset or overwritten, including by stop.
+- The terminal latch is the E3 first-writer-wins `fail()`. The worker records only `OrdinaryFailure` (launch failure, exchange failure, unexpected exception). `ContainmentIntegrityFailure` is kept distinct by the slot but is not classified here: the E6-D integrity classifier and emission authority are not invented. The latch is never reset or overwritten, including by stop. (E6-D, §19.2: a launch failure the session classifies as a containment compromise now latches `ContainmentIntegrityFailure`; everything else is unchanged.)
 - Cleanup mapping (C-R2 §7.4): `ConfirmedRelease` → `Stopped`, `DeferredRegistryTransfer` → `StopDeferred`, and `Unknown` or `NotApplicable` → `StopUnknown`, never `Stopped`.
 
 ### 18.5 Counters and resources
@@ -1155,3 +1155,123 @@ These cases are component and integrated-unit evidence for E5. They are not coor
   - the coordinator-thread Face lane (rest of T-F02-3).
 - E6-Q: supported-platform activation, including G-L1 for Linux. The Linux worker is exercised in CI only.
 - T-F04-2 and T-F04-5 (session frame-write and control-line bounds) are session properties. The worker adds no write path, and they are not re-run here.
+
+## 19. Multi-region coordinator integration (v0.16.0 E6-D, AL-0)
+
+Status: AL-0, dormant. E6-D integrates the E0–E5 components into one coordinator (`multi_region_coordinator.{h,cpp}`) and adds the process containment-integrity latch (`containment_integrity.{h,cpp}`). It does not activate multi-region tracking on any platform. OD-D11 Option C stays in force and R-D2-1 is not resolved here. Electron, the Web Preview, packaging, the public protocol, and MotionFrame v1 are unchanged; there is no v2 output.
+
+### 19.1 Activation boundary
+
+- `kMultiRegionQualifiedPlatforms` is compiled empty and pinned by a `static_assert`. Only E6-Q(p) may add a platform, together with its AG-C(p) test list.
+- `multiRegionQualificationForHost()` is the only qualification evidence production code passes to E0d. It reports set membership and keeps the platform prerequisite denied until E6-Q(p) implements the Windows version / G-L1 libc predicate. No environment variable, file, registry value, or remote input feeds it.
+- `lvk-tracker-core --dev-multi-region` (undocumented, not in `--help`) is decided first in `main()`, directly after the signal handlers: `establishContainmentDecision(MultiRegion, multiRegionQualificationForHost())`. At AL-0 the decision is `Rejected` on every platform, so the process writes exactly `[multi-region] containment unavailable; startup aborted` to stderr, nothing to stdout, and exits 1 (OD-17(b)). No other option is interpreted, and no helper, camera, or MotionFrame exists. Without the flag the gate is skipped and startup is unchanged. E6-D-R1 (F03): the flag is recognized only as an option token. `requestsDevMultiRegion()` walks argv with the parser's value-consumption rule: each option in `kTrackerValueOptions` (the 21 value-taking options of `parseTrackerOptions`, including the two dev options) skips its next element, so the literal as an option value (for example `--helper-arg --dev-multi-region` or a path-valued option) keeps its legacy value meaning. A genuine, repeated, or malformed request (unknown or missing values around the flag) still takes the gate and fails closed. MA-S07 keeps the table equal to the parser's value-consuming branches.
+- The coordinator path (`runDevMultiRegion`) is reachable only with a `Contained` decision: in production never; in qualification only through the target-local `LVK_HELPER_LIFECYCLE_TEST_SEAM` of `lvk-multi-region-coordinator-smoke`.
+
+### 19.2 Launch classification and the integrity latch
+
+`HelperProcessSession::launchIntegrity()` classifies each launch from exact launch evidence, never from diagnostics:
+
+| Classification         | Evidence                                                                                            | Compromise |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | ---------- |
+| `NotContained`         | policy `None` (legacy Face-only)                                                                    | no         |
+| `FailedBeforeChild`    | no child exists (descriptor/attribute failure, or launch refused after exit admission)              | no         |
+| `Verified`             | membership affirmatively verified (Windows `IsProcessInJob` before READY; Linux a valid READY line) | no         |
+| `UnverifiedReleased`   | membership unverified and the child's exit confirmed before return                                  | no         |
+| `UnverifiedUnresolved` | membership unverified and the child transferred to the cleanup registry                             | yes        |
+| `UnverifiedUnknown`    | membership unverified and the registry transfer unconfirmed (POSIX only)                            | yes        |
+
+- Windows: membership is unverified when `IsProcessInJob` fails or reports not-in-job; success is affirmative evidence before READY, so a later READY failure of that launch is an ordinary contained-session failure of a `Verified` launch. `UnverifiedUnknown` is unreachable on Windows (the prepared transfer is infallible).
+- Linux (E6-D-R1 F01): a child-reported failure or an ambiguous exec status is unverified. A clean exec-status EOF (`NoFailureReported`) only means no setup failure was reported; it is not affirmative verification (Phase C-R2 §5.2), so `platformLaunch` never affirms membership on POSIX. Such a launch stays unclassified, and its contained launch stays in flight (exit admission closed), through the READY handshake. A valid READY line, which only an exec'd helper can emit (exec required the checked `PR_SET_PDEATHSIG` and parent re-check), classifies it `Verified`. A READY failure (timeout, child exit, or malformed READY) resolves the child inside `start()` through the existing shared cleanup entry point (the bounded `stop()` sequence; later calls are inert) and classifies the launch from that outcome: the session's own confirmed reap is `UnverifiedReleased`; otherwise `P` and the child's witness are stored before the registry commit (`recordUnreleasedUnverifiedChild`) and the launch is `UnverifiedUnresolved` (committed) or `UnverifiedUnknown` (commit unconfirmed). An exception during the READY wait takes the same path before the launch leaves flight (E6-D-R2: the `start()` scope guard runs that classification during unwinding, so the classification it establishes is the one callers read, and the exception then propagates unchanged). A parent-side frame-descriptor (`O_NONBLOCK`) failure after a clean EOF occurs before READY and is unverified.
+- The ownership hold uses only the registry pump, so a compromised child that its session still owns directly would never be observed released by it. Before the Face-start-failure hold the coordinator therefore calls the Face backend's existing `stop()`, the direct owner's authorized cleanup (it confirms the exact witness on its own confirmed reap, or commits the child with its witness). Pose and replacement sessions reach their owner's cleanup through the worker's stop and the C2 Face stop.
+- Exceptional startup exits (E6-D-R2):
+  - Initial Face start: the coordinator catches an exception out of the Face backend's `start()`. With `P` compromised it takes the existing compromise path: the Face backend's `stop()`, the ownership hold until release, and exit 1. With `P` intact the ordinary exception is rethrown unchanged, but only after `tryAdmitContainedExit()` (holding while EE is false). It never bypasses EE or the hold.
+  - Pose start: the worker's outer catch reads the session's own classification. A compromise latches `ContainmentIntegrityFailure`, exactly as on the non-exceptional path. A missing session or a non-compromise classification stays `OrdinaryFailure`.
+  - #589 replacement: the existing catch in `FrameHelperTrackingBackend` contains the exception (the replacement session is reset and the budget is spent). `P` and the witness were stored by the scope guard before the exception reached that catch, so the next iteration's `P` check ends the frame loop.
+  - The process latch stays independent and monotonic. Legacy flag-off behavior is unchanged: the coordinator is unreachable without a `Contained` decision, and a session without containment has no scope guard.
+- OD-E0b-R2-C-01 interaction: under that accepted invariant breach (the real missing claim node, `NoPreparedNode`, combined with an unconfirmed bounded termination or reap), the session's cleanup still completes without another durable owner and the pid is dropped, exactly as before. If that child's membership is unverified, its witness was already recorded and can never be released, so EE stays false and the process stays in the ownership hold for its life (no self-initiated exit). This is a fail-closed consequence only. An unresolved witness is not evidence that the child is still owned, and it does not resolve or narrow the ownership-loss residual. The decision's scope and reassessment triggers are unchanged.
+- The process latch `P` (Intact → Compromised, release store, never reset) is stored inside `recordContainmentCompromise()` before the launching call returns, before the lane is marked, and before any registry transfer. Each compromised child gets a witness (16-slot pool plus an overflow witness) attached to its cleanup entry. Only a confirmed exit/reap releases a witness: the registry's confirmed `poll()` or the session's `ConfirmedRelease`. Registry transfer or retention is never release.
+- The Pose worker latches `ContainmentIntegrityFailure` when its session start fails with a compromise classification; any other failure stays `OrdinaryFailure`. The coordinator reads `P`, never only the lane, so an earlier ordinary Pose latch cannot conceal a later Face or replacement compromise.
+- Exit eligibility EE = no contained launch in flight and every witness released. `tryAdmitContainedExit()` is linearized with contained-launch admission under one mutex; once an exit is admitted, every later contained launch is refused (`FailedBeforeChild`).
+
+### 19.3 Coordinator
+
+- Startup: decision (caller) → authorized contained Face start → exactly one Pose worker (`PoseLaneWorker::create` with the same decision) → camera start. A Pose refusal or ordinary Pose failure is lane-local and Face continues contained; there is no Pose recovery or retry with weaker containment. A Face start failure with `P` compromised, whether returned or thrown (E6-D-R2), starts no camera, holds ownership, and exits 1. A camera start or read failure ends through the shutdown checkpoints with status 1.
+- Per frame: one capture read prepared by E1 (`createPreparedCoordinatorCapture`), one synchronous Face exchange on the coordinator thread, the same `FrameRef` offered to the Pose mailbox (never waits), then the LP-INT write cycle: P1 (`P` acquire) → `trySnapshot` (suppress if the lane terminal is `ContainmentIntegrityFailure`) → serialize the v1 line into a buffer → P2 (`P` again) → write + flush. A compromise stored before P2 discards that frame; at most one admitted frame completes after the store.
+- #589 replacement under containment rebuilds each generation from the backend's retained, authorized configuration (no downgrade, one attempt, budget unchanged).
+- T0 (Phase C-R2 §6.2, E6-D-R1 F02) is read immediately at the main thread's first end observation, which is the stop flag, a camera start failure, a capture read failure, integrity, or completion. It is read before any diagnostic is written and passed into shutdown, which derives the single deadline from it once and never re-reads, resets, or extends it.
+- Shutdown (one absolute deadline `J_lane` from T0, never reset): C0 `requestStop` → C1 deadline check, camera stop → C2 deadline check, Face stop → C3 `timedJoin(remaining)`; only `Joined` confirms termination (completion, timeout, and join error do not) → C4 normal destruction. `J_lane` is 15000 ms on Windows and 17000 ms on POSIX (compile-time).
+- Exits: a fast exit (`[multi-region] shutdown budget exceeded; fast exit`, written non-blocking; `TerminateProcess`/`_exit(1)`; no static destructors or atexit handlers) is taken only after `tryAdmitContainedExit()` succeeds. While EE is false the coordinator enters the ownership hold: the existing registry `pump()` and admission retry every 25 ms, silent, no kill, no new mechanism, for the life of the process if release never comes. A normal return also requires admission. The status is 1 on capture failure, integrity end, or `P` compromised.
+
+### 19.4 Qualification
+
+`tools/check-multi-region-coordinator.mjs` runs each case of `lvk-multi-region-coordinator-smoke` in a fresh process under a finite watchdog. Integrated cases use real contained `HelperProcessSession`s (Face: the synthetic helper; Pose: the smoke's self-exec child), the E0d decision through the test seam, the registry, and a synthetic capture. Fault injection uses only existing target-local seams.
+
+| Obligation                   | Cases                                                                                             | Level                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------- | ---------- |
+| Activation, T-R2-01-3        | activation (component); production binary (activation checker)                                    | component + binary         |
+| Test 50, B-V1, T-R2-04-1     | startup-order                                                                                     | integrated                 |
+| Startup failures             | face-start-failure, camera-start-failure, capture-failure                                         | integrated                 |
+| Pose lane failure            | pose-ordinary-failure, pose-compromise                                                            | integrated                 |
+| Test 52                      | class-verified, -not-contained, -before-child, -unverified-{released,unresolved,unknown}          | session                    |
+| Test 53                      | pose-compromise, ordinary-then-face-compromise, recovery `--e6d-contained-replacement compromise` | integrated                 |
+| Test 54                      | class-unverified-_, lp-int-_, ee-false-c1/c2/c3, hold-forever                                     | session + integrated       |
+| T-R2-01-5, T-R2-01-7         | recovery smoke `--e6d-contained-replacement inherit                                               | compromise` (OpenCV build) | integrated |
+| Test 61 (six positions)      | lp-int-before-p1, -after-p1, -after-snapshot, -after-serialize, -after-p2, -after-flush           | integrated                 |
+| T-F05-3, T-F02-3, Pose stall | startup-order, pose-stall (synthetic capture)                                                     | integrated                 |
+| T-R2-04-2 … -6               | completion-not-termination, deadline-_, join-error, ee-false-_, late-classification               | integrated                 |
+| EE linearization             | ee-admission (2000+ concurrent launches), late-classification                                     | component                  |
+
+E6-D-R1 adds:
+
+| Obligation                                | Cases                                                                                                                                                                     | Level      |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| F01: clean EOF is not verification        | class-ready-eof-no-ready, class-ready-verified, class-ready-fail-released, class-ready-fail-unresolved, class-ready-fail-unknown (Linux)                                  | session    |
+| F01: pre-READY descriptor failure (Linux) | class-descriptor-unverified                                                                                                                                               | session    |
+| F01: EE closed while unclassified (Linux) | class-ready-pending-admission                                                                                                                                             | session    |
+| F01: initial Face, Pose, replacement      | face-start-compromise, face-ready-unresolved, pose-ready-unresolved, replacement-ready-unresolved                                                                         | integrated |
+| F01: directly retained child (Linux)      | face-retained-compromise                                                                                                                                                  | integrated |
+| F02: T0 at the first end observation      | t0-stop, t0-capture-failure, t0-camera-start-failure, t0-integrity (the injected clock passes the whole budget between observation and shutdown entry; C1 must fast-exit) | integrated |
+| R2: READY-wait exception (session)        | class-ready-exception-released, class-ready-exception-unresolved (Linux)                                                                                                  | session    |
+| R2: Face / Pose start exception           | face-start-exception-ordinary, face-start-exception-compromise (Linux), pose-start-exception-ordinary, pose-start-exception-compromise (Linux)                            | integrated |
+| R2: #589 replacement exception            | recovery smoke `--e6d-contained-replacement exception` (OpenCV build)                                                                                                     | integrated |
+
+On Windows the READY-failure cases assert the Windows rule (`Verified` before READY, ordinary failure, `P` intact); the Linux-only cases report not-applicable there and are qualified in Linux CI.
+
+`class-unverified-unknown` runs on Linux only (POSIX registry-transfer fault). Structural checks MS01–MS10 cover startup order, the LP-INT cycle, the shutdown checkpoints and single deadline, EE-gated exits and the hold, no new thread or I/O, the latch store and witness release sites, classification evidence, replacement policy inheritance, seam scope, and CI wiring. Negative controls MR01–MR18 run on isolated copies and must be detected by their intended assertion. `tools/check-multi-region-activation.mjs` adds MA-S01–MA-S06 (empty set, denying host evidence, gate first, no production seam, no shell wiring, v1 only / undocumented flag), MA01–MA06 negative controls, and the production-binary AL-0 run.
+
+E6-D-R1 additions:
+
+- MS03 now requires T0 from `observeEnd()` before every diagnostic. MS06 requires the R1 unverified-child hook before both transfer sites. MS07 requires both pre-READY failure paths to be unverified. The new MS11 requires affirmative verification only: the Windows affirmation after `IsProcessInJob`, the POSIX pending path through READY, the exceptional-exit classification, and the direct-owner cleanup before the Face hold. MS10 requires every control in CI, the sanitizer runtime controls, and no job-wide thread-leak suppression.
+- Negative controls:
+  - MR19: premature `Verified`.
+  - MR20: premature exit admission.
+  - MR21: T0 reset at shutdown entry.
+  - MR22: hold without the direct owner's cleanup.
+  - MR23: verified pre-READY descriptor failure.
+
+  MR19, MR20, MR22, and MR23 are Linux-only by design; on Windows they are detected structurally and reported NOT RUN at runtime.
+
+- The activation checker adds MA-S07 (the value-option table equals the parser grammar), value-position runtime vectors, genuine, repeated, and malformed request vectors, and the MA07 lexical-scan control. Each value-position vector must produce output identical to the same vector with a neutral value in that position.
+- E6-D-R2 additions:
+  - Test-only seams: `test_seam::setNextReadyWaitException(lane)` throws at the READY wait, and `test_seam::setUnverifiedClassificationHook` observes the start of an unverified classification. Through the hook, the cases assert that the launch is still in flight and EE is false while the exceptional exit's classification runs.
+  - MS12 requires the Face start only inside the coordinator's catch, the rethrow only after admission, and a classification-based Pose catch.
+  - Negative controls:
+    - MR24: a bypassing Face start exception.
+    - MR25: an unconditional `OrdinaryFailure` in the Pose catch.
+    - MR26: an exceptional exit leaving flight before its classification.
+
+    MR25 and MR26 are Linux-only.
+
+  - The E5 `publication-expiry` and `exchange-failure-pending` fixtures wait (bounded) for an idle worker in `take()` before each offer they require to be accepted. A non-blocking offer that meets the worker holding the mailbox mutex inside `take()` is a valid `SkippedContention`. Each such offer's actual gate decision and mailbox outcome is reported. Linux TSan repeats both cases 100 times.
+
+- Sanitizers: the Linux job first proves each runtime active with a known violation built with the coordinator's exact flags, recognized by its expected diagnostic. The violations are a TSan data race, a TSan thread leak under the case `TSAN_OPTIONS`, an ASan heap use-after-free, and a UBSan signed overflow. The instrumented smoke then runs every applicable case. `report_thread_leaks=0` is set only in the child environment of the 13 enumerated fast-exit cases (the oracle checks the set equals the fast-exit cases). It suppresses every thread-leak report within such a case, not only the intended unjoined Pose thread. It never suppresses data-race, memory, or UB reports, and normal-termination cases keep thread-leak detection. Fast exit and the owned lifecycle keep their independent event-stream assertions.
+
+The S11, WS07, CS05, PW01/PW04, region-model, Pose-envelope, and frame-bridge guards were widened only to name the coordinator files and targets; `lvk-tracker-core` may compile the worker and `region_fusion.cpp` only together with `multi_region_coordinator.cpp`, and `main.cpp` may name the Pose route factory only once, inside `runDevMultiRegion`.
+
+### 19.5 Not established here
+
+- Real webcam / OpenCV camera loop, actual MediaPipe Pose, OBS, Electron GUI, and hardware were not exercised by E6-D qualification (synthetic helper and synthetic capture only).
+- Supported-platform activation, the Windows 10 / Server 2016 and G-L1 prerequisite predicate, and AG-C(p): E6-Q.
+- Public v2 output and renderer consumption: E7a–E7c.
+- Existing residuals (R2-R1, OD-E0b-R2-C-01, OD-E0b-R-01, G-L1 limits, R-D2-1 under OD-D11 Option C) are unchanged. The E6-D-R1 Linux READY-based classification is qualified on the CI reference libc only; G-L1 is not established beyond it, and R-D2-1 is not accepted here.
+- OD-E0b-R2-C-01 reassessment: E6-D adds ownership transitions (witness attachment, registry-confirmed witness release, and READY-failure resolution inside `start()`), so the §15.3 trigger "E5/E6 integration introduces new ownership transitions" applies. E6-D-R2 records evidence only. The reassessment and any change to the acceptance remain owner decisions; the decision text in §15.3 is unchanged.

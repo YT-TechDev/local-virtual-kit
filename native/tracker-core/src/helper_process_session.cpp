@@ -3,6 +3,7 @@
 #include "helper_frame_packet.h"
 #include "helper_message.h"
 #include "helper_process_cleanup_registry.h"
+#include "containment_integrity.h"
 
 #include <atomic>
 #include <chrono>
@@ -161,6 +162,7 @@ struct PreparedChildFallback {
 }  // namespace lvk::tracker
 
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+#include <stdexcept>
 #include <thread>
 
 namespace lvk::tracker {
@@ -170,6 +172,16 @@ namespace {
 // platformForceTerminate / platformWriteFrame. Compiled out of production.
 std::atomic<bool> g_forceFrameWriteUnresolvedTransfer{false};
 std::atomic<bool> g_forceNextChildCleanupTimeout{false};
+// E6-D: 0 = none, otherwise CleanupLane + 1. Arms g_forceNextChildCleanupTimeout
+// only for the next launch-failure cleanup on that lane, so an earlier
+// generation's cleanup (e.g. #589 gen1) cannot consume it.
+std::atomic<int> g_launchFailureCleanupTimeoutLane{0};
+void armLaunchFailureCleanupTimeoutForTest(CleanupLane lane) noexcept {
+  int expected = static_cast<int>(lane) + 1;
+  if (g_launchFailureCleanupTimeoutLane.compare_exchange_strong(expected, 0)) {
+    g_forceNextChildCleanupTimeout.store(true, std::memory_order_release);
+  }
+}
 // 0=None, 1=Timeout, 2=PartialEof, 3=HardError (mirrors ExecStatusInjection).
 std::atomic<int> g_nextExecStatusInjection{0};
 // 0=None, 1=StateAllocation, 2=BufferAllocation, 3=ThreadConstruction
@@ -279,7 +291,25 @@ int consumeLaneScopedFault(std::atomic<int>& slot, CleanupLane lane) {
   return 0;
 }
 #endif
+// E6-D-R2: 0 = none, otherwise CleanupLane + 1 (one-shot; see
+// test_seam::setNextReadyWaitException).
+std::atomic<int> g_readyWaitExceptionLane{0};
+std::atomic<test_seam::UnverifiedClassificationHook>
+    g_unverifiedClassificationHook{nullptr};
+std::atomic<void*> g_unverifiedClassificationHookUser{nullptr};
 }  // namespace
+
+namespace test_seam {
+void setNextReadyWaitException(CleanupLane lane) {
+  g_readyWaitExceptionLane.store(static_cast<int>(lane) + 1,
+                                 std::memory_order_release);
+}
+void setUnverifiedClassificationHook(UnverifiedClassificationHook hook,
+                                     void* user) {
+  g_unverifiedClassificationHookUser.store(user, std::memory_order_release);
+  g_unverifiedClassificationHook.store(hook, std::memory_order_release);
+}
+}  // namespace test_seam
 }  // namespace lvk::tracker
 #endif
 
@@ -740,6 +770,18 @@ struct HelperSessionHandles {
   HANDLE process = nullptr;
   HANDLE thread = nullptr;
   bool launched = false;
+  // v0.16.0 Phase E / E6-D (Phase D-R2 section 4.2): set by platformLaunch
+  // only for a contained launch whose created child's Job membership was not
+  // verified; compromiseWitness only when that child's release was not
+  // confirmed either (ContainmentCompromise). The witness is process-lifetime
+  // storage; this session confirms it only on its own confirmed exit of the
+  // directly owned child, and the registry entry it was attached to confirms
+  // it only on that entry's confirmed release.
+  bool membershipUnverified = false;
+  // E6-D-R1 (F01): affirmative membership evidence for a contained child.
+  // Windows: IsProcessInJob succeeded and reported membership, before READY.
+  bool membershipAffirmed = false;
+  CompromisedChildWitness* compromiseWitness = nullptr;
   // v0.13.0 (#534 final-ownership hardening): this session's pre-launch-
   // prepared child-cleanup fallback (see platformLaunch). Its entry is
   // non-null and unadopted (no live HANDLEs) for the whole
@@ -1235,6 +1277,10 @@ LaunchResult platformLaunch(
       handles.process = processInfo.hProcess;
       handles.thread = processInfo.hThread;
       handles.childFallback = std::move(fallback);
+      handles.membershipUnverified = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+      armLaunchFailureCleanupTimeoutForTest(config.transportLane);
+#endif
       const ChildCleanupOutcome outcome =
           platformForceTerminate(handles, kDefaultChildCleanupDeadlineMs);
       closeHandleOnce(stdinWrite);
@@ -1250,6 +1296,14 @@ LaunchResult platformLaunch(
 #endif
         return LaunchResult::FailedChildReleased;
       }
+      // E6-D (Phase D-R2 section 4.2): unverified membership and unconfirmed
+      // release is ContainmentCompromise. The process integrity latch is
+      // stored (release) and this exact child's witness is attached to its
+      // prepared entry before the entry can be committed, so the registry's
+      // confirmation can never precede the attachment.
+      handles.compromiseWitness = recordContainmentCompromise();
+      handles.childFallback.entry->attachCompromiseWitness(
+          handles.compromiseWitness);
       if (transferChildProcessToRegistry(
               handles, terminationConfirmedDelivered(outcome))) {
         // The registry entry now owns both handles; nothing is closed here.
@@ -1271,6 +1325,8 @@ LaunchResult platformLaunch(
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     g_winMembershipVerified.fetch_add(1);
 #endif
+    // E6-D-R1 (F01): affirmative membership evidence, before READY.
+    handles.membershipAffirmed = true;
   }
 
   handles.childStdinWrite = stdinWrite;
@@ -1808,6 +1864,10 @@ void setForceFrameWriteUnresolvedTransfer(bool enabled) {
 void setForceNextChildCleanupTimeout(bool enabled) {
   g_forceNextChildCleanupTimeout.store(enabled, std::memory_order_release);
 }
+void setForceNextLaunchFailureCleanupTimeout(CleanupLane lane) {
+  g_launchFailureCleanupTimeoutLane.store(static_cast<int>(lane) + 1,
+                                          std::memory_order_release);
+}
 // Windows has no POSIX exec-status pipe; these are inert on this platform.
 void setNextExecStatusInjection(ExecStatusInjection) {}
 bool claimPidOwnershipForTest(long long) { return true; }
@@ -2013,6 +2073,16 @@ struct HelperSessionHandles {
   int frameWrite = -1;
   pid_t pid = -1;
   bool launched = false;
+  // v0.16.0 Phase E / E6-D: see the Windows HelperSessionHandles. Linux:
+  // membership is unverified when the contained child reported a pre-exec
+  // failure or its exec status was ambiguous (it never proved it exec'd, so
+  // its checked PR_SET_PDEATHSIG cannot be assumed armed). E6-D-R1 (F01): a
+  // clean exec-status EOF is NOT affirmative evidence (the child may have
+  // failed before exec and been unable to report it), so platformLaunch never
+  // affirms membership on POSIX; only a valid READY line does (start()).
+  bool membershipUnverified = false;
+  bool membershipAffirmed = false;
+  CompromisedChildWitness* compromiseWitness = nullptr;
   // v0.13.0 (#534 final-ownership hardening): this session's pre-launch-
   // prepared child-cleanup fallback (see platformLaunch). Its entry is
   // non-null and unadopted (pid_ == -1) for the whole span
@@ -2207,6 +2277,9 @@ enum class LaunchPipe : int {
 };
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
 constexpr int kLaunchDescriptorRelocationFailure = 6;
+// E6-D-R1 (F01): the parent's post-exec-status O_NONBLOCK setup of the frame
+// write end (LaunchDescriptorFailure::FrameNonBlock).
+constexpr int kLaunchDescriptorFrameNonBlockFailure = 7;
 #endif
 
 #if defined(__linux__) && !defined(F_DUPFD_CLOEXEC)
@@ -3430,11 +3503,20 @@ LaunchResult platformLaunch(
   // release the fallback, clear launched, and mark cleanup complete while the
   // pid is unowned. The owner accepted exactly that invariant-breaking
   // residual, not a general leak; see TRACKING_SPEC section 15.3.
-  const auto failAfterChild = [&]() -> LaunchResult {
+  // E6-D: membershipUnverified is true when the contained child never proved
+  // it exec'd (a reported pre-exec failure or an ambiguous exec status).
+  // E6-D-R1 (F01): a clean exec-status EOF is not that proof either; only a
+  // valid READY line is (start()). A parent-side descriptor failure after a
+  // clean EOF occurs before READY, so it is unverified too.
+  const auto failAfterChild = [&](bool membershipUnverified) -> LaunchResult {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     if (t_holdsPosixLaunchMutex) {
       g_launchFailureCleanupsInside.fetch_add(1);
     }
+#endif
+    handles.membershipUnverified = parentDeathSignal && membershipUnverified;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    armLaunchFailureCleanupTimeoutForTest(config.transportLane);
 #endif
     pid_t deadChild = pid;
     const ChildCleanupOutcome outcome =
@@ -3448,6 +3530,14 @@ LaunchResult platformLaunch(
       g_launchFailuresReleased.fetch_add(1);
 #endif
       return LaunchResult::FailedChildReleased;
+    }
+    if (parentDeathSignal && membershipUnverified) {
+      // E6-D (Phase D-R2 section 4.2): ContainmentCompromise. P is stored and
+      // the witness attached to the prepared entry before any commit.
+      handles.compromiseWitness = recordContainmentCompromise();
+      if (fallback.entry) {
+        fallback.entry->attachCompromiseWitness(handles.compromiseWitness);
+      }
     }
     if (transferPidToRegistry(
             fallback, deadChild, terminationConfirmedDelivered(outcome))) {
@@ -3471,7 +3561,7 @@ LaunchResult platformLaunch(
   };
 
   if (execOutcome != ExecOutcome::NoFailureReported) {
-    return failAfterChild();
+    return failAfterChild(true);
   }
 
   if (enableFrameTransport) {
@@ -3480,10 +3570,19 @@ LaunchResult platformLaunch(
     // If either fcntl fails, the descriptor cannot be trusted non-blocking:
     // fail closed and release/transfer the already-launched child.
     const int flags = fcntl(framePipe[1], F_GETFL, 0);
-    const bool nonBlockOk =
+    bool nonBlockOk =
         flags >= 0 && fcntl(framePipe[1], F_SETFL, flags | O_NONBLOCK) == 0;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    {
+      int expected = kLaunchDescriptorFrameNonBlockFailure;
+      if (g_nextLaunchDescriptorFailure.compare_exchange_strong(expected, 0)) {
+        nonBlockOk = false;
+      }
+    }
+#endif
     if (!nonBlockOk) {
-      return failAfterChild();
+      // E6-D-R1 (F01): before READY, so the child's membership is unverified.
+      return failAfterChild(true);
     }
   }
 
@@ -3705,6 +3804,10 @@ namespace test_seam {
 void setForceFrameWriteUnresolvedTransfer(bool) {}
 void setForceNextChildCleanupTimeout(bool enabled) {
   g_forceNextChildCleanupTimeout.store(enabled, std::memory_order_release);
+}
+void setForceNextLaunchFailureCleanupTimeout(CleanupLane lane) {
+  g_launchFailureCleanupTimeoutLane.store(static_cast<int>(lane) + 1,
+                                          std::memory_order_release);
 }
 void setNextExecStatusInjection(ExecStatusInjection injection) {
   g_nextExecStatusInjection.store(
@@ -4237,6 +4340,38 @@ HelperChildCleanupDisposition HelperProcessSession::resolveChildCleanup() noexce
 // never allocate), and platformReleaseChildProcess (closes/reset + reservation
 // release). No graceful protocol, no parsing, no string growth -- so nothing
 // here can throw, which is what lets this be a genuine noexcept last resort.
+namespace {
+
+// v0.16.0 Phase E / E6-D: the session itself confirmed the exit (Windows
+// WAIT_OBJECT_0) or reap (POSIX waitpid) of the child it still owned
+// directly; for a compromised child, that is its confirmed release.
+void confirmDirectCompromiseWitness(HelperSessionHandles& handles) noexcept {
+  if (handles.compromiseWitness != nullptr) {
+    handles.compromiseWitness->confirmRelease();
+  }
+}
+
+// v0.16.0 Phase E / E6-D-R1 (F01; Phase D-R2 section 4.2-4.3): a directly
+// owned contained child whose membership is unverified, and whose release this
+// session has just failed to confirm, is ContainmentCompromise. P is stored
+// and this exact child's witness is attached to its prepared entry before the
+// entry can be committed, so the registry's confirmation can never precede
+// the attachment. Idempotent per child (an existing witness is kept). Only
+// start()'s READY-failure resolution of an unclassified launch reaches this
+// with no witness yet; every launch-path failure attached its own already.
+void recordUnreleasedUnverifiedChild(HelperSessionHandles& handles) noexcept {
+  if (!handles.membershipUnverified || handles.compromiseWitness != nullptr) {
+    return;
+  }
+  handles.compromiseWitness = recordContainmentCompromise();
+  if (handles.childFallback.entry) {
+    handles.childFallback.entry->attachCompromiseWitness(
+        handles.compromiseWitness);
+  }
+}
+
+}  // namespace
+
 void HelperProcessSession::emergencyResolveChildOwnership() noexcept {
   if (cleaned_) {
     return;  // stop() already fully resolved and closed everything
@@ -4255,7 +4390,9 @@ void HelperProcessSession::emergencyResolveChildOwnership() noexcept {
     // this function was reached because stop() threw.
     if (childOwnershipReleased(outcome)) {
       childCleanupDisposition_ = HelperChildCleanupDisposition::ConfirmedRelease;
+      confirmDirectCompromiseWitness(*handles_);
     } else {
+      recordUnreleasedUnverifiedChild(*handles_);
       const bool committed = transferChildProcessToRegistry(
           *handles_, terminationConfirmedDelivered(outcome));
       childCleanupDisposition_ = committed
@@ -4619,6 +4756,66 @@ bool HelperProcessSession::writeFramePacket(
   return true;
 }
 
+namespace {
+
+// v0.16.0 Phase E / E6-D: the containment classification of a contained
+// launch, from the exact LaunchResult and the platform's membership evidence
+// (Phase D-R2 section 4.2). Never derived from a diagnostic category.
+HelperLaunchIntegrity classifyLaunchIntegrity(
+    LaunchResult result, bool membershipUnverified) noexcept {
+  switch (result) {
+    case LaunchResult::Launched:
+      return HelperLaunchIntegrity::Verified;
+    case LaunchResult::FailedBeforeChild:
+      return HelperLaunchIntegrity::FailedBeforeChild;
+    case LaunchResult::FailedChildReleased:
+      return membershipUnverified ? HelperLaunchIntegrity::UnverifiedReleased
+                                  : HelperLaunchIntegrity::Verified;
+    case LaunchResult::FailedOwnershipTransferred:
+      return membershipUnverified
+                 ? HelperLaunchIntegrity::UnverifiedUnresolved
+                 : HelperLaunchIntegrity::Verified;
+    case LaunchResult::FailedOwnershipUnconfirmed:
+      return membershipUnverified ? HelperLaunchIntegrity::UnverifiedUnknown
+                                  : HelperLaunchIntegrity::Verified;
+  }
+  // Out of range: never treated as verified containment.
+  return HelperLaunchIntegrity::UnverifiedUnknown;
+}
+
+}  // namespace
+
+// E6-D-R1 (F01): the child of a contained launch that never affirmed its
+// membership (Linux: no valid READY) is unverified. Its release is resolved
+// here through the existing shared cleanup entry point (the bounded stop()
+// sequence; later calls are inert through cleaned_), and that outcome
+// classifies the launch: only the session's own confirmed exit or reap is
+// release, so a registry commit or an unknown transfer is a compromise whose
+// P and exact witness were stored by recordUnreleasedUnverifiedChild() before
+// that commit. Bounded and noexcept (resolveChildCleanup is).
+void HelperProcessSession::classifyUnverifiedAfterReadyFailure() noexcept {
+  handles_->membershipUnverified = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (const test_seam::UnverifiedClassificationHook hook =
+          g_unverifiedClassificationHook.load(std::memory_order_acquire)) {
+    hook(g_unverifiedClassificationHookUser.load(std::memory_order_acquire));
+  }
+#endif
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // The lane-scoped launch-failure cleanup timeout also covers this
+  // resolution: it is part of the launch's classification.
+  armLaunchFailureCleanupTimeoutForTest(config_.transportLane);
+#endif
+  resolveChildCleanup();
+  launchIntegrity_ =
+      handles_->compromiseWitness == nullptr
+          ? HelperLaunchIntegrity::UnverifiedReleased
+          : (childCleanupDisposition_ ==
+                     HelperChildCleanupDisposition::DeferredRegistryTransfer
+                 ? HelperLaunchIntegrity::UnverifiedUnresolved
+                 : HelperLaunchIntegrity::UnverifiedUnknown);
+}
+
 bool HelperProcessSession::start() {
   if (state_ != HelperSessionState::NotStarted) {
     return state_ == HelperSessionState::Ready ||
@@ -4699,8 +4896,60 @@ bool HelperProcessSession::start() {
   // Sleep; see IdleWaitTimer).
   platformPrepareIdleWait(*handles_);
 #endif
+  // v0.16.0 Phase E / E6-D (Phase D-R2 section 4.2-4.3): a contained launch
+  // is admitted against self-initiated exit before any reservation,
+  // descriptor, or child exists, and stays "in flight" until its containment
+  // classification is recorded (any compromise has then already stored the
+  // process integrity latch inside platformLaunch). A launch refused because
+  // an exit was already admitted fails closed with no child. Policy None
+  // never reaches this (the legacy route is unchanged).
+  const bool containedLaunch =
+      config_.launchContainment != HelperLaunchContainment::None;
+  if (containedLaunch && !beginContainedLaunch()) {
+    launchIntegrity_ = HelperLaunchIntegrity::FailedBeforeChild;
+    lastDiagnostic_ = HelperDiagnosticCategory::LaunchFailure;
+    state_ = HelperSessionState::Failed;
+    return false;
+  }
+  // E6-D-R1 (F01): `pending` is set only while a launched child is still
+  // unclassified; an exceptional exit then classifies it (resolving its
+  // release first) before the launch leaves flight, never leaving an
+  // unresolved child unclassified with exit admission reopened.
+  struct ContainedLaunchScope {
+    HelperProcessSession* session;
+    bool active;
+    bool pending;
+    ~ContainedLaunchScope() {
+      if (active) {
+        if (pending) {
+          session->classifyUnverifiedAfterReadyFailure();
+        }
+        endContainedLaunch();
+      }
+    }
+  } containedLaunchScope{this, containedLaunch, false};
   const LaunchResult launchResult =
       platformLaunch(*handles_, config_, arguments, generation_);
+  // E6-D-R1 (F01; Phase D-R2 section 4.2-4.3, Phase C-R2 section 5.1-5.2):
+  // "no setup failure reported" is not affirmative verification. A contained
+  // child launched without affirmative membership evidence (Linux: a clean
+  // exec-status EOF) stays unclassified -- never Verified -- and its contained
+  // launch stays in flight, so exit admission remains closed, until the READY
+  // handshake below classifies it.
+  const bool classificationPending = containedLaunch &&
+                                     launchResult == LaunchResult::Launched &&
+                                     !handles_->membershipAffirmed;
+  containedLaunchScope.pending = classificationPending;
+  if (!classificationPending) {
+    if (containedLaunch) {
+      launchIntegrity_ = classifyLaunchIntegrity(
+          launchResult, handles_->membershipUnverified);
+    }
+    containedLaunchScope.active = false;
+    if (containedLaunch) {
+      endContainedLaunch();
+    }
+  }
   if (launchFailed(launchResult)) {
     // E0b-R1 (F01): record how a launch failure resolved the child, so
     // resolveChildCleanup() reports it (stop() is inert for an unlaunched
@@ -4716,11 +4965,35 @@ bool HelperProcessSession::start() {
   // exec failure. E0b-R1 (F02): that alone does not prove exec; the READY
   // line below does, because a child that did not exec cannot emit it.
 
+  // E6-D-R1 (F01): a READY failure of a still-unclassified contained launch
+  // (see classifyUnverifiedAfterReadyFailure), recorded before start()
+  // returns, i.e. before any lane-local marking.
+  const auto failUnclassifiedReady = [&]() {
+    containedLaunchScope.pending = false;
+    containedLaunchScope.active = false;
+    classifyUnverifiedAfterReadyFailure();
+    endContainedLaunch();
+  };
+
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  {
+    // E6-D-R2: an exception escaping the READY wait. The scope guard above
+    // classifies a still-unclassified contained launch during unwinding
+    // (resolving its release first) before the launch leaves flight.
+    int armedLane = static_cast<int>(config_.transportLane) + 1;
+    if (g_readyWaitExceptionLane.compare_exchange_strong(armedLane, 0)) {
+      throw std::runtime_error("lvk-e6d-r2-test: READY-wait exception");
+    }
+  }
+#endif
   std::string line;
   if (!nextStdoutLine(
           line, config_.readyTimeoutMs,
           HelperDiagnosticCategory::ReadyTimeout)) {
     state_ = HelperSessionState::Failed;
+    if (classificationPending) {
+      failUnclassifiedReady();
+    }
     return false;
   }
 
@@ -4729,7 +5002,21 @@ bool HelperProcessSession::start() {
       !parseHelperReadyLine(line, config_.expectedReadySource, reason)) {
     lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
     state_ = HelperSessionState::Failed;
+    if (classificationPending) {
+      failUnclassifiedReady();
+    }
     return false;
+  }
+
+  if (classificationPending) {
+    // A valid READY line is the affirmative proof (only an exec'd helper can
+    // emit it, and exec required the checked PR_SET_PDEATHSIG and parent
+    // re-check). Classified Verified only now.
+    handles_->membershipAffirmed = true;
+    launchIntegrity_ = HelperLaunchIntegrity::Verified;
+    containedLaunchScope.pending = false;
+    containedLaunchScope.active = false;
+    endContainedLaunch();
   }
 
   state_ = HelperSessionState::Ready;
@@ -5048,16 +5335,20 @@ void HelperProcessSession::stop() {
     // transitions.
     if (exited) {
       childCleanupDisposition_ = HelperChildCleanupDisposition::ConfirmedRelease;
+      confirmDirectCompromiseWitness(*handles_);
     } else {
       const ChildCleanupOutcome outcome = platformForceTerminate(
           *handles_, kDefaultChildCleanupDeadlineMs);
       shutdownCategory = HelperDiagnosticCategory::ShutdownTimeout;
       if (childOwnershipReleased(outcome)) {
         childCleanupDisposition_ = HelperChildCleanupDisposition::ConfirmedRelease;
+        confirmDirectCompromiseWitness(*handles_);
       } else {
         // Unresolved within the bound: commit the already-prepared durable
         // fallback so the child is never lost, even across this session's
-        // destruction. No allocation, cannot fail.
+        // destruction. No allocation, cannot fail. E6-D-R1: an unverified
+        // child's P and witness first (see recordUnreleasedUnverifiedChild).
+        recordUnreleasedUnverifiedChild(*handles_);
         const bool committed = transferChildProcessToRegistry(
             *handles_, terminationConfirmedDelivered(outcome));
         childCleanupDisposition_ = committed

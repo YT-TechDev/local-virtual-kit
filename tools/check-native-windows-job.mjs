@@ -702,6 +702,16 @@ function runStatic(root) {
       `${SRC}/pose_lane_worker.h`,
       `${SRC}/pose_lane_worker.cpp`,
       `${SRC}/pose_lane_worker_smoke.cpp`,
+      // E6-D: the dormant coordinator (owner of the compiled, empty
+      // kMultiRegionQualifiedPlatforms), its qualification smokes, and
+      // main.cpp's activation gate. AL-0 reachability is proven by
+      // tools/check-multi-region-activation.mjs; main.cpp is constrained
+      // below to the gate shape only.
+      `${SRC}/multi_region_coordinator.h`,
+      `${SRC}/multi_region_coordinator.cpp`,
+      `${SRC}/multi_region_coordinator_smoke.cpp`,
+      `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
+      FILES.main,
     ]);
     const offenders = [];
     for (const dir of [
@@ -731,16 +741,29 @@ function runStatic(root) {
       const end = at >= 0 ? cmake.indexOf(")", at) : -1;
       return at >= 0 && end > at ? cmake.slice(at, end) : "";
     })();
+    // E6-D: main.cpp names no Windows policy or holder and establishes a
+    // decision exactly once, from the compiled set only.
+    const mainCode = main.replace(/\/\/[^\n]*/g, "");
+    const mainGateOnly =
+      !/JobObject|prepareWindowsJobContainment|WindowsJobContainmentStatus|kMultiRegionQualifiedPlatforms|ContainmentQualification\s*[{(a-zA-Z]/.test(
+        mainCode,
+      ) &&
+      (mainCode.match(/establishContainmentDecision\s*\(/g) ?? []).length ===
+        1 &&
+      /establishContainmentDecision\(\s*lvk::tracker::ContainmentStartupRequest::MultiRegion,\s*lvk::tracker::multiRegionQualificationForHost\(\)\)/.test(
+        mainCode,
+      );
     check(
       "WS07",
       "containment-dormant",
       offenders.length === 0 &&
         trackerSources.length > 0 &&
-        !trackerSources.includes("containment_setup") &&
+        (!trackerSources.includes("containment_setup") ||
+          trackerSources.includes("src/multi_region_coordinator.cpp")) &&
         !/getenv\s*\(/.test(session) &&
-        !/containment|JobObject/i.test(main) &&
+        mainGateOnly &&
         !/kMultiRegionQualifiedPlatforms/.test(sessionRaw),
-      `offending-files=${offenders.length}`,
+      `offending-files=${offenders.length} main-gate-only=${mainGateOnly ? "yes" : "no"}`,
     );
   }
 

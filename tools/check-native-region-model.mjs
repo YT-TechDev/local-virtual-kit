@@ -62,8 +62,20 @@ const e5WorkerConsumers = new Set([
   "pose_lane_worker.h",
   "pose_lane_worker.cpp",
   "pose_lane_worker_smoke.cpp",
+  // E6-D: the dormant coordinator consumes E3 values through the worker
+  // (snapshot terminal outcome) and its qualification smoke.
+  "multi_region_coordinator.h",
+  "multi_region_coordinator.cpp",
+  "multi_region_coordinator_smoke.cpp",
 ]);
 const e5WorkerTarget = "lvk-pose-lane-worker-smoke";
+// E6-D: the coordinator targets compile exactly region_fusion.cpp of E3, and
+// lvk-tracker-core only together with multi_region_coordinator.cpp (AL-0
+// reachability: tools/check-multi-region-activation.mjs).
+const e6CoordinatorTargets = new Set([
+  "lvk-multi-region-coordinator-smoke",
+  "lvk-tracker-core",
+]);
 
 const allowedStandardHeaders = new Set([
   "array",
@@ -172,6 +184,16 @@ function checkCMakeDormancy() {
         !expected.every((name) => regionSources.includes(name))
       ) {
         fail("lvk-region-model-smoke must build exactly the E3 sources");
+      }
+    } else if (e6CoordinatorTargets.has(block.target)) {
+      if (
+        regionSources.length !== 1 ||
+        regionSources[0] !== "region_fusion.cpp" ||
+        !block.body.includes("src/multi_region_coordinator.cpp")
+      ) {
+        fail(
+          `${block.target} may compile E3 (exactly region_fusion.cpp) only with the coordinator`,
+        );
       }
     } else if (block.target === e5WorkerTarget) {
       if (

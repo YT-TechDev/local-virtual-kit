@@ -1307,6 +1307,21 @@ function runStatic(root) {
       `${SRC}/pose_lane_worker.h`,
       `${SRC}/pose_lane_worker.cpp`,
       `${SRC}/pose_lane_worker_smoke.cpp`,
+      // E6-D: the dormant coordinator, the integrity latch, their
+      // qualification smokes, the #589 contained-replacement mode, the
+      // test-only backend accessors, and main.cpp's activation gate. AL-0
+      // reachability (the empty compiled qualified-platform set, the gate
+      // before any helper or camera) is proven by
+      // tools/check-multi-region-activation.mjs; main.cpp is constrained
+      // below to the gate shape only.
+      `${SRC}/containment_integrity.h`,
+      `${SRC}/containment_integrity.cpp`,
+      `${SRC}/multi_region_coordinator.h`,
+      `${SRC}/multi_region_coordinator.cpp`,
+      `${SRC}/multi_region_coordinator_smoke.cpp`,
+      `${SRC}/tracking_backend.h`,
+      `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
+      FILES.main,
     ]);
     const roots = [
       "native/tracker-core/src",
@@ -1331,21 +1346,36 @@ function runStatic(root) {
         }
       }
     }
-    // E0d: the production tracker target compiles no selection source.
+    // E0d: the production tracker target compiles the selection source only
+    // together with the E6-D coordinator (its sole production consumer).
     const trackerTarget = (() => {
       const at = cmake.indexOf("add_executable(lvk-tracker-core");
       const end = at >= 0 ? cmake.indexOf(")", at) : -1;
       return at >= 0 && end > at ? cmake.slice(at, end) : "";
     })();
+    // E6-D: main.cpp names no concrete policy, never builds qualification
+    // evidence, and establishes a decision exactly once, from the compiled
+    // set only (multiRegionQualificationForHost()).
+    const mainCode = main.replace(/\/\/[^\n]*/g, "");
+    const mainGateOnly =
+      !/pdeathsig|PDEATHSIG|LinuxParentDeathSignal|WindowsJobObject|HelperLaunchContainment|launchContainment|ContainmentQualification\s*[{(a-zA-Z]/.test(
+        mainCode,
+      ) &&
+      (mainCode.match(/establishContainmentDecision\s*\(/g) ?? []).length ===
+        1 &&
+      /establishContainmentDecision\(\s*lvk::tracker::ContainmentStartupRequest::MultiRegion,\s*lvk::tracker::multiRegionQualificationForHost\(\)\)/.test(
+        mainCode,
+      );
     check(
       "S11",
       "containment-dormant",
       offenders.length === 0 &&
         trackerTarget.length > 0 &&
-        !trackerTarget.includes("containment_setup") &&
+        (!trackerTarget.includes("containment_setup") ||
+          trackerTarget.includes("src/multi_region_coordinator.cpp")) &&
         !/getenv\s*\(/.test(session) &&
-        !/containment|pdeathsig|PDEATHSIG/i.test(main),
-      `offending-files=${offenders.length}`,
+        mainGateOnly,
+      `offending-files=${offenders.length} main-gate-only=${mainGateOnly ? "yes" : "no"}`,
     );
   }
 

@@ -507,15 +507,18 @@ const MUTATIONS = {
       },
     ],
   },
+  // E6-D: the production target compiles the selector only together with
+  // its sole production consumer, the coordinator.
   MC06: {
-    property: "the production tracker target does not compile the selector",
+    property:
+      "the production tracker target compiles the selector only with the coordinator",
     static: "CS05",
     edits: [
       {
         file: FILES.cmake,
-        find: "  src/helper_tracking_result.cpp\n  src/main.cpp\n",
+        find: "  # decision, which the empty compiled qualified-platform set never yields.\n  src/multi_region_coordinator.cpp\n",
         replace:
-          "  src/helper_tracking_result.cpp\n  src/containment_setup.cpp\n  src/main.cpp\n",
+          "  # decision, which the empty compiled qualified-platform set never yields.\n",
       },
     ],
   },
@@ -908,6 +911,16 @@ function runStatic(root) {
       `${SRC}/pose_lane_worker.h`,
       `${SRC}/pose_lane_worker.cpp`,
       `${SRC}/pose_lane_worker_smoke.cpp`,
+      // E6-D: the dormant coordinator (the selector's only production
+      // consumer, owner of the compiled, empty qualified-platform set), its
+      // qualification smokes, and main.cpp's activation gate. AL-0
+      // reachability is proven by tools/check-multi-region-activation.mjs;
+      // main.cpp is constrained below to the gate shape only.
+      `${SRC}/multi_region_coordinator.h`,
+      `${SRC}/multi_region_coordinator.cpp`,
+      `${SRC}/multi_region_coordinator_smoke.cpp`,
+      `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
+      FILES.main,
     ]);
     const offenders = [];
     for (const dir of [
@@ -936,19 +949,40 @@ function runStatic(root) {
       ...cmake.matchAll(/add_executable\(\s*([A-Za-z0-9_-]+)([^)]*)\)/g),
     ]
       .filter((m) => m[2].includes("src/containment_setup.cpp"))
-      .map((m) => m[1]);
+      .map((m) => m[1])
+      .sort();
+    // E6-D: main.cpp establishes a decision exactly once, from the compiled
+    // set only, never builds qualification evidence, and names no policy.
+    const mainCode = main.replace(/\/\/[^\n]*/g, "");
+    const mainGateOnly =
+      !/ContainmentQualification\s*[{(a-zA-Z]|kMultiRegionQualifiedPlatforms|HelperLaunchContainment|test_seam/.test(
+        mainCode,
+      ) &&
+      (mainCode.match(/establishContainmentDecision\s*\(/g) ?? []).length ===
+        1 &&
+      /establishContainmentDecision\(\s*lvk::tracker::ContainmentStartupRequest::MultiRegion,\s*lvk::tracker::multiRegionQualificationForHost\(\)\)/.test(
+        mainCode,
+      );
     check(
       "CS05",
       "selection-dormant",
       offenders.length === 0 &&
         tracker.length > 0 &&
-        !tracker.includes("containment_setup") &&
+        // E6-D: the production target compiles the selector only together
+        // with its sole production consumer, the coordinator.
+        (!tracker.includes("containment_setup") ||
+          tracker.includes("src/multi_region_coordinator.cpp")) &&
         JSON.stringify(selectorTargets) ===
-          JSON.stringify([
-            "lvk-helper-containment-setup-smoke",
-            "lvk-pose-lane-worker-smoke",
-          ]) &&
-        !/containment|Containment/.test(main) &&
+          JSON.stringify(
+            [
+              "lvk-helper-containment-setup-smoke",
+              "lvk-multi-region-coordinator-smoke",
+              "lvk-pose-lane-worker-smoke",
+              "lvk-tracker-core",
+              "lvk-tracking-backend-result-timeout-recovery-smoke",
+            ].sort(),
+          ) &&
+        mainGateOnly &&
         !/ContainmentDecision|containment_setup|establishContainment/.test(
           backend,
         ) &&
