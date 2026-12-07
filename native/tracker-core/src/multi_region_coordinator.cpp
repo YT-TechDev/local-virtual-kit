@@ -283,7 +283,8 @@ class Coordinator {
   enum class EndReason { Completed, Stop, CaptureFailure, Integrity };
 
   bool admitFrame(const TrackingSample& sample, long long frameIndex);
-  int shutdown(EndReason reason);
+  std::int64_t observeEnd();
+  int shutdown(EndReason reason, std::int64_t t0);
   int exitAfterHoldIfNeeded(int status);
 
   const MultiRegionCoordinatorInputs& in_;
@@ -335,6 +336,17 @@ bool Coordinator::admitFrame(const TrackingSample& sample,
   return true;
 }
 
+// Phase C-R2 section 6.2 (E6-D-R1 F02): T0 is read immediately at the main
+// thread's first end observation -- the stop flag, a capture start or read
+// failure, integrity, or completion -- before any diagnostic is written. The
+// single absolute deadline is derived from it once, in shutdown(); it is
+// never re-read, reset, or extended.
+std::int64_t Coordinator::observeEnd() {
+  const std::int64_t t0 = nowNs();
+  LVK_MR_HIT(Point::EndObserved);
+  return t0;
+}
+
 int Coordinator::exitAfterHoldIfNeeded(int status) {
   // C4 / every startup exit: a normal return is self-initiated too.
   if (!tryAdmitContainedExit()) {
@@ -352,6 +364,14 @@ int Coordinator::run() {
   if (!faceStarted) {
     if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {
       // Phase D-R2 section 4.5: no camera; ownership hold; exit 1.
+      // E6-D-R1 (F01): the Face backend is the direct owner of a child its
+      // failed launch retained (the transfer did not confirm a commit). Its
+      // existing stop() is that owner's authorized cleanup (bounded; it
+      // confirms the exact witness on its own confirmed reap, or commits the
+      // child with its witness to the registry), so it runs before the
+      // registry-only hold, which could otherwise never observe the release.
+      in_.face->stop();
+      LVK_MR_HIT(Point::FaceDirectCleanupReturned);
       ownershipHold();
       return 1;
     }
@@ -382,32 +402,38 @@ int Coordinator::run() {
   // order). A failure ends through the shutdown checkpoints, which stop and
   // confirm the lanes already started.
   if (!in_.capture->start()) {
+    const std::int64_t t0 = observeEnd();
     err << "Failed to start local camera source: " << in_.cameraSourceLabel
         << ".\n";
-    return shutdown(EndReason::CaptureFailure);
+    return shutdown(EndReason::CaptureFailure, t0);
   }
   cameraStarted_ = true;
   LVK_MR_HIT(Point::CameraStarted);
 
   auto nextFrameTime = std::chrono::steady_clock::now();
   EndReason reason = EndReason::Completed;
+  std::int64_t t0 = 0;
   for (long long frameIndex = 0;; ++frameIndex) {
     // Iteration boundary: stop, integrity, completion (T0 observations).
     LVK_MR_HIT(Point::IterationBoundary, frameIndex);
     if (options_.stopFlag != nullptr && *options_.stopFlag != 0) {
+      t0 = observeEnd();
       reason = EndReason::Stop;
       break;
     }
     if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {
+      t0 = observeEnd();
       reason = EndReason::Integrity;
       break;
     }
     if (!options_.continuous && frameIndex >= options_.frameCount) {
+      t0 = observeEnd();
       reason = EndReason::Completed;
       break;
     }
     CoordinatorFrame captured;
     if (!in_.capture->next(captured)) {
+      t0 = observeEnd();
       err << "Local camera source stopped before all frames were emitted.\n";
       reason = EndReason::CaptureFailure;
       break;
@@ -436,12 +462,12 @@ int Coordinator::run() {
       std::this_thread::sleep_until(nextFrameTime);
     }
   }
-  return shutdown(reason);
+  return shutdown(reason, t0);
 }
 
-int Coordinator::shutdown(EndReason reason) {
-  // T0: the main thread's first observation, read immediately.
-  const std::int64_t t0 = nowNs();
+int Coordinator::shutdown(EndReason reason, std::int64_t t0) {
+  // T0 was read at the first end observation (observeEnd), before any
+  // diagnostic; the single absolute deadline is derived from it here.
   const std::int64_t deadline = t0 + multiRegionShutdownBudgetMs() * 1000000;
   LVK_MR_HIT(Point::ShutdownT0);
   // C0: stopRequested, mailbox close, slot close.

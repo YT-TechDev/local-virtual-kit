@@ -759,6 +759,9 @@ struct HelperSessionHandles {
   // directly owned child, and the registry entry it was attached to confirms
   // it only on that entry's confirmed release.
   bool membershipUnverified = false;
+  // E6-D-R1 (F01): affirmative membership evidence for a contained child.
+  // Windows: IsProcessInJob succeeded and reported membership, before READY.
+  bool membershipAffirmed = false;
   CompromisedChildWitness* compromiseWitness = nullptr;
   // v0.13.0 (#534 final-ownership hardening): this session's pre-launch-
   // prepared child-cleanup fallback (see platformLaunch). Its entry is
@@ -1303,6 +1306,8 @@ LaunchResult platformLaunch(
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     g_winMembershipVerified.fetch_add(1);
 #endif
+    // E6-D-R1 (F01): affirmative membership evidence, before READY.
+    handles.membershipAffirmed = true;
   }
 
   handles.childStdinWrite = stdinWrite;
@@ -2052,8 +2057,12 @@ struct HelperSessionHandles {
   // v0.16.0 Phase E / E6-D: see the Windows HelperSessionHandles. Linux:
   // membership is unverified when the contained child reported a pre-exec
   // failure or its exec status was ambiguous (it never proved it exec'd, so
-  // its checked PR_SET_PDEATHSIG cannot be assumed armed).
+  // its checked PR_SET_PDEATHSIG cannot be assumed armed). E6-D-R1 (F01): a
+  // clean exec-status EOF is NOT affirmative evidence (the child may have
+  // failed before exec and been unable to report it), so platformLaunch never
+  // affirms membership on POSIX; only a valid READY line does (start()).
   bool membershipUnverified = false;
+  bool membershipAffirmed = false;
   CompromisedChildWitness* compromiseWitness = nullptr;
   // v0.13.0 (#534 final-ownership hardening): this session's pre-launch-
   // prepared child-cleanup fallback (see platformLaunch). Its entry is
@@ -2249,6 +2258,9 @@ enum class LaunchPipe : int {
 };
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
 constexpr int kLaunchDescriptorRelocationFailure = 6;
+// E6-D-R1 (F01): the parent's post-exec-status O_NONBLOCK setup of the frame
+// write end (LaunchDescriptorFailure::FrameNonBlock).
+constexpr int kLaunchDescriptorFrameNonBlockFailure = 7;
 #endif
 
 #if defined(__linux__) && !defined(F_DUPFD_CLOEXEC)
@@ -3472,10 +3484,11 @@ LaunchResult platformLaunch(
   // release the fallback, clear launched, and mark cleanup complete while the
   // pid is unowned. The owner accepted exactly that invariant-breaking
   // residual, not a general leak; see TRACKING_SPEC section 15.3.
-  // E6-D: membershipUnverified is true only when the contained child never
-  // proved it exec'd (a reported pre-exec failure or an ambiguous exec
-  // status). A post-exec descriptor failure keeps it false: that child's
-  // checked PR_SET_PDEATHSIG was armed before exec.
+  // E6-D: membershipUnverified is true when the contained child never proved
+  // it exec'd (a reported pre-exec failure or an ambiguous exec status).
+  // E6-D-R1 (F01): a clean exec-status EOF is not that proof either; only a
+  // valid READY line is (start()). A parent-side descriptor failure after a
+  // clean EOF occurs before READY, so it is unverified too.
   const auto failAfterChild = [&](bool membershipUnverified) -> LaunchResult {
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
     if (t_holdsPosixLaunchMutex) {
@@ -3538,10 +3551,19 @@ LaunchResult platformLaunch(
     // If either fcntl fails, the descriptor cannot be trusted non-blocking:
     // fail closed and release/transfer the already-launched child.
     const int flags = fcntl(framePipe[1], F_GETFL, 0);
-    const bool nonBlockOk =
+    bool nonBlockOk =
         flags >= 0 && fcntl(framePipe[1], F_SETFL, flags | O_NONBLOCK) == 0;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    {
+      int expected = kLaunchDescriptorFrameNonBlockFailure;
+      if (g_nextLaunchDescriptorFailure.compare_exchange_strong(expected, 0)) {
+        nonBlockOk = false;
+      }
+    }
+#endif
     if (!nonBlockOk) {
-      return failAfterChild(false);
+      // E6-D-R1 (F01): before READY, so the child's membership is unverified.
+      return failAfterChild(true);
     }
   }
 
@@ -4310,6 +4332,25 @@ void confirmDirectCompromiseWitness(HelperSessionHandles& handles) noexcept {
   }
 }
 
+// v0.16.0 Phase E / E6-D-R1 (F01; Phase D-R2 section 4.2-4.3): a directly
+// owned contained child whose membership is unverified, and whose release this
+// session has just failed to confirm, is ContainmentCompromise. P is stored
+// and this exact child's witness is attached to its prepared entry before the
+// entry can be committed, so the registry's confirmation can never precede
+// the attachment. Idempotent per child (an existing witness is kept). Only
+// start()'s READY-failure resolution of an unclassified launch reaches this
+// with no witness yet; every launch-path failure attached its own already.
+void recordUnreleasedUnverifiedChild(HelperSessionHandles& handles) noexcept {
+  if (!handles.membershipUnverified || handles.compromiseWitness != nullptr) {
+    return;
+  }
+  handles.compromiseWitness = recordContainmentCompromise();
+  if (handles.childFallback.entry) {
+    handles.childFallback.entry->attachCompromiseWitness(
+        handles.compromiseWitness);
+  }
+}
+
 }  // namespace
 
 void HelperProcessSession::emergencyResolveChildOwnership() noexcept {
@@ -4332,6 +4373,7 @@ void HelperProcessSession::emergencyResolveChildOwnership() noexcept {
       childCleanupDisposition_ = HelperChildCleanupDisposition::ConfirmedRelease;
       confirmDirectCompromiseWitness(*handles_);
     } else {
+      recordUnreleasedUnverifiedChild(*handles_);
       const bool committed = transferChildProcessToRegistry(
           *handles_, terminationConfirmedDelivered(outcome));
       childCleanupDisposition_ = committed
@@ -4724,6 +4766,31 @@ HelperLaunchIntegrity classifyLaunchIntegrity(
 
 }  // namespace
 
+// E6-D-R1 (F01): the child of a contained launch that never affirmed its
+// membership (Linux: no valid READY) is unverified. Its release is resolved
+// here through the existing shared cleanup entry point (the bounded stop()
+// sequence; later calls are inert through cleaned_), and that outcome
+// classifies the launch: only the session's own confirmed exit or reap is
+// release, so a registry commit or an unknown transfer is a compromise whose
+// P and exact witness were stored by recordUnreleasedUnverifiedChild() before
+// that commit. Bounded and noexcept (resolveChildCleanup is).
+void HelperProcessSession::classifyUnverifiedAfterReadyFailure() noexcept {
+  handles_->membershipUnverified = true;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  // The lane-scoped launch-failure cleanup timeout also covers this
+  // resolution: it is part of the launch's classification.
+  armLaunchFailureCleanupTimeoutForTest(config_.transportLane);
+#endif
+  resolveChildCleanup();
+  launchIntegrity_ =
+      handles_->compromiseWitness == nullptr
+          ? HelperLaunchIntegrity::UnverifiedReleased
+          : (childCleanupDisposition_ ==
+                     HelperChildCleanupDisposition::DeferredRegistryTransfer
+                 ? HelperLaunchIntegrity::UnverifiedUnresolved
+                 : HelperLaunchIntegrity::UnverifiedUnknown);
+}
+
 bool HelperProcessSession::start() {
   if (state_ != HelperSessionState::NotStarted) {
     return state_ == HelperSessionState::Ready ||
@@ -4819,23 +4886,44 @@ bool HelperProcessSession::start() {
     state_ = HelperSessionState::Failed;
     return false;
   }
+  // E6-D-R1 (F01): `pending` is set only while a launched child is still
+  // unclassified; an exceptional exit then classifies it (resolving its
+  // release first) before the launch leaves flight, never leaving an
+  // unresolved child unclassified with exit admission reopened.
   struct ContainedLaunchScope {
+    HelperProcessSession* session;
     bool active;
+    bool pending;
     ~ContainedLaunchScope() {
       if (active) {
+        if (pending) {
+          session->classifyUnverifiedAfterReadyFailure();
+        }
         endContainedLaunch();
       }
     }
-  } containedLaunchScope{containedLaunch};
+  } containedLaunchScope{this, containedLaunch, false};
   const LaunchResult launchResult =
       platformLaunch(*handles_, config_, arguments, generation_);
-  if (containedLaunch) {
-    launchIntegrity_ = classifyLaunchIntegrity(
-        launchResult, handles_->membershipUnverified);
-  }
-  containedLaunchScope.active = false;
-  if (containedLaunch) {
-    endContainedLaunch();
+  // E6-D-R1 (F01; Phase D-R2 section 4.2-4.3, Phase C-R2 section 5.1-5.2):
+  // "no setup failure reported" is not affirmative verification. A contained
+  // child launched without affirmative membership evidence (Linux: a clean
+  // exec-status EOF) stays unclassified -- never Verified -- and its contained
+  // launch stays in flight, so exit admission remains closed, until the READY
+  // handshake below classifies it.
+  const bool classificationPending = containedLaunch &&
+                                     launchResult == LaunchResult::Launched &&
+                                     !handles_->membershipAffirmed;
+  containedLaunchScope.pending = classificationPending;
+  if (!classificationPending) {
+    if (containedLaunch) {
+      launchIntegrity_ = classifyLaunchIntegrity(
+          launchResult, handles_->membershipUnverified);
+    }
+    containedLaunchScope.active = false;
+    if (containedLaunch) {
+      endContainedLaunch();
+    }
   }
   if (launchFailed(launchResult)) {
     // E0b-R1 (F01): record how a launch failure resolved the child, so
@@ -4852,11 +4940,24 @@ bool HelperProcessSession::start() {
   // exec failure. E0b-R1 (F02): that alone does not prove exec; the READY
   // line below does, because a child that did not exec cannot emit it.
 
+  // E6-D-R1 (F01): a READY failure of a still-unclassified contained launch
+  // (see classifyUnverifiedAfterReadyFailure), recorded before start()
+  // returns, i.e. before any lane-local marking.
+  const auto failUnclassifiedReady = [&]() {
+    containedLaunchScope.pending = false;
+    containedLaunchScope.active = false;
+    classifyUnverifiedAfterReadyFailure();
+    endContainedLaunch();
+  };
+
   std::string line;
   if (!nextStdoutLine(
           line, config_.readyTimeoutMs,
           HelperDiagnosticCategory::ReadyTimeout)) {
     state_ = HelperSessionState::Failed;
+    if (classificationPending) {
+      failUnclassifiedReady();
+    }
     return false;
   }
 
@@ -4865,7 +4966,21 @@ bool HelperProcessSession::start() {
       !parseHelperReadyLine(line, config_.expectedReadySource, reason)) {
     lastDiagnostic_ = HelperDiagnosticCategory::MalformedMessage;
     state_ = HelperSessionState::Failed;
+    if (classificationPending) {
+      failUnclassifiedReady();
+    }
     return false;
+  }
+
+  if (classificationPending) {
+    // A valid READY line is the affirmative proof (only an exec'd helper can
+    // emit it, and exec required the checked PR_SET_PDEATHSIG and parent
+    // re-check). Classified Verified only now.
+    handles_->membershipAffirmed = true;
+    launchIntegrity_ = HelperLaunchIntegrity::Verified;
+    containedLaunchScope.pending = false;
+    containedLaunchScope.active = false;
+    endContainedLaunch();
   }
 
   state_ = HelperSessionState::Ready;
@@ -5195,7 +5310,9 @@ void HelperProcessSession::stop() {
       } else {
         // Unresolved within the bound: commit the already-prepared durable
         // fallback so the child is never lost, even across this session's
-        // destruction. No allocation, cannot fail.
+        // destruction. No allocation, cannot fail. E6-D-R1: an unverified
+        // child's P and witness first (see recordUnreleasedUnverifiedChild).
+        recordUnreleasedUnverifiedChild(*handles_);
         const bool committed = transferChildProcessToRegistry(
             *handles_, terminationConfirmedDelivered(outcome));
         childCleanupDisposition_ = committed

@@ -139,17 +139,27 @@ const char* helperChildCleanupDispositionLabel(
 //
 //   NotContained          policy None, or no launch was attempted
 //   FailedBeforeChild     contained launch failed before any child existed
-//   Verified              the child's containment was verified (Windows:
-//                         IsProcessInJob succeeded and reported membership;
-//                         Linux: the child exec'd, which requires its checked
-//                         PR_SET_PDEATHSIG and parent re-check); any later
-//                         failure is an ordinary contained-session failure
+//   Verified              the child's containment was affirmatively verified
+//                         (Windows: IsProcessInJob succeeded and reported
+//                         membership, before READY; Linux: a valid READY
+//                         line, which only an exec'd helper can emit, and
+//                         exec requires its checked PR_SET_PDEATHSIG and
+//                         parent re-check); any later failure is an ordinary
+//                         contained-session failure
 //   UnverifiedReleased    membership unverified or unknown, release
 //                         confirmed: an ordinary launch failure
 //   UnverifiedUnresolved  membership unverified or unknown, child committed
 //                         to the durable registry: ContainmentCompromise
 //   UnverifiedUnknown     membership unverified or unknown, the transfer did
 //                         not confirm a commit: ContainmentCompromise
+//
+// E6-D-R1 (F01): on Linux a clean exec-status EOF (no setup failure
+// reported) is NOT affirmative evidence. Such a launch stays unclassified,
+// and its contained launch stays in flight (exit admission closed), through
+// the READY handshake. READY success classifies it Verified; a READY failure
+// resolves the child inside start() (the existing stop() sequence) and
+// classifies it from that release outcome. A child is never Verified while
+// its classification is unresolved.
 //
 // For the two compromise values, start() has already stored the process
 // integrity latch (containment_integrity.h) before returning.
@@ -661,6 +671,10 @@ class HelperProcessSession {
   // pre-launch). Idempotent and safe after any partial progress inside stop(),
   // after an already-released child, and after an already-committed child.
   void emergencyResolveChildOwnership() noexcept;
+  // v0.16.0 Phase E / E6-D-R1 (F01): resolves and classifies a contained
+  // launch whose child never affirmed its membership (no valid READY). See
+  // the definition.
+  void classifyUnverifiedAfterReadyFailure() noexcept;
   // Encodes and writes exactly one bounded frame packet whose transport
   // sequence is `sequence`. Returns false on any timeout/write failure
   // (session is left for the caller to transition to Failed). On success,
@@ -755,7 +769,9 @@ void setForceNextChildCleanupTimeout(bool enabled);
 // v0.16.0 Phase E / E6-D: the same unconfirmed-termination model, armed only
 // for the next launch-failure cleanup (post-create verification failure or a
 // failed child startup) on `lane`. Earlier generations' cleanups never
-// consume it. One-shot.
+// consume it. One-shot. E6-D-R1: also the READY-failure resolution of a
+// still-unclassified contained launch (it models only the force-termination
+// step; the bounded exit wait before it still runs).
 void setForceNextLaunchFailureCleanupTimeout(CleanupLane lane);
 
 // Force the classification of the next POSIX launch's exec-status read.
@@ -855,6 +871,9 @@ enum class LaunchDescriptorFailure {
   ExecStatusPipe,
   FramePipe,
   Relocation,
+  // E6-D-R1 (F01): the frame write end's O_NONBLOCK setup after a clean
+  // exec-status EOF and before READY (the child already exists).
+  FrameNonBlock,
 };
 void setNextLaunchDescriptorFailure(LaunchDescriptorFailure stage);
 

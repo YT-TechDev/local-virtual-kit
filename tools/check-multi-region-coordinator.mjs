@@ -28,6 +28,8 @@
 // case must fail through the control's intended assertion (a watchdog
 // expiry, a crash, or another assertion alone is never a detection).
 // --apply-mutation edits an isolated copy (never this checkout).
+// A mutation with `hosts` is applicable only on those hosts: on any other
+// host --expect-detected reports it NOT RUN (never detected) and exits 0.
 //
 // Output holds fixed tokens and counts only: no pid, handle, path, frame
 // byte, or raw helper output. Runtime cases run on Windows and Linux only.
@@ -113,7 +115,38 @@ const REQUIRED = {
   "T-R2-04-6": "EE false at C1, C2, C3; compromise observed during shutdown",
   "E-EE":
     "EE admission linearized with concurrent launches; late classification",
+  "R1-F01":
+    "E6-D-R1 F01: a clean exec-status EOF is not verification; READY success / READY failure x release outcome; pre-READY descriptor failure; EE closed while unclassified; direct owner before the hold",
+  "R1-F02":
+    "E6-D-R1 F02: T0 at the first end observation (stop, capture start/read failure, integrity); C1 uses the original deadline",
 };
+
+// E6-D-R1 (sanitizer qualification): ThreadSanitizer's report_thread_leaks=0
+// is applied ONLY to these explicitly enumerated fast-exit cases, whose
+// contract (Phase C-R2 OD-12) ends the process with the Pose thread owned and
+// unjoined. The option suppresses EVERY thread-leak report within the selected
+// case's process -- not only the intended Pose thread -- so it is never set
+// for any other case (normal termination keeps thread-leak detection). It
+// never touches data-race, memory, or any other report, and it is passed
+// only through that case's own child environment (never this process's
+// environment), so it cannot leak into later runs. Fast exit and the owned
+// lifecycle keep their independent assertions (the [mr-event] stream: no
+// static teardown, ordered checkpoints, the fixed diagnostic).
+const TSAN_THREAD_LEAK_EXEMPT_FAST_EXIT_CASES = new Set([
+  "deadline-c1",
+  "deadline-c2-camera-blocked",
+  "deadline-c3-join-timeout",
+  "deadline-full-stderr",
+  "ee-false-c1",
+  "ee-false-c2",
+  "ee-false-c3",
+  "join-error",
+  "completion-not-termination",
+  "t0-stop",
+  "t0-capture-failure",
+  "t0-camera-start-failure",
+  "t0-integrity",
+]);
 
 const C1_ORDER = ["ShutdownT0", "C0Done", "C1"];
 
@@ -173,6 +206,56 @@ const CASES = [
     level: "session",
     minChecks: 15,
     covers: ["C-52", "C-54"],
+  },
+  ...[
+    ["class-ready-eof-no-ready", 8],
+    ["class-ready-verified", 8],
+    ["class-ready-fail-released", 8],
+    ["class-ready-fail-unresolved", 8],
+    ["class-ready-fail-unknown", 12],
+    ["class-descriptor-unverified", 12],
+    ["class-ready-pending-admission", 7],
+  ].map(([name, minChecks]) => ({
+    name,
+    kind: "pass",
+    level: "session",
+    minChecks,
+    covers: ["R1-F01", "C-52"],
+  })),
+  {
+    name: "face-start-compromise",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 8,
+    covers: ["R1-F01", "C-53", "C-54"],
+  },
+  {
+    name: "face-ready-unresolved",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 7,
+    covers: ["R1-F01", "C-53"],
+  },
+  {
+    name: "face-retained-compromise",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 6,
+    covers: ["R1-F01", "C-54"],
+  },
+  {
+    name: "pose-ready-unresolved",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 5,
+    covers: ["R1-F01", "C-53", "A-POSE"],
+  },
+  {
+    name: "replacement-ready-unresolved",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 6,
+    covers: ["R1-F01", "C-53", "T-R2-01-7"],
   },
   {
     name: "startup-order",
@@ -401,6 +484,30 @@ const CASES = [
       label: "c3: completion is not termination",
     },
   },
+  ...[
+    ["t0-stop", ["EndObserved"]],
+    ["t0-capture-failure", ["EndObserved"]],
+    ["t0-camera-start-failure", ["EndObserved"]],
+    ["t0-integrity", ["Inject", "EndObserved", "ConfirmWitness"]],
+  ].map(([name, before]) => ({
+    name,
+    kind: "fast-exit",
+    level: "integrated",
+    covers: ["R1-F02", "T-R2-04-4"],
+    expect: {
+      order: [...before, ...C1_ORDER, "FastExit"],
+      adjacent: [
+        [
+          "EndObserved",
+          before.includes("ConfirmWitness") ? "ConfirmWitness" : "ShutdownT0",
+        ],
+        ["C1", "FastExit"],
+      ],
+      absent: ["CameraStopReturned", "HoldEnter", "NormalReturn"],
+      diag: 1,
+      label: "t0: C1 uses the deadline derived from the first end observation",
+    },
+  })),
   {
     name: "hold-forever",
     kind: "hold",
@@ -534,9 +641,9 @@ const MUTATIONS = {
       },
       {
         file: C,
-        find: "    if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {\n      reason = EndReason::Integrity;\n",
+        find: "    if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {\n      t0 = observeEnd();\n      reason = EndReason::Integrity;\n",
         replace:
-          "    if (pose_ && pose_->terminalOutcomeMirror() == LaneTerminalOutcome::ContainmentIntegrityFailure) {\n      reason = EndReason::Integrity;\n",
+          "    if (pose_ && pose_->terminalOutcomeMirror() == LaneTerminalOutcome::ContainmentIntegrityFailure) {\n      t0 = observeEnd();\n      reason = EndReason::Integrity;\n",
       },
     ],
   },
@@ -609,9 +716,9 @@ const MUTATIONS = {
       },
       {
         file: C,
-        find: "    if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {\n      reason = EndReason::Integrity;\n",
+        find: "    if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {\n      t0 = observeEnd();\n      reason = EndReason::Integrity;\n",
         replace:
-          "    if (frameIndex % 2 == 1 && loadProcessIntegrity() == ProcessIntegrity::Compromised) {\n      reason = EndReason::Integrity;\n",
+          "    if (frameIndex % 2 == 1 && loadProcessIntegrity() == ProcessIntegrity::Compromised) {\n      t0 = observeEnd();\n      reason = EndReason::Integrity;\n",
       },
     ],
   },
@@ -720,6 +827,104 @@ const MUTATIONS = {
         find: "  if (!joined) {\n    LVK_MR_HIT(Point::C3NotJoined);\n    fastExitIfEligible();\n",
         replace:
           "  if (!joined) {\n    LVK_MR_HIT(Point::C3NotJoined);\n    fastExitAdmitted();\n",
+      },
+    ],
+  },
+  MR19: {
+    property:
+      "a clean exec-status EOF is never Verified before READY (premature Verified)",
+    hosts: ["linux"],
+    intended:
+      /^class-ready-[a-z-]+: never Verified without an affirmative READY/,
+    runtime: [
+      "class-ready-eof-no-ready",
+      "class-ready-fail-released",
+      "class-ready-fail-unresolved",
+    ],
+    edits: [
+      {
+        file: S,
+        find: "                                     launchResult == LaunchResult::Launched &&\n                                     !handles_->membershipAffirmed;\n",
+        replace:
+          "                                     launchResult == LaunchResult::Launched &&\n                                     false;\n",
+      },
+    ],
+  },
+  MR20: {
+    property:
+      "exit admission stays closed while a contained launch is unclassified (premature exit admission)",
+    hosts: ["linux"],
+    intended:
+      /^ee: exit admission stays closed while the launch is unclassified/,
+    runtime: ["class-ready-pending-admission"],
+    edits: [
+      {
+        file: S,
+        find: "  containedLaunchScope.pending = classificationPending;\n",
+        replace:
+          "  containedLaunchScope.pending = classificationPending;\n  if (classificationPending) {\n    containedLaunchScope.pending = false;\n    containedLaunchScope.active = false;\n    endContainedLaunch();\n  }\n",
+      },
+      {
+        file: S,
+        find: "    classifyUnverifiedAfterReadyFailure();\n    endContainedLaunch();\n  };\n",
+        replace: "    classifyUnverifiedAfterReadyFailure();\n  };\n",
+      },
+      {
+        file: S,
+        find: "    launchIntegrity_ = HelperLaunchIntegrity::Verified;\n    containedLaunchScope.pending = false;\n    containedLaunchScope.active = false;\n    endContainedLaunch();\n",
+        replace:
+          "    launchIntegrity_ = HelperLaunchIntegrity::Verified;\n    containedLaunchScope.pending = false;\n    containedLaunchScope.active = false;\n",
+      },
+    ],
+  },
+  MR21: {
+    property:
+      "T0 is the first end observation; the deadline is never reset at shutdown entry",
+    intended:
+      /^t0(-[a-z-]+)?: C1 uses the deadline derived from the first end observation/,
+    runtime: [
+      "t0-stop",
+      "t0-capture-failure",
+      "t0-camera-start-failure",
+      "t0-integrity",
+    ],
+    edits: [
+      {
+        file: C,
+        find: "  const std::int64_t deadline = t0 + multiRegionShutdownBudgetMs() * 1000000;\n",
+        replace:
+          "  static_cast<void>(t0);\n  const std::int64_t deadline = nowNs() + multiRegionShutdownBudgetMs() * 1000000;\n",
+      },
+    ],
+  },
+  MR22: {
+    property:
+      "the direct owner's cleanup precedes the registry-only hold (no permanent hold over a retained child)",
+    hosts: ["linux"],
+    intended:
+      /^face-retained: the direct owner's cleanup precedes the registry-only hold/,
+    runtime: ["face-retained-compromise"],
+    edits: [
+      {
+        file: C,
+        find: "      in_.face->stop();\n      LVK_MR_HIT(Point::FaceDirectCleanupReturned);\n",
+        replace: "      LVK_MR_HIT(Point::FaceDirectCleanupReturned);\n",
+      },
+    ],
+  },
+  MR23: {
+    property:
+      "a post-EOF descriptor failure before READY is unverified (never Verified)",
+    hosts: ["linux"],
+    intended:
+      /^class-descriptor-unverified: (classified Verified|P is stored exactly for a compromise)/,
+    runtime: ["class-descriptor-unverified"],
+    edits: [
+      {
+        file: S,
+        find: "      // E6-D-R1 (F01): before READY, so the child's membership is unverified.\n      return failAfterChild(true);\n",
+        replace:
+          "      // E6-D-R1 (F01): before READY, so the child's membership is unverified.\n      return failAfterChild(false);\n",
       },
     ],
   },
@@ -933,12 +1138,47 @@ function runStatic(root) {
   // MS03: shutdown C0-C4 with one absolute deadline (never reset); the join
   // is confirmed only by Joined; completion is never consulted.
   const shutdown = functionBody(coordinator, "int Coordinator::shutdown(");
+  // E6-D-R1 (F02): T0 is read once, at the first end observation (before
+  // any diagnostic), and handed to shutdown(), which never re-reads it.
+  const observe = functionBody(
+    coordinator,
+    "std::int64_t Coordinator::observeEnd(",
+  );
+  const runBody = run ?? "";
+  const loopEnd = runBody.slice(
+    runBody.indexOf("for (long long frameIndex = 0;; ++frameIndex) {"),
+  );
   check(
     "MS03",
     "shutdown-checkpoints",
     shutdown !== null &&
-      ordered(shutdown, [
+      observe !== null &&
+      ordered(observe, [
         "const std::int64_t t0 = nowNs();",
+        "LVK_MR_HIT(Point::EndObserved);",
+        "return t0;",
+      ]) &&
+      count(
+        coordinator,
+        "int Coordinator::shutdown(EndReason reason, std::int64_t t0)",
+      ) === 1 &&
+      !/\bt0\s*=[^=]/.test(shutdown) &&
+      !shutdown.includes("nowNs() +") &&
+      ordered(runBody, [
+        "if (!in_.capture->start()) {",
+        "const std::int64_t t0 = observeEnd();",
+        "Failed to start local camera source",
+        "return shutdown(EndReason::CaptureFailure, t0);",
+      ]) &&
+      count(loopEnd, "t0 = observeEnd();") === 4 &&
+      ordered(loopEnd, [
+        "if (!in_.capture->next(captured)) {",
+        "t0 = observeEnd();",
+        "Local camera source stopped before all frames were emitted.",
+      ]) &&
+      count(runBody, "return shutdown(reason, t0);") === 1 &&
+      count(coordinator, "shutdown(EndReason::") === 1 &&
+      ordered(shutdown, [
         "const std::int64_t deadline = t0 + multiRegionShutdownBudgetMs()",
         "pose_->requestStop();",
         "nowNs() >= deadline",
@@ -1034,7 +1274,36 @@ function runStatic(root) {
         "compare_exchange_strong(",
       ]) &&
       count(integrity, "g_processIntegrity.store(") === 1 &&
-      count(session, "recordContainmentCompromise()") === 2 &&
+      count(session, "recordContainmentCompromise()") === 3 &&
+      count(session, "recordUnreleasedUnverifiedChild(*handles_);") === 2 &&
+      ordered(
+        functionBody(session, "void HelperProcessSession::stop() {") ?? "",
+        [
+          "recordUnreleasedUnverifiedChild(*handles_);",
+          "transferChildProcessToRegistry(",
+        ],
+      ) &&
+      ordered(
+        functionBody(
+          session,
+          "void HelperProcessSession::emergencyResolveChildOwnership() noexcept {",
+        ) ?? "",
+        [
+          "recordUnreleasedUnverifiedChild(*handles_);",
+          "transferChildProcessToRegistry(",
+        ],
+      ) &&
+      ordered(
+        functionBody(
+          session,
+          "void recordUnreleasedUnverifiedChild(HelperSessionHandles& handles) noexcept {",
+        ) ?? "",
+        [
+          "if (!handles.membershipUnverified || handles.compromiseWitness != nullptr) {",
+          "handles.compromiseWitness = recordContainmentCompromise();",
+          "attachCompromiseWitness(",
+        ],
+      ) &&
       count(coordinator, "recordContainmentCompromise(") === 0 &&
       count(worker, "recordContainmentCompromise(") === 0 &&
       count(session, "->confirmRelease()") === 1 &&
@@ -1067,9 +1336,79 @@ function runStatic(root) {
         "attachCompromiseWitness(",
         "transferPidToRegistry(",
       ]) &&
-      /return failAfterChild\(true\);/.test(session) &&
-      /return failAfterChild\(false\);/.test(session) &&
+      count(session, "return failAfterChild(true);") === 2 &&
+      !session.includes("failAfterChild(false)") &&
       /isContainmentCompromise\(session\.launchIntegrity\(\)\)/.test(worker),
+  );
+
+  // MS11 (E6-D-R1 F01): affirmative verification only. Windows affirms
+  // membership after IsProcessInJob, before READY; POSIX never affirms in
+  // platformLaunch, so a clean exec-status EOF leaves the launch unclassified
+  // and in flight until READY. A READY failure resolves the release inside
+  // start() and classifies from it, P (if any) before the launch leaves
+  // flight. The Face backend (direct owner) is stopped before the hold.
+  const start =
+    functionBody(session, "bool HelperProcessSession::start() {") ?? "";
+  const resolveReady = functionBody(
+    session,
+    "void HelperProcessSession::classifyUnverifiedAfterReadyFailure() noexcept {",
+  );
+  const faceFailure = runBody.slice(
+    runBody.indexOf("if (!faceStarted) {"),
+    runBody.indexOf("// 4. Exactly one Pose worker"),
+  );
+  check(
+    "MS11",
+    "affirmative-verification",
+    resolveReady !== null &&
+      count(session, "handles.membershipAffirmed = true;") === 1 &&
+      ordered(session, [
+        "IsProcessInJob(",
+        "handles.membershipAffirmed = true;",
+      ]) &&
+      ordered(start, [
+        "const bool classificationPending = containedLaunch &&",
+        "launchResult == LaunchResult::Launched &&",
+        "!handles_->membershipAffirmed;",
+        "if (!classificationPending) {",
+        "classifyLaunchIntegrity(",
+        "endContainedLaunch();",
+        "nextStdoutLine(",
+        "failUnclassifiedReady();",
+        "parseHelperReadyLine(",
+        "failUnclassifiedReady();",
+        "if (classificationPending) {",
+        "handles_->membershipAffirmed = true;",
+        "launchIntegrity_ = HelperLaunchIntegrity::Verified;",
+        "endContainedLaunch();",
+        "state_ = HelperSessionState::Ready;",
+      ]) &&
+      ordered(start, [
+        "const auto failUnclassifiedReady = [&]() {",
+        "classifyUnverifiedAfterReadyFailure();",
+        "endContainedLaunch();",
+      ]) &&
+      ordered(start, [
+        "~ContainedLaunchScope() {",
+        "if (pending) {",
+        "session->classifyUnverifiedAfterReadyFailure();",
+        "endContainedLaunch();",
+      ]) &&
+      ordered(resolveReady, [
+        "handles_->membershipUnverified = true;",
+        "resolveChildCleanup();",
+        "handles_->compromiseWitness == nullptr",
+        "HelperLaunchIntegrity::UnverifiedReleased",
+        "HelperChildCleanupDisposition::DeferredRegistryTransfer",
+        "HelperLaunchIntegrity::UnverifiedUnresolved",
+        "HelperLaunchIntegrity::UnverifiedUnknown",
+      ]) &&
+      ordered(faceFailure, [
+        "if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {",
+        "in_.face->stop();",
+        "ownershipHold();",
+        "return 1;",
+      ]),
   );
 
   // MS08: #589: every generation is constructed from the retained,
@@ -1122,7 +1461,23 @@ function runStatic(root) {
       workflow.includes("--oracle-self-test") &&
       workflow.includes("--e6d-contained-replacement inherit") &&
       workflow.includes("--e6d-contained-replacement compromise") &&
-      workflow.includes("node tools/check-multi-region-activation.mjs"),
+      workflow.includes("node tools/check-multi-region-activation.mjs") &&
+      // E6-D-R1: every control runs in CI; the sanitizer runtime controls
+      // precede the instrumented cases; no job-wide thread-leak suppression.
+      Object.keys(MUTATIONS).every((id) =>
+        new RegExp(`for mutation in [^\\n]*\\b${id}\\b`).test(workflow),
+      ) &&
+      /for mutation in MA01 MA02 MA03 MA04 MA05 MA06 MA07;/.test(workflow) &&
+      ordered(workflow.slice(workflow.indexOf("  multi-region-coordinator:")), [
+        "name: Sanitizer runtime controls (Linux)",
+        "WARNING: ThreadSanitizer: data race",
+        "WARNING: ThreadSanitizer: thread leak",
+        "ERROR: AddressSanitizer: heap-use-after-free",
+        "runtime error: signed integer overflow",
+        "name: ThreadSanitizer cases (Linux, isolated build directory)",
+        "name: ASan/UBSan cases (Linux, isolated build directory)",
+      ]) &&
+      !workflow.includes("report_thread_leaks=0"),
   );
 
   return results;
@@ -1332,6 +1687,18 @@ function oracleSelfTest() {
     );
     verdicts.push([`${id}: runtime cases exist`, covered]);
   }
+  // E6-D-R1: the TSan thread-leak exemption names exactly the fast-exit
+  // cases (no pass or hold case, no unknown name, none missing).
+  const fastExitNames = CASES.filter((c) => c.kind === "fast-exit").map(
+    (c) => c.name,
+  );
+  verdicts.push([
+    "TSan thread-leak exemption == the enumerated fast-exit cases",
+    fastExitNames.length === TSAN_THREAD_LEAK_EXEMPT_FAST_EXIT_CASES.size &&
+      fastExitNames.every((name) =>
+        TSAN_THREAD_LEAK_EXEMPT_FAST_EXIT_CASES.has(name),
+      ),
+  ]);
   verdicts.push([
     "smoke prints every event the specs name",
     CASES.filter((c) => c.expect)
@@ -1410,10 +1777,11 @@ async function evaluate(smoke, helper, kase) {
   // The fast exit deliberately ends the process with the Pose thread still
   // owned and unjoined (Phase C-R2 OD-12: no join, no teardown after an
   // admitted exit); ThreadSanitizer's _exit interceptor would report that
-  // contract as a thread leak. Only thread-leak reports are suppressed, and
-  // only for fast-exit cases; data-race and every other report stays on.
+  // contract as a thread leak. See TSAN_THREAD_LEAK_EXEMPT_FAST_EXIT_CASES:
+  // only the enumerated cases, only thread-leak reports (all of them within
+  // that case's process), and only in that case's child environment.
   const env =
-    SANITIZED && kase.kind === "fast-exit"
+    SANITIZED && TSAN_THREAD_LEAK_EXEMPT_FAST_EXIT_CASES.has(kase.name)
       ? {
           ...process.env,
           TSAN_OPTIONS: [process.env.TSAN_OPTIONS, "report_thread_leaks=0"]
@@ -1564,6 +1932,12 @@ async function runDetection(smoke, helper, id) {
   if (!mutation) fail(`unknown mutation ${id}`);
   if (!mutation.runtime)
     fail(`mutation ${id} is detected structurally; use --static --root`);
+  if (mutation.hosts && !mutation.hosts.includes(HOST)) {
+    console.log(
+      `${PREFIX} NOT RUN mutation=${id} host=${HOST} (applicable on ${mutation.hosts.join(",")} only; never counted as detected)`,
+    );
+    return;
+  }
   let detectedIn = 0;
   let applicableCount = 0;
   for (const name of mutation.runtime) {
@@ -1611,7 +1985,7 @@ const args = process.argv.slice(2);
 if (args[0] === "--list-mutations") {
   for (const [id, mutation] of Object.entries(MUTATIONS)) {
     console.log(
-      `${id} ${mutation.static ? `static=${mutation.static}` : `runtime=${mutation.runtime.join(",")}`} (${mutation.property})`,
+      `${id} ${mutation.static ? `static=${mutation.static}` : `runtime=${mutation.runtime.join(",")}`}${mutation.hosts ? ` hosts=${mutation.hosts.join(",")}` : ""} (${mutation.property})`,
     );
   }
   process.exit(0);

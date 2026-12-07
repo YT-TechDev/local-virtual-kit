@@ -159,6 +159,13 @@ enum class Point : std::uint8_t {
   HoldExit,
   FastExit,
   NormalReturn,
+  // E6-D-R1 (F02): the main thread's first end observation (stop flag,
+  // capture start or read failure, integrity, completion); T0 is already
+  // recorded when this fires, before any diagnostic is written.
+  EndObserved,
+  // E6-D-R1 (F01): Face start failed with a compromise; the Face backend (the
+  // direct owner of any retained child) was stopped before the hold.
+  FaceDirectCleanupReturned,
 };
 
 struct Context {

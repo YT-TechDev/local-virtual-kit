@@ -101,11 +101,60 @@ struct TrackerOptions {
 
 constexpr const char *kDevMultiRegionFlag = "--dev-multi-region";
 
-// E6-D: a lexical scan only; no value is interpreted here.
+// E6-D-R1 (F03): the value-taking options of the parseTrackerOptions grammar.
+// Each consumes exactly the next argv element as its value, whatever that
+// element is. The two dev options take a value only in the multi-region
+// grammar (otherwise they are unknown arguments, rejected either way), so an
+// element consumed as their value is a value there too. The qualification
+// guard (tools/check-multi-region-activation.mjs MA-S07) keeps this table
+// equal to the parser's value-consuming branches, so the two never drift.
+constexpr const char *kTrackerValueOptions[] = {
+    "--dev-pose-helper-script",
+    "--dev-pose-model-asset",
+    "--pipeline-status-interval",
+    "--face-status-interval",
+    "--camera-status-interval",
+    "--frames",
+    "--camera-source",
+    "--camera-index",
+    "--camera-width",
+    "--camera-height",
+    "--camera-fps",
+    "--helper-runtime-smoke",
+    "--helper-runtime-smoke-case",
+    "--face-detector",
+    "--face-cascade",
+    "--tracking-backend",
+    "--helper-executable",
+    "--helper-arg",
+    "--mediapipe-python",
+    "--mediapipe-helper-script",
+    "--mediapipe-model-asset",
+};
+
+bool trackerOptionTakesValue(const std::string &argument) {
+  for (const char *option : kTrackerValueOptions) {
+    if (argument == option) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// E6-D-R1 (F03): true only when --dev-multi-region appears as an option
+// token. Walks argv with the parser's value-consumption rule, so the literal
+// as the value of a value-taking option (e.g. --helper-arg
+// --dev-multi-region, or a path-valued option) is never a request. A value
+// is skipped even when it is missing or would later be rejected; no value is
+// interpreted here and nothing is printed.
 bool requestsDevMultiRegion(int argc, char *argv[]) {
   for (int argIndex = 1; argIndex < argc; ++argIndex) {
-    if (std::string(argv[argIndex]) == kDevMultiRegionFlag) {
+    const std::string argument = argv[argIndex];
+    if (argument == kDevMultiRegionFlag) {
       return true;
+    }
+    if (trackerOptionTakesValue(argument)) {
+      ++argIndex;  // the option's value: never an option token
     }
   }
   return false;

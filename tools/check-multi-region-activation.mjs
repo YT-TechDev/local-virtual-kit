@@ -14,13 +14,20 @@
 // signal handlers and consults no environment, file, or remote input; the
 // test seam is never defined for lvk-tracker-core; no Electron, Web Preview,
 // package, or packaging file passes the dev flag; the coordinator emits
-// MotionFrame v1 only; --help does not document the flag.
+// MotionFrame v1 only; --help does not document the flag. E6-D-R1 (F03):
+// the dev flag is recognized only as an option token; the scanner's table of
+// value-taking options equals the parser's value-consuming branches (MA-S07).
 //
 // Runtime (with the production binary): every --dev-multi-region request,
 // on every host, writes exactly the fixed OD-17(b) line to stderr, nothing
 // to stdout, and exits 1, even when the rest of the request names a helper
 // and camera that would otherwise fail visibly; without the flag, --help is
-// unchanged by the gate.
+// unchanged by the gate. E6-D-R1 (F03): the flag literal in a value position
+// (--helper-arg, path-valued and other value-taking options) is not a
+// request: its output equals the same vector with a neutral value in that
+// position (the echoed value substituted back), so the literal keeps the
+// legacy value semantics exactly; a genuine, repeated, or malformed request
+// still writes only the fixed line and exits 1.
 //
 // Output holds fixed tokens and counts only.
 import { spawnSync } from "node:child_process";
@@ -114,6 +121,18 @@ const MUTATIONS = {
       {
         file: FILES.main,
         find: '    if (decision.kind() != lvk::tracker::ContainmentDecisionKind::Contained) {\n      std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\\n";\n      return lvk::tracker::kContainmentStartupAbortExitCode;\n    }\n',
+        replace: "",
+      },
+    ],
+  },
+  MA07: {
+    property:
+      "the dev flag is recognized only as an option token (no lexical argv scan)",
+    static: "MA-S07",
+    edits: [
+      {
+        file: FILES.main,
+        find: "    if (trackerOptionTakesValue(argument)) {\n      ++argIndex;  // the option's value: never an option token\n    }\n",
         replace: "",
       },
     ],
@@ -306,6 +325,61 @@ function runStatic(root) {
       !usage.includes("dev-multi-region") &&
       !usage.includes("dev-pose"),
   );
+  // MA-S07 (E6-D-R1 F03): one grammar. The scanner's value-taking table is
+  // exactly the set of options whose parseTrackerOptions branch consumes the
+  // next argv element (`||`-joined names share their branch), and the
+  // scanner skips that value before looking at the next token.
+  const parser = functionBody(
+    main,
+    "bool parseTrackerOptions(int argc, char *argv[], TrackerOptions &options)",
+  );
+  const parserValueOptions = new Set();
+  if (parser !== null) {
+    // Branch conditions only (`if (argument == ...` or `|| argument == ...`),
+    // never a use of `argument` inside a branch body.
+    const literals = [
+      ...parser.matchAll(/(?:if \(|\|\|\s*)argument == "(--[a-z0-9-]+)"/g),
+    ];
+    const consumes = new Array(literals.length).fill(false);
+    for (let i = literals.length - 1; i >= 0; i -= 1) {
+      const from = literals[i].index + literals[i][0].length;
+      const to =
+        i + 1 < literals.length ? literals[i + 1].index : parser.length;
+      const gap = parser.slice(from, to);
+      // A `||`-joined name shares the next name's branch.
+      consumes[i] = /^\s*(\|\|\s*)?$/.test(gap)
+        ? consumes[i + 1]
+        : /\+\+argIndex/.test(gap);
+    }
+    literals.forEach((m, i) => {
+      if (consumes[i]) parserValueOptions.add(m[1]);
+    });
+  }
+  const tableMatch = main.match(
+    /constexpr const char \*kTrackerValueOptions\[\] = \{([\s\S]*?)\};/,
+  );
+  const tableOptions = tableMatch
+    ? [...tableMatch[1].matchAll(/"(--[a-z0-9-]+)"/g)].map((m) => m[1])
+    : [];
+  const scanner = functionBody(
+    main,
+    "bool requestsDevMultiRegion(int argc, char *argv[])",
+  );
+  const scanFlat = (scanner ?? "").replace(/\s+/g, " ");
+  check(
+    "MA-S07",
+    "option-aware-flag-detection",
+    parser !== null &&
+      tableOptions.length > 0 &&
+      new Set(tableOptions).size === tableOptions.length &&
+      tableOptions.length === parserValueOptions.size &&
+      tableOptions.every((option) => parserValueOptions.has(option)) &&
+      scanFlat.includes(
+        "if (argument == kDevMultiRegionFlag) { return true; } if (trackerOptionTakesValue(argument)) { ++argIndex;",
+      ) &&
+      main.split("requestsDevMultiRegion(").length - 1 === 3,
+    `table=${tableOptions.length} parser=${parserValueOptions.size}`,
+  );
   return results;
 }
 
@@ -391,6 +465,87 @@ function runBinary(binary) {
     }
     checks += 4;
     console.log(`${PREFIX} runtime ${name} ok exit=1 stdout=0 stderr-lines=1`);
+  }
+  // E6-D-R1 (F03): the literal in a value position is that option's value.
+  // Each vector runs twice: with the literal and with a neutral token in the
+  // same position; after substituting the echoed token back, exit status,
+  // stdout, and stderr must be identical, and neither shows the abort line.
+  // No vector starts a helper or camera (frames 0 / parse-time rejection).
+  const NEUTRAL = "lvk-activation-neutral-value";
+  const valueVectors = [
+    ["helper-arg", ["--helper-arg", FLAG]],
+    ["helper-arg-frames", ["--helper-arg", FLAG, "--frames", "0"]],
+    ["frames-value", ["--frames", FLAG]],
+    ["face-cascade-path", ["--face-cascade", FLAG, "--frames", "0"]],
+    ["helper-executable-path", ["--helper-executable", FLAG, "--frames", "0"]],
+    ["mediapipe-python-path", ["--mediapipe-python", FLAG, "--frames", "0"]],
+    [
+      "mediapipe-model-path",
+      ["--mediapipe-model-asset", FLAG, "--frames", "0"],
+    ],
+    ["camera-source-value", ["--camera-source", FLAG, "--frames", "0"]],
+    ["smoke-case-value", ["--helper-runtime-smoke-case", FLAG]],
+    ["dev-pose-script-value", ["--dev-pose-helper-script", FLAG]],
+    ["dev-pose-model-value", ["--dev-pose-model-asset", FLAG]],
+  ];
+  const normalize = (text, token) =>
+    (text ?? "").replaceAll("\r\n", "\n").replaceAll(token, "<value>");
+  for (const [name, args] of valueVectors) {
+    const run = (vector) =>
+      spawnSync(binary, vector, {
+        encoding: "utf8",
+        timeout: 20000,
+        windowsHide: true,
+      });
+    const literal = run(args);
+    const neutral = run(args.map((a) => (a === FLAG ? NEUTRAL : a)));
+    if (literal.error || literal.signal || neutral.error || neutral.signal)
+      fail(`value-${name}: the tracker did not exit normally`);
+    if ((literal.stderr ?? "").includes(ABORT_LINE))
+      fail(`value-${name}: the literal as a value was taken as a request`);
+    if (
+      literal.status !== neutral.status ||
+      normalize(literal.stdout, FLAG) !== normalize(neutral.stdout, NEUTRAL) ||
+      normalize(literal.stderr, FLAG) !== normalize(neutral.stderr, NEUTRAL)
+    ) {
+      fail(
+        `value-${name}: the literal does not keep the legacy value semantics`,
+      );
+    }
+    checks += 3;
+    console.log(
+      `${PREFIX} runtime value-${name} ok exit=${literal.status} legacy-equal`,
+    );
+  }
+  // Genuine, repeated, and malformed requests stay fail-closed.
+  const genuine = [
+    ["repeated", [FLAG, FLAG]],
+    ["after-consumed-value", ["--helper-arg", FLAG, FLAG]],
+    ["after-frames-value", ["--frames", FLAG, FLAG]],
+    ["missing-value-after", [FLAG, "--frames"]],
+    ["unknown-before", ["--bogus", FLAG]],
+    ["dev-option-missing-value", [FLAG, "--dev-pose-helper-script"]],
+  ];
+  for (const [name, args] of genuine) {
+    const result = spawnSync(binary, args, {
+      encoding: "utf8",
+      timeout: 20000,
+      windowsHide: true,
+    });
+    const stderrLines = (result.stderr ?? "")
+      .replaceAll("\r\n", "\n")
+      .split("\n")
+      .filter(Boolean);
+    if (
+      result.status !== 1 ||
+      (result.stdout ?? "") !== "" ||
+      stderrLines.length !== 1 ||
+      stderrLines[0] !== ABORT_LINE
+    ) {
+      fail(`genuine-${name}: not exactly the fixed OD-17(b) abort`);
+    }
+    checks += 3;
+    console.log(`${PREFIX} runtime genuine-${name} ok exit=1 stderr-lines=1`);
   }
   const help = spawnSync(binary, ["--help"], {
     encoding: "utf8",

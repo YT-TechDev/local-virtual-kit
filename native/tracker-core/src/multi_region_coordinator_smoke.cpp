@@ -151,6 +151,9 @@ const char* pointName(seam::Point point) {
     case seam::Point::HoldExit: return "HoldExit";
     case seam::Point::FastExit: return "FastExit";
     case seam::Point::NormalReturn: return "NormalReturn";
+    case seam::Point::EndObserved: return "EndObserved";
+    case seam::Point::FaceDirectCleanupReturned:
+      return "FaceDirectCleanupReturned";
   }
   return "Unknown";
 }
@@ -212,6 +215,9 @@ constexpr const char* kScriptSlow = LVK_E6_MARKER_ROOT "e6-slow.py";
 constexpr const char* kScriptExitBeforeReady =
     LVK_E6_MARKER_ROOT "e6-exit-before-ready.py";
 constexpr const char* kScriptIgnoreStop = LVK_E6_MARKER_ROOT "e6-ignore-stop.py";
+// E6-D-R1: an exec'd Pose child that never emits READY (bounded linger).
+constexpr const char* kScriptHangBeforeReady =
+    LVK_E6_MARKER_ROOT "e6-hang-before-ready.py";
 constexpr const char* kModelMarker = LVK_E6_MARKER_ROOT "pose.task";
 constexpr int kSlowResultMs = 500;
 constexpr int kIgnoreStopMaxLingerMs = 60000;
@@ -300,6 +306,10 @@ int runPoseChild(char** argv) {
   }
   const std::string script = argv[2];
   if (script == kScriptExitBeforeReady) return 1;
+  if (script == kScriptHangBeforeReady) {
+    std::this_thread::sleep_for(milliseconds(kIgnoreStopMaxLingerMs));
+    return 0;
+  }
   const bool slow = script == kScriptSlow;
   const bool ignoreStop = script == kScriptIgnoreStop;
   if (!slow && !ignoreStop && script != kScriptNormal) return 2;
@@ -743,6 +753,205 @@ int caseClassification(const ClassCase& c) {
                             extra);
 }
 
+
+// ---------------------------------------------------------------------------
+// Session: E6-D-R1 (F01) -- "no setup failure reported" is not affirmative
+// verification. Linux: a clean exec-status EOF leaves the launch unclassified
+// (and in flight) until READY; READY success is Verified, a READY failure is
+// classified from the release outcome. Windows: membership is affirmed by
+// IsProcessInJob before READY, so a later READY failure is an ordinary
+// contained-session failure of a Verified launch.
+
+enum class ReadyChild { Normal, ExitBeforeReady, SkipReady };
+
+struct ReadyCase {
+  const char* name;
+  ReadyChild child;
+  bool cleanupTimeout;      // the READY-failure resolution's release unconfirmed
+  bool transferFault;       // POSIX: CommitUnconfirmed
+  bool descriptorFault;     // POSIX: the post-EOF frame O_NONBLOCK setup fails
+  bool posixOnly;
+  HelperLaunchIntegrity expectedLinux;
+};
+
+constexpr int kShortReadyTimeoutMs = 300;
+constexpr int kShortStopTimeoutMs = 300;
+
+std::optional<HelperSessionConfig> readyConfig(ReadyChild child, bool frames) {
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return std::nullopt;
+  std::optional<HelperSessionConfig> config =
+      decision->authorizeLaunch(plainFaceConfig(frames));
+  if (!config) return std::nullopt;
+  if (child == ReadyChild::ExitBeforeReady) {
+    config->extraArgs = {"--session-exit-before-ready"};
+  } else if (child == ReadyChild::SkipReady) {
+    config->extraArgs = {"--session-skip-ready"};
+    config->readyTimeoutMs = kShortReadyTimeoutMs;
+  }
+  config->stopTimeoutMs = kShortStopTimeoutMs;
+  return config;
+}
+
+int caseReady(const ReadyCase& c) {
+  if (!hostHasContainment()) return notApplicable(c.name);
+#ifdef _WIN32
+  if (c.posixOnly) return notApplicable(c.name);
+#endif
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
+  const std::optional<HelperSessionConfig> config =
+      readyConfig(c.child, c.descriptorFault);
+  expect(config.has_value(), std::string(c.name) + ": authorized config");
+  if (!config) return report(c.name, "config=none");
+#ifdef _WIN32
+  const HelperLaunchIntegrity expected = HelperLaunchIntegrity::Verified;
+  const bool compromise = false;
+#else
+  const HelperLaunchIntegrity expected = c.expectedLinux;
+  const bool compromise = isContainmentCompromise(expected);
+  const long long eofBefore =
+      test_seam::posixLaunchCountersForTest().execNoFailureReported;
+  if (c.transferFault) {
+    test_seam::setNextRegistryTransferFault(
+        test_seam::RegistryTransferFault::CommitUnconfirmed);
+  }
+  if (c.descriptorFault) {
+    test_seam::setNextLaunchDescriptorFailure(
+        test_seam::LaunchDescriptorFailure::FrameNonBlock);
+  }
+#endif
+  if (c.cleanupTimeout) {
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  }
+  auto session = std::make_unique<HelperProcessSession>(*config, 11);
+  const bool started = session->start();
+  // Linearization: the classification (and any P store) is complete when
+  // the launching call returns.
+  const HelperLaunchIntegrity got = session->launchIntegrity();
+  const integrity_seam::IntegritySnapshot atReturn = integrity_seam::snapshot();
+  const bool compromisedAtReturn = !integrityIntact();
+  expect(got == expected, std::string(c.name) + ": classified " +
+                              integrityName(got) + ", expected " +
+                              integrityName(expected));
+#ifndef _WIN32
+  expect(test_seam::posixLaunchCountersForTest().execNoFailureReported ==
+             eofBefore + 1,
+         std::string(c.name) + ": the launch saw a clean exec-status EOF");
+  if (c.child != ReadyChild::Normal) {
+    expect(got != HelperLaunchIntegrity::Verified,
+           std::string(c.name) +
+               ": never Verified without an affirmative READY");
+  }
+#endif
+  expect(started == (c.child == ReadyChild::Normal && !c.descriptorFault),
+         std::string(c.name) + ": launch outcome");
+  expect(compromisedAtReturn == compromise,
+         std::string(c.name) + ": P is stored exactly for a compromise, "
+                               "before the launching call returns");
+  expect(atReturn.compromisedChildren == (compromise ? 1u : 0u),
+         std::string(c.name) + ": one witness per compromised child");
+  expect(atReturn.launchesInFlight == 0,
+         std::string(c.name) + ": the launch is no longer in flight");
+  std::string extra;
+  if (compromise) {
+    expect(atReturn.releasedChildren == 0,
+           std::string(c.name) + ": registry transfer is never release");
+    expect(!containedExitEligible(),
+           std::string(c.name) + ": EE is false before release");
+    expect(pumpUntilReleased(1),
+           std::string(c.name) +
+               ": the registry entry's confirmed release is recorded");
+    session->stop();  // inert (resolved inside start) or nothing left
+    HelperProcessCleanupRegistry::instance().pump();
+    expect(integrity_seam::snapshot().releasedChildren == 1,
+           std::string(c.name) + ": exactly one release; no double confirmation");
+    expect(containedExitEligible(),
+           std::string(c.name) + ": EE holds only after confirmed release");
+    expect(!integrityIntact(), std::string(c.name) + ": P never resets");
+    extra = " released=" +
+            std::to_string(integrity_seam::snapshot().releasedChildren);
+  } else {
+    expect(containedExitEligible(),
+           std::string(c.name) + ": EE holds without a compromise");
+  }
+  const HelperChildCleanupDisposition disposition =
+      session->resolveChildCleanup();
+  extra += std::string(" disposition=") +
+           helperChildCleanupDispositionLabel(disposition);
+  session.reset();
+  HelperProcessCleanupRegistry::instance().pump();
+  return report(c.name, std::string("integrity=") + integrityName(got) +
+                            " P=" +
+                            (integrityIntact() ? "Intact" : "Compromised") +
+                            extra);
+}
+
+// Linux: exit admission stays closed for the whole unresolved
+// classification (through the READY wait), and opens after it.
+int caseReadyPendingAdmission() {
+  const char* name = "class-ready-pending-admission";
+#ifdef _WIN32
+  // Windows classifies before READY (IsProcessInJob), so the launch is no
+  // longer in flight during the READY wait by design.
+  return notApplicable(name);
+#else
+  if (!hostHasContainment()) return notApplicable(name);
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
+  std::optional<HelperSessionConfig> config =
+      readyConfig(ReadyChild::SkipReady, false);
+  expect(config.has_value(), "pending: authorized config");
+  if (!config) return report(name, "config=none");
+  config->readyTimeoutMs = 1500;
+  const long long eofBefore =
+      test_seam::posixLaunchCountersForTest().execNoFailureReported;
+  HelperProcessSession session(*config, 12);
+  std::atomic<bool> done{false};
+  bool started = true;
+  std::thread starter([&] {
+    started = session.start();
+    done.store(true, std::memory_order_release);
+  });
+  // The child exists and its exec status read a clean EOF: the launch is now
+  // in (or about to enter) its READY wait.
+  const auto launchedBy = Clock::now() + milliseconds(kWaitMs);
+  while (test_seam::posixLaunchCountersForTest().execNoFailureReported ==
+             eofBefore &&
+         !done.load(std::memory_order_acquire) && Clock::now() < launchedBy) {
+    std::this_thread::sleep_for(milliseconds(1));
+  }
+  expect(test_seam::posixLaunchCountersForTest().execNoFailureReported ==
+             eofBefore + 1,
+         "pending: the child launched with a clean exec-status EOF");
+  long long probes = 0;
+  long long admittedWhilePending = 0;
+  long long inFlightSeen = 0;
+  while (!done.load(std::memory_order_acquire)) {
+    ++probes;
+    if (integrity_seam::snapshot().launchesInFlight == 1) ++inFlightSeen;
+    if (tryAdmitContainedExit()) {
+      ++admittedWhilePending;
+      break;
+    }
+    std::this_thread::sleep_for(milliseconds(2));
+  }
+  starter.join();
+  expect(admittedWhilePending == 0,
+         "ee: exit admission stays closed while the launch is unclassified");
+  expect(probes >= 10 && inFlightSeen >= 10,
+         "pending: the READY wait was probed while the launch was in flight");
+  expect(!started && session.launchIntegrity() ==
+                         HelperLaunchIntegrity::UnverifiedReleased,
+         std::string("pending: classified ") +
+             integrityName(session.launchIntegrity()) +
+             " after the READY failure (expected UnverifiedReleased)");
+  expect(integrityIntact(), "pending: confirmed release is never a compromise");
+  expect(admittedWhilePending > 0 || tryAdmitContainedExit(),
+         "pending: exit admission opens once the launch is classified");
+  return report(name, "probes=" + std::to_string(probes) +
+                          " inFlight=" + std::to_string(inFlightSeen));
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Integrated coordinator.
 
@@ -777,6 +986,14 @@ struct CaseControl {
   // blocked after it) before C3, deterministically (bounded wait at C2).
   std::atomic<bool> completionReached{false};
   bool awaitCompletionAtC2 = false;
+  // E6-D-R1 (F02): confirm the injected witness at the first end
+  // observation (so EE holds at C1).
+  bool confirmAtEndObserved = false;
+  // E6-D-R1 (F01): a bounded hold for a case whose release must come from
+  // the direct owner before the hold; exceeding it fails the case through
+  // its intended assertion instead of a watchdog expiry.
+  long long failAfterHoldSlices = -1;
+  const char* holdBoundLabel = nullptr;
 };
 CaseControl gControl;
 
@@ -804,6 +1021,11 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
     gControl.injected = true;
     gControl.witness = recordContainmentCompromise();
     rawOut("[mr-event] Inject " + std::to_string(context.frameIndex) + "\n");
+  }
+  if (point == seam::Point::EndObserved && gControl.confirmAtEndObserved &&
+      gControl.witness != nullptr) {
+    rawOut("[mr-event] ConfirmWitness -1\n");
+    gControl.witness->confirmRelease();
   }
   if (gControl.exhaustBudgetAt && point == *gControl.exhaustBudgetAt) {
     gControl.exhaustBudgetAt.reset();
@@ -838,6 +1060,15 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
     }
     if (gControl.blockAfterCompletion) {
       gControl.releaseCompletion.store(true);
+    }
+    if (gControl.failAfterHoldSlices > 0 &&
+        gControl.holdSlices >= gControl.failAfterHoldSlices) {
+      expect(false, gControl.holdBoundLabel != nullptr
+                        ? gControl.holdBoundLabel
+                        : "hold: bounded hold exceeded");
+      rawOut("[mr-event] HoldBoundExceeded -1\n");
+      std::cout.flush();
+      std::_Exit(1);
     }
   }
 }
@@ -894,7 +1125,11 @@ class SessionFace final : public TrackingBackend {
         armUnverifiedMembership(CleanupLane::Face);
         test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
       }
-      session_ = std::make_unique<HelperProcessSession>(*config_, 2);
+      session_ = std::make_unique<HelperProcessSession>(
+          replacementConfig ? *replacementConfig : *config_, 2);
+      if (replacementReadyUnresolved) {
+        test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+      }
       replacementStarted = session_->start();
       replacementIntegrity = session_->launchIntegrity();
       replacementPolicy = config_->launchContainment;
@@ -930,6 +1165,10 @@ class SessionFace final : public TrackingBackend {
   Clock::duration maxTrack{};
   long long replaceAtFrame = -1;
   bool replacementUnverified = false;
+  // E6-D-R1: the replacement uses this config (e.g. a child without READY)
+  // and, optionally, an unconfirmed release of its READY-failure cleanup.
+  std::optional<HelperSessionConfig> replacementConfig;
+  bool replacementReadyUnresolved = false;
   bool replacementStarted = false;
   HelperLaunchIntegrity replacementIntegrity = HelperLaunchIntegrity::NotContained;
   HelperLaunchContainment replacementPolicy = HelperLaunchContainment::None;
@@ -1436,6 +1675,254 @@ int casePoseStall() {
   return report(name, countsText(r) + " loopMs=" + std::to_string(loopMs));
 }
 
+
+// ---------------------------------------------------------------------------
+// E6-D-R1 (F01): integrated initial Face, Pose, and replacement paths.
+
+// Initial Face compromise (both platforms): unverified membership and an
+// unconfirmed release on the Face launch; the registry owns the child.
+int caseFaceStartCompromise() {
+  const char* name = "face-start-compromise";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  armUnverifiedMembership(CleanupLane::Face);
+  test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  SyntheticCapture capture;
+  const RunResult r =
+      runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(r.status == 1, "face-compromise-start: exit 1");
+  expect(capture.starts == 0 && !reached(seam::Point::PoseStarted),
+         "face-compromise-start: no Pose worker and no camera");
+  expect(r.lines.empty() && r.err.empty(),
+         "face-compromise-start: no MotionFrame and no diagnostic");
+  expect(!integrityIntact() && s.compromisedChildren == 1 &&
+             s.releasedChildren == 1 && s.exitAdmitted,
+         "face-compromise-start: return only after the child's confirmed "
+         "release");
+  expect(indexOf(seam::Point::FaceDirectCleanupReturned) <
+                 indexOf(seam::Point::HoldEnter) &&
+             reached(seam::Point::HoldExit),
+         "face-compromise-start: the direct owner's cleanup precedes the "
+         "hold");
+  return report(name, countsText(r));
+}
+
+// Linux: the initial Face launch fails at READY after a clean exec-status
+// EOF and its release is unconfirmed -- a compromise recorded before start()
+// returns. Windows: the same READY failure follows affirmed membership and
+// is the ordinary Face start failure.
+int caseFaceReadyUnresolved() {
+  const char* name = "face-ready-unresolved";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  std::optional<HelperSessionConfig> config = containedFaceConfig();
+  if (config) {
+    config->extraArgs = {"--session-skip-ready"};
+    config->readyTimeoutMs = kShortReadyTimeoutMs;
+    config->stopTimeoutMs = kShortStopTimeoutMs;
+  }
+  SessionFace face(config);
+  test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  SyntheticCapture capture;
+  const RunResult r =
+      runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(r.status == 1, "face-ready: exit 1");
+  expect(capture.starts == 0 && !reached(seam::Point::PoseStarted) &&
+             r.lines.empty(),
+         "face-ready: no Pose worker, no camera, no MotionFrame");
+#ifdef _WIN32
+  expect(integrityIntact() && s.compromisedChildren == 0,
+         "face-ready: an affirmed launch's READY failure is ordinary");
+  expect(r.err == "Failed to start tracking backend: synthetic-face.\n",
+         "face-ready: the existing fixed diagnostic");
+#else
+  expect(!integrityIntact() && s.compromisedChildren == 1,
+         "face-ready: a READY failure with unresolved release is a "
+         "compromise (never Verified)");
+  expect(r.err.empty(), "face-ready: no diagnostic while EE is false");
+  expect(s.releasedChildren == 1 && s.exitAdmitted &&
+             reached(seam::Point::HoldExit),
+         "face-ready: return only after the child's confirmed release");
+#endif
+  return report(name, countsText(r));
+}
+
+// Linux: the Face session itself retains the compromised child (the launch
+// transfer was rejected with the prepared node intact). The registry-only
+// hold can never observe its release; the Face backend's existing stop() --
+// the direct owner's authorized cleanup -- must run before the hold.
+int caseFaceRetainedCompromise() {
+  const char* name = "face-retained-compromise";
+#ifdef _WIN32
+  // Windows: a prepared entry makes the transfer infallible; a retained
+  // compromised child is unreachable (helper_process_session.cpp).
+  return notApplicable(name);
+#else
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  armUnverifiedMembership(CleanupLane::Face);
+  test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  test_seam::setNextRegistryTransferFault(
+      test_seam::RegistryTransferFault::ClaimUnavailable);
+  gControl.failAfterHoldSlices = 200;  // 5 s of 25 ms slices
+  gControl.holdBoundLabel =
+      "face-retained: the direct owner's cleanup precedes the registry-only "
+      "hold (the hold never observed the retained child's release)";
+  SyntheticCapture capture;
+  const long long retainedBefore =
+      test_seam::posixLaunchCountersForTest().launchFailuresRetained;
+  const RunResult r =
+      runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(test_seam::posixLaunchCountersForTest().launchFailuresRetained ==
+             retainedBefore + 1,
+         "face-retained: the Face session retained the child directly");
+  expect(r.status == 1 && r.lines.empty() && r.err.empty(),
+         "face-retained: exit 1, no output");
+  expect(face.stops == 1 &&
+             indexOf(seam::Point::FaceDirectCleanupReturned) <
+                 indexOf(seam::Point::HoldEnter),
+         "face-retained: the direct owner's cleanup precedes the "
+         "registry-only hold");
+  expect(!integrityIntact() && s.compromisedChildren == 1 &&
+             s.releasedChildren == 1 && s.exitAdmitted,
+         "face-retained: the exact witness is released once, by the direct "
+         "owner's confirmed reap");
+  return report(name, countsText(r) +
+                          " holdSlices=" + std::to_string(gControl.holdSlices));
+#endif
+}
+
+// The Pose launch's READY failure with an unconfirmed release (Linux: a
+// compromise, the worker latches ContainmentIntegrityFailure after P;
+// Windows: an ordinary Pose failure of an affirmed launch, Face continues).
+int casePoseReadyUnresolved() {
+  const char* name = "pose-ready-unresolved";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  RunSetup setup;
+  setup.frames = 200;
+  std::optional<HelperSessionConfig> pose = poseRoute(kScriptHangBeforeReady);
+  if (pose) {
+    pose->readyTimeoutMs = kShortReadyTimeoutMs;
+    pose->stopTimeoutMs = kShortStopTimeoutMs;
+  }
+  test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::UpperBody);
+  const RunResult r = runCoordinator(setup, face, capture, pose);
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+#ifdef _WIN32
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames,
+         "pose-ready: Face output continues (an ordinary Pose failure)");
+  expect(integrityIntact() && s.compromisedChildren == 0,
+         "pose-ready: an affirmed launch's READY failure is ordinary");
+#else
+  expect(r.status == 1, "pose-ready: exit 1");
+  expect(!integrityIntact() && s.compromisedChildren == 1,
+         "pose-ready: a READY failure with unresolved release is a "
+         "compromise (never Verified)");
+  expect(gControl.laneTerminalAtC0 ==
+             LaneTerminalOutcome::ContainmentIntegrityFailure,
+         "pose-ready: the worker latches ContainmentIntegrityFailure");
+  expect(s.releasedChildren == 1 && s.exitAdmitted,
+         "pose-ready: return only after the child's confirmed release");
+  expect(static_cast<int>(r.lines.size()) < setup.frames &&
+             allLinesComplete(r.lines),
+         "pose-ready: output stops, no partial line");
+#endif
+  return report(name, countsText(r));
+}
+
+// The #589-shape replacement fails at READY with an unconfirmed release.
+int caseReplacementReadyUnresolved() {
+  const char* name = "replacement-ready-unresolved";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  face.replaceAtFrame = 10;
+  face.replacementConfig = containedFaceConfig();
+  if (face.replacementConfig) {
+    face.replacementConfig->extraArgs = {"--session-skip-ready"};
+    face.replacementConfig->readyTimeoutMs = kShortReadyTimeoutMs;
+    face.replacementConfig->stopTimeoutMs = kShortStopTimeoutMs;
+  }
+  face.replacementReadyUnresolved = true;
+  SyntheticCapture capture;
+  capture.periodMs = 10;
+  RunSetup setup;
+  setup.frames = 30;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(!face.replacementStarted &&
+             face.replacementPolicy == *gDecision->launchContainment(),
+         "replacement-ready: one replacement, the decided policy, failed");
+#ifdef _WIN32
+  expect(face.replacementIntegrity == HelperLaunchIntegrity::Verified &&
+             integrityIntact(),
+         "replacement-ready: an affirmed launch's READY failure is ordinary");
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames,
+         "replacement-ready: output continues (Face lost, not integrity)");
+#else
+  expect(face.replacementIntegrity ==
+             HelperLaunchIntegrity::UnverifiedUnresolved,
+         std::string("replacement-ready: classified ") +
+             integrityName(face.replacementIntegrity) +
+             " (never Verified without READY)");
+  expect(!integrityIntact() && s.compromisedChildren == 1,
+         "replacement-ready: P stored before the replacement returns");
+  expect(r.lines.size() == 10u,
+         "replacement-ready: the affected frame and every later frame are "
+         "suppressed");
+  expect(r.status == 1 && s.releasedChildren == 1 && s.exitAdmitted,
+         "replacement-ready: exit 1 after confirmed release");
+#endif
+  return report(name, countsText(r));
+}
+
+// ---------------------------------------------------------------------------
+// E6-D-R1 (F02): T0 is the first end observation. The injected clock
+// advances past the whole budget between that observation and shutdown
+// entry; C1 must use the deadline derived from the original T0 and fast-exit
+// (EE holds). A T0 read at shutdown entry would not reach the deadline.
+enum class EndKind { Stop, CaptureFailure, CameraStartFailure, Integrity };
+
+int caseT0(const char* name, EndKind kind) {
+  if (!setupIntegrated(name)) return notApplicable(name);
+  std::atexit(&atexitWitness);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 5;
+  RunSetup setup;
+  setup.frames = 1000000;
+  switch (kind) {
+    case EndKind::Stop:
+      gControl.stopAtFrame = 5;
+      gControl.stopWhenPoseAvailable = true;
+      break;
+    case EndKind::CaptureFailure:
+      capture.failAtFrame = 5;
+      break;
+    case EndKind::CameraStartFailure:
+      capture.startOk = false;
+      break;
+    case EndKind::Integrity:
+      gControl.injectAt = seam::Point::WriteBeforeP1;
+      gControl.injectFrame = 5;
+      gControl.confirmAtEndObserved = true;
+      break;
+  }
+  gControl.exhaustBudgetAt = seam::Point::EndObserved;
+  runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  expect(false,
+         std::string(name) +
+             ": C1 uses the deadline derived from the first end observation "
+             "(the coordinator returned instead of fast-exiting)");
+  rawOut("[mr-event] Returned -1\n");
+  return report(name, "returned");
+}
+
 int usage() {
   std::cerr << "usage: lvk-multi-region-coordinator-smoke <synthetic-helper> "
                "--case <name>\n";
@@ -1481,6 +1968,40 @@ int main(int argc, char** argv) {
   else if (name == "class-unverified-unknown")
     status = caseClassification({"class-unverified-unknown", true, true, true,
                                  true, false, I::UnverifiedUnknown, true});
+  else if (name == "class-ready-eof-no-ready")
+    status = caseReady({"class-ready-eof-no-ready", ReadyChild::ExitBeforeReady,
+                        false, false, false, false, I::UnverifiedReleased});
+  else if (name == "class-ready-verified")
+    status = caseReady({"class-ready-verified", ReadyChild::Normal, false,
+                        false, false, false, I::Verified});
+  else if (name == "class-ready-fail-released")
+    status = caseReady({"class-ready-fail-released", ReadyChild::SkipReady,
+                        false, false, false, false, I::UnverifiedReleased});
+  else if (name == "class-ready-fail-unresolved")
+    status = caseReady({"class-ready-fail-unresolved", ReadyChild::SkipReady,
+                        true, false, false, false, I::UnverifiedUnresolved});
+  else if (name == "class-ready-fail-unknown")
+    status = caseReady({"class-ready-fail-unknown", ReadyChild::SkipReady, true,
+                        true, false, true, I::UnverifiedUnknown});
+  else if (name == "class-descriptor-unverified")
+    status = caseReady({"class-descriptor-unverified", ReadyChild::Normal, true,
+                        false, true, true, I::UnverifiedUnresolved});
+  else if (name == "class-ready-pending-admission")
+    status = caseReadyPendingAdmission();
+  else if (name == "face-start-compromise") status = caseFaceStartCompromise();
+  else if (name == "face-ready-unresolved") status = caseFaceReadyUnresolved();
+  else if (name == "face-retained-compromise")
+    status = caseFaceRetainedCompromise();
+  else if (name == "pose-ready-unresolved") status = casePoseReadyUnresolved();
+  else if (name == "replacement-ready-unresolved")
+    status = caseReplacementReadyUnresolved();
+  else if (name == "t0-stop") status = caseT0("t0-stop", EndKind::Stop);
+  else if (name == "t0-capture-failure")
+    status = caseT0("t0-capture-failure", EndKind::CaptureFailure);
+  else if (name == "t0-camera-start-failure")
+    status = caseT0("t0-camera-start-failure", EndKind::CameraStartFailure);
+  else if (name == "t0-integrity")
+    status = caseT0("t0-integrity", EndKind::Integrity);
   else if (name == "startup-order") status = caseStartupOrder();
   else if (name == "face-start-failure") status = caseFaceStartFailure();
   else if (name == "camera-start-failure") status = caseCameraStartFailure();
