@@ -112,6 +112,7 @@ jobs:
       # activation guard against the OpenCV-enabled production binary.
       - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement inherit
       - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement compromise
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement exception
       - run: node tools/check-multi-region-activation.mjs native/tracker-core/build-recovery-opencv/lvk-tracker-core
       # E0b-R2 (OD-E0b-R2-04): the OpenCV-only child-path targets.
       - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build-recovery-opencv
@@ -662,6 +663,10 @@ jobs:
           cmake --build native/tracker-core/build-tsan --target lvk-pose-lane-worker-smoke --parallel
           nm native/tracker-core/build-tsan/lvk-pose-lane-worker-smoke | grep -q '__tsan_init'
           node tools/check-native-pose-lane-worker.mjs native/tracker-core/build-tsan/lvk-pose-lane-worker-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized
+          # E6-D-R2: bounded repetition of the cases whose fixture now waits
+          # for an idle worker before an offer that must be accepted (each
+          # run reports its actual gate decision / mailbox outcomes).
+          node tools/check-native-pose-lane-worker.mjs native/tracker-core/build-tsan/lvk-pose-lane-worker-smoke native/tracker-core/build/lvk-synthetic-helper --sanitized --only publication-expiry,exchange-failure-pending --repeat 100
       - name: ASan/UBSan cases (Linux, isolated build directory)
         if: runner.os == 'Linux'
         env:
@@ -854,11 +859,11 @@ jobs:
             node tools/check-multi-region-activation.mjs --apply-mutation "$mutation" "$work"
             node tools/check-multi-region-activation.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
           done
-          # MR19, MR20, MR22, MR23 are Linux-only by design (Windows affirms
-          # Job membership before READY; a retained child and the post-EOF
-          # descriptor stage are POSIX-only): on Windows the checker reports
-          # them NOT RUN after their structural detection.
-          for mutation in MR01 MR02 MR03 MR04 MR05 MR06 MR07 MR08 MR09 MR10 MR11 MR12 MR13 MR14 MR15 MR16 MR17 MR18 MR19 MR20 MR21 MR22 MR23; do
+          # MR19, MR20, MR22, MR23, MR25, MR26 are Linux-only by design
+          # (Windows affirms Job membership before READY; a retained child
+          # and the post-EOF descriptor stage are POSIX-only): on Windows the
+          # checker reports them NOT RUN after their structural detection.
+          for mutation in MR01 MR02 MR03 MR04 MR05 MR06 MR07 MR08 MR09 MR10 MR11 MR12 MR13 MR14 MR15 MR16 MR17 MR18 MR19 MR20 MR21 MR22 MR23 MR24 MR25 MR26; do
             work="$tmp/multi-region-coordinator-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core | tar -x -C "$work"

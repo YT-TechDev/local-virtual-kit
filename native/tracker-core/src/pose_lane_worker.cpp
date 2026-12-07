@@ -407,9 +407,18 @@ void PoseLaneWorker::State::run() noexcept {
         new HelperProcessSession(authorizedConfig_, kLaneGeneration));
     runSession(*session);
   } catch (...) {
-    // Any unexpected failure ends the lane as an ordinary failure; the
-    // in-flight frame was released by unwinding.
-    slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
+    // An unexpected failure ends the lane; the in-flight frame was released
+    // by unwinding. E6-D-R2: an exception out of start() still leaves the
+    // session's exact classification of its launch (the start() scope guard
+    // classified a still-unclassified contained launch, resolving its release
+    // and storing P before the exception left start()), so a compromise is
+    // ContainmentIntegrityFailure exactly as on the non-exceptional path;
+    // everything else (no session, a contained-and-verified, released, or
+    // uncontained launch) stays an ordinary failure.
+    slot_.fail(session && isContainmentCompromise(session->launchIntegrity())
+                   ? LaneFailureKind::ContainmentIntegrityFailure
+                   : LaneFailureKind::OrdinaryFailure,
+               workerCounters_);
   }
 
   // E5-N01: however the loop ended (stop, failure, or exception), nothing

@@ -154,6 +154,8 @@ const char* pointName(seam::Point point) {
     case seam::Point::EndObserved: return "EndObserved";
     case seam::Point::FaceDirectCleanupReturned:
       return "FaceDirectCleanupReturned";
+    case seam::Point::FaceStartException:
+      return "FaceStartException";
   }
   return "Unknown";
 }
@@ -1899,6 +1901,251 @@ int caseReplacementReadyUnresolved() {
 }
 
 // ---------------------------------------------------------------------------
+// E6-D-R2 (E6-D-R1-F01 exceptional startup exit): an exception escaping the
+// READY wait (test_seam::setNextReadyWaitException). The start() scope guard
+// classifies a still-unclassified contained launch during unwinding --
+// resolving its release first -- before the launch leaves flight; the
+// observation hook sees the classification start while the launch is still
+// in flight. Windows affirms membership before READY, so the same exception
+// leaves a Verified launch with its child still owned by the session.
+struct ClassificationProbe {
+  int calls = 0;
+  bool eligible = true;
+  std::size_t inFlight = 0;
+};
+ClassificationProbe gClassificationProbe;
+
+void onUnverifiedClassification(void*) {
+  ++gClassificationProbe.calls;
+  gClassificationProbe.eligible = containedExitEligible();
+  gClassificationProbe.inFlight = integrity_seam::snapshot().launchesInFlight;
+}
+
+void expectAdmissionClosedDuringClassification(const std::string& label) {
+#ifdef _WIN32
+  expect(gClassificationProbe.calls == 0,
+         label + ": Windows classified before READY (no unverified "
+                 "classification on the exceptional exit)");
+#else
+  expect(gClassificationProbe.calls == 1 && !gClassificationProbe.eligible &&
+             gClassificationProbe.inFlight == 1,
+         label + ": exit admission stays closed until the exceptional "
+                 "exit's classification completes");
+#endif
+}
+
+int caseReadyException(const char* name, bool unresolved) {
+  if (!hostHasContainment()) return notApplicable(name);
+#ifdef _WIN32
+  if (unresolved) return notApplicable(name);
+#endif
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
+  const std::optional<HelperSessionConfig> config =
+      readyConfig(ReadyChild::Normal, false);
+  expect(config.has_value(), std::string(name) + ": authorized config");
+  if (!config) return report(name, "config=none");
+  test_seam::setUnverifiedClassificationHook(&onUnverifiedClassification,
+                                             nullptr);
+  test_seam::setNextReadyWaitException(CleanupLane::Face);
+  if (unresolved) {
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  }
+  auto session = std::make_unique<HelperProcessSession>(*config, 12);
+  bool threw = false;
+  try {
+    session->start();
+  } catch (...) {
+    threw = true;
+  }
+  test_seam::setUnverifiedClassificationHook(nullptr, nullptr);
+  const HelperLaunchIntegrity got = session->launchIntegrity();
+  const integrity_seam::IntegritySnapshot atReturn = integrity_seam::snapshot();
+  const std::string label = "ready-exception";
+  expect(threw, label + ": the exception propagates out of start() unchanged");
+  expectAdmissionClosedDuringClassification(label);
+  expect(atReturn.launchesInFlight == 0,
+         label + ": the launch left flight only after its classification");
+#ifdef _WIN32
+  const HelperLaunchIntegrity expected = HelperLaunchIntegrity::Verified;
+#else
+  const HelperLaunchIntegrity expected =
+      unresolved ? HelperLaunchIntegrity::UnverifiedUnresolved
+                 : HelperLaunchIntegrity::UnverifiedReleased;
+#endif
+  expect(got == expected, label + ": classified " + integrityName(got) +
+                              ", expected " + integrityName(expected) +
+                              " (the classification established during "
+                              "unwinding is kept)");
+  std::string extra;
+  if (unresolved) {
+    expect(!integrityIntact() && atReturn.compromisedChildren == 1 &&
+               atReturn.releasedChildren == 0,
+           label + ": P and the child's witness are stored before the "
+                   "exception leaves start()");
+    expect(!containedExitEligible(),
+           label + ": EE is false while the compromised child is unresolved");
+    expect(pumpUntilReleased(1),
+           label + ": the registry entry's confirmed release is recorded");
+    expect(containedExitEligible(),
+           label + ": EE holds only after the confirmed release");
+  } else {
+    expect(integrityIntact() && atReturn.compromisedChildren == 0,
+           label + ": an exceptional exit with confirmed release (or an "
+                   "affirmed launch) keeps P intact");
+    expect(containedExitEligible(), label + ": EE holds without a compromise");
+  }
+  session->stop();  // Windows: the owned child; POSIX: inert (resolved)
+  const HelperChildCleanupDisposition disposition =
+      session->resolveChildCleanup();
+  extra += std::string(" disposition=") +
+           helperChildCleanupDispositionLabel(disposition);
+  session.reset();
+  HelperProcessCleanupRegistry::instance().pump();
+  return report(name, std::string("integrity=") + integrityName(got) +
+                          " P=" +
+                          (integrityIntact() ? "Intact" : "Compromised") +
+                          " hookCalls=" +
+                          std::to_string(gClassificationProbe.calls) + extra);
+}
+
+// The initial Face start throws at READY. With a compromise (Linux: the
+// release was not confirmed) the exception never escapes: the existing
+// compromise path runs (direct owner's cleanup, hold until release, exit 1).
+int caseFaceStartExceptionCompromise() {
+  const char* name = "face-start-exception-compromise";
+#ifdef _WIN32
+  // Windows classifies before READY: an exception at READY cannot leave an
+  // unverified child (see face-start-exception-ordinary).
+  return notApplicable(name);
+#else
+  if (!setupIntegrated(name)) return notApplicable(name);
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
+  SessionFace face(containedFaceConfig());
+  test_seam::setUnverifiedClassificationHook(&onUnverifiedClassification,
+                                             nullptr);
+  test_seam::setNextReadyWaitException(CleanupLane::Face);
+  test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+  SyntheticCapture capture;
+  RunResult r;
+  bool escaped = false;
+  try {
+    r = runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  } catch (...) {
+    escaped = true;
+  }
+  test_seam::setUnverifiedClassificationHook(nullptr, nullptr);
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expectAdmissionClosedDuringClassification("face-exception");
+  expect(!escaped,
+         "face-exception: an exception with P compromised never bypasses EE "
+         "or the ownership hold (it escaped the coordinator)");
+  expect(!integrityIntact() && s.compromisedChildren == 1,
+         "face-exception-compromise: the exceptional READY failure with "
+         "unresolved release is a compromise");
+  if (!escaped) {
+    expect(r.status == 1 && r.lines.empty() && r.err.empty(),
+           "face-exception-compromise: exit 1, no output");
+    expect(capture.starts == 0 && !reached(seam::Point::PoseStarted),
+           "face-exception-compromise: no Pose worker and no camera");
+    expect(indexOf(seam::Point::FaceDirectCleanupReturned) <
+                   indexOf(seam::Point::HoldEnter) &&
+               reached(seam::Point::HoldExit),
+           "face-exception: the direct owner's cleanup precedes the hold");
+    expect(s.releasedChildren == 1 && s.exitAdmitted,
+           "face-exception: return only after the child's confirmed release");
+  }
+  return report(name, countsText(r) + " escaped=" + (escaped ? "yes" : "no"));
+#endif
+}
+
+// The initial Face start throws at READY with P intact (Linux: release
+// confirmed; Windows: an affirmed, Verified launch). The ordinary exception
+// propagates unchanged, but only after exit admission.
+int caseFaceStartExceptionOrdinary() {
+  const char* name = "face-start-exception-ordinary";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
+  SessionFace face(containedFaceConfig());
+  test_seam::setUnverifiedClassificationHook(&onUnverifiedClassification,
+                                             nullptr);
+  test_seam::setNextReadyWaitException(CleanupLane::Face);
+  SyntheticCapture capture;
+  bool escaped = false;
+  try {
+    runCoordinator(RunSetup{}, face, capture, poseRoute(kScriptNormal));
+  } catch (...) {
+    escaped = true;
+  }
+  test_seam::setUnverifiedClassificationHook(nullptr, nullptr);
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expectAdmissionClosedDuringClassification("face-exception");
+  expect(escaped,
+         "face-exception-ordinary: the ordinary exception propagates "
+         "unchanged (integrity intact)");
+  expect(integrityIntact() && s.compromisedChildren == 0,
+         "face-exception-ordinary: P stays intact");
+  expect(reached(seam::Point::FaceStartException) && s.exitAdmitted,
+         "face-exception: exit admission is taken before the exception "
+         "propagates");
+  expect(capture.starts == 0 && !reached(seam::Point::PoseStarted),
+         "face-exception-ordinary: no Pose worker and no camera");
+  face.stop();  // Windows: the session still owns its Verified child
+  HelperProcessCleanupRegistry::instance().pump();
+  std::ostringstream text;
+  text << "escaped=" << (escaped ? "yes" : "no")
+       << " exitAdmitted=" << (s.exitAdmitted ? "yes" : "no")
+       << " hookCalls=" << gClassificationProbe.calls;
+  return report(name, text.str());
+}
+
+// The Pose session's start throws at READY on the worker thread. With a
+// compromise the worker latches ContainmentIntegrityFailure (never
+// OrdinaryFailure); otherwise the failure stays ordinary and Face continues.
+int casePoseStartException(const char* name, bool unresolved) {
+#ifdef _WIN32
+  if (unresolved) return notApplicable(name);
+#endif
+  if (!setupIntegrated(name)) return notApplicable(name);
+  HelperProcessCleanupRegistry::instance().disableAutoWorkerForTest();
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  RunSetup setup;
+  setup.frames = 200;
+  test_seam::setNextReadyWaitException(CleanupLane::UpperBody);
+  if (unresolved) {
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::UpperBody);
+  }
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  if (unresolved) {
+    expect(!integrityIntact() && s.compromisedChildren == 1,
+           "pose-exception-compromise: the exceptional READY failure with "
+           "unresolved release is a compromise");
+    expect(gControl.laneTerminalAtC0 ==
+               LaneTerminalOutcome::ContainmentIntegrityFailure,
+           "pose-exception: a compromised Pose start exception latches "
+           "ContainmentIntegrityFailure (never OrdinaryFailure)");
+    expect(r.status == 1, "pose-exception-compromise: exit 1");
+    expect(s.releasedChildren == 1 && s.exitAdmitted,
+           "pose-exception-compromise: return only after the child's "
+           "confirmed release");
+    expect(static_cast<int>(r.lines.size()) < setup.frames &&
+               allLinesComplete(r.lines),
+           "pose-exception-compromise: output stops, no partial line");
+  } else {
+    expect(integrityIntact() && s.compromisedChildren == 0,
+           "pose-exception-ordinary: P stays intact");
+    expect(gControl.laneTerminalAtC0 == LaneTerminalOutcome::OrdinaryFailure,
+           "pose-exception-ordinary: the lane latches OrdinaryFailure");
+    expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames,
+           "pose-exception-ordinary: Face output continues (lane-local)");
+  }
+  return report(name, countsText(r));
+}
+
+// ---------------------------------------------------------------------------
 // E6-D-R1 (F02): T0 is the first end observation. The injected clock
 // advances past the whole budget between that observation and shutdown
 // entry; C1 must use the deadline derived from the original T0 and fast-exit
@@ -2013,6 +2260,18 @@ int main(int argc, char** argv) {
   else if (name == "pose-ready-unresolved") status = casePoseReadyUnresolved();
   else if (name == "replacement-ready-unresolved")
     status = caseReplacementReadyUnresolved();
+  else if (name == "class-ready-exception-released")
+    status = caseReadyException("class-ready-exception-released", false);
+  else if (name == "class-ready-exception-unresolved")
+    status = caseReadyException("class-ready-exception-unresolved", true);
+  else if (name == "face-start-exception-compromise")
+    status = caseFaceStartExceptionCompromise();
+  else if (name == "face-start-exception-ordinary")
+    status = caseFaceStartExceptionOrdinary();
+  else if (name == "pose-start-exception-compromise")
+    status = casePoseStartException("pose-start-exception-compromise", true);
+  else if (name == "pose-start-exception-ordinary")
+    status = casePoseStartException("pose-start-exception-ordinary", false);
   else if (name == "t0-stop") status = caseT0("t0-stop", EndKind::Stop);
   else if (name == "t0-capture-failure")
     status = caseT0("t0-capture-failure", EndKind::CaptureFailure);

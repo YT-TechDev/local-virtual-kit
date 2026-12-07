@@ -1942,7 +1942,13 @@ void armReplacementUnverified() {
 int runContainedReplacement(const std::string& selfPath,
                             const std::string& mode) {
   const bool compromise = mode == "compromise";
-  if (!compromise && mode != "inherit") return 2;
+  // E6-D-R2: the replacement's start throws at READY; the existing #589
+  // catch contains it (session_ reset, budget spent). Linux: the release is
+  // unconfirmed, so the start() scope guard stored P and the child's witness
+  // before the exception reached that catch. Windows: membership was affirmed
+  // before READY, so P stays intact.
+  const bool exception = mode == "exception";
+  if (!compromise && !exception && mode != "inherit") return 2;
   const std::optional<HelperSessionConfig> config =
       containedChildConfig(selfPath);
   expect(config.has_value() &&
@@ -1965,6 +1971,12 @@ int runContainedReplacement(const std::string& selfPath,
            "contained: gen1 times out");
   }
   if (compromise) armReplacementUnverified();
+  if (exception) {
+    test_seam::setNextReadyWaitException(CleanupLane::Face);
+#ifndef _WIN32
+    test_seam::setForceNextLaunchFailureCleanupTimeout(CleanupLane::Face);
+#endif
+  }
   TrackingSample replacementFrame{};
   {
     StreamCapture stderrCapture(std::cerr);
@@ -1975,7 +1987,33 @@ int runContainedReplacement(const std::string& selfPath,
   expect(backend.testOnlyRetainedContainment() == policy,
          "contained: the replacement inherits the decided policy (no "
          "downgrade to None)");
-  if (!compromise) {
+  if (exception) {
+    expect(replacementFrame.status == TrackingStatus::Lost,
+           "contained-exception: the replacement exception is contained by "
+           "the #589 catch; the affected frame falls back to LOST");
+    {
+      StreamCapture stderrCapture(std::cerr);
+      expect(backend.track(makeValidFrame(1002)).status ==
+                 TrackingStatus::Lost,
+             "contained-exception: no second recovery attempt");
+    }
+#ifdef _WIN32
+    expect(loadProcessIntegrity() == ProcessIntegrity::Intact &&
+               containedExitEligible(),
+           "contained-exception: an affirmed replacement's exception keeps P "
+           "intact and EE");
+#else
+    expect(loadProcessIntegrity() == ProcessIntegrity::Compromised,
+           "contained-exception: P is stored before the replacement's "
+           "exception reaches the #589 catch");
+    expect(!containedExitEligible(),
+           "contained-exception: EE false until the replacement child's "
+           "release");
+    pumpRegistryUntilEmptyOrDeadline(20000);
+    expect(containedExitEligible(),
+           "contained-exception: EE after the registry confirms the release");
+#endif
+  } else if (!compromise) {
     expect(replacementFrame.status == TrackingStatus::Tracking,
            "contained: the replacement exchanges");
     expect(backend.testOnlySessionLaunchIntegrity() ==

@@ -76,6 +76,7 @@ const FILES = {
 };
 const C = FILES.coordinator;
 const S = FILES.session;
+const W = FILES.worker;
 const I = FILES.integrity;
 
 // ---------------------------------------------------------------------------
@@ -119,6 +120,8 @@ const REQUIRED = {
     "E6-D-R1 F01: a clean exec-status EOF is not verification; READY success / READY failure x release outcome; pre-READY descriptor failure; EE closed while unclassified; direct owner before the hold",
   "R1-F02":
     "E6-D-R1 F02: T0 at the first end observation (stop, capture start/read failure, integrity); C1 uses the original deadline",
+  "R2-F01":
+    "E6-D-R2 (E6-D-R1-F01): an exception escaping the READY wait keeps the classification made during unwinding (released / unresolved), exit admission stays closed until it completes, an initial Face start exception never bypasses EE or the hold, and a compromised Pose start exception latches ContainmentIntegrityFailure",
 };
 
 // E6-D-R1 (sanitizer qualification): ThreadSanitizer's report_thread_leaks=0
@@ -256,6 +259,48 @@ const CASES = [
     level: "integrated",
     minChecks: 6,
     covers: ["R1-F01", "C-53", "T-R2-01-7"],
+  },
+  {
+    name: "class-ready-exception-released",
+    kind: "pass",
+    level: "session",
+    minChecks: 8,
+    covers: ["R2-F01", "C-52"],
+  },
+  {
+    name: "class-ready-exception-unresolved",
+    kind: "pass",
+    level: "session",
+    minChecks: 10,
+    covers: ["R2-F01", "C-52", "C-54"],
+  },
+  {
+    name: "face-start-exception-compromise",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 8,
+    covers: ["R2-F01", "C-53", "C-54"],
+  },
+  {
+    name: "face-start-exception-ordinary",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 7,
+    covers: ["R2-F01", "A-FAIL"],
+  },
+  {
+    name: "pose-start-exception-compromise",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 6,
+    covers: ["R2-F01", "C-53", "A-POSE"],
+  },
+  {
+    name: "pose-start-exception-ordinary",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 4,
+    covers: ["R2-F01", "A-POSE"],
   },
   {
     name: "startup-order",
@@ -928,6 +973,56 @@ const MUTATIONS = {
       },
     ],
   },
+  MR24: {
+    property:
+      "an exception out of the initial Face start never bypasses EE or the ownership hold",
+    intended: /^face-exception: /,
+    runtime: [
+      "face-start-exception-ordinary",
+      "face-start-exception-compromise",
+    ],
+    edits: [
+      {
+        file: C,
+        find: "  try {\n    faceStarted = in_.face->start();\n  } catch (...) {\n    faceStartException = std::current_exception();\n  }\n",
+        replace: "  faceStarted = in_.face->start();\n",
+      },
+    ],
+  },
+  MR25: {
+    property:
+      "a compromised Pose start exception latches ContainmentIntegrityFailure (never OrdinaryFailure)",
+    hosts: ["linux"],
+    intended: /^pose-exception: /,
+    runtime: ["pose-start-exception-compromise"],
+    edits: [
+      {
+        file: W,
+        find: "    slot_.fail(session && isContainmentCompromise(session->launchIntegrity())\n                   ? LaneFailureKind::ContainmentIntegrityFailure\n                   : LaneFailureKind::OrdinaryFailure,\n               workerCounters_);\n",
+        replace:
+          "    slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);\n",
+      },
+    ],
+  },
+  MR26: {
+    property:
+      "an exceptional exit leaves flight only after its classification (exit admission closed until then)",
+    hosts: ["linux"],
+    intended:
+      /^ready-exception: exit admission stays closed until the exceptional exit's classification completes/,
+    runtime: [
+      "class-ready-exception-released",
+      "class-ready-exception-unresolved",
+    ],
+    edits: [
+      {
+        file: S,
+        find: "      if (active) {\n        if (pending) {\n          session->classifyUnverifiedAfterReadyFailure();\n        }\n        endContainedLaunch();\n      }\n",
+        replace:
+          "      if (active) {\n        endContainedLaunch();\n        if (pending) {\n          session->classifyUnverifiedAfterReadyFailure();\n        }\n      }\n",
+      },
+    ],
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -1409,6 +1504,44 @@ function runStatic(root) {
         "ownershipHold();",
         "return 1;",
       ]),
+  );
+
+  // MS12 (E6-D-R2): exceptional startup exit. The initial Face start runs
+  // only inside the coordinator's catch; a compromise takes the existing
+  // compromise path, and an ordinary exception is rethrown only after exit
+  // admission. The Pose worker's catch uses the session's exact
+  // classification (never an unconditional OrdinaryFailure).
+  const workerRun =
+    functionBody(worker, "void PoseLaneWorker::State::run() noexcept {") ?? "";
+  check(
+    "MS12",
+    "exceptional-startup-exit",
+    count(runBody, "in_.face->start()") === 1 &&
+      ordered(runBody, [
+        "try {",
+        "faceStarted = in_.face->start();",
+        "} catch (...) {",
+        "faceStartException = std::current_exception();",
+        "LVK_MR_HIT(Point::FaceStartReturned);",
+        "if (!faceStarted) {",
+        "if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {",
+        "in_.face->stop();",
+        "ownershipHold();",
+        "return 1;",
+        "if (faceStartException) {",
+        "if (!tryAdmitContainedExit()) {",
+        "ownershipHold();",
+        "std::rethrow_exception(faceStartException);",
+        "return exitAfterHoldIfNeeded(1);",
+      ]) &&
+      count(runBody, "std::rethrow_exception(") === 1 &&
+      ordered(workerRun, [
+        "} catch (...) {",
+        "session && isContainmentCompromise(session->launchIntegrity())",
+        "LaneFailureKind::ContainmentIntegrityFailure",
+        "LaneFailureKind::OrdinaryFailure",
+      ]) &&
+      !/slot_\.fail\(LaneFailureKind::OrdinaryFailure/.test(workerRun),
   );
 
   // MS08: #589: every generation is constructed from the retained,

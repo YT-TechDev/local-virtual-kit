@@ -773,6 +773,19 @@ void setForceNextChildCleanupTimeout(bool enabled);
 // still-unclassified contained launch (it models only the force-termination
 // step; the bounded exit wait before it still runs).
 void setForceNextLaunchFailureCleanupTimeout(CleanupLane lane);
+// v0.16.0 Phase E / E6-D-R2: throw a std::runtime_error from the next start()
+// on `lane` at the READY wait (the child is launched; no READY line has been
+// read), modelling an exception escaping the handshake. One-shot;
+// platform-independent (the same start() code on Windows and POSIX).
+void setNextReadyWaitException(CleanupLane lane);
+// E6-D-R2: observe the start of an unverified launch classification (a READY
+// failure or an exceptional exit of a still-unclassified contained launch),
+// before the child's release is resolved and before the launch leaves
+// flight. Called on the launching thread; the hook must not throw. nullptr
+// uninstalls.
+using UnverifiedClassificationHook = void (*)(void* user);
+void setUnverifiedClassificationHook(UnverifiedClassificationHook hook,
+                                     void* user);
 
 // Force the classification of the next POSIX launch's exec-status read.
 // One-shot. No-op on Windows.

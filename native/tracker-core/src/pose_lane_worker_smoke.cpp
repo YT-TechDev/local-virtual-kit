@@ -663,6 +663,53 @@ bool waitWorkerIdle(PoseLaneWorker& worker) {
       kWaitMs);
 }
 
+const char* gateDecisionName(GridGateDecision decision) {
+  switch (decision) {
+    case GridGateDecision::Offer: return "Offer";
+    case GridGateDecision::SkipLaneUnavailable: return "SkipLaneUnavailable";
+    case GridGateDecision::SkipRate: return "SkipRate";
+  }
+  return "?";
+}
+
+const char* mailboxOutcomeName(const std::optional<MailboxOfferOutcome>& outcome) {
+  if (!outcome) return "not-offered";
+  switch (*outcome) {
+    case MailboxOfferOutcome::Accepted: return "Accepted";
+    case MailboxOfferOutcome::AcceptedDisplacingPending:
+      return "AcceptedDisplacingPending";
+    case MailboxOfferOutcome::SkippedContention: return "SkippedContention";
+    case MailboxOfferOutcome::SkippedClosed: return "SkippedClosed";
+  }
+  return "?";
+}
+
+// Gate decision / mailbox outcome of each offerWhenIdle() in this process
+// (one case per process), reported with the case.
+std::string gOfferOutcomes;
+
+// E6-D-R2 (E5 fixture): an offer a case requires to be accepted. Available
+// does not mean the worker has released the mailbox mutex -- after
+// markAvailable() it enters take(), which holds the mutex until the condition
+// wait releases it -- and a non-blocking offer that meets that lock is a valid
+// SkippedContention. The fixture therefore first waits (bounded) until the
+// worker is idle in take() with nothing pending, then offers exactly once and
+// records the actual gate decision and mailbox outcome. No retry.
+PoseLaneWorker::CaptureOffer offerWhenIdle(PoseLaneWorker& worker,
+                                           FrameRef frame,
+                                           const std::string& label) {
+  expect(waitWorkerIdle(worker),
+         label + ": fixture: the worker is idle in take() before the offer");
+  PoseLaneWorker::CaptureOffer offer = worker.offerCapturedFrame(std::move(frame));
+  const std::string outcome = std::string(gateDecisionName(offer.gate.decision)) +
+                              "/" + mailboxOutcomeName(offer.mailbox);
+  if (!gOfferOutcomes.empty()) gOfferOutcomes += ",";
+  gOfferOutcomes += outcome;
+  expect(isAccepted(offer.mailbox),
+         label + ": accepted after the idle wait (gate/mailbox=" + outcome + ")");
+  return offer;
+}
+
 const char* statusName(LaneStatus status) {
   switch (status) {
     case LaneStatus::NotStarted: return "NotStarted";
@@ -1496,8 +1543,8 @@ int casePublicationExpiry(const Harness& h) {
 
   // Frame 1: completion age 0, publication age E + 1 -> expired.
   setTarget(1, t0 + e + 1);
-  PoseLaneWorker::CaptureOffer o1 =
-      worker->offerCapturedFrame(makeFrame(1, t0, kTsObserved));
+  PoseLaneWorker::CaptureOffer o1 = offerWhenIdle(
+      *worker, makeFrame(1, t0, kTsObserved), "publication-expiry: frame 1");
   expect(isAccepted(o1.mailbox), "publication-expiry: frame 1 offered");
   expect(waitUntil([&] { return lastExchanged.load() == 1; }, kWaitMs),
          "publication-expiry: frame 1 exchanged");
@@ -1507,8 +1554,8 @@ int casePublicationExpiry(const Harness& h) {
          "publication-expiry: frame 1 publication sampled");
   clock.now = t2;
   setTarget(2, t2 + e);
-  PoseLaneWorker::CaptureOffer o2 =
-      worker->offerCapturedFrame(makeFrame(2, t2, kTsObserved));
+  PoseLaneWorker::CaptureOffer o2 = offerWhenIdle(
+      *worker, makeFrame(2, t2, kTsObserved), "publication-expiry: frame 2");
   expect(isAccepted(o2.mailbox), "publication-expiry: frame 2 offered");
   const std::optional<UpperBodyConsumption> r2 = waitForRecord(*worker, 2, audit);
   expect(r2.has_value(),
@@ -1535,8 +1582,8 @@ int casePublicationExpiry(const Harness& h) {
   const std::int64_t t3 = t2 + 4 * p;
   clock.now = t3 + e + 1;
   setTarget(0, 0);
-  PoseLaneWorker::CaptureOffer o3 =
-      worker->offerCapturedFrame(makeFrame(3, t3, kTsObserved));
+  PoseLaneWorker::CaptureOffer o3 = offerWhenIdle(
+      *worker, makeFrame(3, t3, kTsObserved), "publication-expiry: frame 3");
   expect(isAccepted(o3.mailbox), "publication-expiry: frame 3 offered");
   // Frame 4 (normal) proves frame 3 was processed (single FIFO worker).
   const std::int64_t t4 = t3 + e + 1 + p;
@@ -1551,8 +1598,8 @@ int casePublicationExpiry(const Harness& h) {
   // Frame 5: capture time later than the worker clock (inconsistent time).
   const std::int64_t t5 = t4 + p;
   clock.now = t5 - 10;
-  PoseLaneWorker::CaptureOffer o5 =
-      worker->offerCapturedFrame(makeFrame(5, t5, kTsObserved));
+  PoseLaneWorker::CaptureOffer o5 = offerWhenIdle(
+      *worker, makeFrame(5, t5, kTsObserved), "publication-expiry: frame 5");
   expect(isAccepted(o5.mailbox), "publication-expiry: frame 5 offered");
   expect(waitWorkerIdle(*worker),
          "publication-expiry: frame 5 decided (worker back in take)");
@@ -1582,7 +1629,8 @@ int casePublicationExpiry(const Harness& h) {
   std::ostringstream details;
   details << "expired-at-publication=" << (wc ? wc->expiredAtPublication : 0)
           << " expired-before-dispatch=" << (wc ? wc->expiredBeforeDispatch : 0)
-          << " dispatched=" << (wc ? wc->dispatched : 0);
+          << " dispatched=" << (wc ? wc->dispatched : 0)
+          << " offers=" << gOfferOutcomes;
   return report("publication-expiry", details.str());
 }
 
@@ -1989,15 +2037,16 @@ int caseExchangeFailurePending(const Harness& h) {
   const std::int64_t p = worker->policy().periodNs();
   SnapshotAudit audit;
   gFramesPeak.store(gFramesLive.load());
-  expect(isAccepted(worker->offerCapturedFrame(makeFrame(1, t0, kTsObserved))
+  expect(isAccepted(offerWhenIdle(*worker, makeFrame(1, t0, kTsObserved),
+                                  "e5-n01 fixture: frame 1")
                         .mailbox),
          "e5-n01 fixture: frame 1 offered");
   expect(waitForRecord(*worker, 1, audit).has_value(),
          "e5-n01 fixture: frame 1 published");
   clock.now = t0 + p;
-  expect(isAccepted(
-             worker->offerCapturedFrame(makeFrame(2, t0 + p, kTsObserved))
-                 .mailbox),
+  expect(isAccepted(offerWhenIdle(*worker, makeFrame(2, t0 + p, kTsObserved),
+                                  "e5-n01 fixture: frame 2")
+                        .mailbox),
          "e5-n01 fixture: frame 2 offered");
   expect(failedExchange.wait(kWaitMs),
          "e5-n01 fixture: the second exchange failed; the lane is not yet "

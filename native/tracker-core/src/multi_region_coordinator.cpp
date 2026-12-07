@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -359,7 +360,17 @@ int Coordinator::run() {
   std::ostream& err = *in_.err;
   // 1. The immutable decision was established by the caller (Contained).
   // 2-3. Authorized contained Face start, before the camera (existing order).
-  const bool faceStarted = in_.face->start();
+  // E6-D-R2: an exception out of the Face start never bypasses EE or the
+  // ownership hold. The session's start() scope guard has already classified
+  // a still-unclassified contained launch (resolving its release, storing P
+  // and the child's witness) before the exception reached here.
+  bool faceStarted = false;
+  std::exception_ptr faceStartException;
+  try {
+    faceStarted = in_.face->start();
+  } catch (...) {
+    faceStartException = std::current_exception();
+  }
   LVK_MR_HIT(Point::FaceStartReturned);
   if (!faceStarted) {
     if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {
@@ -374,6 +385,15 @@ int Coordinator::run() {
       LVK_MR_HIT(Point::FaceDirectCleanupReturned);
       ownershipHold();
       return 1;
+    }
+    if (faceStartException) {
+      // Integrity intact: the ordinary exception propagates unchanged, but
+      // only once exit is admitted (EE), like every self-initiated exit.
+      LVK_MR_HIT(Point::FaceStartException);
+      if (!tryAdmitContainedExit()) {
+        ownershipHold();
+      }
+      std::rethrow_exception(faceStartException);
     }
     err << "Failed to start tracking backend: " << in_.faceBackendLabel
         << ".\n";

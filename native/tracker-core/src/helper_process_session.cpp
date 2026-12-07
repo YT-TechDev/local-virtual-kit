@@ -162,6 +162,7 @@ struct PreparedChildFallback {
 }  // namespace lvk::tracker
 
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+#include <stdexcept>
 #include <thread>
 
 namespace lvk::tracker {
@@ -290,7 +291,25 @@ int consumeLaneScopedFault(std::atomic<int>& slot, CleanupLane lane) {
   return 0;
 }
 #endif
+// E6-D-R2: 0 = none, otherwise CleanupLane + 1 (one-shot; see
+// test_seam::setNextReadyWaitException).
+std::atomic<int> g_readyWaitExceptionLane{0};
+std::atomic<test_seam::UnverifiedClassificationHook>
+    g_unverifiedClassificationHook{nullptr};
+std::atomic<void*> g_unverifiedClassificationHookUser{nullptr};
 }  // namespace
+
+namespace test_seam {
+void setNextReadyWaitException(CleanupLane lane) {
+  g_readyWaitExceptionLane.store(static_cast<int>(lane) + 1,
+                                 std::memory_order_release);
+}
+void setUnverifiedClassificationHook(UnverifiedClassificationHook hook,
+                                     void* user) {
+  g_unverifiedClassificationHookUser.store(user, std::memory_order_release);
+  g_unverifiedClassificationHook.store(hook, std::memory_order_release);
+}
+}  // namespace test_seam
 }  // namespace lvk::tracker
 #endif
 
@@ -4777,6 +4796,12 @@ HelperLaunchIntegrity classifyLaunchIntegrity(
 void HelperProcessSession::classifyUnverifiedAfterReadyFailure() noexcept {
   handles_->membershipUnverified = true;
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (const test_seam::UnverifiedClassificationHook hook =
+          g_unverifiedClassificationHook.load(std::memory_order_acquire)) {
+    hook(g_unverifiedClassificationHookUser.load(std::memory_order_acquire));
+  }
+#endif
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   // The lane-scoped launch-failure cleanup timeout also covers this
   // resolution: it is part of the launch's classification.
   armLaunchFailureCleanupTimeoutForTest(config_.transportLane);
@@ -4950,6 +4975,17 @@ bool HelperProcessSession::start() {
     endContainedLaunch();
   };
 
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  {
+    // E6-D-R2: an exception escaping the READY wait. The scope guard above
+    // classifies a still-unclassified contained launch during unwinding
+    // (resolving its release first) before the launch leaves flight.
+    int armedLane = static_cast<int>(config_.transportLane) + 1;
+    if (g_readyWaitExceptionLane.compare_exchange_strong(armedLane, 0)) {
+      throw std::runtime_error("lvk-e6d-r2-test: READY-wait exception");
+    }
+  }
+#endif
   std::string line;
   if (!nextStdoutLine(
           line, config_.readyTimeoutMs,

@@ -166,6 +166,9 @@ enum class Point : std::uint8_t {
   // E6-D-R1 (F01): Face start failed with a compromise; the Face backend (the
   // direct owner of any retained child) was stopped before the hold.
   FaceDirectCleanupReturned,
+  // E6-D-R2: the Face start threw with P intact; exit admission is taken
+  // (holding while EE is false) before the exception is rethrown.
+  FaceStartException,
 };
 
 struct Context {
