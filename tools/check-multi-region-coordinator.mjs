@@ -1362,7 +1362,7 @@ function oracleSelfTest() {
 // ---------------------------------------------------------------------------
 // Runtime.
 // ---------------------------------------------------------------------------
-function runSmoke(smoke, helper, name, watchdogMs) {
+function runSmoke(smoke, helper, name, watchdogMs, env = process.env) {
   return new Promise((done) => {
     let stdout = "";
     let stderr = "";
@@ -1374,6 +1374,7 @@ function runSmoke(smoke, helper, name, watchdogMs) {
     const child = spawn(smoke, [helper, "--case", name], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      env,
     });
     const timer = setTimeout(() => {
       timedOut = true;
@@ -1406,7 +1407,21 @@ async function evaluate(smoke, helper, kase) {
       : SANITIZED
         ? SANITIZED_WATCHDOG_MS
         : WATCHDOG_MS;
-  const result = await runSmoke(smoke, helper, kase.name, watchdogMs);
+  // The fast exit deliberately ends the process with the Pose thread still
+  // owned and unjoined (Phase C-R2 OD-12: no join, no teardown after an
+  // admitted exit); ThreadSanitizer's _exit interceptor would report that
+  // contract as a thread leak. Only thread-leak reports are suppressed, and
+  // only for fast-exit cases; data-race and every other report stays on.
+  const env =
+    SANITIZED && kase.kind === "fast-exit"
+      ? {
+          ...process.env,
+          TSAN_OPTIONS: [process.env.TSAN_OPTIONS, "report_thread_leaks=0"]
+            .filter(Boolean)
+            .join(":"),
+        }
+      : process.env;
+  const result = await runSmoke(smoke, helper, kase.name, watchdogMs, env);
   const elapsedMs = Date.now() - started;
   const stderrLines = lines(result.stderr);
   const findings = stderrLines
