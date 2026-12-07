@@ -707,23 +707,20 @@ int caseClassification(const ClassCase& c) {
                ": registry transfer or retention is never release");
     expect(!containedExitEligible(),
            std::string(c.name) + ": EE is false before release");
+    expect(pumpUntilReleased(1),
+           std::string(c.name) +
+               ": the registry entry's confirmed release is recorded");
     if (c.transferFault) {
-      // Exact ownership: the session still owns the child; pumping the
-      // registry (which resolves the unrelated entry) must not confirm it.
-      pumpUntilReleased(1);
+      // CommitUnconfirmed: the commit happened but was reported false, so the
+      // registry (never the session) owns and reaps this child. Its own
+      // entry's confirmed reap releases the witness exactly once; the
+      // unrelated entry carries no witness, and the session's later stop()
+      // has nothing left to confirm.
       HelperProcessCleanupRegistry::instance().pump();
-      expect(integrity_seam::snapshot().releasedChildren == 0 &&
-                 !containedExitEligible(),
-             std::string(c.name) +
-                 ": unrelated registry cleanup never confirms this child");
       session->stop();
       expect(integrity_seam::snapshot().releasedChildren == 1,
              std::string(c.name) +
-                 ": the owning session's confirmed exit releases it");
-    } else {
-      expect(pumpUntilReleased(1),
-             std::string(c.name) +
-                 ": the registry entry's confirmed release is recorded");
+                 ": exactly one release; no double confirmation");
     }
     expect(containedExitEligible(),
            std::string(c.name) + ": EE holds only after confirmed release");
