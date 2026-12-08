@@ -594,7 +594,8 @@ const MUTATIONS = {
     edits: [
       {
         file: C,
-        find: "  qualification.platformPrerequisiteMet = false;\n",
+        // E6-QW-A: the prerequisite is the qualified-set-gated predicate.
+        find: "  qualification.platformPrerequisiteMet =\n      qualification.platformQualified && hostRuntimePrerequisiteMet(host);\n",
         replace:
           "  qualification.platformPrerequisiteMet = true;\n  qualification.platformQualified = true;\n",
       },
