@@ -75,6 +75,9 @@ const e5WorkerTarget = "lvk-pose-lane-worker-smoke";
 const e6CoordinatorTargets = new Set([
   "lvk-multi-region-coordinator-smoke",
   "lvk-tracker-core",
+  // E6-QW-A: the OpenCV recovery smoke runs the integrated #589 replacement
+  // cases inside the coordinator (test target only).
+  "lvk-tracking-backend-result-timeout-recovery-smoke",
 ]);
 
 const allowedStandardHeaders = new Set([

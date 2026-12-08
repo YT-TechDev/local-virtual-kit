@@ -768,11 +768,14 @@ function runStatic(root) {
       .sort();
     // E6-D: besides this qualification target, only the coordinator's
     // targets compile the worker (lvk-tracker-core only together with
-    // multi_region_coordinator.cpp; see PW04).
+    // multi_region_coordinator.cpp; see PW04). E6-QW-A: the OpenCV recovery
+    // smoke runs the integrated #589 replacement cases (T-R2-01-5/7, D-R2
+    // tests 53/54) inside the coordinator, so it compiles both as well.
     const expectedWorkerTargets = [
       TARGET,
       "lvk-multi-region-coordinator-smoke",
       "lvk-tracker-core",
+      "lvk-tracking-backend-result-timeout-recovery-smoke",
     ].sort();
     const zNow = cmake.match(
       /foreach\(lvk_child_path_target IN ITEMS\n([\s\S]*?)\)\n/,
@@ -958,6 +961,9 @@ function runStatic(root) {
       `${SRC}/multi_region_coordinator.h`,
       `${SRC}/multi_region_coordinator.cpp`,
       `${SRC}/multi_region_coordinator_smoke.cpp`,
+      // E6-QW-A: the integrated Windows qualification cases (test target
+      // only, seam-guarded; never linked into lvk-tracker-core).
+      `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
     ]);
     const offenders = [];
     for (const dir of [

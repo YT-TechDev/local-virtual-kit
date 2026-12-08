@@ -74,6 +74,9 @@ add_executable(lvk-tracker-core
   src/multi_region_coordinator.cpp
   src/pose_lane_worker.cpp
   src/region_fusion.cpp
+  # E6-QW-A: the Windows runtime prerequisite, evaluated only for a host in
+  # the compiled qualified-platform set, which is empty at AL-0.
+  src/windows_multi_region_prerequisite.cpp
   src/tracker.cpp
   src/tracking_backend.cpp
   src/tracking_sample_factory.cpp
@@ -636,6 +639,15 @@ if(LVK_HAS_OPENCV_CAMERA)
     src/tracking_backend.cpp
     src/tracking_backend_result_timeout_recovery_smoke.cpp
     src/tracking_sample_factory.cpp
+    # E6-QW-A: the Windows qualification cases, --windows-e6q, run the
+    # actual #589 replacement inside the dormant coordinator with the real E5
+    # Pose worker and a self-exec synthetic Pose child; test target only.
+    src/mediapipe_helper_route_config.cpp
+    src/motion_frame_writer.cpp
+    src/multi_region_coordinator.cpp
+    src/pose_lane_worker.cpp
+    src/region_fusion.cpp
+    src/windows_multi_region_prerequisite.cpp
   )
 
   target_compile_features(lvk-tracking-backend-result-timeout-recovery-smoke PRIVATE cxx_std_17)
@@ -935,6 +947,7 @@ add_executable(lvk-multi-region-coordinator-smoke
   src/multi_region_coordinator_smoke.cpp
   src/pose_lane_worker.cpp
   src/region_fusion.cpp
+  src/windows_multi_region_prerequisite.cpp
 )
 
 target_compile_features(lvk-multi-region-coordinator-smoke PRIVATE cxx_std_17)
@@ -948,6 +961,24 @@ if(MSVC)
   target_compile_options(lvk-multi-region-coordinator-smoke PRIVATE /W4)
 else()
   target_compile_options(lvk-multi-region-coordinator-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# v0.16.0 Phase E / E6-QW-A (AL-0): Windows runtime prerequisite
+# qualification. Calls the same predicate and RtlGetVersion observation the
+# production route uses (windows_multi_region_prerequisite.cpp), with the
+# target-local test seam substituting only the query result for the fault and
+# boundary cases. Windows-only; it launches nothing but a copy of itself (the
+# compatibility-layer probe) and links no helper, session, or coordinator.
+if(WIN32)
+  add_executable(lvk-windows-prerequisite-smoke
+    src/windows_multi_region_prerequisite.cpp
+    src/windows_multi_region_prerequisite_smoke.cpp
+  )
+  target_compile_features(lvk-windows-prerequisite-smoke PRIVATE cxx_std_17)
+  target_compile_definitions(lvk-windows-prerequisite-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+  if(MSVC)
+    target_compile_options(lvk-windows-prerequisite-smoke PRIVATE /W4)
+  endif()
 endif()
 
 # v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): explicit immediate binding for

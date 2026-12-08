@@ -119,14 +119,25 @@ jobs:
 
   windows-cleanup:
     runs-on: windows-latest
+    # E6-QW-A: AG-Q(win) evidence. Each wrapped command also writes
+    # run-bound JSONL records; the Windows leg packs them into the job output
+    # read by ag-q-windows-evidence.
+    env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: github-windows-latest
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
       - uses: actions/checkout@v4
       - run: cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
       - run: cmake --build native/tracker-core/build --config Release --target lvk-helper-cleanup-lane-smoke lvk-helper-frame-transport-smoke lvk-synthetic-helper
-      - run: ./native/tracker-core/build/Release/lvk-helper-cleanup-lane-smoke.exe
-      - run: |
-          $bin = Resolve-Path native/tracker-core/build/Release
-          & "$bin/lvk-helper-frame-transport-smoke.exe" "$bin/lvk-synthetic-helper.exe"
+      - shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-exec cleanup-lane --case cleanup-lane --evidence os-runtime -- ./native/tracker-core/build/Release/lvk-helper-cleanup-lane-smoke.exe
+      - shell: bash
+        run: |
+          set -euo pipefail
+          bin="$(cygpath -m "$PWD/native/tracker-core/build/Release")"
+          node tools/check-multi-region-activation.mjs --ag-q-exec frame-transport --case frame-transport --evidence os-runtime -- "$bin/lvk-helper-frame-transport-smoke.exe" "$bin/lvk-synthetic-helper.exe"
       # v0.16.0 Phase E / E4b (AL-0, dormant): the same Pose envelope and
       # session qualification on Windows (LVK_FRAME_PIPE_HANDLE transport),
       # including S20 through the real lvk-fnv1a32.dll.
@@ -141,11 +152,17 @@ jobs:
       # containment-policy case (a Linux-only containment request fails closed
       # before any child; the default policy is unchanged). The POSIX cases are
       # reported as skipped here, never as passed.
-      - run: node tools/check-native-posix-launch.mjs --static
+      - shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-exec posix-launch-static -- node tools/check-native-posix-launch.mjs --static
       - run: node tools/check-native-posix-launch.mjs --g-l1-self-test
       - run: node tools/check-native-posix-launch.mjs --compare-self-test
       - run: cmake --build native/tracker-core/build --config Release --target lvk-helper-posix-launch-smoke
       - run: node tools/check-native-posix-launch.mjs native/tracker-core/build/Release/lvk-helper-posix-launch-smoke.exe native/tracker-core/build/Release/lvk-synthetic-helper.exe
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
 
   # v0.16.0 Phase E / E0a (Phase C R7, T-F01-4): the POSIX pid-claim state must
   # outlive the cleanup registry singleton. Every exit case runs in a fresh
@@ -474,6 +491,14 @@ jobs:
     defaults:
       run:
         shell: bash
+    # E6-QW-A: AG-Q(win) evidence. Each wrapped command also writes
+    # run-bound JSONL records; the Windows leg packs them into the job output
+    # read by ag-q-windows-evidence.
+    env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: github-windows-latest
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -481,16 +506,16 @@ jobs:
           cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
           cmake --build native/tracker-core/build --config Release --target lvk-helper-windows-job-smoke lvk-synthetic-helper --parallel
       - name: Structural checks
-        run: node tools/check-native-windows-job.mjs --static
+        run: node tools/check-multi-region-activation.mjs --ag-q-exec windows-job-static -- node tools/check-native-windows-job.mjs --static
       - name: Qualification cases
         run: |
           bin=native/tracker-core/build/Release
-          node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --iterations 1000
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-job -- node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --iterations 1000
       - name: Observation controls and report self-test
         run: |
           set -euo pipefail
           bin=native/tracker-core/build/Release
-          node tools/check-native-windows-job.mjs --report-self-test
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-job-report --case report-self-test --evidence synthetic-vector -- node tools/check-native-windows-job.mjs --report-self-test
           for control in MO01 MO02 MO03; do
             node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --expect-detected $control
           done
@@ -516,6 +541,11 @@ jobs:
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "candidate sources unchanged by the negative controls"
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
 
   # v0.16.0 Phase E / E0d (Phase C-R2 §3.1, §3.4, §8.1 R-CONT-1; adopted
   # OD-17(b); Phase D-R2 §3.2; AL-0 dormant): containment-mode selection
@@ -534,12 +564,20 @@ jobs:
     defaults:
       run:
         shell: bash
+    # E6-QW-A: AG-Q(win) evidence. Each wrapped command also writes
+    # run-bound JSONL records; the Windows leg packs them into the job output
+    # read by ag-q-windows-evidence.
+    env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: github-${{ matrix.os }}
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
       - uses: actions/checkout@v4
       - name: Structural checks and oracle self-test
         run: |
           set -euo pipefail
-          node tools/check-native-containment-setup.mjs --static
+          node tools/check-multi-region-activation.mjs --ag-q-exec containment-setup-static -- node tools/check-native-containment-setup.mjs --static
           node tools/check-native-containment-setup.mjs --oracle-self-test
       - name: Build
         run: |
@@ -552,7 +590,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then bin=native/tracker-core/build/Release; ext=.exe; else bin=native/tracker-core/build; ext=; fi
           smoke="$bin/lvk-helper-containment-setup-smoke$ext"
           helper="$bin/lvk-synthetic-helper$ext"
-          node tools/check-native-containment-setup.mjs "$smoke" "$helper"
+          node tools/check-multi-region-activation.mjs --ag-q-exec containment-setup -- node tools/check-native-containment-setup.mjs "$smoke" "$helper"
       - name: Negative controls (isolated copies)
         run: |
           set -euo pipefail
@@ -582,6 +620,11 @@ jobs:
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "candidate sources unchanged by the negative controls"
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
 
   # v0.16.0 Phase E / E5 (dormant, AL-0): native Pose lane worker
   # qualification (Phase C-R2 sections 6.4 and 7; T-R2-05-1..7, T-F05-1..7,
@@ -598,7 +641,12 @@ jobs:
     defaults:
       run:
         shell: bash
+    # E6-QW-A: AG-Q(win) evidence (see windows-cleanup).
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: github-${{ matrix.os }}
       LVK_TSAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
       LVK_ASAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
     steps:
@@ -606,7 +654,7 @@ jobs:
       - name: Structural checks and oracle self-test
         run: |
           set -euo pipefail
-          node tools/check-native-pose-lane-worker.mjs --static
+          node tools/check-multi-region-activation.mjs --ag-q-exec pose-lane-worker-static -- node tools/check-native-pose-lane-worker.mjs --static
           node tools/check-native-pose-lane-worker.mjs --oracle-self-test
       - name: Build
         run: |
@@ -617,7 +665,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = Windows ]; then bin=native/tracker-core/build/Release; ext=.exe; else bin=native/tracker-core/build; ext=; fi
-          node tools/check-native-pose-lane-worker.mjs "$bin/lvk-pose-lane-worker-smoke$ext" "$bin/lvk-synthetic-helper$ext"
+          node tools/check-multi-region-activation.mjs --ag-q-exec pose-lane-worker -- node tools/check-native-pose-lane-worker.mjs "$bin/lvk-pose-lane-worker-smoke$ext" "$bin/lvk-synthetic-helper$ext"
       - name: Sanitizer runtime controls (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -708,6 +756,11 @@ jobs:
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "candidate sources unchanged by the negative controls"
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
 
   # v0.16.0 Phase E / E6-D (AL-0, dormant): multi-region coordinator and
   # containment-integrity qualification, plus the AL-0 activation guard.
@@ -720,7 +773,12 @@ jobs:
     defaults:
       run:
         shell: bash
+    # E6-QW-A: AG-Q(win) evidence (see windows-cleanup).
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: github-${{ matrix.os }}
       LVK_TSAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
       LVK_ASAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
     steps:
@@ -728,7 +786,7 @@ jobs:
       - name: Structural checks and oracle self-test
         run: |
           set -euo pipefail
-          node tools/check-multi-region-coordinator.mjs --static
+          node tools/check-multi-region-activation.mjs --ag-q-exec multi-region-coordinator-static -- node tools/check-multi-region-coordinator.mjs --static
           node tools/check-multi-region-coordinator.mjs --oracle-self-test
           node tools/check-multi-region-activation.mjs --static
       - name: Build
@@ -740,8 +798,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = Windows ]; then bin=native/tracker-core/build/Release; ext=.exe; else bin=native/tracker-core/build; ext=; fi
-          node tools/check-multi-region-coordinator.mjs "$bin/lvk-multi-region-coordinator-smoke$ext" "$bin/lvk-synthetic-helper$ext"
-          node tools/check-multi-region-activation.mjs "$bin/lvk-tracker-core$ext"
+          node tools/check-multi-region-activation.mjs --ag-q-exec multi-region-coordinator -- node tools/check-multi-region-coordinator.mjs "$bin/lvk-multi-region-coordinator-smoke$ext" "$bin/lvk-synthetic-helper$ext"
+          node tools/check-multi-region-activation.mjs --ag-q-exec mr-activation -- node tools/check-multi-region-activation.mjs "$bin/lvk-tracker-core$ext"
       # E6-D-R1: each sanitizer is proven active by a known violation built
       # with the exact flags of the instrumented coordinator smoke below, and
       # recognized only by its expected diagnostic. The TSan thread-leak
@@ -879,3 +937,164 @@ jobs:
           test "$before" = "$after"
           git diff --exit-code -- native/tracker-core tools
           echo "candidate sources unchanged by the negative controls"
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
+
+  # v0.16.0 Phase E / E6-QW-A (AL-0; the compiled qualified-platform set stays
+  # empty): Windows OpenCV-enabled qualification with the approved toolchain
+  # (vcpkg 58613d018f126ccaa9dac9a02b11142cb0f4f4ea, opencv4:x64-windows with
+  # its default features, VCPKG_MANIFEST_MODE=OFF). The RtlGetVersion
+  # prerequisite on the runner's actual OS, the integrated #589 replacement
+  # cases (T-R2-01-5, T-R2-01-7, D-R2 tests 53/54), the contained #589 modes,
+  # the AL-0 activation guard against the OpenCV-enabled production binary,
+  # the flag-off differential against the main baseline in both
+  # configurations, and the E6-QW-A negative controls on isolated copies.
+  # No camera, MediaPipe, OBS, Electron, or hardware is exercised. The
+  # minimum-OS profiles (Windows 10 10240, Server 2016, a Windows 11 client,
+  # a predecessor OS) are not available on hosted runners: they are reported
+  # NOT RUN and keep activation qualification BLOCKED.
+  windows-qualification:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: github-windows-latest
+      LVK_TEST_PYTHON: python
+      LVK_VCPKG_COMMIT: 58613d018f126ccaa9dac9a02b11142cb0f4f4ea
+      LVK_MAIN_BASELINE: bd48356232dc0394b43085a60e9d4c36dd3f3dbc
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Structural checks and AG-Q self-test
+        run: |
+          set -euo pipefail
+          node tools/check-multi-region-activation.mjs --static
+          node tools/check-multi-region-activation.mjs --ag-q-exec ag-q-self-test --case self-test --evidence synthetic-vector -- node tools/check-multi-region-activation.mjs --ag-q-self-test
+      - name: Pinned vcpkg and OpenCV (approved toolchain)
+        run: |
+          set -euo pipefail
+          root="$(cygpath -m "$RUNNER_TEMP")/lvk-vcpkg"
+          git init -q "$root"
+          git -C "$root" fetch -q --depth=1 https://github.com/microsoft/vcpkg "$LVK_VCPKG_COMMIT"
+          git -C "$root" checkout -q FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$LVK_VCPKG_COMMIT"
+          "$root/bootstrap-vcpkg.bat" -disableMetrics
+          "$root/vcpkg.exe" install opencv4:x64-windows
+          "$root/vcpkg.exe" list opencv4
+          echo "LVK_OPENCV_TOOLCHAIN=$root/scripts/buildsystems/vcpkg.cmake" >> "$GITHUB_ENV"
+      - name: Build (OpenCV off and OpenCV on, separate build directories)
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --target lvk-tracker-core lvk-synthetic-helper lvk-windows-prerequisite-smoke --parallel
+          cmake -S native/tracker-core -B native/tracker-core/build-opencv "-DCMAKE_TOOLCHAIN_FILE=$LVK_OPENCV_TOOLCHAIN" -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows
+          cmake --build native/tracker-core/build-opencv --config Release --target lvk-tracker-core lvk-synthetic-helper lvk-tracking-backend-result-timeout-recovery-smoke --parallel
+          echo "OpenCV configuration (CMake cache):"
+          grep -E '^(OpenCV_DIR|VCPKG_TARGET_TRIPLET|VCPKG_MANIFEST_MODE)[:=]' native/tracker-core/build-opencv/CMakeCache.txt
+      - name: Windows prerequisite (actual OS, compat and manifest probes)
+        run: |
+          set -euo pipefail
+          bin="$(cygpath -m "$PWD/native/tracker-core/build/Release")"
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-prerequisite -- "$bin/lvk-windows-prerequisite-smoke.exe"
+      - name: Integrated Windows cases and contained #589 modes (OpenCV build)
+        run: |
+          set -euo pipefail
+          smoke="$(cygpath -m "$PWD/native/tracker-core/build-opencv/Release")/lvk-tracking-backend-result-timeout-recovery-smoke.exe"
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-e6q -- "$smoke" --windows-e6q
+          node tools/check-multi-region-activation.mjs --ag-q-exec recovery-contained --case default --evidence os-runtime -- "$smoke"
+          for mode in inherit compromise exception; do
+            node tools/check-multi-region-activation.mjs --ag-q-exec recovery-contained --case "$mode" --evidence integrated -- "$smoke" --e6d-contained-replacement "$mode"
+          done
+          node tools/check-multi-region-activation.mjs --ag-q-exec mr-activation-opencv -- node tools/check-multi-region-activation.mjs native/tracker-core/build-opencv/Release/lvk-tracker-core.exe
+      - name: Flag-off differential against the main baseline (both configurations)
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$LVK_MAIN_BASELINE"
+          work="$(cygpath -u "$RUNNER_TEMP")/lvk-main-baseline"
+          mkdir -p "$work"
+          git archive "$LVK_MAIN_BASELINE" native/tracker-core | tar -x -C "$work"
+          w="$(cygpath -m "$work")"
+          cmake -S "$w/native/tracker-core" -B "$w/build-off" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+          cmake --build "$w/build-off" --config Release --target lvk-tracker-core lvk-synthetic-helper --parallel > /dev/null
+          cmake -S "$w/native/tracker-core" -B "$w/build-opencv" "-DCMAKE_TOOLCHAIN_FILE=$LVK_OPENCV_TOOLCHAIN" -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows > /dev/null
+          cmake --build "$w/build-opencv" --config Release --target lvk-tracker-core lvk-synthetic-helper --parallel > /dev/null
+          c="$(cygpath -m "$PWD/native/tracker-core")"
+          node tools/check-multi-region-activation.mjs --ag-q-exec flag-off-differential --case opencv-off --evidence differential -- node tools/check-native-posix-launch.mjs --compare-baseline "$w/build-off/Release/lvk-tracker-core.exe" "$w/build-off/Release/lvk-synthetic-helper.exe" "$c/build/Release/lvk-tracker-core.exe" "$c/build/Release/lvk-synthetic-helper.exe"
+          node tools/check-multi-region-activation.mjs --ag-q-exec flag-off-differential --case opencv --evidence differential -- node tools/check-native-posix-launch.mjs --compare-baseline "$w/build-opencv/Release/lvk-tracker-core.exe" "$w/build-opencv/Release/lvk-synthetic-helper.exe" "$c/build-opencv/Release/lvk-tracker-core.exe" "$c/build-opencv/Release/lvk-synthetic-helper.exe"
+      - name: E6-QW-A negative controls (isolated copies)
+        run: |
+          set -euo pipefail
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          candidate="native/tracker-core/src/windows_multi_region_prerequisite.cpp native/tracker-core/src/windows_multi_region_prerequisite.h native/tracker-core/src/multi_region_coordinator.cpp native/tracker-core/src/tracking_backend_result_timeout_recovery_smoke.cpp native/tracker-core/CMakeLists.txt tools/check-multi-region-activation.mjs tools/ag-q-windows-manifest.json .github/workflows/native-ci.yml"
+          before=$(sha256sum $candidate)
+          for mutation in MA01 MA02 MA05 MA06 MA08 MA09 MA10 MA11 MA12 MA13 MA14 MA15 MA16; do
+            work="$tmp/e6q-static-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core tools .github | tar -x -C "$work"
+            node tools/check-multi-region-activation.mjs --static --root "$work" > /dev/null
+            node tools/check-multi-region-activation.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --static --root "$work" --expect-detected "$mutation"
+          done
+          for mutation in MP01 MP02 MP03 MP04; do
+            work="$tmp/e6q-prerequisite-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-multi-region-activation.mjs --apply-prerequisite-mutation "$mutation" "$work"
+            cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
+            cmake --build "$work/build" --config Release --target lvk-windows-prerequisite-smoke --parallel > /dev/null
+            node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --expect-prerequisite-detected "$mutation" "$(cygpath -m "$work")/build/Release/lvk-windows-prerequisite-smoke.exe"
+          done
+          for mutation in MR04 MR07 MR08 MR14; do
+            work="$tmp/e6q-coordinator-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-multi-region-coordinator.mjs --apply-mutation "$mutation" "$work"
+            w="$(cygpath -m "$work")"
+            cmake -S "$w/native/tracker-core" -B "$w/build" "-DCMAKE_TOOLCHAIN_FILE=$LVK_OPENCV_TOOLCHAIN" -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows > /dev/null
+            cmake --build "$w/build" --config Release --target lvk-tracking-backend-result-timeout-recovery-smoke --parallel > /dev/null
+            node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --expect-e6q-detected "$mutation" "$w/build/Release/lvk-tracking-backend-result-timeout-recovery-smoke.exe"
+          done
+          after=$(sha256sum $candidate)
+          test "$before" = "$after"
+          git diff --exit-code -- native/tracker-core tools .github
+          echo "candidate sources unchanged by the negative controls"
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        shell: bash
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
+
+  # E6-QW-A: AG-Q(win) aggregation. Always runs after every producer job and
+  # rejects missing, unexpected, duplicated, skipped, failed, cancelled,
+  # stale, mismatched, or falsely classified evidence against the
+  # hand-authored manifest. It reports AL-0 infrastructure (VALIDATED or
+  # FAILED; this job fails on FAILED) separately from full activation
+  # qualification, which stays BLOCKED while minimum-OS evidence is missing
+  # or R-D2-1 is unresolved. It never accepts a residual risk and does not
+  # change branch protection.
+  ag-q-windows-evidence:
+    if: always()
+    needs:
+      - windows-job-containment
+      - windows-cleanup
+      - containment-selection
+      - pose-lane-worker
+      - multi-region-coordinator
+      - windows-qualification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate AG-Q(win) evidence
+        env:
+          LVK_AG_Q_NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          node tools/check-multi-region-activation.mjs --ag-q-unpack-needs "$RUNNER_TEMP/ag-q"
+          node tools/check-multi-region-activation.mjs --ag-q "$RUNNER_TEMP/ag-q"

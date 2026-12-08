@@ -37,6 +37,7 @@
 #include "multi_region_coordinator.h"
 #include "pose_lane_worker.h"
 #include "region_fusion.h"
+#include "windows_multi_region_prerequisite.h"
 
 #include <atomic>
 #include <cerrno>
@@ -549,7 +550,19 @@ int caseActivation() {
              17000,
 #endif
          "activation: J_lane derives to the adopted platform value");
-  return report(name, "qualified=0");
+  // E6-QW-A: the runtime prerequisite is never evaluated outside the
+  // qualified set. Even where this host meets it (an actual observation),
+  // the AL-0 route evidence above still denies.
+  bool prerequisiteMet = false;
+#ifdef _WIN32
+  prerequisiteMet = windowsMultiRegionPrerequisiteMet();
+#endif
+  expect(!host.platformPrerequisiteMet,
+         "activation: a met host prerequisite never qualifies a host outside "
+         "the compiled set");
+  return report(name, std::string("qualified=0 host-prerequisite=") +
+                          (prerequisiteMet ? "met" : "not-met") +
+                          " route=denied");
 }
 
 int caseEeAdmission() {
@@ -1480,6 +1493,77 @@ int casePoseCompromise() {
   return report(name, countsText(r));
 }
 
+// E6-QW-A, T-R2-01-4 (integrated, Windows): the Pose launch's post-create
+// verification reports not-in-job (IsProcessInJob succeeded with FALSE). The
+// session's bounded termination confirms the exact child's exit, so the
+// launch is UnverifiedReleased: an ordinary Pose lane failure (OD-2), never a
+// compromise. Face continues contained for every frame, the decision and its
+// policy are unchanged, and no further Pose launch (no recovery, no weaker
+// containment) occurs.
+int casePoseNotInJob() {
+  const char* name = "pose-not-in-job";
+#ifndef _WIN32
+  return notApplicable(name);
+#else
+  if (!setupIntegrated(name)) return notApplicable(name);
+  const test_seam::WindowsJobCounters before =
+      test_seam::windowsJobCountersForTest();
+  const ContainmentDecisionKind kindBefore = gDecision->kind();
+  const std::optional<HelperLaunchContainment> policyBefore =
+      gDecision->launchContainment();
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  capture.awaitPoseAvailable = false;
+  RunSetup setup;
+  setup.frames = 30;
+  // Arm only the membership fault: the real bounded termination runs and is
+  // confirmed (no cleanup-timeout seam).
+  test_seam::setNextWindowsJobMembershipFault(
+      test_seam::WindowsJobMembershipFault::NotInJob, CleanupLane::UpperBody);
+  const RunResult r = runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  const test_seam::WindowsJobCounters after =
+      test_seam::windowsJobCountersForTest();
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  expect(after.membershipNotInJob - before.membershipNotInJob == 1,
+         "t-r2-01-4: the Pose launch's IsProcessInJob reported not-in-job");
+  expect(after.verificationFailuresReleased -
+                 before.verificationFailuresReleased == 1 &&
+             after.verificationFailuresTransferred ==
+                 before.verificationFailuresTransferred &&
+             after.verificationFailuresUnconfirmed ==
+                 before.verificationFailuresUnconfirmed,
+         "t-r2-01-4: the exact child's release was confirmed by the session "
+         "(no registry transfer)");
+  expect(gControl.laneTerminalAtC0 == LaneTerminalOutcome::OrdinaryFailure,
+         "t-r2-01-4: the Pose lane latched an ordinary failure");
+  expect(integrityIntact() && s.compromisedChildren == 0,
+         "t-r2-01-4: a confirmed release is never a compromise (P intact)");
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames &&
+             allLinesComplete(r.lines) && face.faceOk == setup.frames,
+         "t-r2-01-4: Face continues contained for every frame");
+  const std::optional<ContainmentDecision> established =
+      establishedContainmentDecision();
+  expect(gDecision->kind() == kindBefore &&
+             gDecision->launchContainment() == policyBefore &&
+             established.has_value() &&
+             established->kind() == ContainmentDecisionKind::Contained &&
+             established->launchContainment() == policyBefore,
+         "t-r2-01-4: the contained mode is unchanged");
+  // Exactly two contained launches (Face, the failed Pose); no fallback and
+  // no recovery launch with weaker or no containment.
+  expect(after.launches - before.launches == 2 &&
+             after.containedLaunches - before.containedLaunches == 2 &&
+             after.containedCreateWithoutJobList ==
+                 before.containedCreateWithoutJobList,
+         "t-r2-01-4: no Pose fallback or retry, and no uncontained launch");
+  expect(reached(seam::Point::C3Joined) && reached(seam::Point::NormalReturn) &&
+             !reached(seam::Point::HoldEnter) && s.exitAdmitted,
+         "t-r2-01-4: ordinary shutdown with a confirmed join, no hold");
+  return report(name, countsText(r) + " not-in-job=1 released=1");
+#endif
+}
+
 // Ordinary Pose latch first, later Face compromise (#589 replacement shape):
 // the lane latch never conceals P.
 int caseOrdinaryThenFaceCompromise() {
@@ -2285,6 +2369,7 @@ int main(int argc, char** argv) {
   else if (name == "capture-failure") status = caseCaptureFailure();
   else if (name == "pose-ordinary-failure") status = casePoseOrdinaryFailure();
   else if (name == "pose-compromise") status = casePoseCompromise();
+  else if (name == "pose-not-in-job") status = casePoseNotInJob();
   else if (name == "ordinary-then-face-compromise")
     status = caseOrdinaryThenFaceCompromise();
   else if (name == "lp-int-before-p1")

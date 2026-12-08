@@ -5,6 +5,7 @@
 #include "mediapipe_helper_route_config.h"
 #include "motion_frame_writer.h"
 #include "pose_lane_worker.h"
+#include "windows_multi_region_prerequisite.h"
 
 #include <algorithm>
 #include <chrono>
@@ -39,13 +40,35 @@ bool isMultiRegionQualifiedPlatform(ContainmentPlatform platform) noexcept {
   return false;
 }
 
+namespace {
+
+// E6-QW-A: the runtime prerequisite of a host already in the compiled
+// qualified-platform set. Windows: the RtlGetVersion predicate
+// (windows_multi_region_prerequisite.h). Linux (G-L1 libc identity) and every
+// other platform: not implemented, so denied.
+bool hostRuntimePrerequisiteMet(ContainmentPlatform platform) noexcept {
+  switch (platform) {
+    case ContainmentPlatform::Windows:
+      return windowsMultiRegionPrerequisiteMet();
+    case ContainmentPlatform::Linux:
+    case ContainmentPlatform::MacOS:
+    case ContainmentPlatform::Unsupported:
+      return false;
+  }
+  return false;
+}
+
+}  // namespace
+
 ContainmentQualification multiRegionQualificationForHost() noexcept {
   ContainmentQualification qualification;
-  qualification.platformQualified =
-      isMultiRegionQualifiedPlatform(hostContainmentPlatform());
-  // E6-Q(p) owns the runtime prerequisite predicate (Windows 10 / Server 2016
-  // or newer; G-L1 libc identity). Until then it denies.
-  qualification.platformPrerequisiteMet = false;
+  const ContainmentPlatform host = hostContainmentPlatform();
+  qualification.platformQualified = isMultiRegionQualifiedPlatform(host);
+  // The runtime prerequisite is evaluated only for a host in the compiled
+  // qualified-platform set. At AL-0 the set is empty, so it is never
+  // evaluated and the route stays denied.
+  qualification.platformPrerequisiteMet =
+      qualification.platformQualified && hostRuntimePrerequisiteMet(host);
   return qualification;
 }
 

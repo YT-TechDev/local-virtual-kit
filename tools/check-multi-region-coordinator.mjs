@@ -92,6 +92,8 @@ const REQUIRED = {
   "A-FAIL": "initial Face failure and capture startup / read failure",
   "T-R2-01-3":
     "the OD-17 transition: a decision before any launch (component + production binary)",
+  "T-R2-01-4":
+    "E6-QW-A: Pose IsProcessInJob not-in-job with confirmed release is an ordinary Pose failure; Face continues; mode unchanged; no fallback (Windows)",
   "T-R2-01-5":
     "#589 replacement under containment (recovery smoke contained modes)",
   "T-R2-01-7":
@@ -336,6 +338,13 @@ const CASES = [
     level: "integrated",
     minChecks: 6,
     covers: ["A-POSE"],
+  },
+  {
+    name: "pose-not-in-job",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 9,
+    covers: ["T-R2-01-4", "A-POSE"],
   },
   {
     name: "pose-compromise",

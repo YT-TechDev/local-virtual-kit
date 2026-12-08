@@ -1271,7 +1271,116 @@ The S11, WS07, CS05, PW01/PW04, region-model, Pose-envelope, and frame-bridge gu
 ### 19.5 Not established here
 
 - Real webcam / OpenCV camera loop, actual MediaPipe Pose, OBS, Electron GUI, and hardware were not exercised by E6-D qualification (synthetic helper and synthetic capture only).
-- Supported-platform activation, the Windows 10 / Server 2016 and G-L1 prerequisite predicate, and AG-C(p): E6-Q.
+- Supported-platform activation, the G-L1 prerequisite predicate, and AG-C(p): E6-Q. The Windows 10 / Server 2016 predicate and the Windows AG-Q evidence pipeline: E6-QW-A (section 20), still AL-0.
 - Public v2 output and renderer consumption: E7a–E7c.
 - Existing residuals (R2-R1, OD-E0b-R2-C-01, OD-E0b-R-01, G-L1 limits, R-D2-1 under OD-D11 Option C) are unchanged. The E6-D-R1 Linux READY-based classification is qualified on the CI reference libc only; G-L1 is not established beyond it, and R-D2-1 is not accepted here.
 - OD-E0b-R2-C-01 reassessment: E6-D adds ownership transitions (witness attachment, registry-confirmed witness release, and READY-failure resolution inside `start()`), so the §15.3 trigger "E5/E6 integration introduces new ownership transitions" applies. E6-D-R2 records evidence only. The reassessment and any change to the acceptance remain owner decisions; the decision text in §15.3 is unchanged.
+
+## 20. Windows activation qualification evidence (v0.16.0 E6-QW-A, AL-0)
+
+Status: AL-0. `kMultiRegionQualifiedPlatforms` stays empty, so `--dev-multi-region` still writes the fixed OD-17(b) line and exits 1 on every host. E6-QW-A adds the Windows runtime prerequisite predicate, the missing integrated lifecycle cases, and the AG-Q(win) evidence pipeline. It does not activate Windows (AL-1), does not change MotionFrame, the helper protocol, the Job mechanism, or ownership, and accepts no residual risk.
+
+### 20.1 Windows runtime prerequisite
+
+`windows_multi_region_prerequisite.{h,cpp}` is a pure predicate over one observation of `ntdll.dll!RtlGetVersion`.
+
+- Resolution: `GetModuleHandleW(L"ntdll.dll")` (the already loaded module, never loaded by name or path) and `GetProcAddress`.
+- Query: a zero-initialized `RTL_OSVERSIONINFOEXW` with `dwOSVersionInfoSize` set.
+- Decision order: SDK `PROC_THREAD_ATTRIBUTE_JOB_LIST` capability → API resolved → successful status → `VER_PLATFORM_WIN32_NT` → known product type (workstation, server, domain controller) → nonzero build → minimum.
+- Minimums, compared lexicographically on (major, minor, build): workstation (10, 0, 10240); server and domain controller (10, 0, 14393).
+- No marketing-name branching, no `GetVersionEx` / `VerifyVersionInfo` / manifest fallback, and no environment, file, registry, or remote override.
+
+`multiRegionQualificationForHost()` sets `platformPrerequisiteMet = platformQualified && hostRuntimePrerequisiteMet(host)`. The predicate is therefore evaluated only for a host in the compiled set. At AL-0 it is never evaluated in production and the route stays denied. Linux (G-L1) and other platforms remain unimplemented and denied. A met prerequisite is not containment evidence.
+
+`lvk-windows-prerequisite-smoke` (Windows, test seam) covers:
+
+| Case | Evidence              | Content                                                                           |
+| ---- | --------------------- | --------------------------------------------------------------------------------- |
+| P01  | synthetic vector      | the EX structure is zeroed and sized                                              |
+| P02  | synthetic vector      | missing API, failed status, not queried                                           |
+| P03  | synthetic vector      | boundary tuples around both minimums                                              |
+| P04  | synthetic vector      | unknown product types, non-NT platforms, missing SDK capability                   |
+| P05  | actual OS observation | the production entry equals the predicate of the actual observation               |
+| P06  | actual OS observation | the runner's version, build, product type, and verdict                            |
+| P07  | actual compat probe   | a child under `__COMPAT_LAYER=WIN7RTM`; its observation and verdict are recorded  |
+| P08  | actual manifest probe | embedded manifest, `supportedOS` entries, and the legacy `GetVersionExW` contrast |
+
+Compatibility mode: on the development host (Windows 11, 10.0.26300, workstation) the WIN7RTM child observed 6.1.7600 through `RtlGetVersion`. The predicate rejected it (`below-workstation-minimum`). `RtlGetVersion` is therefore not immune to compatibility layers, and the predicate fails closed under them. No immunity is claimed.
+
+### 20.2 Integrated lifecycle cases
+
+| Requirement  | Case                                                                                     | Level              |
+| ------------ | ---------------------------------------------------------------------------------------- | ------------------ |
+| T-R2-01-4    | coordinator smoke `pose-not-in-job` (Windows)                                            | integrated         |
+| T-R2-01-5    | recovery smoke `--windows-e6q t-r2-01-5` (OpenCV build)                                  | integrated harness |
+| T-R2-01-7    | recovery smoke `--windows-e6q t-r2-01-7`                                                 | integrated         |
+| D-R2 test 53 | recovery smoke `--windows-e6q test-53` (no prior Pose latch, controlled delayed release) | integrated         |
+| D-R2 test 54 | recovery smoke `--windows-e6q test-54` (prior ordinary Pose latch)                       | integrated         |
+
+- `pose-not-in-job`: the Pose `IsProcessInJob` seam reports not-in-job and the release is confirmed exactly. The result is an ordinary Pose failure at C0. Face continues with every line written, `P` stays intact, the established decision is unchanged, and there is no uncontained launch.
+- `t-r2-01-5`: an owned parent runs a contained Face backend inside a harness Job. Gen-1 reaches ResultTimeout, and the single #589 replacement starts a gen-2 child that blocks natively (READY, then no stdin reads). The parent reports exact Job membership. The harness holds exact process handles (pid, then harness-Job membership confirmation; no process-name search). It confirms gen-2 is alive, then terminates the parent. One absolute 2000 ms deadline starts immediately before the request and covers the parent, gen-2, and gen-1. Cleanup is verified separately by terminating the harness Job and observing zero active processes.
+- `t-r2-01-7`: a `JobListFailure` is armed on the replacement launch. Expected outcomes:
+  - no `CreateProcess` attempt and no launch without JOB_LIST;
+  - the existing `confirmed-release` and `recovery failed (category=launch-failure)` lines;
+  - Face `Lost`;
+  - the budget is spent exactly once (`FailedBeforeChild`, no second attempt);
+  - the retained policy is unchanged and `P` stays intact.
+
+  A READY failure is not a substitute (MA-S09). W12 is unchanged.
+
+- Tests 53 and 54: the real `FrameHelperTrackingBackend` runs as the coordinator's Face lane, with the real E5 worker and a self-exec synthetic Pose child. Frames are OpenCV-prepared. Gen-1 ResultTimeout occurs at frame 5. At frame 6 the replacement's verification fails (not-in-job) with an unconfirmed release.
+  - `P` is stored before the transfer and frame 6 is suppressed at P1.
+  - C0–C3 run in order, and the hold is entered after C3.
+  - Exit admission is denied on every hold slice until the controlled release at slice 10, which is confirmed exactly (compromised = released = 1, pending 0).
+  - The exit status is 1 and no exception escapes. The earlier v1 lines are complete.
+  - Test 54 first establishes the ordinary Pose latch (the Pose child exits before READY).
+
+  Tests 52 and 61 are unchanged.
+
+### 20.3 AG-Q(win) evidence
+
+`tools/ag-q-windows-manifest.json` is hand-authored. It lists every Windows requirement (W01–W14, DV01–DV12, C01–C12, E2, E5 and T-R2-05-1..7, E6-D, T-R2-01-1..8, T-R2-02-1, C-N01/C-N03/C-N04, D-R2 tests 50/52–54/61/64, C0–C4, prerequisite and nested-host evidence, flag-off differential and v1 golden). For each requirement it names the producer job, suite, case, and expected evidence type. It is never generated from emitted test IDs.
+
+Producer jobs wrap each qualification command with `--ag-q-exec`. Each record carries:
+
+- platform, profile, and OS build;
+- SHA, tree, run ID, attempt, and job;
+- suite, case, result, and evidence type. The evidence type is taken from the producer's own label where it prints one, and simulated rows are labeled synthetic.
+
+The Windows leg packs its records into a job output. The `ag-q-windows-evidence` job (`needs` all producers, `if: always()`) unpacks them and validates them. It rejects evidence that is:
+
+- missing, unexpected, duplicated, skipped, or failed;
+- from a cancelled or missing producer;
+- stale (SHA), or mismatched in tree, run, attempt, profile, job, or platform;
+- falsely classified (for example, a synthetic vector labeled as an OS observation).
+
+It reports two states:
+
+1. AL-0 infrastructure: `VALIDATED` or `FAILED`. The job fails on `FAILED`.
+2. Full activation qualification: `QUALIFIED` or `BLOCKED`. It stays `BLOCKED` while any minimum-OS profile is NOT RUN or R-D2-1 is unresolved. Required profiles: a Windows 11 client, Windows 10 10240, Server 2016, predecessor-OS rejection, and manifest/compat probes on the minimum OSes. GitHub-hosted `windows-latest` is none of these profiles.
+
+Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` drives 28 synthetic vectors through the same aggregation, each rejected with its intended reason code. The activation-profile semantics (for example, verdict checks for predecessor rejection) are a skeleton until those environments exist.
+
+### 20.4 Checks and negative controls
+
+- `tools/check-multi-region-activation.mjs`:
+  - MA-S02: the qualification evaluates the prerequisite only inside the compiled set.
+  - MA-S08: the pinned predicate, resolution, structure, minimums, seam scope, and callers.
+  - MA-S09: the four integrated cases and their intended assertions.
+  - MA-S10: AG-Q CI wiring.
+- Negative controls run on isolated copies and must be detected by their intended assertion:
+  - MA01, MA02, MA05, MA06: unauthorized activation, prerequisite bypass, seam leakage, helper or camera before qualification.
+  - MA08–MA10: always-true entry, override input, prerequisite seam leakage.
+  - MA11–MA14: missing JobListFailure case, READY failure substitution, parent kill before gen-2, missing exact release evidence.
+  - MA15: missing producer job.
+  - MA16: v2 or private-field leakage.
+  - MP01–MP04 (runtime, prerequisite smoke): always-true predicate, below-minimum accepted, API lookup failure accepted, unknown product type accepted.
+  - MR04, MR07, MR08, MR14 (runtime, `test-53`): premature `P`, transfer as release, premature EE, hold exit.
+  - AG-Q record faults: the self-test vectors.
+- Guards widened only to name the OpenCV recovery smoke target for the integrated cases: PW01/PW04, the region model, and the Pose envelope. The guard checks themselves are unchanged.
+
+### 20.5 Not established here
+
+- Actual camera, MediaPipe, OBS, Electron GUI, and hardware: not exercised.
+- Windows 10 10240, Server 2016, a Windows 11 client in CI, a predecessor OS, and the minimum-OS manifest and compat probes: NOT RUN. Activation qualification is BLOCKED.
+- R-D2-1 (OD-D11 Option C) remains an owner decision. OD-E0b-R2-C-01 is unchanged (AL-0 only). AL-1 requires a separate owner decision.
