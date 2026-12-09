@@ -127,3 +127,175 @@ jobs:
 
       - name: MediaPipe Pose Landmarker helper session tests
         run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_helper_session.py
+
+  linux-native:
+    name: Linux Native
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python3 --version
+      - run: cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+      - run: cmake --build native/tracker-core/build --parallel 4
+      # v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): every child-path executable
+      # of this build is linked with -Wl,-z,now (actual link command) and its
+      # ELF has BIND_NOW, FLAGS_1 NOW, and GOT inside GNU_RELRO; no other
+      # target carries the option.
+      - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build
+      - run: node tools/check-native-runtime-capabilities.mjs native/tracker-core/build/lvk-tracker-core
+      - run: node tools/check-native-tracker-output.mjs native/tracker-core/build/lvk-tracker-core
+      - run: node tools/check-native-tracker-stdout-flush.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-native-backend-parity-motionframe.mjs native/tracker-core/build/lvk-tracker-core
+      - run: node tools/check-helper-message-parse.mjs native/tracker-core/build/lvk-helper-message-parse-smoke
+      - run: node tools/check-helper-frame-packet.mjs native/tracker-core/build/lvk-helper-frame-packet-smoke
+      - run: node tools/check-helper-result-mapping.mjs native/tracker-core/build/lvk-helper-result-mapping-smoke
+      - run: native/tracker-core/build/lvk-helper-cleanup-lane-smoke
+      - run: node tools/check-helper-process-supervision.mjs native/tracker-core/build/lvk-helper-process-supervision-smoke native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-helper-runtime-integration.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-helper-runtime-fallback.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-native-landmark-helper-session.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-native-frame-helper-backend-boundary.mjs
+      - run: native/tracker-core/build/lvk-tracking-backend-terminal-failure-smoke native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-native-landmark-frame-transport.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper native/tracker-core/build/lvk-helper-frame-transport-smoke
+      - run: node tools/check-native-mediapipe-helper-route-config.mjs native/tracker-core/build/lvk-mediapipe-helper-route-config-smoke
+      - run: node tools/check-native-mediapipe-helper-frame-bridge.mjs native/tracker-core/build/lvk-mediapipe-helper-frame-bridge-smoke python3
+      - run: node tools/check-native-mediapipe-helper-route.mjs native/tracker-core/build/lvk-tracker-core
+      # P2-A: lvk-fnv1a32 shared library C ABI. Behavioral smoke, then export
+      # and linkage inspection: exactly the three ABI symbols are exported,
+      # no C++ symbol leaks, no OpenCV dependency, and lvk-tracker-core does
+      # not link the library.
+      - run: native/tracker-core/build/lvk-fnv1a32-abi-smoke
+      - run: |
+          set -euo pipefail
+          lib=native/tracker-core/build/liblvk-fnv1a32.so
+          echo "Dynamic dependencies:"; readelf -d "$lib" | grep NEEDED
+          echo "Defined dynamic symbols:"; nm -D --defined-only "$lib"
+          exported=$(nm -D --defined-only "$lib" | awk '$2 ~ /^[TtWwDdBbRr]$/ {print $3}' | grep -v '^_init$\|^_fini$' | sort | tr '\n' ' ')
+          expected="lvk_fnv1a32_abi_version lvk_fnv1a32_max_len lvk_fnv1a32_v1 "
+          test "$exported" = "$expected" || { echo "unexpected exports: $exported"; exit 1; }
+          if readelf -d "$lib" | grep NEEDED | grep -qi opencv; then echo "unexpected OpenCV dependency"; exit 1; fi
+          if readelf -d native/tracker-core/build/lvk-tracker-core | grep -q 'lvk-fnv1a32'; then echo "lvk-tracker-core must not link lvk-fnv1a32"; exit 1; fi
+          echo "lvk-fnv1a32 export/linkage inspection passed"
+      # P2-B: standalone Python ctypes loader against the freshly built
+      # shared library. The absolute library path is passed explicitly; the
+      # tests fail (never skip) if the artifact is missing or unloadable.
+      - run: python3 -B native/tracker-core/helpers/mediapipe_face_landmarker/test_helper_native_fnv.py --native-library "$GITHUB_WORKSPACE/native/tracker-core/build/liblvk-fnv1a32.so"
+      # P2-C: the actual compiled library through BOTH Python validation
+      # stages (frame assembly + RGB conversion). Passing --native-library is
+      # what enables these cases; this step must never run without it. The
+      # Native-Core-to-Python end-to-end path through the real library is the
+      # frame-bridge check above (its smoke resolves the library next to
+      # itself exactly like lvk-tracker-core does).
+      - run: python3 -B native/tracker-core/helpers/mediapipe_face_landmarker/test_helper_frame_rgb.py --native-library "$GITHUB_WORKSPACE/native/tracker-core/build/liblvk-fnv1a32.so"
+      # v0.16.0 Phase E / E4a (dormant): the actual compiled library through
+      # the Pose helper session's real loader, reader (real pipe), and RGB
+      # stage. With --native-library the native cases must run; any skip
+      # fails the step.
+      - run: python3 -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_helper_session.py --native-library "$GITHUB_WORKSPACE/native/tracker-core/build/liblvk-fnv1a32.so"
+      # P2-C: building only lvk-tracker-core in a fresh tree must also produce
+      # liblvk-fnv1a32.so next to it (build-order dependency, never a link).
+      - run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build-fnv-adjacency -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build-fnv-adjacency --target lvk-tracker-core --parallel 4
+          test -x native/tracker-core/build-fnv-adjacency/lvk-tracker-core
+          test -f native/tracker-core/build-fnv-adjacency/liblvk-fnv1a32.so
+          if readelf -d native/tracker-core/build-fnv-adjacency/lvk-tracker-core | grep -q 'lvk-fnv1a32'; then echo "lvk-tracker-core must not link lvk-fnv1a32"; exit 1; fi
+          echo "lvk-fnv1a32 adjacency check passed"
+      # v0.16.0 Phase E / E3 (dormant): deterministic region model and
+      # scheduling policy qualification, plus static checks that no runtime
+      # target compiles or includes the E3 sources. The smoke is built by the
+      # baseline (OpenCV-free) build above.
+      - run: node tools/check-native-region-model.mjs native/tracker-core/build/lvk-region-model-smoke
+      # v0.16.0 Phase E / E4b (AL-0, dormant): strict private Pose envelope
+      # parser (PP1-PP3, PN0-PN19, PV tables, pinned Face corpus), Pose session
+      # identity S01-S19, Python-to-C++ composer parity, and S20 (the real E4a
+      # helper with fake NumPy/MediaPipe and the real liblvk-fnv1a32.so), plus
+      # static checks that no production route selects the Pose result kind.
+      # Built by the baseline (OpenCV-free) build above.
+      - run: node tools/check-native-pose-envelope.mjs native/tracker-core/build/lvk-helper-pose-envelope-smoke native/tracker-core/build/lvk-helper-pose-session-smoke python3
+      # v0.16.0 Phase E / E1: pure (OpenCV-free) immutable captured-frame
+      # qualification, built by the baseline build above.
+      - run: native/tracker-core/build/lvk-captured-frame-smoke
+      # v0.13.0 (#589): bounded helper result-timeout recovery smoke. The
+      # OpenCV-linked recovery smoke drives the real FrameHelperTrackingBackend
+      # owner path, which is only compiled with OpenCV enabled. The baseline
+      # build above intentionally configures WITHOUT OpenCV and must stay that
+      # way, so this runs as a separate, final stage: install the Linux OpenCV
+      # dev dependency, configure a fresh OpenCV-enabled build directory, build
+      # only the new recovery smoke target, and run it. This confines the added
+      # dependency to this stage and changes no existing runtime-capability
+      # expectation or #587 smoke contract.
+      - run: sudo apt-get update && sudo apt-get install -y libopencv-dev
+      - run: cmake -S native/tracker-core -B native/tracker-core/build-recovery-opencv -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=OFF
+      - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-tracking-backend-result-timeout-recovery-smoke --parallel 4
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke
+      # v0.16.0 Phase E / E1: OpenCV-enabled captured-frame ownership smoke
+      # (synthetic in-memory images through the production preparation
+      # boundary and frame-helper backend; no camera), plus a compile of the
+      # OpenCV-enabled lvk-tracker-core so the main.cpp preparation call site
+      # is built in CI. Same OpenCV-enabled build directory as above.
+      - run: cmake --build native/tracker-core/build-recovery-opencv --target lvk-captured-frame-opencv-smoke lvk-tracker-core --parallel 4
+      - run: native/tracker-core/build-recovery-opencv/lvk-captured-frame-opencv-smoke native/tracker-core/build-recovery-opencv/lvk-synthetic-helper
+      # v0.16.0 Phase E / E6-D: #589 replacement under containment
+      # (T-R2-01-5, T-R2-01-7, test 53 replacement compromise), and the AL-0
+      # activation guard against the OpenCV-enabled production binary.
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement inherit
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement compromise
+      - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement exception
+      - run: node tools/check-multi-region-activation.mjs native/tracker-core/build-recovery-opencv/lvk-tracker-core
+      # E0b-R2 (OD-E0b-R2-04): the OpenCV-only child-path targets.
+      - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build-recovery-opencv
+
+  windows-native:
+    name: Windows Native
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      LVK_NATIVE_BIN: native/tracker-core/build/Release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build tracker and smoke targets
+        run: |
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --parallel 4 --target \
+            lvk-tracker-core lvk-synthetic-helper lvk-fnv1a32 \
+            lvk-helper-message-parse-smoke lvk-helper-frame-packet-smoke \
+            lvk-helper-frame-transport-smoke lvk-helper-cleanup-lane-smoke \
+            lvk-helper-process-supervision-smoke lvk-helper-pose-envelope-smoke \
+            lvk-helper-pose-session-smoke lvk-helper-containment-setup-smoke
+
+      - name: Tracker output, capabilities, and MotionFrame compatibility
+        run: |
+          tracker="$LVK_NATIVE_BIN/lvk-tracker-core.exe"
+          node tools/check-native-tracker-output.mjs "$tracker"
+          node tools/check-native-runtime-capabilities.mjs "$tracker"
+          node tools/check-native-backend-parity-motionframe.mjs "$tracker"
+
+      - name: Helper protocol and frame transport
+        run: |
+          python --version
+          node tools/check-helper-message-parse.mjs "$LVK_NATIVE_BIN/lvk-helper-message-parse-smoke.exe" python
+          node tools/check-helper-frame-packet.mjs "$LVK_NATIVE_BIN/lvk-helper-frame-packet-smoke.exe" python
+          node tools/check-native-landmark-frame-transport.mjs "$LVK_NATIVE_BIN/lvk-tracker-core.exe" "$LVK_NATIVE_BIN/lvk-synthetic-helper.exe" "$LVK_NATIVE_BIN/lvk-helper-frame-transport-smoke.exe"
+
+      - name: Cleanup, process lifecycle, and containment selection
+        run: |
+          helper="$LVK_NATIVE_BIN/lvk-synthetic-helper.exe"
+          "$LVK_NATIVE_BIN/lvk-helper-cleanup-lane-smoke.exe"
+          node tools/check-helper-process-supervision.mjs "$LVK_NATIVE_BIN/lvk-helper-process-supervision-smoke.exe" "$helper"
+          node tools/check-native-containment-setup.mjs "$LVK_NATIVE_BIN/lvk-helper-containment-setup-smoke.exe" "$helper"
+
+      - name: Pose envelope and session
+        run: node tools/check-native-pose-envelope.mjs "$LVK_NATIVE_BIN/lvk-helper-pose-envelope-smoke.exe" "$LVK_NATIVE_BIN/lvk-helper-pose-session-smoke.exe" python
+
+      - name: Production AL-0 rejection
+        run: node tools/check-multi-region-activation.mjs "$LVK_NATIVE_BIN/lvk-tracker-core.exe"
