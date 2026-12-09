@@ -355,20 +355,34 @@ jobs:
           readelf -W --dyn-syms "$real" | awk '$2 == "'"$value"'" {print "alias:", $8}'
           objdump -d --no-show-raw-insn --start-address="$start" --stop-address="$((start + size))" "$real" | tee "$RUNNER_TEMP/prctl.dis"
       - name: G-L1 distribution prctl definition
+        # The live archive keeps only the newest source in each pocket, so the
+        # exact source of the installed libc6 is fetched from the official
+        # Ubuntu Snapshot Service, pinned to a snapshot verified to publish it
+        # (glibc 2.43-2ubuntu2.7 in resolute-updates at 20261208T180000Z).
+        # The snapshot serves the archive's own signed InRelease (Ubuntu
+        # archive keyring); apt verifies it and every source file's hash. When
+        # the runner's libc6 changes, the exact version is absent and this
+        # step fails: re-pin the snapshot, never substitute a version.
+        env:
+          LVK_G_L1_SOURCE_SNAPSHOT: 20261208T180000Z
         run: |
           set -euo pipefail
-          ver=$(dpkg-query -W -f='${Version}' libc6)
+          ver=$(dpkg-query -W -f='${source:Version}' libc6)
           pkg=$(dpkg-query -W -f='${source:Package}' libc6)
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
-          else
-            sudo sed -i 's/^# *deb-src /deb-src /' /etc/apt/sources.list
-          fi
-          sudo apt-get update -qq
+          echo "installed libc6 $(dpkg-query -W -f='${Version}' libc6): source $pkg $ver"
+          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test -f "$keyring"
+          . /etc/os-release
+          printf '%s\n' "Types: deb-src" \
+            "URIs: https://snapshot.ubuntu.com/ubuntu/$LVK_G_L1_SOURCE_SNAPSHOT/" \
+            "Suites: $VERSION_CODENAME $VERSION_CODENAME-updates $VERSION_CODENAME-security" \
+            "Components: main" "Signed-By: $keyring" |
+            sudo tee /etc/apt/sources.list.d/lvk-g-l1-snapshot.sources
+          sudo apt-get -o Acquire::Retries=5 update -qq
           work="$RUNNER_TEMP/libc-source"
           mkdir -p "$work"
           cd "$work"
-          apt-get source --download-only "$pkg=$ver"
+          apt-get -o Acquire::Retries=5 source --download-only "$pkg=$ver"
           ls -1
           orig=$(ls "${pkg}"_*.orig.tar.* | grep -v '\.asc$' | head -n 1)
           echo "source package: $pkg $ver ($orig)"
