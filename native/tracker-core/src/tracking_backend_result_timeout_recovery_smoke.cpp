@@ -46,9 +46,11 @@
 #include "helper_process_cleanup_registry.h"
 #include "helper_process_session.h"
 #include "mediapipe_helper_route_config.h"
+#include "motion_frame_writer.h"
 #include "multi_region_coordinator.h"
 #include "pose_lane_worker.h"
 
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -57,6 +59,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -169,6 +173,15 @@ constexpr long long kNoFaceInference8FrameTs = 900005;   // no-face, 7.6 -> 8
 constexpr long long kNoDiagFrameTs = 900006;             // diag omitted -> 0
 constexpr long long kNegativeInferenceFrameTs = 900007;  // -5.0 -> 0
 constexpr long long kHugeInferenceFrameTs = 900008;      // 5e12 -> cap
+// E6-QW-A-R2 (F02): the MotionFrame v1 golden frames. Timestamps in
+// [kGoldenTsBase, kGoldenTsEnd) answer with values derived only from the
+// frame's position in the sequence and the checksum of its private frame
+// payload, so equal inputs give equal Face samples and the samples vary per
+// frame (one legitimate no-face frame).
+constexpr long long kGoldenTsBase = 5000000;
+constexpr long long kGoldenTsEnd = 5100000;
+constexpr long long kGoldenTsStep = 16;
+constexpr long long kGoldenLostFrame = 9;
 
 // Smoke-only injection budgets. Deliberately separate from, and far below, the
 // production defaults this change never touches (resultTimeoutMs 2000 /
@@ -286,6 +299,34 @@ void writeResultLine(
     std::cout << ",\"diag\":{\"inferenceMs\":" << inferenceMs << "}";
   }
   std::cout << ",\"frameAck\":{\"sequence\":" << ackSequence
+            << ",\"payloadBytes\":" << ackPayloadBytes
+            << ",\"checksum\":" << ackChecksum << "}}\n";
+  std::cout.flush();
+}
+
+// E6-QW-A-R2 (F02): one golden result. The same envelope as
+// writeResultLine, with per-frame values.
+void writeGoldenResultLine(long long requestId, long long frameTimestampMs,
+                           unsigned long long ackSequence,
+                           unsigned long long ackPayloadBytes,
+                           std::uint32_t ackChecksum) {
+  const long long k = (frameTimestampMs - kGoldenTsBase) / kGoldenTsStep;
+  const long long c = static_cast<long long>(ackChecksum % 1000u);
+  std::cout << std::fixed << std::setprecision(6);
+  std::cout << "{\"type\":\"result\",\"schemaVersion\":1,\"requestId\":"
+            << requestId << ",\"frameTimestampMs\":" << frameTimestampMs
+            << ",\"status\":\"tracking\",\"confidence\":"
+            << 0.55 + static_cast<double>(k % 9) * 0.05
+            << ",\"faceRotation\":{\"pitch\":"
+            << -0.9 + static_cast<double>(k % 11) * 0.18
+            << ",\"yaw\":" << -0.8 + static_cast<double>(c % 41) * 0.04
+            << ",\"roll\":" << -0.6 + static_cast<double>(k % 7) * 0.2
+            << "},\"eyes\":{\"leftOpen\":" << static_cast<double>(k % 10) * 0.1
+            << ",\"rightOpen\":" << static_cast<double>((k + 4) % 10) * 0.1
+            << "},\"mouth\":{\"open\":" << static_cast<double>(c % 97) / 100.0
+            << ",\"smile\":" << static_cast<double>((k * 13) % 100) / 100.0
+            << "},\"diag\":{\"inferenceMs\":" << static_cast<double>(k % 5)
+            << "},\"frameAck\":{\"sequence\":" << ackSequence
             << ",\"payloadBytes\":" << ackPayloadBytes
             << ",\"checksum\":" << ackChecksum << "}}\n";
   std::cout.flush();
@@ -409,6 +450,17 @@ int runRecoveryTestChild() {
       writeResultLine(
           requestId, frameTimestampMs, "lost", 0.0, ackSequence,
           ackPayloadBytes, checksum);
+      continue;
+    }
+    if (frameTimestampMs >= kGoldenTsBase && frameTimestampMs < kGoldenTsEnd) {
+      if ((frameTimestampMs - kGoldenTsBase) / kGoldenTsStep ==
+          kGoldenLostFrame) {
+        writeResultLine(requestId, frameTimestampMs, "lost", 0.0, ackSequence,
+                        ackPayloadBytes, checksum);
+      } else {
+        writeGoldenResultLine(requestId, frameTimestampMs, ackSequence,
+                              ackPayloadBytes, checksum);
+      }
       continue;
     }
     // Ordinary tracking frame.
@@ -2140,6 +2192,9 @@ int runNativeBlockChild() {
 // --- Self-exec synthetic Pose child (the E6-D coordinator smoke contract) --
 #define LVK_E6Q_MARKER_ROOT "C:\\lvk-e6q-synthetic\\"
 constexpr const char* kE6qPoseNormal = LVK_E6Q_MARKER_ROOT "e6q-normal.py";
+// E6-QW-A-R2 (F02): a Pose child whose observed directions differ per
+// request (the golden varying-Pose case).
+constexpr const char* kE6qPoseVarying = LVK_E6Q_MARKER_ROOT "e6q-varying.py";
 constexpr const char* kE6qPoseExitBeforeReady =
     LVK_E6Q_MARKER_ROOT "e6q-exit-before-ready.py";
 constexpr const char* kE6qPoseModel = LVK_E6Q_MARKER_ROOT "pose.task";
@@ -2168,7 +2223,8 @@ int runE6qPoseChild(char** argv) {
   }
   const std::string script = argv[2];
   if (script == kE6qPoseExitBeforeReady) return 1;
-  if (script != kE6qPoseNormal) return 2;
+  if (script != kE6qPoseNormal && script != kE6qPoseVarying) return 2;
+  const bool varying = script == kE6qPoseVarying;
   const FrameHandle frameHandle = resolveFrameHandle();
   if (frameHandle == kInvalidFrameHandle) return 1;
   std::cout << "{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\""
@@ -2210,10 +2266,23 @@ int runE6qPoseChild(char** argv) {
     }
     const std::uint32_t checksum =
         lvk::tracker::fnv1a32(payload.data(), payload.size());
+    // The fixed shoulder direction, or (varying) a unit direction that
+    // changes with the request.
+    std::ostringstream shoulder;
+    shoulder << std::fixed << std::setprecision(6);
+    if (varying) {
+      // A small arc keeps x > 0 (the parser's shoulder-line rule).
+      const double angle = static_cast<double>(requestId % 9) * 0.1;
+      shoulder << "{\"x\":" << std::cos(angle) << ",\"y\":" << std::sin(angle)
+               << ",\"z\":0.0}";
+    } else {
+      shoulder << "{\"x\":1.0,\"y\":0.0,\"z\":0.0}";
+    }
     std::cout << "{\"type\":\"poseResult\",\"schemaVersion\":1,\"requestId\":"
               << requestId << ",\"frameTimestampMs\":" << ts
-              << ",\"outcome\":\"observed\",\"parts\":{\"shoulderLine\":{\"x\":"
-                 "1.0,\"y\":0.0,\"z\":0.0},\"leftUpperArm\":{\"x\":0.0,\"y\":"
+              << ",\"outcome\":\"observed\",\"parts\":{\"shoulderLine\":"
+              << shoulder.str()
+              << ",\"leftUpperArm\":{\"x\":0.0,\"y\":"
                  "-1.0,\"z\":0.0},\"leftForearm\":{\"x\":0.0,\"y\":0.0,\"z\":"
                  "1.0},\"rightUpperArm\":{\"x\":0.0,\"y\":-1.0,\"z\":0.0},"
                  "\"rightForearm\":{\"x\":-1.0,\"y\":0.0,\"z\":0.0}},"
@@ -3021,6 +3090,546 @@ int caseE6qCoordinatorReplacement(const std::string& selfPath, bool test54) {
 }
 
 // ---------------------------------------------------------------------------
+// E6-QW-A-R2 (F02): MotionFrame v1 golden. Face-only and multi-region
+// executions of the same Face route under controlled identical inputs must
+// publish byte-identical public MotionFrame v1 output.
+//
+//   --windows-e6q-golden            every golden case, each in its own process
+//   --windows-e6q golden-<case>     one golden case in this process
+//
+// Each case runs two arms as separate processes of this executable (the
+// decision latch is process-wide and must precede any helper launch):
+//   face-only     the main.cpp frame-helper Face loop: backend start, camera
+//                 start, per frame nextFrame -> CapturedFramePreparer.prepare
+//                 -> track -> writeMotionFrameJson(std::cout) -> flush, then
+//                 camera stop and backend stop. Uncontained (policy None), as
+//                 the Face-only route launches.
+//   multi-region  runMultiRegionCoordinator() under a Contained decision with
+//                 the same Face backend class and configuration (authorized
+//                 by the decision), the production capture owner
+//                 (createPreparedCoordinatorCapture), the real E5 Pose worker
+//                 and route, and std::cout as its output.
+// Both arms read the same deterministic GoldenCamera (pixels, timestamps,
+// frame sequence, nominal rate, and pacing) and answer through the same
+// self-exec Face child, whose results depend only on the frame. The driver
+// compares the arms' raw stdout bytes. Assertion IDs (stderr):
+//   G-RUN      both arms completed normally with status 0
+//   G-COUNT    equal frame count, one line per captured frame
+//   G-ORDER    capture order: the controlled timestamps, strictly increasing
+//   G-COMPLETE every line is one complete JSON object
+//   G-V1       public MotionFrame v1 only (no v2 emission)
+//   G-PRIVATE  no upper-body, Pose, helper, or integrity data
+//   G-FACE     the controlled Face samples vary (tracking and lost frames)
+//   G-POSE     the case's Pose condition held (available, ordinary failure,
+//              or differing observations)
+//   G-BYTES    multi-region stdout equals Face-only stdout byte for byte
+// Containment compromise is outside golden equivalence (LP-INT suppression
+// keeps its own tests: test-53/54 and the coordinator smoke).
+// ---------------------------------------------------------------------------
+constexpr const char* kWindowsE6qGoldenArg = "--windows-e6q-golden";
+constexpr const char* kGoldenArmArg = "--windows-e6q-golden-arm";
+constexpr int kGoldenFrames = 30;
+constexpr int kGoldenFramePeriodMs = 50;
+constexpr int kGoldenResultTimeoutMs = 5000;
+constexpr int kGoldenStopTimeoutMs = 2000;
+constexpr int kGoldenPoseReadyMs = 20000;
+constexpr DWORD kGoldenArmTimeoutMs = 180000;
+
+using lvk::tracker::CameraSource;
+using lvk::tracker::CameraSourceDiagnostics;
+using lvk::tracker::LaneStatus;
+using lvk::tracker::PoseLaneTestContext;
+using lvk::tracker::PoseLaneTestPoint;
+using lvk::tracker::UpperBodyRegionCounters;
+
+void goldenExpect(bool condition, const char* id, const std::string& what) {
+  expect(condition, std::string("[golden:") + id + "] " + what);
+}
+
+HelperSessionConfig goldenFaceConfig(const std::string& selfPath) {
+  HelperSessionConfig config = baseChildConfig(selfPath);
+  config.resultTimeoutMs = kGoldenResultTimeoutMs;
+  config.stopTimeoutMs = kGoldenStopTimeoutMs;
+  return config;
+}
+
+PoseLaneWorker* gGoldenWorker = nullptr;
+std::mutex gGoldenPoseMutex;
+std::vector<std::string> gGoldenPoseObservations;
+long long gGoldenPoseFailedExchanges = 0;
+LaneTerminalOutcome gGoldenPoseTerminal = LaneTerminalOutcome::None;
+bool gGoldenJoined = false;
+
+// The controlled camera: deterministic BGR24 pixels, timestamps, sequence,
+// nominal rate, and pacing; identical in both arms. Never a device.
+class GoldenCamera final : public CameraSource {
+ public:
+  bool start() override {
+    if (awaitPoseAvailable) {
+      // Fixture precondition (bounded): the Pose lane is Available before
+      // the first frame, so the case's Pose condition is established.
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(kGoldenPoseReadyMs);
+      while (!(gGoldenWorker != nullptr &&
+               gGoldenWorker->statusMirror() == LaneStatus::Available) &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      poseReady = gGoldenWorker != nullptr &&
+                  gGoldenWorker->statusMirror() == LaneStatus::Available;
+    }
+    running_ = true;
+    return true;
+  }
+  void stop() override { running_ = false; }
+  bool nextFrame(CameraFrame& frame) override {
+    if (!running_) return false;
+    if (produced_ > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(kGoldenFramePeriodMs));
+    }
+    const int index = produced_++;
+    cv::Mat image(6, 8, CV_8UC3);
+    for (int y = 0; y < image.rows; ++y) {
+      for (int x = 0; x < image.cols; ++x) {
+        image.at<cv::Vec3b>(y, x) =
+            cv::Vec3b(static_cast<unsigned char>((x * 29 + index * 7) & 0xFF),
+                      static_cast<unsigned char>((y * 53 + index * 11) & 0xFF),
+                      static_cast<unsigned char>((x * y + index * 3) & 0xFF));
+      }
+    }
+    frame = CameraFrame{index, kGoldenTsBase + index * kGoldenTsStep,
+                        image.cols, image.rows, 60.0, image};
+    return true;
+  }
+  CameraSourceDiagnostics diagnostics() const override {
+    return CameraSourceDiagnostics{};
+  }
+
+  bool awaitPoseAvailable = false;
+  bool poseReady = false;
+
+ private:
+  bool running_ = false;
+  int produced_ = 0;
+};
+
+// Arm 1: the Face-only output path of main.cpp (frame-helper route).
+int runGoldenFaceOnlyArm(const std::string& selfPath) {
+  MediaPipeFaceLandmarkerHelperTrackingBackend face(goldenFaceConfig(selfPath));
+  GoldenCamera camera;
+  CapturedFramePreparer preparer;
+  if (!face.start()) {
+    std::clog << "[golden-arm] arm=face-only status=1 reason=face-start\n";
+    return 1;
+  }
+  if (!camera.start()) {
+    face.stop();
+    std::clog << "[golden-arm] arm=face-only status=1 reason=camera-start\n";
+    return 1;
+  }
+  int written = 0;
+  for (long long frameIndex = 0; frameIndex < kGoldenFrames; ++frameIndex) {
+    CameraFrame cameraFrame{};
+    if (!camera.nextFrame(cameraFrame)) {
+      camera.stop();
+      face.stop();
+      std::clog << "[golden-arm] arm=face-only status=1 reason=capture\n";
+      return 1;
+    }
+    const auto captureStoppedAt = std::chrono::steady_clock::now();
+    const PreprocessedFrame prepared =
+        preparer.prepare(cameraFrame, captureStoppedAt);
+    const TrackingSample sample = face.track(prepared);
+    lvk::tracker::writeMotionFrameJson(std::cout, sample);
+    std::cout.flush();
+    ++written;
+  }
+  camera.stop();
+  face.stop();
+  std::clog << "[golden-arm] arm=face-only status=0 frames=" << written
+            << "\n";
+  return 0;
+}
+
+void goldenOnPoint(mr_seam::Point point, const mr_seam::Context&, void*) {
+  if (point == mr_seam::Point::C3Joined && gGoldenWorker != nullptr) {
+    gGoldenJoined = true;
+    gGoldenPoseTerminal = gGoldenWorker->terminalOutcomeMirror();
+  }
+}
+
+void goldenOnWorkerCreated(PoseLaneWorker& worker, void*) {
+  gGoldenWorker = &worker;
+  // Records each Pose exchange the worker completes (worker thread).
+  worker.testOnlyInstallHook(
+      [](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+        if (point != PoseLaneTestPoint::AfterExchange ||
+            context.outcome == nullptr) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(gGoldenPoseMutex);
+        if (!context.outcome->ok) {
+          ++gGoldenPoseFailedExchanges;
+          return;
+        }
+        std::ostringstream observed;
+        observed << std::fixed << std::setprecision(6);
+        for (const auto& part : context.outcome->result.parts) {
+          if (part) {
+            observed << part->x << "," << part->y << "," << part->z << ";";
+          } else {
+            observed << "-;";
+          }
+        }
+        gGoldenPoseObservations.push_back(observed.str());
+      });
+}
+
+const char* goldenTerminalName(LaneTerminalOutcome outcome) {
+  switch (outcome) {
+    case LaneTerminalOutcome::None: return "none";
+    case LaneTerminalOutcome::OrdinaryFailure: return "ordinary";
+    case LaneTerminalOutcome::ContainmentIntegrityFailure: return "integrity";
+  }
+  return "unknown";
+}
+
+// Arm 2: the multi-region coordinator with the same Face route.
+int runGoldenMultiRegionArm(const std::string& selfPath,
+                            const std::string& pose) {
+  const char* script = pose == "available"          ? kE6qPoseNormal
+                       : pose == "varying"          ? kE6qPoseVarying
+                       : pose == "ordinary-failure" ? kE6qPoseExitBeforeReady
+                                                    : nullptr;
+  if (script == nullptr) return 2;
+  // The Contained decision is established before any helper launch.
+  static_cast<void>(containedChildConfig(selfPath));
+  const std::optional<ContainmentDecision> decision =
+      lvk::tracker::establishedContainmentDecision();
+  if (!decision || decision->kind() != ContainmentDecisionKind::Contained) {
+    std::clog << "[golden-arm] arm=multi-region status=1 reason=decision\n";
+    return 1;
+  }
+  const std::optional<HelperSessionConfig> faceConfig =
+      decision->authorizeLaunch(goldenFaceConfig(selfPath));
+  const std::optional<HelperSessionConfig> poseConfig =
+      e6qPoseRoute(e6qSelfPath(), script);
+  if (!faceConfig || !poseConfig) {
+    std::clog << "[golden-arm] arm=multi-region status=1 reason=route\n";
+    return 1;
+  }
+  MediaPipeFaceLandmarkerHelperTrackingBackend face(*faceConfig);
+  GoldenCamera camera;
+  camera.awaitPoseAvailable = pose != "ordinary-failure";
+  const std::unique_ptr<CoordinatorCaptureSource> capture =
+      lvk::tracker::createPreparedCoordinatorCapture(camera);
+  MultiRegionCoordinatorInputs inputs;
+  inputs.decision = &*decision;
+  inputs.capture = capture.get();
+  inputs.face = &face;
+  inputs.faceBackendLabel = "mediapipe-face-landmarker";
+  inputs.cameraSourceLabel = "golden";
+  inputs.poseRouteConfig = *poseConfig;
+  inputs.out = &std::cout;
+  inputs.err = &std::cerr;
+  MultiRegionCoordinatorOptions options;
+  options.frameCount = kGoldenFrames;
+  mr_seam::install(&goldenOnPoint, nullptr, nullptr, nullptr,
+                   &goldenOnWorkerCreated);
+  const int status = runMultiRegionCoordinator(inputs, options);
+  std::cout.flush();
+  std::size_t results = 0;
+  std::size_t distinct = 0;
+  long long failed = 0;
+  {
+    std::lock_guard<std::mutex> lock(gGoldenPoseMutex);
+    results = gGoldenPoseObservations.size();
+    std::vector<std::string> unique = gGoldenPoseObservations;
+    std::sort(unique.begin(), unique.end());
+    distinct = static_cast<std::size_t>(
+        std::unique(unique.begin(), unique.end()) - unique.begin());
+    failed = gGoldenPoseFailedExchanges;
+  }
+  std::clog << "[golden-arm] arm=multi-region status=" << status
+            << " pose=" << pose << " pose-ready=" << e6qYesNo(camera.poseReady)
+            << " pose-joined=" << e6qYesNo(gGoldenJoined)
+            << " pose-results=" << results << " pose-distinct=" << distinct
+            << " pose-failed=" << failed
+            << " pose-terminal=" << goldenTerminalName(gGoldenPoseTerminal)
+            << " integrity="
+            << (loadProcessIntegrity() == ProcessIntegrity::Compromised
+                    ? "compromised"
+                    : "intact")
+            << "\n";
+  return status;
+}
+
+int runGoldenArm(int argc, char** argv) {
+  const std::string self = e6qSelfPath();
+  if (argc == 3 && std::string(argv[2]) == "face-only") {
+    return runGoldenFaceOnlyArm(self);
+  }
+  if (argc == 4 && std::string(argv[2]) == "multi-region") {
+    return runGoldenMultiRegionArm(self, argv[3]);
+  }
+  return 2;
+}
+
+// Runs one arm as a child process; returns its raw stdout and stderr bytes.
+struct GoldenArmRun {
+  bool completed = false;
+  DWORD exitCode = 1;
+  std::string out;
+  std::string err;
+};
+
+void goldenDrain(HANDLE pipe, std::string* sink) {
+  char chunk[4096];
+  DWORD read = 0;
+  while (ReadFile(pipe, chunk, sizeof(chunk), &read, nullptr) && read > 0) {
+    sink->append(chunk, read);
+  }
+}
+
+GoldenArmRun runGoldenArmProcess(const std::string& selfPath,
+                                 const std::string& arguments) {
+  GoldenArmRun run;
+  SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE outRead = nullptr;
+  HANDLE outWrite = nullptr;
+  HANDLE errRead = nullptr;
+  HANDLE errWrite = nullptr;
+  if (!CreatePipe(&outRead, &outWrite, &inherit, 1 << 20)) return run;
+  if (!CreatePipe(&errRead, &errWrite, &inherit, 1 << 20)) {
+    CloseHandle(outRead);
+    CloseHandle(outWrite);
+    return run;
+  }
+  SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::vector<char> storage(size);
+  auto* attributes =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  HANDLE inherited[2] = {outWrite, errWrite};
+  bool ok =
+      InitializeProcThreadAttributeList(attributes, 1, 0, &size) != FALSE &&
+      UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                inherited, sizeof(inherited), nullptr,
+                                nullptr) != FALSE;
+  PROCESS_INFORMATION info{};
+  if (ok) {
+    STARTUPINFOEXA startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = nullptr;
+    startup.StartupInfo.hStdOutput = outWrite;
+    startup.StartupInfo.hStdError = errWrite;
+    startup.lpAttributeList = attributes;
+    std::string commandLine = "\"" + selfPath + "\" " + arguments;
+    std::vector<char> buffer(commandLine.begin(), commandLine.end());
+    buffer.push_back('\0');
+    ok = CreateProcessA(nullptr, buffer.data(), nullptr, nullptr, TRUE,
+                        EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                        &startup.StartupInfo, &info) != FALSE;
+    DeleteProcThreadAttributeList(attributes);
+  }
+  CloseHandle(outWrite);
+  CloseHandle(errWrite);
+  if (!ok) {
+    CloseHandle(outRead);
+    CloseHandle(errRead);
+    return run;
+  }
+  std::thread outReader(goldenDrain, outRead, &run.out);
+  std::thread errReader(goldenDrain, errRead, &run.err);
+  if (WaitForSingleObject(info.hProcess, kGoldenArmTimeoutMs) ==
+      WAIT_OBJECT_0) {
+    run.completed = GetExitCodeProcess(info.hProcess, &run.exitCode) != FALSE;
+  } else {
+    TerminateProcess(info.hProcess, 1);
+    WaitForSingleObject(info.hProcess, 5000);
+  }
+  outReader.join();
+  errReader.join();
+  CloseHandle(outRead);
+  CloseHandle(errRead);
+  CloseHandle(info.hThread);
+  CloseHandle(info.hProcess);
+  return run;
+}
+
+// Splits raw stdout into lines. A text-mode stream ends each line with
+// CR LF; the content between is compared as written.
+std::vector<std::string> goldenLines(const std::string& raw, bool& complete) {
+  std::vector<std::string> lines;
+  complete = raw.empty() || raw.back() == '\n';
+  std::size_t begin = 0;
+  while (begin < raw.size()) {
+    std::size_t end = raw.find('\n', begin);
+    if (end == std::string::npos) end = raw.size();
+    std::string line = raw.substr(begin, end - begin);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(line);
+    begin = end + 1;
+  }
+  return lines;
+}
+
+std::string goldenArmField(const std::string& err, const std::string& arm,
+                           const std::string& key) {
+  const std::string head = "[golden-arm] arm=" + arm + " ";
+  const std::size_t at = err.find(head);
+  if (at == std::string::npos) return std::string();
+  const std::size_t lineEnd = err.find('\n', at);
+  const std::string line = err.substr(at, lineEnd - at);
+  const std::string token = " " + key + "=";
+  const std::size_t field = line.find(token);
+  if (field == std::string::npos) return std::string();
+  const std::size_t valueAt = field + token.size();
+  const std::size_t valueEnd = line.find_first_of(" \r", valueAt);
+  return line.substr(valueAt, valueEnd == std::string::npos
+                                  ? std::string::npos
+                                  : valueEnd - valueAt);
+}
+
+long long goldenNumber(const std::string& text) {
+  if (text.empty()) return -1;
+  char* end = nullptr;
+  const long long value = std::strtoll(text.c_str(), &end, 10);
+  return end != text.c_str() && *end == '\0' ? value : -1;
+}
+
+long long goldenTimestamp(const std::string& line) {
+  const std::string token = "\"timestampMs\":";
+  const std::size_t at = line.find(token);
+  if (at == std::string::npos) return -1;
+  char* end = nullptr;
+  const char* begin = line.c_str() + at + token.size();
+  const long long value = std::strtoll(begin, &end, 10);
+  return end != begin ? value : -1;
+}
+
+int caseGolden(const std::string& selfPath, const char* name,
+               const std::string& pose) {
+  const GoldenArmRun faceOnly =
+      runGoldenArmProcess(selfPath, std::string(kGoldenArmArg) + " face-only");
+  const GoldenArmRun multi = runGoldenArmProcess(
+      selfPath, std::string(kGoldenArmArg) + " multi-region " + pose);
+  goldenExpect(faceOnly.completed && faceOnly.exitCode == 0 &&
+                   goldenArmField(faceOnly.err, "face-only", "status") == "0",
+               "G-RUN", "the Face-only arm completed with status 0");
+  goldenExpect(multi.completed && multi.exitCode == 0 &&
+                   goldenArmField(multi.err, "multi-region", "status") == "0",
+               "G-RUN", "the multi-region arm completed with status 0");
+
+  bool faceComplete = false;
+  bool multiComplete = false;
+  const std::vector<std::string> faceLines =
+      goldenLines(faceOnly.out, faceComplete);
+  const std::vector<std::string> multiLines =
+      goldenLines(multi.out, multiComplete);
+  goldenExpect(static_cast<int>(faceLines.size()) == kGoldenFrames &&
+                   multiLines.size() == faceLines.size(),
+               "G-COUNT",
+               "equal frame count: one public line per captured frame");
+  bool orderOk = true;
+  for (std::size_t i = 0; i < multiLines.size(); ++i) {
+    const long long expected =
+        kGoldenTsBase + static_cast<long long>(i) * kGoldenTsStep;
+    orderOk = orderOk && goldenTimestamp(multiLines[i]) == expected;
+  }
+  for (std::size_t i = 0; i < faceLines.size(); ++i) {
+    const long long expected =
+        kGoldenTsBase + static_cast<long long>(i) * kGoldenTsStep;
+    orderOk = orderOk && goldenTimestamp(faceLines[i]) == expected;
+  }
+  goldenExpect(orderOk, "G-ORDER",
+               "both arms publish the frames in capture order with the "
+               "controlled timestamps");
+  bool completeOk = faceComplete && multiComplete;
+  bool v1Ok = true;
+  bool privateOk = true;
+  const char* const privateTokens[] = {
+      "upperBody", "pose",      "Pose",       "parts",     "shoulder",
+      "Arm",       "Forearm",   "laneStatus", "integrity", "requestId",
+      "frameAck",  "inferenceMs", "captureSeq", "checksum",  "diag"};
+  for (const std::vector<std::string>* lines : {&faceLines, &multiLines}) {
+    for (const std::string& line : *lines) {
+      completeOk = completeOk && !line.empty() && line.front() == '{' &&
+                   line.back() == '}';
+      v1Ok = v1Ok && line.rfind("{\"schemaVersion\":1,", 0) == 0 &&
+             line.find("\"schemaVersion\":2") == std::string::npos;
+      for (const char* token : privateTokens) {
+        privateOk = privateOk && line.find(token) == std::string::npos;
+      }
+    }
+  }
+  goldenExpect(completeOk, "G-COMPLETE",
+               "every line is one complete JSON object");
+  goldenExpect(v1Ok, "G-V1", "public MotionFrame v1 only, no v2 emission");
+  goldenExpect(privateOk, "G-PRIVATE",
+               "no upper-body, Pose, helper, or integrity data is public");
+
+  std::vector<std::string> rotations;
+  std::size_t lost = 0;
+  std::size_t tracking = 0;
+  for (const std::string& line : faceLines) {
+    if (line.find("\"status\":\"lost\"") != std::string::npos) ++lost;
+    if (line.find("\"status\":\"tracking\"") != std::string::npos) ++tracking;
+    const std::size_t at = line.find("\"rotation\":");
+    if (at != std::string::npos) rotations.push_back(line.substr(at, 80));
+  }
+  std::sort(rotations.begin(), rotations.end());
+  const std::size_t distinctRotations = static_cast<std::size_t>(
+      std::unique(rotations.begin(), rotations.end()) - rotations.begin());
+  goldenExpect(lost == 1 && tracking + 1 == faceLines.size() &&
+                   distinctRotations >= 5,
+               "G-FACE",
+               "the controlled Face samples vary (tracking and one lost "
+               "frame)");
+
+  const std::string terminal =
+      goldenArmField(multi.err, "multi-region", "pose-terminal");
+  const long long results =
+      goldenNumber(goldenArmField(multi.err, "multi-region", "pose-results"));
+  const long long distinct =
+      goldenNumber(goldenArmField(multi.err, "multi-region", "pose-distinct"));
+  const long long failedExchanges =
+      goldenNumber(goldenArmField(multi.err, "multi-region", "pose-failed"));
+  const bool ready =
+      goldenArmField(multi.err, "multi-region", "pose-ready") == "yes";
+  const bool joined =
+      goldenArmField(multi.err, "multi-region", "pose-joined") == "yes";
+  const bool intact =
+      goldenArmField(multi.err, "multi-region", "integrity") == "intact";
+  bool poseOk = joined && intact;
+  if (pose == "available") {
+    poseOk = poseOk && ready && terminal == "none" && results >= 2 &&
+             distinct == 1 && failedExchanges == 0;
+  } else if (pose == "varying") {
+    poseOk = poseOk && ready && terminal == "none" && results >= 3 &&
+             distinct >= 3 && failedExchanges == 0;
+  } else {
+    poseOk = poseOk && terminal == "ordinary" && results == 0;
+  }
+  goldenExpect(poseOk, "G-POSE",
+               "the case's Pose condition held (" + pose + ")");
+  goldenExpect(!faceOnly.out.empty() && faceOnly.out == multi.out, "G-BYTES",
+               "multi-region stdout equals Face-only stdout byte for byte");
+  return e6qReport(
+      name, "integrated",
+      "frames=" + std::to_string(multiLines.size()) +
+          " bytes=" + std::to_string(multi.out.size()) +
+          " equal=" + e6qYesNo(faceOnly.out == multi.out) +
+          " pose-terminal=" + (terminal.empty() ? "?" : terminal) +
+          " pose-results=" + std::to_string(results) +
+          " pose-distinct=" + std::to_string(distinct));
+}
+
+// ---------------------------------------------------------------------------
 // Driver.
 
 const char* const kE6qCases[] = {"t-r2-01-5", "t-r2-01-7", "test-53",
@@ -3031,15 +3640,32 @@ int runE6qCase(const std::string& selfPath, const std::string& name) {
   if (name == "t-r2-01-7") return caseE6qJobListFailure(selfPath);
   if (name == "test-53") return caseE6qCoordinatorReplacement(selfPath, false);
   if (name == "test-54") return caseE6qCoordinatorReplacement(selfPath, true);
+  // E6-QW-A-R2 (F02): the MotionFrame v1 golden cases.
+  if (name == "golden-pose-available") {
+    return caseGolden(selfPath, "golden-pose-available", "available");
+  }
+  if (name == "golden-pose-ordinary-failure") {
+    return caseGolden(selfPath, "golden-pose-ordinary-failure",
+                      "ordinary-failure");
+  }
+  if (name == "golden-pose-varying") {
+    return caseGolden(selfPath, "golden-pose-varying", "varying");
+  }
   std::clog << "[recovery-smoke] unknown --windows-e6q case\n";
   return 2;
 }
 
-// Runs every case in its own process (the decision, the integrity latch, and
-// the Job holder are process-wide and final) under a finite wait.
-int runE6qAll(const std::string& selfPath) {
+// E6-QW-A-R2 (F02): the golden cases, run by --windows-e6q-golden only.
+const char* const kE6qGoldenCases[] = {"golden-pose-available",
+                                       "golden-pose-ordinary-failure",
+                                       "golden-pose-varying"};
+
+// Runs every listed case in its own process (the decision, the integrity
+// latch, and the Job holder are process-wide and final) under a finite wait.
+template <std::size_t N>
+int runE6qList(const std::string& selfPath, const char* const (&cases)[N]) {
   int failed = 0;
-  for (const char* name : kE6qCases) {
+  for (const char* name : cases) {
     std::string commandLine =
         "\"" + selfPath + "\" " + kWindowsE6qArg + " " + name;
     std::vector<char> buffer(commandLine.begin(), commandLine.end());
@@ -3068,9 +3694,16 @@ int runE6qAll(const std::string& selfPath) {
     if (code != 0) ++failed;
   }
   std::cout << kE6qPrefix << (failed == 0 ? "OK" : "FAILED") << " cases="
-            << (sizeof(kE6qCases) / sizeof(kE6qCases[0]))
-            << " failed=" << failed << "\n";
+            << N << " failed=" << failed << "\n";
   return failed == 0 ? 0 : 1;
+}
+
+int runE6qAll(const std::string& selfPath) {
+  return runE6qList(selfPath, kE6qCases);
+}
+
+int runE6qGoldenAll(const std::string& selfPath) {
+  return runE6qList(selfPath, kE6qGoldenCases);
 }
 #endif
 
@@ -3129,6 +3762,12 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string(argv[1]) == kWindowsE6qArg) {
     return runE6qAll(e6qSelfPath());
+  }
+  if (argc == 2 && std::string(argv[1]) == kWindowsE6qGoldenArg) {
+    return runE6qGoldenAll(e6qSelfPath());
+  }
+  if (argc >= 3 && std::string(argv[1]) == kGoldenArmArg) {
+    return runGoldenArm(argc, argv);
   }
   if (argc == 3 && std::string(argv[1]) == kWindowsE6qArg) {
     return runE6qCase(e6qSelfPath(), argv[2]);

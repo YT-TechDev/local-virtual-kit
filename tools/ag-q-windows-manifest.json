@@ -91,11 +91,13 @@
     "PRQ-HOSTED": "the predicate on the hosted runner's actual OS",
     "PRQ-PROBES-HOSTED": "compat-layer and manifest probes on the hosted runner",
     "NESTED-HOST": "a contained tree inside an outer host Job",
-    "FLAG-OFF": "flag-off differential against the main baseline (both configurations)",
-    "V1-GOLDEN": "MotionFrame v1 output byte-equal to the main baseline",
+    "FLAG-OFF": "flag-off differential: candidate Face-only MotionFrame v1 output raw-equal to the main baseline (OpenCV off and on); never evidence for V1-GOLDEN",
+    "V1-GOLDEN": "MotionFrame v1 golden: Face-only and multi-region executions of the same Face route under controlled identical inputs publish byte-identical public v1 output (Pose available, ordinary Pose failure, differing Pose observations); no private Pose data, no v2",
+    "V1-GOLDEN-SCOPE": "the production multi-region route exists only with OpenCV (main.cpp refuses without it): the golden comparison runs in the OpenCV build and is not applicable, never passed, in an OpenCV-off build",
     "AL0-GATE": "the production activation gate denies on every host (AL-0)",
     "AGQ-REJECTIONS": "the aggregator rejects missing, unexpected, duplicated, skipped, failed, cancelled, stale, mismatched, and falsely classified evidence",
-    "NEG-CONTROLS": "E6-QW-A negative controls detected by their intended assertions"
+    "NEG-CONTROLS": "E6-QW-A negative controls detected by their intended assertions",
+    "AGQ-TRANSPORT": "AG-Q evidence transport fails closed: malformed or absent producer evidence is never packed, damaged packed output is rejected, and no row is dropped between producer and aggregation"
   },
   "observationRequired": [
     "W06",
@@ -110,7 +112,8 @@
     "PRQ-PROBES-HOSTED",
     "NESTED-HOST",
     "C05",
-    "C06"
+    "C06",
+    "V1-GOLDEN"
   ],
   "suites": {
     "windows-job": {
@@ -571,6 +574,7 @@
           "evidence": "static"
         },
         "MA-S10": { "req": ["AGQ-REJECTIONS"], "evidence": "static" },
+        "MA-S11": { "req": ["V1-GOLDEN-SCOPE"], "evidence": "static" },
         "production-binary": {
           "req": ["AL0-GATE", "D-50"],
           "evidence": "os-runtime"
@@ -663,6 +667,7 @@
         "MA-S08": { "req": ["PRQ-PREDICATE"], "evidence": "static" },
         "MA-S09": { "req": ["T-R2-01-5"], "evidence": "static" },
         "MA-S10": { "req": ["AGQ-REJECTIONS"], "evidence": "static" },
+        "MA-S11": { "req": ["V1-GOLDEN-SCOPE"], "evidence": "static" },
         "production-binary": {
           "req": ["AL0-GATE", "D-50"],
           "evidence": "os-runtime"
@@ -674,12 +679,30 @@
       "parser": "single",
       "cases": {
         "opencv-off": {
-          "req": ["FLAG-OFF", "V1-GOLDEN"],
+          "req": ["FLAG-OFF"],
           "evidence": "differential"
         },
         "opencv": {
-          "req": ["FLAG-OFF", "V1-GOLDEN"],
+          "req": ["FLAG-OFF"],
           "evidence": "differential"
+        }
+      }
+    },
+    "v1-golden": {
+      "job": "windows-qualification",
+      "parser": "prefixed-evidence",
+      "cases": {
+        "golden-pose-available": {
+          "req": ["V1-GOLDEN"],
+          "evidence": "integrated"
+        },
+        "golden-pose-ordinary-failure": {
+          "req": ["V1-GOLDEN"],
+          "evidence": "integrated"
+        },
+        "golden-pose-varying": {
+          "req": ["V1-GOLDEN"],
+          "evidence": "integrated"
         }
       }
     },
@@ -688,7 +711,7 @@
       "parser": "single",
       "cases": {
         "self-test": {
-          "req": ["AGQ-REJECTIONS", "D-64"],
+          "req": ["AGQ-REJECTIONS", "AGQ-TRANSPORT", "D-64"],
           "evidence": "synthetic-vector"
         }
       }
@@ -710,6 +733,20 @@
         "MA14": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
         "MA15": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
         "MA16": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA17": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA18": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG01": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG02": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG03": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG04": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MT01": {
+          "req": ["NEG-CONTROLS", "AGQ-TRANSPORT"],
+          "evidence": "negative-control"
+        },
+        "MT02": {
+          "req": ["NEG-CONTROLS", "AGQ-TRANSPORT"],
+          "evidence": "negative-control"
+        },
         "MP01": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
         "MP02": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
         "MP03": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },

@@ -1008,6 +1008,10 @@ jobs:
           set -euo pipefail
           smoke="$(cygpath -m "$PWD/native/tracker-core/build-opencv/Release")/lvk-tracking-backend-result-timeout-recovery-smoke.exe"
           node tools/check-multi-region-activation.mjs --ag-q-exec windows-e6q -- "$smoke" --windows-e6q
+          # E6-QW-A-R2 (F02): the MotionFrame v1 golden (Face-only versus
+          # multi-region, byte for byte). OpenCV-only: an OpenCV-off build
+          # has no production multi-region route (MA-S11).
+          node tools/check-multi-region-activation.mjs --ag-q-exec v1-golden -- "$smoke" --windows-e6q-golden
           node tools/check-multi-region-activation.mjs --ag-q-exec recovery-contained --case default --evidence os-runtime -- "$smoke"
           for mode in inherit compromise exception; do
             node tools/check-multi-region-activation.mjs --ag-q-exec recovery-contained --case "$mode" --evidence integrated -- "$smoke" --e6d-contained-replacement "$mode"
@@ -1032,9 +1036,9 @@ jobs:
         run: |
           set -euo pipefail
           tmp="$(cygpath -u "$RUNNER_TEMP")"
-          candidate="native/tracker-core/src/windows_multi_region_prerequisite.cpp native/tracker-core/src/windows_multi_region_prerequisite.h native/tracker-core/src/multi_region_coordinator.cpp native/tracker-core/src/tracking_backend_result_timeout_recovery_smoke.cpp native/tracker-core/CMakeLists.txt tools/check-multi-region-activation.mjs tools/ag-q-windows-manifest.json .github/workflows/native-ci.yml"
+          candidate="native/tracker-core/src/windows_multi_region_prerequisite.cpp native/tracker-core/src/windows_multi_region_prerequisite.h native/tracker-core/src/multi_region_coordinator.cpp native/tracker-core/src/main.cpp native/tracker-core/src/tracking_backend_result_timeout_recovery_smoke.cpp native/tracker-core/CMakeLists.txt tools/check-multi-region-activation.mjs tools/ag-q-windows-manifest.json .github/workflows/native-ci.yml"
           before=$(sha256sum $candidate)
-          for mutation in MA01 MA02 MA05 MA06 MA08 MA09 MA10 MA11 MA12 MA13 MA14 MA15 MA16; do
+          for mutation in MA01 MA02 MA05 MA06 MA08 MA09 MA10 MA11 MA12 MA13 MA14 MA15 MA16 MA17 MA18; do
             work="$tmp/e6q-static-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core tools .github | tar -x -C "$work"
@@ -1060,6 +1064,29 @@ jobs:
             cmake -S "$w/native/tracker-core" -B "$w/build" "-DCMAKE_TOOLCHAIN_FILE=$LVK_OPENCV_TOOLCHAIN" -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows > /dev/null
             cmake --build "$w/build" --config Release --target lvk-tracking-backend-result-timeout-recovery-smoke --parallel > /dev/null
             node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --expect-e6q-detected "$mutation" "$w/build/Release/lvk-tracking-backend-result-timeout-recovery-smoke.exe"
+          done
+          # E6-QW-A-R2 (F01): the original malformed-row discard (MT01) and a
+          # silently dropped undecodable output (MT02), each detected by its
+          # intended transport vector of the copy's own self-test.
+          for mutation in MT01 MT02; do
+            work="$tmp/e6q-transport-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core tools .github | tar -x -C "$work"
+            node tools/check-multi-region-activation.mjs --apply-transport-mutation "$mutation" "$work"
+            node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --expect-transport-detected "$mutation" "$(cygpath -m "$work")"
+          done
+          # E6-QW-A-R2 (F02): changed v1 value, added private Pose field,
+          # frame order, frame count, each detected by its intended golden
+          # assertion (G-BYTES, G-PRIVATE, G-ORDER, G-COUNT).
+          for mutation in MG01 MG02 MG03 MG04; do
+            work="$tmp/e6q-golden-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core | tar -x -C "$work"
+            node tools/check-multi-region-activation.mjs --apply-golden-mutation "$mutation" "$work"
+            w="$(cygpath -m "$work")"
+            cmake -S "$w/native/tracker-core" -B "$w/build" "-DCMAKE_TOOLCHAIN_FILE=$LVK_OPENCV_TOOLCHAIN" -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows > /dev/null
+            cmake --build "$w/build" --config Release --target lvk-tracking-backend-result-timeout-recovery-smoke --parallel > /dev/null
+            node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --expect-golden-detected "$mutation" "$w/build/Release/lvk-tracking-backend-result-timeout-recovery-smoke.exe"
           done
           after=$(sha256sum $candidate)
           test "$before" = "$after"

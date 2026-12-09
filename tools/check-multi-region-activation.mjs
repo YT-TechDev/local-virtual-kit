@@ -47,18 +47,34 @@
 // (VALIDATED/FAILED) separately from full activation qualification
 // (QUALIFIED/BLOCKED); it never accepts a residual risk.
 //
+// E6-QW-A-R2 additions:
+//   node tools/check-multi-region-activation.mjs --apply-golden-mutation <MGxx> <isolated-tree-root>
+//   node tools/check-multi-region-activation.mjs --expect-golden-detected <MGxx> <lvk-tracking-backend-result-timeout-recovery-smoke>
+//   node tools/check-multi-region-activation.mjs --apply-transport-mutation <MTxx> <isolated-tree-root>
+//   node tools/check-multi-region-activation.mjs --expect-transport-detected <MTxx> <isolated-tree-root>
+// F01: the evidence transport fails closed. --ag-q-pack rejects malformed
+// rows (and absent evidence) instead of dropping them; --ag-q-unpack-needs
+// records damaged packed output, which --ag-q rejects; --ag-q-self-test
+// drives the real pack / unpack / aggregate CLI boundary (ag-q-transport
+// T01-T08) in temporary directories. F02: V1-GOLDEN is satisfied only by
+// the dedicated golden suite (v1-golden: Face-only versus multi-region,
+// byte for byte), never by the flag-off differential; MA-S11 pins the
+// golden arms and the OpenCV-only scope of the production route.
+//
 // Output holds fixed tokens and counts only.
 import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
-import { release as osRelease } from "node:os";
+import { release as osRelease, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -265,6 +281,32 @@ const MUTATIONS = {
         find: '#include "windows_multi_region_prerequisite.h"\n',
         replace:
           '#include "windows_multi_region_prerequisite.h"\nconstexpr const char* kLeakedField = "upperBody";\n',
+      },
+    ],
+  },
+  // E6-QW-A-R2 (F02).
+  MA17: {
+    property: "the v1 golden compares the arms' raw bytes",
+    static: "MA-S11",
+    edits: [
+      {
+        file: FILES.recoverySmoke,
+        find: '  goldenExpect(!faceOnly.out.empty() && faceOnly.out == multi.out, "G-BYTES",\n',
+        replace:
+          '  goldenExpect(!faceOnly.out.empty() &&\n                   faceOnly.out.size() == multi.out.size(), "G-BYTES",\n',
+      },
+    ],
+  },
+  MA18: {
+    property:
+      "an OpenCV-off build has no multi-region route (golden not applicable)",
+    static: "MA-S11",
+    edits: [
+      {
+        file: FILES.main,
+        find: '  std::cerr << "--dev-multi-region requires OpenCV camera support, which is "\n               "not enabled in this build.\\n";\n  return 1;\n',
+        replace:
+          '  std::cerr << "--dev-multi-region requires OpenCV camera support, which is "\n               "not enabled in this build.\\n";\n  return 0;\n',
       },
     ],
   },
@@ -724,6 +766,96 @@ function runStatic(root) {
       ),
   );
 
+  // MA-S11 (E6-QW-A-R2, F02): the MotionFrame v1 golden. The production
+  // multi-region route exists only with OpenCV (runDevMultiRegion refuses
+  // without it), so the golden is OpenCV-only and an OpenCV-off build is not
+  // applicable, never passed. The Face-only arm is main.cpp's frame-helper
+  // loop writing to std::cout; the multi-region arm runs the coordinator
+  // with the same Face backend class and configuration (authorized by the
+  // decision), the production capture owner, and std::cout; the driver
+  // compares the arms' raw stdout bytes and runs three Pose conditions.
+  const devRoute = flatOf(
+    functionBody(main, "int runDevMultiRegion(int argc, char *argv[],"),
+  );
+  const elseAt = devRoute.indexOf("#else");
+  const goldenAt = e6q.indexOf(
+    'constexpr const char* kWindowsE6qGoldenArg = "--windows-e6q-golden";',
+  );
+  const golden = goldenAt >= 0 ? e6q.slice(goldenAt) : "";
+  const faceArm = flatOf(
+    functionBody(
+      golden,
+      "int runGoldenFaceOnlyArm(const std::string& selfPath)",
+    ),
+  );
+  const multiArm = flatOf(
+    functionBody(
+      golden,
+      "int runGoldenMultiRegionArm(const std::string& selfPath,",
+    ),
+  );
+  const goldenCase = flatOf(
+    functionBody(
+      golden,
+      "int caseGolden(const std::string& selfPath, const char* name,",
+    ),
+  );
+  const goldenTable = recovery.match(
+    /const char\* const kE6qGoldenCases\[\] = \{([^}]*)\};/,
+  );
+  check(
+    "MA-S11",
+    "v1-golden",
+    devRoute.startsWith("TrackerOptions options;") &&
+      devRoute.includes("#if LVK_HAS_OPENCV_CAMERA") &&
+      elseAt >
+        devRoute.indexOf("createPreparedCoordinatorCapture(*cameraSource)") &&
+      devRoute
+        .slice(elseAt)
+        .includes(
+          'std::cerr << "--dev-multi-region requires OpenCV camera support, which is " "not enabled in this build.\\n"; return 1; #endif',
+        ) &&
+      goldenAt > 0 &&
+      goldenTable !== null &&
+      flatOf(goldenTable[1]) ===
+        '"golden-pose-available", "golden-pose-ordinary-failure", "golden-pose-varying"' &&
+      faceArm.includes(
+        "MediaPipeFaceLandmarkerHelperTrackingBackend face(goldenFaceConfig(selfPath));",
+      ) &&
+      faceArm.includes(
+        "const PreprocessedFrame prepared = preparer.prepare(cameraFrame, captureStoppedAt); const TrackingSample sample = face.track(prepared); lvk::tracker::writeMotionFrameJson(std::cout, sample); std::cout.flush();",
+      ) &&
+      !/authorizeLaunch|runMultiRegionCoordinator|ostringstream/.test(
+        faceArm,
+      ) &&
+      multiArm.includes(
+        "decision->authorizeLaunch(goldenFaceConfig(selfPath))",
+      ) &&
+      multiArm.includes(
+        "MediaPipeFaceLandmarkerHelperTrackingBackend face(*faceConfig);",
+      ) &&
+      multiArm.includes(
+        "lvk::tracker::createPreparedCoordinatorCapture(camera)",
+      ) &&
+      multiArm.includes("inputs.out = &std::cout;") &&
+      multiArm.includes("runMultiRegionCoordinator(inputs, options)") &&
+      !/ostringstream/.test(multiArm) &&
+      goldenCase.includes(
+        'goldenExpect(!faceOnly.out.empty() && faceOnly.out == multi.out, "G-BYTES",',
+      ) &&
+      [
+        "G-RUN",
+        "G-COUNT",
+        "G-ORDER",
+        "G-COMPLETE",
+        "G-V1",
+        "G-PRIVATE",
+        "G-FACE",
+        "G-POSE",
+      ].every((id) => goldenCase.includes(`"${id}"`)),
+    goldenAt > 0 ? "opencv-only" : "",
+  );
+
   // MA-S10 (E6-QW-A): AG-Q wiring. The manifest parses and keeps R-D2-1 an
   // owner decision; the uniquely named aggregation job always runs after
   // every manifest producer job; each producer packs its evidence.
@@ -1100,6 +1232,167 @@ function expectE6qDetected(id, smoke) {
   console.log(`${PREFIX} OK mutation=${id} detected-by=test-53 (${property})`);
 }
 
+// E6-QW-A-R2 (F02): golden negative controls. Each changes what the
+// multi-region coordinator publishes (isolated copy only) and must be
+// detected by its intended golden assertion in golden-pose-available.
+const GOLDEN_MUTATIONS = {
+  MG01: {
+    property: "a changed public v1 field value is detected",
+    detector: "G-BYTES",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  std::ostringstream serialized;\n  writeMotionFrameJson(serialized, sample);\n",
+        replace:
+          "  std::ostringstream serialized;\n  TrackingSample lvkChanged = sample;\n  lvkChanged.mouthSmile = lvkChanged.mouthSmile * 0.5 + 0.125;\n  writeMotionFrameJson(serialized, lvkChanged);\n",
+      },
+    ],
+  },
+  MG02: {
+    property: "an added private Pose field is detected",
+    detector: "G-PRIVATE",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  const std::string line = serialized.str();\n",
+        replace:
+          '  std::string line = serialized.str();\n  line.insert(line.rfind(\'}\'), ",\\"upperBody\\":{\\"available\\":true}");\n',
+      },
+    ],
+  },
+  MG03: {
+    property: "an incorrect frame order is detected",
+    detector: "G-ORDER",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));\n",
+        replace:
+          "  static std::string lvkHeld;\n  if (frameIndex == 2) {\n    lvkHeld = line;\n    return true;\n  }\n  const std::string lvkOut = frameIndex == 3 ? line + lvkHeld : line;\n  in_.out->write(lvkOut.data(), static_cast<std::streamsize>(lvkOut.size()));\n",
+      },
+    ],
+  },
+  MG04: {
+    property: "an incorrect frame count is detected",
+    detector: "G-COUNT",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));\n",
+        replace:
+          "  if (frameIndex == 4) return true;\n  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));\n",
+      },
+    ],
+  },
+};
+
+function expectGoldenDetected(id, smoke) {
+  const mutation = GOLDEN_MUTATIONS[id];
+  if (!mutation) fail(`unknown golden mutation ${id}`);
+  const result = spawnSync(
+    resolve(smoke),
+    ["--windows-e6q", "golden-pose-available"],
+    { encoding: "utf8", timeout: 600000, windowsHide: true },
+  );
+  if (result.error || result.signal || result.status === null) {
+    fail(`${id}: the golden case did not exit normally (not a detection)`);
+  }
+  const reported =
+    /^\[windows-e6q\] case=golden-pose-available evidence=integrated FAILED/m.test(
+      result.stdout ?? "",
+    );
+  const intended = (result.stderr ?? "").includes(
+    `FAILED: [golden:${mutation.detector}] `,
+  );
+  // The arms must have run: a crash or a failed arm is not a detection.
+  const ran = !(result.stderr ?? "").includes("FAILED: [golden:G-RUN] ");
+  if (result.status !== 1 || !reported || !intended || !ran) {
+    fail(`${id}: not detected by its intended assertion ${mutation.detector}`);
+  }
+  console.log(
+    `${PREFIX} OK mutation=${id} detected-by=${mutation.detector} (${mutation.property})`,
+  );
+}
+
+// E6-QW-A-R2 (F01): transport negative controls. Each restores a defect in
+// an isolated copy of this script; the copy's own --ag-q-self-test must fail
+// exactly its intended transport vector and nothing else.
+const TRANSPORT_FILE = "tools/check-multi-region-activation.mjs";
+const TRANSPORT_MUTATIONS = {
+  MT01: {
+    property: "the producer pack never discards malformed rows",
+    detector: "T02",
+    // T03 (only malformed rows) checks the same property.
+    related: ["T03"],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: "  if (malformed.length > 0) {\n    fail(\n      `ag-q pack rejected: malformed=",
+        replace:
+          "  if (malformed.length < 0) {\n    fail(\n      `ag-q pack rejected: malformed=",
+      },
+    ],
+  },
+  MT02: {
+    property: "an undecodable producer output is never dropped silently",
+    detector: "T04",
+    related: [],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: "    if (text === null) {\n      transport.push(job);\n      continue;\n    }\n",
+        replace: "    if (text === null) {\n      continue;\n    }\n",
+      },
+    ],
+  },
+};
+
+function expectTransportDetected(id, rootArgument) {
+  const mutation = TRANSPORT_MUTATIONS[id];
+  if (!mutation) fail(`unknown transport mutation ${id}`);
+  const root = resolve(rootArgument ?? "");
+  const script = join(root, TRANSPORT_FILE);
+  if (!existsSync(script)) fail("missing isolated tree");
+  const result = spawnSync(process.execPath, [script, "--ag-q-self-test"], {
+    encoding: "utf8",
+    timeout: 600000,
+    windowsHide: true,
+  });
+  if (result.error || result.signal || result.status === null) {
+    fail(`${id}: the self-test did not exit normally (not a detection)`);
+  }
+  // Vector lines: "ag-q-self-test <Vnn> <name> ok|FAILED ..." and
+  // "ag-q-transport <Tnn> <name> ok|FAILED".
+  const lines = (result.stdout ?? "").split(/\r?\n/);
+  const vectorLines = lines
+    .map((line) =>
+      line.match(
+        /^\[mr-activation-check\] ag-q-(transport|self-test) ([VT]\d\d) \S+ (ok|FAILED)\b/,
+      ),
+    )
+    .filter(Boolean);
+  const failedVectors = vectorLines
+    .filter((m) => m[3] === "FAILED")
+    .map((m) => m[2]);
+  const transportRan =
+    vectorLines.filter((m) => m[1] === "transport").length ===
+    TRANSPORT_VECTOR_COUNT;
+  const allowed = [mutation.detector, ...mutation.related];
+  if (
+    result.status !== 1 ||
+    !transportRan ||
+    !failedVectors.includes(mutation.detector) ||
+    failedVectors.some((v) => !allowed.includes(v))
+  ) {
+    fail(
+      `${id}: not detected by its intended vector ${mutation.detector} (failed=${failedVectors.join(",") || "none"})`,
+    );
+  }
+  console.log(
+    `${PREFIX} OK mutation=${id} detected-by=${mutation.detector} (${mutation.property})`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // E6-QW-A: AG-Q(win) evidence. Producers wrap each qualification command
 // (--ag-q-exec) and emit one JSONL record per case, bound to the commit,
@@ -1301,50 +1594,110 @@ function runAgQExec(args) {
   process.exit(exitCode);
 }
 
+// Reads every JSONL row of an evidence directory. E6-QW-A-R2 (F01): a row
+// that does not parse, or parses to anything but a JSON object, is
+// malformed; malformed rows are reported to the caller, never dropped.
 function readEvidenceDir(dir) {
   const records = [];
   const malformed = [];
-  if (!existsSync(dir)) return { records, malformed };
+  if (!existsSync(dir)) return { records, malformed, missing: true };
   for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith(".jsonl")) continue;
     const text = readFileSync(join(dir, name), "utf8").replaceAll("\r\n", "\n");
-    for (const line of text.split("\n")) {
-      if (line.trim() === "") continue;
+    text.split("\n").forEach((line, index) => {
+      if (line.trim() === "") return;
+      let value;
       try {
-        records.push(JSON.parse(line));
+        value = JSON.parse(line);
       } catch {
-        malformed.push(name);
+        malformed.push(`${name}:${index + 1}`);
+        return;
       }
-    }
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        malformed.push(`${name}:${index + 1}`);
+        return;
+      }
+      records.push(value);
+    });
   }
-  return { records, malformed };
+  return { records, malformed, missing: false };
 }
 
-function packEvidence(dir) {
-  const { records } = readEvidenceDir(dir);
+const AGQ_BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function encodeEvidence(records) {
   const text = records.map((r) => JSON.stringify(r)).join("\n");
-  const packed = gzipSync(Buffer.from(text, "utf8")).toString("base64");
-  // One output line for $GITHUB_OUTPUT.
-  console.log(`windows=${packed}`);
+  return gzipSync(Buffer.from(text, "utf8")).toString("base64");
 }
 
+// The packed job output back to its JSONL text, or null when the transport
+// damaged it (not strict base64, or not a complete gzip stream).
+function decodeEvidence(packed) {
+  if (
+    typeof packed !== "string" ||
+    packed.length === 0 ||
+    !AGQ_BASE64.test(packed)
+  ) {
+    return null;
+  }
+  try {
+    return gunzipSync(Buffer.from(packed, "base64")).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+// Producer side (F01): fail closed. A missing directory, any malformed row,
+// or no record at all produces no output line and a failed step, so the
+// producer job cannot succeed with evidence that never reaches aggregation.
+function packEvidence(dir) {
+  const { records, malformed, missing } = readEvidenceDir(dir);
+  if (missing) fail("ag-q pack rejected: the evidence directory is missing");
+  if (malformed.length > 0) {
+    fail(
+      `ag-q pack rejected: malformed=${malformed.length} (${malformed.slice(0, 5).join(",")})`,
+    );
+  }
+  if (records.length === 0) fail("ag-q pack rejected: no evidence records");
+  // One output line for $GITHUB_OUTPUT.
+  console.log(`windows=${encodeEvidence(records)}`);
+}
+
+// Aggregation side (F01): every decoded row is written exactly as received,
+// so a malformed row is rejected by --ag-q, never dropped here; an output
+// that does not decode is recorded in transport.json and rejected by --ag-q.
+// An absent output is left absent (the aggregation reports it missing).
 function unpackNeeds(dir) {
   const raw = process.env.LVK_AG_Q_NEEDS;
   if (!raw) fail("LVK_AG_Q_NEEDS is not set");
-  const needs = JSON.parse(raw);
+  let needs;
+  try {
+    needs = JSON.parse(raw);
+  } catch {
+    fail("LVK_AG_Q_NEEDS is not JSON");
+  }
+  if (needs === null || typeof needs !== "object" || Array.isArray(needs)) {
+    fail("LVK_AG_Q_NEEDS is not a job map");
+  }
   mkdirSync(dir, { recursive: true });
   const results = {};
+  const transport = [];
   for (const [job, value] of Object.entries(needs)) {
     results[job] = value?.result ?? "missing";
     const packed = value?.outputs?.[AGQ_OUTPUT_KEY];
-    if (typeof packed === "string" && packed.length > 0) {
-      const text = gunzipSync(Buffer.from(packed, "base64")).toString("utf8");
-      writeFileSync(join(dir, `${job}.jsonl`), `${text}\n`);
+    if (packed === undefined || packed === null || packed === "") continue;
+    const text = decodeEvidence(packed);
+    if (text === null) {
+      transport.push(job);
+      continue;
     }
+    writeFileSync(join(dir, `${job}.jsonl`), `${text}\n`);
   }
   writeFileSync(join(dir, "needs.json"), JSON.stringify(results));
+  writeFileSync(join(dir, "transport.json"), JSON.stringify(transport));
   console.log(
-    `${PREFIX} ag-q unpacked jobs=${Object.keys(results).length} into the evidence directory`,
+    `${PREFIX} ag-q unpacked jobs=${Object.keys(results).length} undecodable=${transport.length} into the evidence directory`,
   );
 }
 
@@ -1362,10 +1715,19 @@ function qualifiedSetNonEmpty(root = repoRoot) {
 
 // The aggregation. Pure: the self-test drives it with synthetic vectors.
 function evaluateAgQ(manifest, input) {
-  const { records, malformed = [], expected, needs, setNonEmpty } = input;
+  const {
+    records,
+    malformed = [],
+    transport = [],
+    expected,
+    needs,
+    setNonEmpty,
+  } = input;
   const reasons = [];
   const reason = (code, detail) => reasons.push({ code, detail });
   for (const name of malformed) reason("malformed", name);
+  // F01: a producer output the transport damaged (undecodable) is rejected.
+  for (const job of transport) reason("transport-malformed", job);
   const activationProfiles = manifest.activation.profiles;
   const producerJobs = [
     ...new Set(Object.values(manifest.suites).map((s) => s.job)),
@@ -1399,6 +1761,22 @@ function evaluateAgQ(manifest, input) {
       !cases.some((c) => !["synthetic-vector", "static"].includes(c.evidence))
     ) {
       reason("manifest-inconsistent", `${req} has no observation`);
+    }
+  }
+  // E6-QW-A-R2 (F02): FLAG-OFF and V1-GOLDEN are independent obligations.
+  // FLAG-OFF is only the baseline/candidate differential; V1-GOLDEN is only
+  // the dedicated Face-only versus multi-region golden suite (at least the
+  // three Pose conditions). Neither can stand in for the other.
+  for (const [req, suite, evidence, minimum] of [
+    ["FLAG-OFF", "flag-off-differential", "differential", 2],
+    ["V1-GOLDEN", "v1-golden", "integrated", 3],
+  ]) {
+    const cases = covering.get(req) ?? [];
+    if (
+      cases.length < minimum ||
+      cases.some((c) => c.suite !== suite || c.evidence !== evidence)
+    ) {
+      reason("manifest-inconsistent", `${req} is not exactly ${suite}`);
     }
   }
 
@@ -1628,9 +2006,26 @@ function runAgQ(args) {
     ? JSON.parse(readFileSync(needsPath, "utf8"))
     : null;
   const { records, malformed } = readEvidenceDir(dir);
+  // F01: transport.json lists the producer outputs that did not decode; with
+  // a needs context it must exist (written by --ag-q-unpack-needs).
+  const transportPath = join(dir, "transport.json");
+  let transport = [];
+  if (existsSync(transportPath)) {
+    try {
+      const listed = JSON.parse(readFileSync(transportPath, "utf8"));
+      transport = Array.isArray(listed)
+        ? listed.map((job) => String(job))
+        : ["transport.json"];
+    } catch {
+      transport = ["transport.json"];
+    }
+  } else if (needs) {
+    transport = ["transport.json missing"];
+  }
   const report = evaluateAgQ(manifest, {
     records,
     malformed,
+    transport,
     expected,
     needs,
     setNonEmpty: qualifiedSetNonEmpty(),
@@ -2004,6 +2399,49 @@ function runAgQSelfTest() {
       }),
       { al0: "VALIDATED", activation: "QUALIFIED" },
     ],
+    // E6-QW-A-R2 (F02): golden evidence is its own obligation.
+    [
+      "V28 missing-golden-evidence",
+      () => ({ records: clone(valid).filter((r) => r.suite !== "v1-golden") }),
+      { code: "missing" },
+    ],
+    [
+      "V29 flag-off-reused-as-golden",
+      () => ({
+        records: clone(valid).filter((r) => r.suite !== "v1-golden"),
+        manifest: {
+          ...manifest,
+          suites: {
+            ...Object.fromEntries(
+              Object.entries(manifest.suites).filter(
+                ([suite]) => suite !== "v1-golden",
+              ),
+            ),
+            "flag-off-differential": {
+              ...manifest.suites["flag-off-differential"],
+              cases: Object.fromEntries(
+                Object.entries(
+                  manifest.suites["flag-off-differential"].cases,
+                ).map(([kase, c]) => [
+                  kase,
+                  { ...c, req: [...c.req, "V1-GOLDEN"] },
+                ]),
+              ),
+            },
+          },
+        },
+      }),
+      { code: "manifest-inconsistent" },
+    ],
+    [
+      "V30 differential-labeled-golden",
+      () => {
+        const l = clone(valid);
+        pick(l, "v1-golden", "golden-pose-varying").evidence = "differential";
+        return { records: l };
+      },
+      { code: "evidence-mismatch" },
+    ],
   ];
   let failures = 0;
   for (const [name, build, want] of vectors) {
@@ -2029,8 +2467,320 @@ function runAgQSelfTest() {
       `${PREFIX} ag-q-self-test ${name} ${ok ? "ok" : "FAILED"} al0=${report.al0} activation=${report.activationStatus}${want.code ? ` expected-code=${want.code}` : ""}`,
     );
   }
-  if (failures > 0) fail(`ag-q-self-test failed vectors=${failures}`);
-  console.log(`${PREFIX} OK ag-q-self-test vectors=${vectors.length}`);
+  const transportFailures = runTransportVectors(
+    manifest,
+    valid,
+    allSuccess,
+    expected,
+  );
+  if (failures > 0 || transportFailures > 0) {
+    fail(
+      `ag-q-self-test failed vectors=${failures} transport=${transportFailures}`,
+    );
+  }
+  console.log(
+    `${PREFIX} OK ag-q-self-test vectors=${vectors.length} transport=${TRANSPORT_VECTOR_COUNT}`,
+  );
+}
+
+// E6-QW-A-R2 (F01): the transport boundary itself. Each vector writes
+// producer evidence directories (one JSONL file per suite, as --ag-q-exec
+// writes them) under a temporary directory and drives this script's own
+// --ag-q-pack, --ag-q-unpack-needs, and --ag-q CLI as separate processes,
+// exactly as the producer and aggregation jobs do. Synthetic records: this
+// proves the transport rejects bad evidence; it is never requirement
+// evidence.
+const TRANSPORT_VECTOR_COUNT = 9;
+
+function runTransportVectors(manifest, valid, allSuccess, expected) {
+  const self = fileURLToPath(import.meta.url);
+  const baseEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.startsWith("GITHUB_") && !key.startsWith("LVK_AG_Q_"),
+    ),
+  );
+  const cli = (args, env = {}) =>
+    spawnSync(process.execPath, [self, ...args], {
+      encoding: "utf8",
+      env: { ...baseEnv, ...env },
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 120000,
+      windowsHide: true,
+    });
+  const root = mkdtempSync(join(tmpdir(), "lvk-ag-q-transport-"));
+  let sequence = 0;
+  const jobs = Object.keys(allSuccess).sort();
+  const byJob = (records) => {
+    const out = new Map(jobs.map((job) => [job, []]));
+    for (const r of records) out.get(r.job)?.push(r);
+    return out;
+  };
+  // One producer directory, one file per suite (append order kept).
+  const writeProducer = (records, extra = {}) => {
+    const dir = join(root, `producer-${(sequence += 1)}`);
+    mkdirSync(dir, { recursive: true });
+    const bySuite = new Map();
+    for (const r of records) {
+      if (!bySuite.has(r.suite)) bySuite.set(r.suite, []);
+      bySuite.get(r.suite).push(JSON.stringify(r));
+    }
+    for (const [suite, lines] of bySuite) {
+      writeFileSync(join(dir, `${suite}.jsonl`), `${lines.join("\n")}\n`);
+    }
+    for (const [name, text] of Object.entries(extra)) {
+      appendFileSync(join(dir, name), text);
+    }
+    return dir;
+  };
+  const pack = (dir) => {
+    const r = cli(["--ag-q-pack", dir]);
+    const m = (r.stdout ?? "").match(/^windows=(\S+)$/m);
+    return {
+      status: r.status,
+      packed: m ? m[1] : null,
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+    };
+  };
+  // Packs every producer job's records through the real CLI.
+  const packAll = (records) => {
+    const outputs = {};
+    let ok = true;
+    for (const [job, list] of byJob(records)) {
+      const p = pack(writeProducer(list));
+      ok = ok && p.status === 0 && p.packed !== null;
+      outputs[job] = p.packed;
+    }
+    return { ok, outputs };
+  };
+  const needsOf = (outputs, results = allSuccess) =>
+    Object.fromEntries(
+      jobs.map((job) => [
+        job,
+        {
+          result: results[job],
+          outputs:
+            outputs[job] === undefined || outputs[job] === null
+              ? {}
+              : { [AGQ_OUTPUT_KEY]: outputs[job] },
+        },
+      ]),
+    );
+  const aggregate = (needs) => {
+    const dir = join(root, `aggregate-${(sequence += 1)}`);
+    const u = cli(["--ag-q-unpack-needs", dir], {
+      LVK_AG_Q_NEEDS: JSON.stringify(needs),
+    });
+    const a = cli(
+      [
+        "--ag-q",
+        dir,
+        "--expect-sha",
+        expected.sha,
+        "--expect-tree",
+        expected.tree,
+        "--expect-run",
+        expected.runId,
+        "--expect-attempt",
+        expected.attempt,
+      ],
+      { GITHUB_ACTIONS: "true" },
+    );
+    const m = (a.stdout ?? "").match(
+      /ag-q state-1 al0-infrastructure=(\S+)(?: \(([^)]*)\))?/,
+    );
+    return {
+      unpack: u.status,
+      status: a.status,
+      al0: m ? m[1] : "none",
+      codes: m && m[2] ? m[2] : "",
+    };
+  };
+  const rejectedWith = (result, code) =>
+    result.unpack === 0 &&
+    result.status === 1 &&
+    result.al0 === "FAILED" &&
+    new RegExp(`(?:^| )${code}=\\d+`).test(result.codes);
+  const clone = (list) => list.map((r) => ({ ...r }));
+
+  const vectors = [
+    [
+      "T01",
+      "valid-round-trip",
+      () => {
+        const packed = packAll(clone(valid));
+        const result = aggregate(needsOf(packed.outputs));
+        return (
+          packed.ok &&
+          result.unpack === 0 &&
+          result.status === 0 &&
+          result.al0 === "VALIDATED"
+        );
+      },
+    ],
+    [
+      "T02",
+      "pack-rejects-malformed",
+      () => {
+        // Complete valid evidence plus one malformed row in one producer.
+        const list = clone(valid).filter(
+          (r) => r.job === "windows-qualification",
+        );
+        const p = pack(
+          writeProducer(list, {
+            "windows-e6q.jsonl": '{"schema":"lvk-ag-q-evidence/1",\n',
+          }),
+        );
+        if (
+          !(
+            p.status === 1 &&
+            p.packed === null &&
+            /ag-q pack rejected: malformed=1\b/.test(p.stderr)
+          )
+        ) {
+          return false;
+        }
+        // The producer job therefore fails without an output: rejected.
+        const others = packAll(
+          clone(valid).filter((r) => r.job !== "windows-qualification"),
+        );
+        const result = aggregate(
+          needsOf(
+            { ...others.outputs, "windows-qualification": null },
+            { ...allSuccess, "windows-qualification": "failure" },
+          ),
+        );
+        return rejectedWith(result, "producer-not-success");
+      },
+    ],
+    [
+      "T03",
+      "pack-rejects-only-malformed",
+      () => {
+        const dir = writeProducer([], {
+          "windows-e6q.jsonl": "not json\n[1,2]\n",
+        });
+        const p = pack(dir);
+        return (
+          p.status === 1 &&
+          p.packed === null &&
+          /ag-q pack rejected: malformed=2\b/.test(p.stderr)
+        );
+      },
+    ],
+    [
+      "T04",
+      "undecodable-output-rejected",
+      () => {
+        const packed = packAll(clone(valid));
+        const truncated = packed.outputs["windows-cleanup"];
+        const result = aggregate(
+          needsOf({
+            ...packed.outputs,
+            "windows-qualification": "%%not-base64%%",
+            "windows-cleanup":
+              typeof truncated === "string"
+                ? truncated.slice(0, truncated.length - 8)
+                : truncated,
+          }),
+        );
+        return rejectedWith(result, "transport-malformed");
+      },
+    ],
+    [
+      "T05",
+      "decoded-malformed-row-rejected",
+      () => {
+        // A damaged row inside an otherwise decodable output (bypassing the
+        // producer check) still reaches --ag-q and is rejected there.
+        const packed = packAll(clone(valid));
+        const list = clone(valid).filter(
+          (r) => r.job === "windows-qualification",
+        );
+        const text = `${list.map((r) => JSON.stringify(r)).join("\n")}\n{"schema":`;
+        const damaged = gzipSync(Buffer.from(text, "utf8")).toString("base64");
+        const result = aggregate(
+          needsOf({ ...packed.outputs, "windows-qualification": damaged }),
+        );
+        return rejectedWith(result, "malformed");
+      },
+    ],
+    [
+      "T06",
+      "missing-output-rejected",
+      () => {
+        const packed = packAll(clone(valid));
+        const empty = pack(writeProducer([]));
+        const result = aggregate(
+          needsOf({ ...packed.outputs, "pose-lane-worker": null }),
+        );
+        return (
+          empty.status === 1 &&
+          empty.packed === null &&
+          /no evidence records/.test(empty.stderr) &&
+          rejectedWith(result, "missing")
+        );
+      },
+    ],
+    [
+      "T07",
+      "duplicate-and-stale-rejected",
+      () => {
+        const records = clone(valid);
+        const twice = records.find((r) => r.suite === "windows-e6q");
+        const duplicated = aggregate(
+          needsOf(packAll([...records, { ...twice }]).outputs),
+        );
+        const stale = clone(valid);
+        stale.find((r) => r.suite === "v1-golden").sha = "c".repeat(40);
+        const staleResult = aggregate(needsOf(packAll(stale).outputs));
+        return (
+          rejectedWith(duplicated, "duplicate") &&
+          rejectedWith(staleResult, "stale-sha")
+        );
+      },
+    ],
+    [
+      "T08",
+      "failed-producer-rejected",
+      () => {
+        const packed = packAll(clone(valid));
+        const result = aggregate(
+          needsOf(packed.outputs, {
+            ...allSuccess,
+            "multi-region-coordinator": "failure",
+          }),
+        );
+        return rejectedWith(result, "producer-not-success");
+      },
+    ],
+    [
+      "T09",
+      "pack-rejects-missing-directory",
+      () => {
+        const p = pack(join(root, "never-created"));
+        return (
+          p.status === 1 &&
+          p.packed === null &&
+          /the evidence directory is missing/.test(p.stderr)
+        );
+      },
+    ],
+  ];
+  let failures = 0;
+  try {
+    for (const [id, name, run] of vectors) {
+      const ok = run();
+      if (!ok) failures += 1;
+      console.log(
+        `${PREFIX} ag-q-transport ${id} ${name} ${ok ? "ok" : "FAILED"}`,
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  if (vectors.length !== TRANSPORT_VECTOR_COUNT) failures += 1;
+  return failures;
 }
 
 const args = process.argv.slice(2);
@@ -2044,6 +2794,38 @@ if (args[0] === "--list-mutations") {
   for (const [id, property] of Object.entries(E6Q_COORDINATOR_CONTROLS)) {
     console.log(`${id} runtime=test-53 (${property})`);
   }
+  for (const [id, m] of Object.entries(GOLDEN_MUTATIONS)) {
+    console.log(`${id} runtime=${m.detector} (${m.property})`);
+  }
+  for (const [id, m] of Object.entries(TRANSPORT_MUTATIONS)) {
+    console.log(`${id} self-test=${m.detector} (${m.property})`);
+  }
+  process.exit(0);
+}
+if (args[0] === "--apply-golden-mutation") {
+  const mutation = GOLDEN_MUTATIONS[args[1]];
+  if (!mutation) fail(`unknown golden mutation ${args[1]}`);
+  applyEdits(args[1], mutation.edits, args[2]);
+  console.log(
+    `${PREFIX} applied mutation ${args[1]} (${mutation.property}) to the isolated tree`,
+  );
+  process.exit(0);
+}
+if (args[0] === "--expect-golden-detected") {
+  expectGoldenDetected(args[1], args[2]);
+  process.exit(0);
+}
+if (args[0] === "--apply-transport-mutation") {
+  const mutation = TRANSPORT_MUTATIONS[args[1]];
+  if (!mutation) fail(`unknown transport mutation ${args[1]}`);
+  applyEdits(args[1], mutation.edits, args[2]);
+  console.log(
+    `${PREFIX} applied mutation ${args[1]} (${mutation.property}) to the isolated tree`,
+  );
+  process.exit(0);
+}
+if (args[0] === "--expect-transport-detected") {
+  expectTransportDetected(args[1], args[2]);
   process.exit(0);
 }
 if (args[0] === "--apply-prerequisite-mutation") {

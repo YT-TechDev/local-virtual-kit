@@ -1379,7 +1379,50 @@ Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-
   - AG-Q record faults: the self-test vectors.
 - Guards widened only to name the OpenCV recovery smoke target for the integrated cases: PW01/PW04, the region model, and the Pose envelope. The guard checks themselves are unchanged.
 
-### 20.5 Not established here
+### 20.5 E6-QW-A-R2: evidence transport integrity and the v1 golden
+
+F01, the AG-Q evidence transport, fails closed end to end:
+
+- `--ag-q-pack` rejects any malformed or non-object row, a missing directory, or an empty one. It writes no output line and fails the step, so the producer job cannot succeed. Rows are never dropped.
+- `--ag-q-unpack-needs` writes every decoded row exactly as received. An output that is not strict base64 or not a complete gzip stream is listed in `transport.json`.
+- `--ag-q` rejects:
+  - listed outputs (`transport-malformed`);
+  - a missing `transport.json` when a needs context is present;
+  - malformed rows (`malformed`).
+- `--ag-q-self-test` runs the real pack, unpack, and aggregate CLI in temporary directories (`ag-q-transport` T01–T09):
+  - a valid round trip;
+  - malformed-row and malformed-only producers;
+  - damaged packed output;
+  - a decoded malformed row;
+  - missing output and missing directory;
+  - duplicate and stale rows;
+  - a failed producer.
+
+F02, the MotionFrame v1 golden:
+
+- FLAG-OFF and V1-GOLDEN are independent obligations. FLAG-OFF is only the baseline/candidate differential. V1-GOLDEN is only the `v1-golden` suite. The aggregation rejects a manifest that lets either satisfy the other.
+- `lvk-tracking-backend-result-timeout-recovery-smoke --windows-e6q-golden` runs each case in its own process. Each case runs two arm processes and compares their raw stdout bytes:
+  - Face-only: `main.cpp`'s frame-helper loop (prepare, track, `writeMotionFrameJson(std::cout)`, flush), uncontained.
+  - Multi-region: `runMultiRegionCoordinator` under a Contained decision, with the same `MediaPipeFaceLandmarkerHelperTrackingBackend` configuration authorized by the decision, the production capture owner (`createPreparedCoordinatorCapture`), the real E5 Pose worker, and `std::cout`.
+- Both arms read the same deterministic camera:
+  - BGR24 pixels, timestamps `5000000 + 16 * i`, 30 frames at 50 ms pacing;
+  - the same self-exec Face child, whose results depend only on the frame position and the payload checksum (one lost frame).
+- Cases:
+  - `golden-pose-available`;
+  - `golden-pose-ordinary-failure` (the Pose child exits before READY);
+  - `golden-pose-varying` (Pose observations differ per request while the Face inputs stay identical).
+- Assertions (stderr IDs): G-RUN, G-COUNT, G-ORDER, G-COMPLETE, G-V1, G-PRIVATE, G-FACE, G-POSE, G-BYTES. Nothing is normalized; timestamps are controlled at the camera.
+- Scope: the production multi-region route exists only with OpenCV (`runDevMultiRegion` refuses without it). The golden runs in the OpenCV build. An OpenCV-off build is not applicable, never passed (MA-S11, requirement V1-GOLDEN-SCOPE).
+- Containment compromise is outside golden equivalence. LP-INT suppression keeps its own tests.
+
+Negative controls added:
+
+- MA17 (byte comparison weakened) and MA18 (OpenCV-off route no longer refuses): MA-S11.
+- MG01–MG04 (coordinator copy publishes a changed v1 value, a private `upperBody` field, swapped frames, or a dropped frame): detected by G-BYTES, G-PRIVATE, G-ORDER, and G-COUNT in `golden-pose-available`.
+- MT01 (the original malformed-row discard in pack) and MT02 (an undecodable output silently dropped by unpack): the copy's own self-test fails T02 (with T03) or T04, and nothing else.
+- AG-Q self-test V28–V30: missing golden evidence, flag-off evidence reused as golden (manifest), and differential evidence labeled as golden.
+
+### 20.6 Not established here
 
 - Actual camera, MediaPipe, OBS, Electron GUI, and hardware: not exercised.
 - Windows 10 10240, Server 2016, a Windows 11 client in CI, a predecessor OS, and the minimum-OS manifest and compat probes: NOT RUN. Activation qualification is BLOCKED.
