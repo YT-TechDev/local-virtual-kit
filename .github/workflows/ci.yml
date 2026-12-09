@@ -271,7 +271,8 @@ jobs:
             lvk-helper-message-parse-smoke lvk-helper-frame-packet-smoke \
             lvk-helper-frame-transport-smoke lvk-helper-cleanup-lane-smoke \
             lvk-helper-process-supervision-smoke lvk-helper-pose-envelope-smoke \
-            lvk-helper-pose-session-smoke lvk-helper-containment-setup-smoke
+            lvk-helper-pose-session-smoke lvk-helper-containment-setup-smoke \
+            lvk-windows-prerequisite-smoke
 
       - name: Tracker output, capabilities, and MotionFrame compatibility
         run: |
@@ -299,3 +300,11 @@ jobs:
 
       - name: Production AL-0 rejection
         run: node tools/check-multi-region-activation.mjs "$LVK_NATIVE_BIN/lvk-tracker-core.exe"
+
+      # E6-QW-B1 (AL-0): deterministic regression only. This runner is a
+      # Windows Server, which the predicate rejects; nothing here is Windows
+      # client qualification evidence (that is collected by Native CI).
+      - name: Windows prerequisite policy and AG-Q evaluator
+        run: |
+          "$LVK_NATIVE_BIN/lvk-windows-prerequisite-smoke.exe"
+          node tools/check-multi-region-activation.mjs --ag-q-self-test
