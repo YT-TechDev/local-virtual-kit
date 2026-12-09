@@ -981,6 +981,8 @@ jobs:
       LVK_AG_Q_PROFILE: github-windows-latest
       LVK_TEST_PYTHON: python
       LVK_VCPKG_COMMIT: 58613d018f126ccaa9dac9a02b11142cb0f4f4ea
+      LVK_VCPKG_TRIPLET: x64-windows
+      LVK_VCPKG_PORT: opencv4
       LVK_MAIN_BASELINE: bd48356232dc0394b43085a60e9d4c36dd3f3dbc
     outputs:
       ag-q-windows: ${{ steps.ag-q.outputs.windows }}
@@ -991,7 +993,8 @@ jobs:
           set -euo pipefail
           node tools/check-multi-region-activation.mjs --static
           node tools/check-multi-region-activation.mjs --ag-q-exec ag-q-self-test --case self-test --evidence synthetic-vector -- node tools/check-multi-region-activation.mjs --ag-q-self-test
-      - name: Pinned vcpkg and OpenCV (approved toolchain)
+      - name: Bootstrap pinned vcpkg and identify dependency ABIs
+        id: vcpkg-cache-inputs
         run: |
           set -euo pipefail
           root="$(cygpath -m "$RUNNER_TEMP")/lvk-vcpkg"
@@ -1000,8 +1003,31 @@ jobs:
           git -C "$root" checkout -q FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = "$LVK_VCPKG_COMMIT"
           "$root/bootstrap-vcpkg.bat" -disableMetrics
-          "$root/vcpkg.exe" install opencv4:x64-windows
-          "$root/vcpkg.exe" list opencv4
+          # This local dry run exports the resolved package ABIs, including
+          # vcpkg's own compiler and toolchain detection, without using a feed.
+          abi_config="$root/cache-abis.config"
+          "$root/vcpkg.exe" install "$LVK_VCPKG_PORT:$LVK_VCPKG_TRIPLET" --dry-run "--x-write-nuget-packages-config=$abi_config"
+          grep -E '^#COMPILER_(HASH|CXX_(ID|VERSION|PATH))#' "$root/buildtrees/detect_compiler/stdout-$LVK_VCPKG_TRIPLET.log"
+          abi_hash=$(sha256sum "$abi_config" | cut -d ' ' -f 1)
+          archives="$(cygpath -m "$RUNNER_TEMP")/lvk-vcpkg-binary-archives"
+          mkdir -p "$archives"
+          echo "path=$archives" >> "$GITHUB_OUTPUT"
+          echo "Runner image: ${ImageOS:?} ${ImageVersion:?} ($RUNNER_ARCH)"
+          echo "key=lvk-vcpkg-archives-v1-$RUNNER_OS-$RUNNER_ARCH-$ImageOS-$ImageVersion-$LVK_VCPKG_COMMIT-$LVK_VCPKG_TRIPLET-$LVK_VCPKG_PORT-default-$abi_hash" >> "$GITHUB_OUTPUT"
+      - name: Cache vcpkg dependency archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ steps.vcpkg-cache-inputs.outputs.path }}
+          key: ${{ steps.vcpkg-cache-inputs.outputs.key }}
+      - name: Pinned vcpkg and OpenCV (approved toolchain)
+        env:
+          LVK_VCPKG_ARCHIVES: ${{ steps.vcpkg-cache-inputs.outputs.path }}
+        run: |
+          set -euo pipefail
+          root="$(cygpath -m "$RUNNER_TEMP")/lvk-vcpkg"
+          export VCPKG_BINARY_SOURCES="clear;files,$LVK_VCPKG_ARCHIVES,readwrite"
+          "$root/vcpkg.exe" install "$LVK_VCPKG_PORT:$LVK_VCPKG_TRIPLET"
+          "$root/vcpkg.exe" list "$LVK_VCPKG_PORT"
           echo "LVK_OPENCV_TOOLCHAIN=$root/scripts/buildsystems/vcpkg.cmake" >> "$GITHUB_ENV"
       - name: Build (OpenCV off and OpenCV on, separate build directories)
         run: |
