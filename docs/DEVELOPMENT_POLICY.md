@@ -61,6 +61,11 @@ During editing:
 
 Run available checks only. Do not claim success for commands that were not run.
 
+- Daily CI provides build and regression feedback on pull requests to `main` and pushes to `main`.
+- Run targeted detailed native validation when a change affects the behavior it covers. Changes to Core lifecycle, containment, privacy, IPC, concurrency, or public contracts require relevant focused validation.
+- Platform activation and release decisions require the complete applicable qualification evidence. Daily CI success does not replace any required qualification evidence.
+- Reserve proofs of concept for material technical uncertainty, substantial Core changes, or release preparation. Independent audits and exhaustive campaigns are outside routine development.
+
 For documentation-only changes, `pnpm format:check` is the minimum expected check unless the task says otherwise. Runtime and hardware checks may be marked not run when they are outside the change scope.
 
 Local/manual validation claims require real local evidence. Do not claim OBS Browser Source, webcam/OpenCV, Electron GUI, OS camera permission, or native hardware validation from Codex Cloud, headless CI, or a machine without the required GUI, camera, permissions, native build, and application under test. Use `docs/LOCAL_RUNTIME_CHECKLIST.md` for local runtime evidence, `docs/OBS_BROWSER_SOURCE_GUIDE.md` for OBS Browser Source validation, and `docs/TRACKING_BACKEND_EVALUATION.md` for diagnostics evidence and backend evaluation notes.
