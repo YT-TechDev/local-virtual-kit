@@ -1,0 +1,814 @@
+{
+  "schema": "lvk-ag-q-windows-manifest/1",
+  "notes": "E6-QW-A (AL-0). Hand-authored: every requirement, producer job, suite, case, and evidence type below is written from the Phase C-R2 / D-R2 test lists and the checkers' case tables, never generated from emitted test IDs. tools/check-multi-region-activation.mjs --ag-q validates emitted evidence against it.",
+  "platform": "win32",
+  "hostedProfile": "github-windows-latest",
+  "evidenceTypes": {
+    "os-runtime": "a real process, Job Object, pipe, or thread on the runner (test seams may inject faults)",
+    "synthetic-vector": "a scripted or simulated input (simulated platform, scripted clock, predicate vector); never an OS observation",
+    "static": "a structural source check",
+    "actual-os-observation": "the RtlGetVersion observation of the runner's own OS",
+    "actual-compat-probe": "the RtlGetVersion observation of a child under a compatibility layer",
+    "actual-manifest-probe": "the embedded-manifest and legacy GetVersionExW contrast of the runner's OS",
+    "integrated": "the real backend, coordinator, worker, and contained helpers in one process",
+    "integrated-harness": "an external harness owning exact handles of a contained process tree",
+    "differential": "byte comparison against the main baseline build",
+    "negative-control": "an intended-assertion detection of a mutation applied to an isolated copy"
+  },
+  "requirements": {
+    "W01": "default None policy; WindowsJobObject never implicit",
+    "W02": "Job holder preparation and ownership",
+    "W03": "setup failures fail closed",
+    "W04": "JOB_LIST + HANDLE_LIST attribute list",
+    "W05": "assignment at creation",
+    "W06": "IsProcessInJob verification failure ownership",
+    "W07": "no durable fallback or downgrade",
+    "W08": "concurrent isolation",
+    "W09": "concurrent failure isolation",
+    "W10": "parent termination closes the Job",
+    "W11": "startup interruption and the CreateProcess campaign",
+    "W12": "nested host Job",
+    "W13": "closed policy enum and guards (WS01; posix-launch S10/S11/S19)",
+    "W14": "AL-0 dormancy (WS07)",
+    "DV01": "deadline vector 01",
+    "DV02": "deadline vector 02",
+    "DV03": "deadline vector 03",
+    "DV04": "deadline vector 04",
+    "DV05": "deadline vector 05",
+    "DV06": "deadline vector 06",
+    "DV07": "deadline vector 07",
+    "DV08": "deadline vector 08",
+    "DV09": "deadline vector 09",
+    "DV10": "verdict accounting 10",
+    "DV11": "verdict accounting 11",
+    "DV12": "direct containment-verdict accounting (report self-test)",
+    "C01": "legacy selection",
+    "C02": "contained selection",
+    "C03": "containment unavailable",
+    "C04": "Linux contained selection (simulated on Windows)",
+    "C05": "unqualified or unsupported platform",
+    "C06": "prerequisite not met",
+    "C07": "immutable decision",
+    "C08": "owned startup boundary",
+    "C09": "policy propagation",
+    "C10": "launch failure fails closed",
+    "C11": "default preserved",
+    "C12": "AL-0 dormancy of the selection (CS05)",
+    "E2": "durable helper cleanup lanes (cleanup-lane smoke)",
+    "E5": "the Pose lane worker qualification cases",
+    "T-R2-05-1": "mailbox",
+    "T-R2-05-2": "mailbox replacement",
+    "T-R2-05-3": "stop before dispatch",
+    "T-R2-05-4": "publish after stop",
+    "T-R2-05-5": "publication expiry",
+    "T-R2-05-6": "cleanup unknown",
+    "T-R2-05-7": "slot linearization",
+    "E6-D": "the multi-region coordinator qualification cases",
+    "T-R2-01-1": "startup interruption (component)",
+    "T-R2-01-2": "parent termination (component)",
+    "T-R2-01-3": "OD-17 transition: decision before any launch",
+    "T-R2-01-4": "Pose not-in-job with confirmed release: ordinary failure, Face continues (integrated)",
+    "T-R2-01-5": "#589 replacement: gen-2 blocking in the exact Job, external parent kill, one 2 s deadline",
+    "T-R2-01-6": "parent termination with live children (component)",
+    "T-R2-01-7": "JobListFailure on gen-2: no CreateProcess, recovery-failed line, Lost, budget once",
+    "T-R2-01-8": "CreateProcess campaign",
+    "T-R2-02-1": "the frame-transport smoke passes unchanged (Windows)",
+    "C-N01": "not-in-job with unresolved cleanup is never an ordinary failure",
+    "C-N03": "timed join clock and fast-exit edges",
+    "C-N04": "stop, dispatch, and publication linearization agree",
+    "D-50": "activation before platform qualification: one line, exit 1, no helper, no camera",
+    "D-52": "unverified membership x release outcome classification",
+    "D-53": "containment failure during the #589 replacement",
+    "D-54": "ordinary terminal failure followed by the integrity failure",
+    "D-61": "integrity store at the six write-cycle positions",
+    "D-64": "AG-Q: a qualified set without its AG-C test list fails the checker",
+    "CHK-C0": "shutdown checkpoint C0",
+    "CHK-C1": "shutdown checkpoint C1",
+    "CHK-C2": "shutdown checkpoint C2",
+    "CHK-C3": "shutdown checkpoint C3",
+    "CHK-C4": "shutdown checkpoint C4 (exit admission or the ownership hold)",
+    "PRQ-PREDICATE": "the RtlGetVersion predicate: structure, faults, boundaries, rejections, production entry",
+    "PRQ-HOSTED": "the predicate on the hosted runner's actual OS",
+    "PRQ-PROBES-HOSTED": "compat-layer and manifest probes on the hosted runner",
+    "NESTED-HOST": "a contained tree inside an outer host Job",
+    "FLAG-OFF": "flag-off differential: candidate Face-only MotionFrame v1 output raw-equal to the main baseline (OpenCV off and on); never evidence for V1-GOLDEN",
+    "V1-GOLDEN": "MotionFrame v1 golden: Face-only and multi-region executions of the same Face route under controlled identical inputs publish byte-identical public v1 output (Pose available, ordinary Pose failure, differing Pose observations); no private Pose data, no v2",
+    "V1-GOLDEN-SCOPE": "the production multi-region route exists only with OpenCV (main.cpp refuses without it): the golden comparison runs in the OpenCV build and is not applicable, never passed, in an OpenCV-off build",
+    "AL0-GATE": "the production activation gate denies on every host (AL-0)",
+    "AGQ-REJECTIONS": "the aggregator rejects missing, unexpected, duplicated, skipped, failed, cancelled, stale, mismatched, and falsely classified evidence",
+    "NEG-CONTROLS": "E6-QW-A negative controls detected by their intended assertions",
+    "AGQ-TRANSPORT": "AG-Q evidence transport fails closed: malformed or absent producer evidence is never packed, damaged packed output is rejected, and no row is dropped between producer and aggregation"
+  },
+  "observationRequired": [
+    "W06",
+    "W10",
+    "W12",
+    "T-R2-01-4",
+    "T-R2-01-5",
+    "T-R2-01-7",
+    "D-53",
+    "D-54",
+    "PRQ-HOSTED",
+    "PRQ-PROBES-HOSTED",
+    "NESTED-HOST",
+    "C05",
+    "C06",
+    "V1-GOLDEN"
+  ],
+  "suites": {
+    "windows-job": {
+      "job": "windows-job-containment",
+      "parser": "windows-job",
+      "cases": {
+        "default-policy": { "req": ["W01"], "evidence": "os-runtime" },
+        "job-holder": { "req": ["W02"], "evidence": "os-runtime" },
+        "setup-concurrent": { "req": ["W02", "W03"], "evidence": "os-runtime" },
+        "setup-create-failure": { "req": ["W03"], "evidence": "os-runtime" },
+        "setup-limit-failure": { "req": ["W03"], "evidence": "os-runtime" },
+        "setup-unavailable": {
+          "req": ["W03", "W14"],
+          "evidence": "os-runtime"
+        },
+        "attribute-list": { "req": ["W04"], "evidence": "os-runtime" },
+        "assignment": { "req": ["W05"], "evidence": "os-runtime" },
+        "verification-failure": {
+          "req": ["W06", "T-R2-01-4"],
+          "evidence": "os-runtime"
+        },
+        "durable-fallback": { "req": ["W07"], "evidence": "os-runtime" },
+        "concurrent-isolation": { "req": ["W08"], "evidence": "os-runtime" },
+        "concurrent-failure-isolation": {
+          "req": ["W09"],
+          "evidence": "os-runtime"
+        },
+        "parent-termination": {
+          "req": ["W10", "T-R2-01-2", "T-R2-01-6"],
+          "evidence": "os-runtime"
+        },
+        "startup-interruption": {
+          "req": ["W11", "T-R2-01-1"],
+          "evidence": "os-runtime"
+        },
+        "createprocess-campaign": {
+          "req": ["W11", "T-R2-01-8"],
+          "evidence": "os-runtime"
+        },
+        "host-job": { "req": ["W12", "NESTED-HOST"], "evidence": "os-runtime" },
+        "observation-verdict": {
+          "req": [
+            "DV01",
+            "DV02",
+            "DV03",
+            "DV04",
+            "DV05",
+            "DV06",
+            "DV07",
+            "DV08",
+            "DV09",
+            "DV10",
+            "DV11"
+          ],
+          "evidence": "synthetic-vector"
+        }
+      }
+    },
+    "windows-job-report": {
+      "job": "windows-job-containment",
+      "parser": "single",
+      "cases": {
+        "report-self-test": { "req": ["DV12"], "evidence": "synthetic-vector" }
+      }
+    },
+    "windows-job-static": {
+      "job": "windows-job-containment",
+      "parser": "static",
+      "cases": {
+        "WS01": { "req": ["W13"], "evidence": "static" },
+        "WS02": { "req": ["W02"], "evidence": "static" },
+        "WS03": { "req": ["W02"], "evidence": "static" },
+        "WS04": { "req": ["W04", "W06"], "evidence": "static" },
+        "WS05": { "req": ["W07"], "evidence": "static" },
+        "WS06": { "req": ["W06"], "evidence": "static" },
+        "WS07": { "req": ["W14"], "evidence": "static" },
+        "WS08": { "req": ["W14"], "evidence": "static" },
+        "WS09": { "req": ["W13"], "evidence": "static" }
+      }
+    },
+    "posix-launch-static": {
+      "job": "windows-cleanup",
+      "parser": "static",
+      "cases": {
+        "S01": { "req": [], "evidence": "static" },
+        "S02": { "req": [], "evidence": "static" },
+        "S03": { "req": [], "evidence": "static" },
+        "S04": { "req": [], "evidence": "static" },
+        "S05": { "req": [], "evidence": "static" },
+        "S06": { "req": [], "evidence": "static" },
+        "S07": { "req": [], "evidence": "static" },
+        "S08": { "req": [], "evidence": "static" },
+        "S09": { "req": [], "evidence": "static" },
+        "S10": { "req": ["W13"], "evidence": "static" },
+        "S11": { "req": ["W13"], "evidence": "static" },
+        "S12": { "req": [], "evidence": "static" },
+        "S13": { "req": [], "evidence": "static" },
+        "S14": { "req": [], "evidence": "static" },
+        "S15": { "req": [], "evidence": "static" },
+        "S16": { "req": [], "evidence": "static" },
+        "S17": { "req": [], "evidence": "static" },
+        "S18": { "req": [], "evidence": "static" },
+        "S19": { "req": ["W13"], "evidence": "static" },
+        "S20": { "req": [], "evidence": "static" }
+      }
+    },
+    "cleanup-lane": {
+      "job": "windows-cleanup",
+      "parser": "single",
+      "cases": { "cleanup-lane": { "req": ["E2"], "evidence": "os-runtime" } }
+    },
+    "frame-transport": {
+      "job": "windows-cleanup",
+      "parser": "single",
+      "cases": {
+        "frame-transport": { "req": ["T-R2-02-1"], "evidence": "os-runtime" }
+      }
+    },
+    "containment-setup": {
+      "job": "containment-selection",
+      "parser": "containment-setup",
+      "cases": {
+        "R01": { "req": ["C01"], "evidence": "os-runtime" },
+        "R02": { "req": ["C01"], "evidence": "os-runtime" },
+        "R03": { "req": ["C01"], "evidence": "synthetic-vector" },
+        "R04": { "req": ["C02"], "evidence": "os-runtime" },
+        "R05": { "req": ["C05"], "evidence": "os-runtime" },
+        "R06": { "req": ["C05"], "evidence": "os-runtime" },
+        "R07": { "req": ["C06"], "evidence": "os-runtime" },
+        "R08": { "req": ["C03"], "evidence": "os-runtime" },
+        "R09": { "req": ["C03"], "evidence": "os-runtime" },
+        "R10": { "req": ["C05"], "evidence": "synthetic-vector" },
+        "R11": { "req": ["C06"], "evidence": "synthetic-vector" },
+        "R12": { "req": ["C02", "C05"], "evidence": "synthetic-vector" },
+        "R13": { "req": ["C05"], "evidence": "synthetic-vector" },
+        "R14": { "req": ["C06"], "evidence": "synthetic-vector" },
+        "R15": { "req": ["C04", "C05"], "evidence": "synthetic-vector" },
+        "R16": { "req": ["C05"], "evidence": "synthetic-vector" },
+        "R17": { "req": ["C05"], "evidence": "synthetic-vector" },
+        "R18": { "req": ["C05"], "evidence": "synthetic-vector" },
+        "B01": { "req": ["C08", "D-50"], "evidence": "os-runtime" },
+        "B02": { "req": ["C08"], "evidence": "synthetic-vector" },
+        "B03": { "req": ["C08", "D-50"], "evidence": "os-runtime" },
+        "B04": { "req": ["C08", "T-R2-01-3"], "evidence": "os-runtime" },
+        "B05": { "req": ["C08"], "evidence": "os-runtime" },
+        "B06": { "req": ["C08"], "evidence": "os-runtime" },
+        "I01": { "req": ["C07"], "evidence": "os-runtime" },
+        "I02": { "req": ["C07"], "evidence": "os-runtime" },
+        "I03": { "req": ["C07"], "evidence": "os-runtime" },
+        "I04": { "req": ["C07"], "evidence": "os-runtime" },
+        "P01": { "req": ["C09"], "evidence": "os-runtime" },
+        "F01": { "req": ["C10"], "evidence": "os-runtime" },
+        "D01": { "req": ["C11"], "evidence": "os-runtime" },
+        "A01": { "req": ["C01"], "evidence": "os-runtime" }
+      }
+    },
+    "containment-setup-static": {
+      "job": "containment-selection",
+      "parser": "static",
+      "cases": {
+        "CS01": { "req": ["C07"], "evidence": "static" },
+        "CS02": { "req": ["C08"], "evidence": "static" },
+        "CS03": { "req": ["C07"], "evidence": "static" },
+        "CS04": { "req": ["C08"], "evidence": "static" },
+        "CS05": { "req": ["C12"], "evidence": "static" },
+        "CS06": { "req": ["C12"], "evidence": "static" },
+        "CS07": { "req": ["C12"], "evidence": "static" }
+      }
+    },
+    "pose-lane-worker": {
+      "job": "pose-lane-worker",
+      "parser": "cases",
+      "cases": {
+        "mailbox": {
+          "req": ["E5", "T-R2-05-1", "T-R2-05-2"],
+          "evidence": "os-runtime"
+        },
+        "slot": {
+          "req": [
+            "E5",
+            "T-R2-05-4",
+            "T-R2-05-5",
+            "T-R2-05-6",
+            "T-R2-05-7",
+            "C-N04"
+          ],
+          "evidence": "os-runtime"
+        },
+        "lifecycle": { "req": ["E5"], "evidence": "os-runtime" },
+        "stop-before-dispatch": {
+          "req": ["E5", "T-R2-05-3"],
+          "evidence": "os-runtime"
+        },
+        "publish-after-stop": {
+          "req": ["E5", "T-R2-05-4"],
+          "evidence": "os-runtime"
+        },
+        "publication-expiry": {
+          "req": ["E5", "T-R2-05-5", "C-N04"],
+          "evidence": "os-runtime"
+        },
+        "cleanup-unknown": {
+          "req": ["E5", "T-R2-05-6"],
+          "evidence": "os-runtime"
+        },
+        "launch-failure": { "req": ["E5"], "evidence": "os-runtime" },
+        "exchange-failure": { "req": ["E5"], "evidence": "os-runtime" },
+        "completion-termination": { "req": ["E5"], "evidence": "os-runtime" },
+        "frame-lifetime": { "req": ["E5"], "evidence": "os-runtime" },
+        "grid": { "req": ["E5"], "evidence": "os-runtime" },
+        "saturation": { "req": ["E5"], "evidence": "os-runtime" },
+        "face-pose-isolation": { "req": ["E5"], "evidence": "os-runtime" },
+        "stop-ignored": { "req": ["E5"], "evidence": "os-runtime" },
+        "join-error": { "req": ["E5"], "evidence": "os-runtime" },
+        "destroy-unconfirmed": { "req": ["E5"], "evidence": "os-runtime" },
+        "destroy-confirmed": { "req": ["E5"], "evidence": "os-runtime" },
+        "exchange-failure-pending": { "req": ["E5"], "evidence": "os-runtime" },
+        "containment-legacy": { "req": ["E5"], "evidence": "os-runtime" },
+        "containment-rejected": { "req": ["E5"], "evidence": "os-runtime" },
+        "containment-route": { "req": ["E5"], "evidence": "os-runtime" }
+      }
+    },
+    "pose-lane-worker-static": {
+      "job": "pose-lane-worker",
+      "parser": "static",
+      "cases": {
+        "PW01": { "req": ["E5"], "evidence": "static" },
+        "PW02": { "req": ["E5"], "evidence": "static" },
+        "PW03": { "req": ["E5"], "evidence": "static" },
+        "PW04": { "req": ["E5"], "evidence": "static" },
+        "PW05": { "req": ["E5"], "evidence": "static" },
+        "PW06": { "req": ["C-N04"], "evidence": "static" },
+        "PW07": { "req": ["E5"], "evidence": "static" },
+        "PW08": { "req": ["E5"], "evidence": "static" }
+      }
+    },
+    "multi-region-coordinator": {
+      "job": "multi-region-coordinator",
+      "parser": "cases",
+      "notApplicable": [
+        "class-unverified-unknown",
+        "class-ready-fail-unknown",
+        "class-descriptor-unverified",
+        "class-ready-pending-admission",
+        "face-retained-compromise",
+        "class-ready-exception-unresolved",
+        "face-start-exception-compromise",
+        "pose-start-exception-compromise"
+      ],
+      "cases": {
+        "activation": {
+          "req": ["E6-D", "T-R2-01-3", "AL0-GATE"],
+          "evidence": "os-runtime"
+        },
+        "ee-admission": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "class-verified": { "req": ["E6-D", "D-52"], "evidence": "os-runtime" },
+        "class-not-contained": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "class-before-child": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "class-unverified-released": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "class-unverified-unresolved": {
+          "req": ["E6-D", "D-52", "D-54", "C-N01"],
+          "evidence": "os-runtime"
+        },
+        "class-ready-eof-no-ready": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "class-ready-verified": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "class-ready-fail-released": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "class-ready-fail-unresolved": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "face-start-compromise": {
+          "req": ["E6-D", "D-53", "C-N01"],
+          "evidence": "os-runtime"
+        },
+        "face-ready-unresolved": {
+          "req": ["E6-D", "D-53"],
+          "evidence": "os-runtime"
+        },
+        "pose-ready-unresolved": {
+          "req": ["E6-D", "D-53"],
+          "evidence": "os-runtime"
+        },
+        "replacement-ready-unresolved": {
+          "req": ["E6-D", "D-53", "T-R2-01-7"],
+          "evidence": "os-runtime"
+        },
+        "class-ready-exception-released": {
+          "req": ["E6-D", "D-52"],
+          "evidence": "os-runtime"
+        },
+        "face-start-exception-ordinary": {
+          "req": ["E6-D"],
+          "evidence": "os-runtime"
+        },
+        "pose-start-exception-ordinary": {
+          "req": ["E6-D"],
+          "evidence": "os-runtime"
+        },
+        "startup-order": {
+          "req": [
+            "E6-D",
+            "D-50",
+            "CHK-C0",
+            "CHK-C1",
+            "CHK-C2",
+            "CHK-C3",
+            "CHK-C4"
+          ],
+          "evidence": "os-runtime"
+        },
+        "face-start-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "camera-start-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "capture-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "pose-ordinary-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "pose-not-in-job": {
+          "req": ["E6-D", "T-R2-01-4"],
+          "evidence": "os-runtime"
+        },
+        "pose-compromise": {
+          "req": ["E6-D", "D-53", "C-N01"],
+          "evidence": "os-runtime"
+        },
+        "ordinary-then-face-compromise": {
+          "req": ["E6-D", "D-53", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "lp-int-before-p1": {
+          "req": ["E6-D", "D-61", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "lp-int-after-p1": {
+          "req": ["E6-D", "D-61", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "lp-int-after-snapshot": {
+          "req": ["E6-D", "D-61", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "lp-int-after-serialize": {
+          "req": ["E6-D", "D-61", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "lp-int-after-p2": {
+          "req": ["E6-D", "D-61", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "lp-int-after-flush": {
+          "req": ["E6-D", "D-61", "D-54"],
+          "evidence": "os-runtime"
+        },
+        "pose-stall": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "late-classification": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "deadline-c1": {
+          "req": ["E6-D", "C-N03", "CHK-C1"],
+          "evidence": "os-runtime"
+        },
+        "deadline-c2-camera-blocked": {
+          "req": ["E6-D", "C-N03", "CHK-C2"],
+          "evidence": "os-runtime"
+        },
+        "deadline-c3-join-timeout": {
+          "req": ["E6-D", "C-N03", "CHK-C3"],
+          "evidence": "os-runtime"
+        },
+        "deadline-full-stderr": {
+          "req": ["E6-D", "C-N03"],
+          "evidence": "os-runtime"
+        },
+        "ee-false-c1": {
+          "req": ["E6-D", "D-54", "CHK-C1"],
+          "evidence": "os-runtime"
+        },
+        "ee-false-c2": {
+          "req": ["E6-D", "D-54", "CHK-C2"],
+          "evidence": "os-runtime"
+        },
+        "ee-false-c3": {
+          "req": ["E6-D", "D-54", "CHK-C3"],
+          "evidence": "os-runtime"
+        },
+        "join-error": { "req": ["E6-D", "C-N03"], "evidence": "os-runtime" },
+        "completion-not-termination": {
+          "req": ["E6-D", "C-N03"],
+          "evidence": "os-runtime"
+        },
+        "t0-stop": {
+          "req": ["E6-D", "C-N03", "CHK-C0"],
+          "evidence": "os-runtime"
+        },
+        "t0-capture-failure": {
+          "req": ["E6-D", "C-N03", "CHK-C0"],
+          "evidence": "os-runtime"
+        },
+        "t0-camera-start-failure": {
+          "req": ["E6-D", "C-N03", "CHK-C0"],
+          "evidence": "os-runtime"
+        },
+        "t0-integrity": {
+          "req": ["E6-D", "C-N03", "CHK-C0"],
+          "evidence": "os-runtime"
+        },
+        "hold-forever": {
+          "req": ["E6-D", "D-54", "CHK-C4"],
+          "evidence": "os-runtime"
+        }
+      }
+    },
+    "multi-region-coordinator-static": {
+      "job": "multi-region-coordinator",
+      "parser": "static",
+      "cases": {
+        "MS01": { "req": ["E6-D"], "evidence": "static" },
+        "MS02": { "req": ["E6-D", "D-61"], "evidence": "static" },
+        "MS03": { "req": ["E6-D", "C-N03"], "evidence": "static" },
+        "MS04": { "req": ["E6-D", "CHK-C4"], "evidence": "static" },
+        "MS05": { "req": ["E6-D"], "evidence": "static" },
+        "MS06": { "req": ["E6-D", "C-N01"], "evidence": "static" },
+        "MS07": { "req": ["E6-D"], "evidence": "static" },
+        "MS08": { "req": ["E6-D", "T-R2-01-7"], "evidence": "static" },
+        "MS09": { "req": ["E6-D"], "evidence": "static" },
+        "MS10": { "req": ["E6-D"], "evidence": "static" },
+        "MS11": { "req": ["E6-D"], "evidence": "static" },
+        "MS12": { "req": ["E6-D"], "evidence": "static" }
+      }
+    },
+    "mr-activation": {
+      "job": "multi-region-coordinator",
+      "parser": "activation",
+      "cases": {
+        "MA-S01": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S02": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S03": { "req": ["AL0-GATE", "D-50"], "evidence": "static" },
+        "MA-S04": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S05": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S06": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S07": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S08": { "req": ["PRQ-PREDICATE"], "evidence": "static" },
+        "MA-S09": {
+          "req": ["T-R2-01-5", "T-R2-01-7", "D-53", "D-54"],
+          "evidence": "static"
+        },
+        "MA-S10": { "req": ["AGQ-REJECTIONS"], "evidence": "static" },
+        "MA-S11": { "req": ["V1-GOLDEN-SCOPE"], "evidence": "static" },
+        "production-binary": {
+          "req": ["AL0-GATE", "D-50"],
+          "evidence": "os-runtime"
+        }
+      }
+    },
+    "windows-prerequisite": {
+      "job": "windows-qualification",
+      "parser": "prefixed-evidence",
+      "cases": {
+        "P01-structure": {
+          "req": ["PRQ-PREDICATE"],
+          "evidence": "synthetic-vector"
+        },
+        "P02-faults": {
+          "req": ["PRQ-PREDICATE"],
+          "evidence": "synthetic-vector"
+        },
+        "P03-boundaries": {
+          "req": ["PRQ-PREDICATE"],
+          "evidence": "synthetic-vector"
+        },
+        "P04-rejections": {
+          "req": ["PRQ-PREDICATE"],
+          "evidence": "synthetic-vector"
+        },
+        "P05-production-entry": {
+          "req": ["PRQ-PREDICATE", "PRQ-HOSTED"],
+          "evidence": "actual-os-observation"
+        },
+        "P06-actual-observation": {
+          "req": ["PRQ-HOSTED"],
+          "evidence": "actual-os-observation"
+        },
+        "P07-compat-probe": {
+          "req": ["PRQ-PROBES-HOSTED"],
+          "evidence": "actual-compat-probe"
+        },
+        "P08-manifest-probe": {
+          "req": ["PRQ-PROBES-HOSTED"],
+          "evidence": "actual-manifest-probe"
+        }
+      }
+    },
+    "windows-e6q": {
+      "job": "windows-qualification",
+      "parser": "prefixed-evidence",
+      "cases": {
+        "t-r2-01-5": {
+          "req": ["T-R2-01-5", "NESTED-HOST"],
+          "evidence": "integrated-harness"
+        },
+        "t-r2-01-7": { "req": ["T-R2-01-7"], "evidence": "integrated" },
+        "test-53": {
+          "req": [
+            "D-53",
+            "C-N01",
+            "CHK-C0",
+            "CHK-C1",
+            "CHK-C2",
+            "CHK-C3",
+            "CHK-C4"
+          ],
+          "evidence": "integrated"
+        },
+        "test-54": { "req": ["D-54", "C-N01"], "evidence": "integrated" }
+      }
+    },
+    "recovery-contained": {
+      "job": "windows-qualification",
+      "parser": "single",
+      "cases": {
+        "default": { "req": [], "evidence": "os-runtime" },
+        "inherit": { "req": ["T-R2-01-7"], "evidence": "integrated" },
+        "compromise": { "req": ["D-53"], "evidence": "integrated" },
+        "exception": { "req": ["E6-D"], "evidence": "integrated" }
+      }
+    },
+    "mr-activation-opencv": {
+      "job": "windows-qualification",
+      "parser": "activation",
+      "cases": {
+        "MA-S01": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S02": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S03": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S04": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S05": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S06": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S07": { "req": ["AL0-GATE"], "evidence": "static" },
+        "MA-S08": { "req": ["PRQ-PREDICATE"], "evidence": "static" },
+        "MA-S09": { "req": ["T-R2-01-5"], "evidence": "static" },
+        "MA-S10": { "req": ["AGQ-REJECTIONS"], "evidence": "static" },
+        "MA-S11": { "req": ["V1-GOLDEN-SCOPE"], "evidence": "static" },
+        "production-binary": {
+          "req": ["AL0-GATE", "D-50"],
+          "evidence": "os-runtime"
+        }
+      }
+    },
+    "flag-off-differential": {
+      "job": "windows-qualification",
+      "parser": "single",
+      "cases": {
+        "opencv-off": {
+          "req": ["FLAG-OFF"],
+          "evidence": "differential"
+        },
+        "opencv": {
+          "req": ["FLAG-OFF"],
+          "evidence": "differential"
+        }
+      }
+    },
+    "v1-golden": {
+      "job": "windows-qualification",
+      "parser": "prefixed-evidence",
+      "cases": {
+        "golden-pose-available": {
+          "req": ["V1-GOLDEN"],
+          "evidence": "integrated"
+        },
+        "golden-pose-ordinary-failure": {
+          "req": ["V1-GOLDEN"],
+          "evidence": "integrated"
+        },
+        "golden-pose-varying": {
+          "req": ["V1-GOLDEN"],
+          "evidence": "integrated"
+        }
+      }
+    },
+    "ag-q-self-test": {
+      "job": "windows-qualification",
+      "parser": "single",
+      "cases": {
+        "self-test": {
+          "req": ["AGQ-REJECTIONS", "AGQ-TRANSPORT", "D-64"],
+          "evidence": "synthetic-vector"
+        }
+      }
+    },
+    "negative-controls": {
+      "job": "windows-qualification",
+      "parser": "single",
+      "cases": {
+        "MA01": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA02": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA05": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA06": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA08": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA09": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA10": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA11": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA12": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA13": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA14": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA15": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA16": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA17": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MA18": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG01": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG02": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG03": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MG04": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MT01": {
+          "req": ["NEG-CONTROLS", "AGQ-TRANSPORT"],
+          "evidence": "negative-control"
+        },
+        "MT02": {
+          "req": ["NEG-CONTROLS", "AGQ-TRANSPORT"],
+          "evidence": "negative-control"
+        },
+        "MP01": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MP02": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MP03": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MP04": { "req": ["NEG-CONTROLS"], "evidence": "negative-control" },
+        "MR04": {
+          "req": ["NEG-CONTROLS", "D-53"],
+          "evidence": "negative-control"
+        },
+        "MR07": {
+          "req": ["NEG-CONTROLS", "D-53"],
+          "evidence": "negative-control"
+        },
+        "MR08": {
+          "req": ["NEG-CONTROLS", "D-53"],
+          "evidence": "negative-control"
+        },
+        "MR14": {
+          "req": ["NEG-CONTROLS", "D-53"],
+          "evidence": "negative-control"
+        }
+      }
+    }
+  },
+  "activation": {
+    "notes": "Full Windows activation qualification (AL-1). Every profile below must produce passing, run-bound evidence for each listed suite, and every owner decision must be resolved. GitHub-hosted windows-latest is none of these profiles. Missing evidence is reported NOT RUN and keeps activation BLOCKED; it is never synthesized.",
+    "profiles": {
+      "win11-client": {
+        "requirement": "ACT-WIN11-CLIENT",
+        "productType": "workstation",
+        "minBuild": 22000,
+        "suites": ["windows-prerequisite", "windows-e6q", "windows-job"]
+      },
+      "win10-10240": {
+        "requirement": "ACT-WIN10-10240",
+        "productType": "workstation",
+        "build": 10240,
+        "suites": ["windows-prerequisite", "windows-e6q", "windows-job"]
+      },
+      "server-2016": {
+        "requirement": "ACT-SERVER-2016",
+        "productType": "server",
+        "build": 14393,
+        "suites": ["windows-prerequisite", "windows-e6q", "windows-job"]
+      },
+      "predecessor-os": {
+        "requirement": "ACT-PREDECESSOR-REJECTION",
+        "productType": "any",
+        "maxBuild": 10239,
+        "suites": ["windows-prerequisite"]
+      },
+      "min-os-probes": {
+        "requirement": "ACT-MANIFEST-COMPAT-MIN",
+        "productType": "any",
+        "suites": ["windows-prerequisite"]
+      }
+    },
+    "ownerDecisions": [
+      {
+        "id": "R-D2-1",
+        "status": "unresolved",
+        "notes": "OD-D11 Option C residual; owner decision, never accepted by the checker"
+      }
+    ]
+  }
+}

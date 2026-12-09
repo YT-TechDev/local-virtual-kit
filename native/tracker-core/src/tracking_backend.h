@@ -175,6 +175,17 @@ class FrameHelperTrackingBackend final : public TrackingBackend {
     return session_ ? session_->launchIntegrity()
                     : HelperLaunchIntegrity::NotContained;
   }
+  // v0.16.0 Phase E / E6-QW-A: forwards the current generation's existing
+  // Windows test-only observability (exact holder-Job membership of the
+  // directly owned child, and its process id for the owned parent-termination
+  // harness, which opens its own handle while this session still holds the
+  // child). Never printed by production; compiled out of lvk-tracker-core.
+  bool testOnlyChildInWindowsJob() const {
+    return session_ && session_->testOnlyChildInWindowsJob();
+  }
+  unsigned long testOnlyWindowsChildProcessId() const {
+    return session_ ? session_->testOnlyWindowsChildProcessId() : 0;
+  }
 #endif
 
  private:
@@ -329,6 +340,12 @@ class MediaPipeFaceLandmarkerHelperTrackingBackend final : public TrackingBacken
   }
   HelperLaunchIntegrity testOnlySessionLaunchIntegrity() const {
     return backend_.testOnlySessionLaunchIntegrity();
+  }
+  bool testOnlyChildInWindowsJob() const {
+    return backend_.testOnlyChildInWindowsJob();
+  }
+  unsigned long testOnlyWindowsChildProcessId() const {
+    return backend_.testOnlyWindowsChildProcessId();
   }
 
   // Test-target-only fixed enum + forwarder selecting deterministic

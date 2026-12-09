@@ -93,6 +93,10 @@ const privatePoseOwners = new Set([
   // E6-D: the coordinator qualification smoke (test-only target
   // lvk-multi-region-coordinator-smoke) self-execs a synthetic Pose child.
   "multi_region_coordinator_smoke.cpp",
+  // E6-QW-A: the OpenCV recovery smoke (test-only target
+  // lvk-tracking-backend-result-timeout-recovery-smoke) runs D-R2 tests
+  // 53/54 inside the coordinator with a self-exec synthetic Pose child.
+  "tracking_backend_result_timeout_recovery_smoke.cpp",
 ]);
 // Production files that must stay Pose-free at AL-0 even if the owner set
 // above ever grows. The route-config header only declares the Pose factory;
@@ -123,6 +127,8 @@ const poseFactoryOwners = new Set([
   // to exactly one call inside runDevMultiRegion (checked below).
   "multi_region_coordinator_smoke.cpp",
   "main.cpp",
+  // E6-QW-A: the integrated Windows qualification cases (test target only).
+  "tracking_backend_result_timeout_recovery_smoke.cpp",
 ]);
 // Electron, Web Preview, and the public protocol package must never name the
 // Pose route factory or the private Pose ready identity.

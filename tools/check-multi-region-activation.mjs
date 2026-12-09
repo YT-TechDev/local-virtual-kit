@@ -29,17 +29,55 @@
 // legacy value semantics exactly; a genuine, repeated, or malformed request
 // still writes only the fixed line and exits 1.
 //
+// E6-QW-A (AL-0) additions:
+//   node tools/check-multi-region-activation.mjs --apply-prerequisite-mutation <MPxx> <isolated-tree-root>
+//   node tools/check-multi-region-activation.mjs --expect-prerequisite-detected <MPxx> <lvk-windows-prerequisite-smoke>
+//   node tools/check-multi-region-activation.mjs --expect-e6q-detected <MRxx> <lvk-tracking-backend-result-timeout-recovery-smoke>
+//   node tools/check-multi-region-activation.mjs --ag-q-exec <suite> [--case <id> --evidence <type>] -- <command...>
+//   node tools/check-multi-region-activation.mjs --ag-q-pack <evidence-dir>
+//   node tools/check-multi-region-activation.mjs --ag-q-unpack-needs <evidence-dir>
+//   node tools/check-multi-region-activation.mjs --ag-q <evidence-dir> [--profile <local-id>] [--require-activation]
+//   node tools/check-multi-region-activation.mjs --ag-q-self-test
+// MA-S02 now also pins that the host runtime prerequisite is evaluated only
+// for a host in the (empty) compiled set; MA-S08 pins the Windows
+// RtlGetVersion predicate; MA-S09 pins the integrated Windows qualification
+// cases (T-R2-01-5, T-R2-01-7, D-R2 tests 53/54); MA-S10 pins the AG-Q CI
+// wiring. --ag-q validates run-bound evidence against
+// tools/ag-q-windows-manifest.json and reports AL-0 infrastructure
+// (VALIDATED/FAILED) separately from full activation qualification
+// (QUALIFIED/BLOCKED); it never accepts a residual risk.
+//
+// E6-QW-A-R2 additions:
+//   node tools/check-multi-region-activation.mjs --apply-golden-mutation <MGxx> <isolated-tree-root>
+//   node tools/check-multi-region-activation.mjs --expect-golden-detected <MGxx> <lvk-tracking-backend-result-timeout-recovery-smoke>
+//   node tools/check-multi-region-activation.mjs --apply-transport-mutation <MTxx> <isolated-tree-root>
+//   node tools/check-multi-region-activation.mjs --expect-transport-detected <MTxx> <isolated-tree-root>
+// F01: the evidence transport fails closed. --ag-q-pack rejects malformed
+// rows (and absent evidence) instead of dropping them; --ag-q-unpack-needs
+// records damaged packed output, which --ag-q rejects; --ag-q-self-test
+// drives the real pack / unpack / aggregate CLI boundary (ag-q-transport
+// T01-T08) in temporary directories. F02: V1-GOLDEN is satisfied only by
+// the dedicated golden suite (v1-golden: Face-only versus multi-region,
+// byte for byte), never by the flag-off differential; MA-S11 pins the
+// golden arms and the OpenCV-only scope of the production route.
+//
 // Output holds fixed tokens and counts only.
 import { spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   existsSync,
+  mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import { release as osRelease, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const PREFIX = "[mr-activation-check]";
@@ -52,6 +90,10 @@ const FILES = {
   main: `${SRC}/main.cpp`,
   setupHeader: `${SRC}/containment_setup.h`,
   cmake: "native/tracker-core/CMakeLists.txt",
+  prerequisiteHeader: `${SRC}/windows_multi_region_prerequisite.h`,
+  prerequisite: `${SRC}/windows_multi_region_prerequisite.cpp`,
+  recoverySmoke: `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
+  workflow: ".github/workflows/native-ci.yml",
 };
 
 const MUTATIONS = {
@@ -73,7 +115,7 @@ const MUTATIONS = {
     edits: [
       {
         file: FILES.coordinator,
-        find: "  qualification.platformPrerequisiteMet = false;\n",
+        find: "  qualification.platformPrerequisiteMet =\n      qualification.platformQualified && hostRuntimePrerequisiteMet(host);\n",
         replace: "  qualification.platformPrerequisiteMet = true;\n",
       },
     ],
@@ -134,6 +176,137 @@ const MUTATIONS = {
         file: FILES.main,
         find: "    if (trackerOptionTakesValue(argument)) {\n      ++argIndex;  // the option's value: never an option token\n    }\n",
         replace: "",
+      },
+    ],
+  },
+  // E6-QW-A negative controls (static intended assertions).
+  MA08: {
+    property:
+      "the production prerequisite entry is the predicate (never always true)",
+    static: "MA-S08",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  return evaluateWindowsMultiRegionPrerequisite(\n             observeWindowsVersion(), windowsSdkHasJobListCapability()) ==\n         WindowsPrerequisiteVerdict::Met;\n",
+        replace: "  return true;\n",
+      },
+    ],
+  },
+  MA09: {
+    property: "no override input feeds the prerequisite",
+    static: "MA-S08",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "bool windowsMultiRegionPrerequisiteMet() noexcept {\n",
+        replace:
+          'bool windowsMultiRegionPrerequisiteMet() noexcept {\n  if (std::getenv("LVK_WINDOWS_PREREQUISITE_OVERRIDE") != nullptr) return true;\n',
+      },
+    ],
+  },
+  MA10: {
+    property: "the prerequisite test seam never leaks into production",
+    static: "MA-S08",
+    edits: [
+      {
+        file: FILES.prerequisiteHeader,
+        find: "#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32)\nnamespace windows_prerequisite_test_seam {",
+        replace:
+          "#if defined(_WIN32)\nnamespace windows_prerequisite_test_seam {",
+      },
+    ],
+  },
+  MA11: {
+    property: "the T-R2-01-7 JobListFailure case is present",
+    static: "MA-S09",
+    edits: [
+      {
+        file: FILES.recoverySmoke,
+        find: '  if (name == "t-r2-01-7") return caseE6qJobListFailure(selfPath);\n',
+        replace: "",
+      },
+    ],
+  },
+  MA12: {
+    property: "a READY failure never substitutes for the JobListFailure",
+    static: "MA-S09",
+    edits: [
+      {
+        file: FILES.recoverySmoke,
+        find: "  test_seam::setNextWindowsAttributeListFault(\n      test_seam::WindowsAttributeListFault::JobListFailure, CleanupLane::Face);\n",
+        replace: "  test_seam::setNextReadyWaitException(CleanupLane::Face);\n",
+      },
+    ],
+  },
+  MA13: {
+    property: "the parent is killed only after gen-2 is reached",
+    static: "MA-S09",
+    edits: [
+      {
+        file: FILES.recoverySmoke,
+        find: '    DWORD written = 0;\n    WriteFile(parent.input, "go\\n", 3, &written, nullptr);\n',
+        replace:
+          '    TerminateProcess(parent.process, 9);\n    DWORD written = 0;\n    WriteFile(parent.input, "go\\n", 3, &written, nullptr);\n',
+      },
+    ],
+  },
+  MA14: {
+    property: "tests 53/54 require exact release evidence",
+    static: "MA-S09",
+    edits: [
+      {
+        file: FILES.recoverySmoke,
+        find: "  expect(s.compromisedChildren == 1 && s.releasedChildren == 1 &&\n             s.exitAdmitted && facePendingChildren() == 0,\n",
+        replace: "  expect(s.exitAdmitted,\n",
+      },
+    ],
+  },
+  MA15: {
+    property: "the AG-Q aggregation needs every producer job",
+    static: "MA-S10",
+    edits: [
+      {
+        file: FILES.workflow,
+        find: "      - windows-qualification\n",
+        replace: "",
+      },
+    ],
+  },
+  MA16: {
+    property: "no v2 or private field reaches the coordinator (v1 only)",
+    static: "MA-S06",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: '#include "windows_multi_region_prerequisite.h"\n',
+        replace:
+          '#include "windows_multi_region_prerequisite.h"\nconstexpr const char* kLeakedField = "upperBody";\n',
+      },
+    ],
+  },
+  // E6-QW-A-R2 (F02).
+  MA17: {
+    property: "the v1 golden compares the arms' raw bytes",
+    static: "MA-S11",
+    edits: [
+      {
+        file: FILES.recoverySmoke,
+        find: '  goldenExpect(!faceOnly.out.empty() && faceOnly.out == multi.out, "G-BYTES",\n',
+        replace:
+          '  goldenExpect(!faceOnly.out.empty() &&\n                   faceOnly.out.size() == multi.out.size(), "G-BYTES",\n',
+      },
+    ],
+  },
+  MA18: {
+    property:
+      "an OpenCV-off build has no multi-region route (golden not applicable)",
+    static: "MA-S11",
+    edits: [
+      {
+        file: FILES.main,
+        find: '  std::cerr << "--dev-multi-region requires OpenCV camera support, which is "\n               "not enabled in this build.\\n";\n  return 1;\n',
+        replace:
+          '  std::cerr << "--dev-multi-region requires OpenCV camera support, which is "\n               "not enabled in this build.\\n";\n  return 0;\n',
       },
     ],
   },
@@ -224,22 +397,33 @@ function runStatic(root) {
       coordinator.split("kMultiRegionQualifiedPlatforms").length - 1 === 1,
   );
 
-  // MA-S02: the only production qualification evidence denies the
-  // prerequisite; no environment, file, registry, or remote input feeds it.
+  // MA-S02: the production qualification evidence evaluates the runtime
+  // prerequisite only for a host in the compiled set (E6-QW-A), so with the
+  // empty set it denies; no environment, file, registry, or remote input
+  // feeds it.
   const host = functionBody(
     coordinator,
     "ContainmentQualification multiRegionQualificationForHost() noexcept",
+  );
+  const hostPrerequisite = functionBody(
+    coordinator,
+    "bool hostRuntimePrerequisiteMet(ContainmentPlatform platform) noexcept",
   );
   check(
     "MA-S02",
     "host-qualification-denies",
     host !== null &&
-      /qualification\.platformPrerequisiteMet = false;/.test(host) &&
-      /qualification\.platformQualified =\s+isMultiRegionQualifiedPlatform\(hostContainmentPlatform\(\)\);/.test(
-        host,
-      ) &&
+      hostPrerequisite !== null &&
+      host.replace(/\s+/g, " ").trim() ===
+        "ContainmentQualification qualification; const ContainmentPlatform host = hostContainmentPlatform(); qualification.platformQualified = isMultiRegionQualifiedPlatform(host); qualification.platformPrerequisiteMet = qualification.platformQualified && hostRuntimePrerequisiteMet(host); return qualification;" &&
+      hostPrerequisite.replace(/\s+/g, " ").trim() ===
+        "switch (platform) { case ContainmentPlatform::Windows: return windowsMultiRegionPrerequisiteMet(); case ContainmentPlatform::Linux: case ContainmentPlatform::MacOS: case ContainmentPlatform::Unsupported: return false; } return false;" &&
+      coordinator.split("platformPrerequisiteMet =").length - 1 === 1 &&
       !/getenv|_wgetenv|GetEnvironmentVariable|fopen|ifstream|RegOpenKey|RegGetValue|socket|connect\s*\(/.test(
-        header + coordinator,
+        header +
+          coordinator +
+          stripComments(read(FILES.prerequisiteHeader)) +
+          stripComments(read(FILES.prerequisite)),
       ),
   );
 
@@ -379,6 +563,358 @@ function runStatic(root) {
       ) &&
       main.split("requestsDevMultiRegion(").length - 1 === 3,
     `table=${tableOptions.length} parser=${parserValueOptions.size}`,
+  );
+
+  // MA-S08 (E6-QW-A): the Windows runtime prerequisite predicate. One
+  // RtlGetVersion observation from the already loaded ntdll.dll, a
+  // zero-initialized RTL_OSVERSIONINFOEXW with its size set, the pinned
+  // decision order and minimums, no manifest-dependent API, no override
+  // input, the test seam only under its guard, and only the coordinator
+  // (inside hostRuntimePrerequisiteMet) calls the production entry.
+  const preH = stripComments(read(FILES.prerequisiteHeader));
+  const preC = stripComments(read(FILES.prerequisite));
+  const flatOf = (text) => (text ?? "").replace(/\s+/g, " ").trim();
+  const evaluateBody = flatOf(
+    functionBody(
+      preC,
+      "WindowsPrerequisiteVerdict evaluateWindowsMultiRegionPrerequisite(",
+    ),
+  );
+  const entryBody = flatOf(
+    functionBody(preC, "bool windowsMultiRegionPrerequisiteMet() noexcept"),
+  );
+  const atLeastBody = flatOf(
+    functionBody(preH, "constexpr bool windowsVersionAtLeast("),
+  );
+  const seamGuard =
+    "#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32)";
+  const seamScoped = (text) => {
+    const at = text.indexOf(seamGuard);
+    if (at < 0 || text.split(seamGuard).length - 1 !== 1) return false;
+    const end = text.indexOf("#endif", at);
+    const uses = [...text.matchAll(/windows_prerequisite_test_seam/g)].map(
+      (m) => m.index,
+    );
+    return uses.length > 0 && uses.every((i) => i > at && i < end);
+  };
+  const entryCallers = [];
+  const srcDir = join(root, SRC);
+  if (existsSync(srcDir)) {
+    for (const name of readdirSync(srcDir)) {
+      if (!/\.(cpp|h)$/.test(name)) continue;
+      const text = stripComments(readFileSync(join(srcDir, name), "utf8"));
+      if (
+        /windowsMultiRegionPrerequisiteMet\s*\(|evaluateWindowsMultiRegionPrerequisite\s*\(|observeWindowsVersion\s*\(/.test(
+          text,
+        )
+      ) {
+        entryCallers.push(name);
+      }
+    }
+  }
+  const allowedCallers = new Set([
+    "windows_multi_region_prerequisite.h",
+    "windows_multi_region_prerequisite.cpp",
+    "windows_multi_region_prerequisite_smoke.cpp",
+    "multi_region_coordinator.cpp",
+    // The coordinator qualification smoke records the host observation next
+    // to the denied route (activation case).
+    "multi_region_coordinator_smoke.cpp",
+  ]);
+  const prereqSmokeAt = cmake.indexOf(
+    "add_executable(lvk-windows-prerequisite-smoke",
+  );
+  const winBlockAt = cmake.lastIndexOf("if(WIN32)", prereqSmokeAt);
+  check(
+    "MA-S08",
+    "windows-prerequisite-predicate",
+    evaluateBody ===
+      "if (!sdkJobListCapability) { return WindowsPrerequisiteVerdict::SdkCapabilityMissing; } if (!observation.apiResolved) { return WindowsPrerequisiteVerdict::ApiUnavailable; } if (!observation.queried || observation.status != 0) { return WindowsPrerequisiteVerdict::QueryFailed; } if (observation.platformId != kWindowsPlatformWin32Nt) { return WindowsPrerequisiteVerdict::NotNtPlatform; } const bool workstation = observation.productType == kWindowsProductWorkstation; const bool server = observation.productType == kWindowsProductServer || observation.productType == kWindowsProductDomainController; if (!workstation && !server) { return WindowsPrerequisiteVerdict::UnknownProductType; } if (observation.build == 0) { return WindowsPrerequisiteVerdict::ZeroBuild; } const WindowsVersionTuple version{observation.major, observation.minor, observation.build}; if (workstation) { return windowsVersionAtLeast(version, kWindowsWorkstationMinimum) ? WindowsPrerequisiteVerdict::Met : WindowsPrerequisiteVerdict::BelowWorkstationMinimum; } return windowsVersionAtLeast(version, kWindowsServerMinimum) ? WindowsPrerequisiteVerdict::Met : WindowsPrerequisiteVerdict::BelowServerMinimum;" &&
+      entryBody ===
+        "#ifdef _WIN32 return evaluateWindowsMultiRegionPrerequisite( observeWindowsVersion(), windowsSdkHasJobListCapability()) == WindowsPrerequisiteVerdict::Met; #else return false; #endif" &&
+      atLeastBody ===
+        "return value.major != minimum.major ? value.major > minimum.major : value.minor != minimum.minor ? value.minor > minimum.minor : value.build >= minimum.build;" &&
+      preH.includes(
+        "inline constexpr WindowsVersionTuple kWindowsWorkstationMinimum{10, 0, 10240};",
+      ) &&
+      preH.includes(
+        "inline constexpr WindowsVersionTuple kWindowsServerMinimum{10, 0, 14393};",
+      ) &&
+      preH.includes(
+        "inline constexpr std::uint32_t kWindowsPlatformWin32Nt = 2;",
+      ) &&
+      preH.includes(
+        "inline constexpr std::uint8_t kWindowsProductWorkstation = 1;",
+      ) &&
+      preH.includes(
+        "inline constexpr std::uint8_t kWindowsProductDomainController = 2;",
+      ) &&
+      preH.includes(
+        "inline constexpr std::uint8_t kWindowsProductServer = 3;",
+      ) &&
+      flatOf(preC).includes(
+        'const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"); if (ntdll == nullptr) { return nullptr; } const FARPROC address = GetProcAddress(ntdll, "RtlGetVersion");',
+      ) &&
+      flatOf(preC).includes(
+        "RTL_OSVERSIONINFOEXW info; std::memset(&info, 0, sizeof(info)); info.dwOSVersionInfoSize = sizeof(info);",
+      ) &&
+      preC.includes(
+        "#if defined(_WIN32) && defined(PROC_THREAD_ATTRIBUTE_JOB_LIST)",
+      ) &&
+      !/LoadLibrary|GetVersionEx|VerifyVersionInfo|VersionHelpers|IsWindows\w*OrGreater|getenv|_wgetenv|GetEnvironmentVariable|RegOpenKey|RegGetValue|RegQueryValue|fopen|ifstream|_wfopen|CreateFile/.test(
+        preH + preC,
+      ) &&
+      seamScoped(preH) &&
+      seamScoped(preC) &&
+      entryCallers.every((name) => allowedCallers.has(name)) &&
+      coordinator.split("windowsMultiRegionPrerequisiteMet(").length - 1 ===
+        1 &&
+      tracker.includes("src/windows_multi_region_prerequisite.cpp") &&
+      !tracker.includes("windows_multi_region_prerequisite_smoke.cpp") &&
+      prereqSmokeAt > 0 &&
+      winBlockAt > 0 &&
+      cmake.indexOf("endif()", winBlockAt) > prereqSmokeAt &&
+      cmake.includes(
+        "target_compile_definitions(lvk-windows-prerequisite-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)",
+      ),
+    `callers=${entryCallers.length}`,
+  );
+
+  // MA-S09 (E6-QW-A): the integrated Windows qualification cases exist and
+  // keep their intended assertions: four cases dispatched; T-R2-01-7 arms a
+  // JobListFailure (never a READY failure) and asserts no CreateProcess;
+  // T-R2-01-5 kills the parent only after gen-2 is reached and confirmed
+  // alive, with exact handles and one deadline, never a process-name search;
+  // tests 53/54 assert exact release before the admitted exit.
+  const recovery = stripComments(read(FILES.recoverySmoke));
+  const e6qAt = recovery.indexOf(
+    'constexpr const char* kWindowsE6qArg = "--windows-e6q";',
+  );
+  const e6qGuardAt = recovery.lastIndexOf(seamGuard, e6qAt);
+  const e6q = e6qAt >= 0 ? recovery.slice(e6qAt) : "";
+  const jobList = flatOf(
+    functionBody(e6q, "int caseE6qJobListFailure(const std::string& selfPath)"),
+  );
+  const block =
+    functionBody(
+      e6q,
+      "int caseE6qReplacementBlock(const std::string& selfPath)",
+    ) ?? "";
+  const coordinatorCase = flatOf(
+    functionBody(
+      e6q,
+      "int caseE6qCoordinatorReplacement(const std::string& selfPath, bool test54)",
+    ),
+  );
+  const killAt = block.indexOf("TerminateProcess(parent.process");
+  const dispatch = flatOf(
+    functionBody(
+      e6q,
+      "int runE6qCase(const std::string& selfPath, const std::string& name)",
+    ),
+  );
+  const casesTable = recovery.match(
+    /const char\* const kE6qCases\[\] = \{([^}]*)\};/,
+  );
+  check(
+    "MA-S09",
+    "windows-e6q-cases",
+    e6qAt > 0 &&
+      e6qGuardAt > 0 &&
+      recovery.indexOf("#endif", e6qGuardAt) > e6qAt &&
+      casesTable !== null &&
+      flatOf(casesTable[1]) ===
+        '"t-r2-01-5", "t-r2-01-7", "test-53", "test-54"' &&
+      dispatch.includes(
+        'if (name == "t-r2-01-5") return caseE6qReplacementBlock(selfPath);',
+      ) &&
+      dispatch.includes(
+        'if (name == "t-r2-01-7") return caseE6qJobListFailure(selfPath);',
+      ) &&
+      dispatch.includes(
+        'if (name == "test-53") return caseE6qCoordinatorReplacement(selfPath, false);',
+      ) &&
+      dispatch.includes(
+        'if (name == "test-54") return caseE6qCoordinatorReplacement(selfPath, true);',
+      ) &&
+      jobList.includes(
+        "test_seam::setNextWindowsAttributeListFault( test_seam::WindowsAttributeListFault::JobListFailure, CleanupLane::Face);",
+      ) &&
+      jobList.includes("expect(createAttempts == 0 &&") &&
+      jobList.includes("kRecoveryFailedLaunchFailureLine") &&
+      jobList.includes("backend.testOnlyRemainingRecoveryBudget() == 0") &&
+      jobList.includes("HelperLaunchIntegrity::FailedBeforeChild") &&
+      !/setNextReadyWaitException|ExitBeforeReady|exit-before-ready|setNextWindowsJobMembershipFault/.test(
+        jobList,
+      ) &&
+      block.split("TerminateProcess(parent.process").length - 1 === 1 &&
+      killAt > block.indexOf('awaitE6qParentLine(parent, "replacement "') &&
+      killAt >
+        block.indexOf("WaitForSingleObject(gen2, 200) == WAIT_TIMEOUT") &&
+      block.indexOf('awaitE6qParentLine(parent, "replacement "') > 0 &&
+      block.includes("inHostJob(gen2, hostJob)") &&
+      block.includes("std::chrono::milliseconds(kE6qContainmentDeadlineMs)") &&
+      /constexpr int kE6qContainmentDeadlineMs = 2000;/.test(e6q) &&
+      !/CreateToolhelp32Snapshot|Process32First|Process32Next|EnumProcesses|QueryFullProcessImageName/.test(
+        e6q,
+      ) &&
+      coordinatorCase.includes(
+        "expect(s.compromisedChildren == 1 && s.releasedChildren == 1 && s.exitAdmitted && facePendingChildren() == 0,",
+      ) &&
+      coordinatorCase.includes(
+        "expect(gE6q.released && !gE6q.eeBeforeRelease &&",
+      ),
+  );
+
+  // MA-S11 (E6-QW-A-R2, F02): the MotionFrame v1 golden. The production
+  // multi-region route exists only with OpenCV (runDevMultiRegion refuses
+  // without it), so the golden is OpenCV-only and an OpenCV-off build is not
+  // applicable, never passed. The Face-only arm is main.cpp's frame-helper
+  // loop writing to std::cout; the multi-region arm runs the coordinator
+  // with the same Face backend class and configuration (authorized by the
+  // decision), the production capture owner, and std::cout; the driver
+  // compares the arms' raw stdout bytes and runs three Pose conditions.
+  const devRoute = flatOf(
+    functionBody(main, "int runDevMultiRegion(int argc, char *argv[],"),
+  );
+  const elseAt = devRoute.indexOf("#else");
+  const goldenAt = e6q.indexOf(
+    'constexpr const char* kWindowsE6qGoldenArg = "--windows-e6q-golden";',
+  );
+  const golden = goldenAt >= 0 ? e6q.slice(goldenAt) : "";
+  const faceArm = flatOf(
+    functionBody(
+      golden,
+      "int runGoldenFaceOnlyArm(const std::string& selfPath)",
+    ),
+  );
+  const multiArm = flatOf(
+    functionBody(
+      golden,
+      "int runGoldenMultiRegionArm(const std::string& selfPath,",
+    ),
+  );
+  const goldenCase = flatOf(
+    functionBody(
+      golden,
+      "int caseGolden(const std::string& selfPath, const char* name,",
+    ),
+  );
+  const goldenTable = recovery.match(
+    /const char\* const kE6qGoldenCases\[\] = \{([^}]*)\};/,
+  );
+  check(
+    "MA-S11",
+    "v1-golden",
+    devRoute.startsWith("TrackerOptions options;") &&
+      devRoute.includes("#if LVK_HAS_OPENCV_CAMERA") &&
+      elseAt >
+        devRoute.indexOf("createPreparedCoordinatorCapture(*cameraSource)") &&
+      devRoute
+        .slice(elseAt)
+        .includes(
+          'std::cerr << "--dev-multi-region requires OpenCV camera support, which is " "not enabled in this build.\\n"; return 1; #endif',
+        ) &&
+      goldenAt > 0 &&
+      goldenTable !== null &&
+      flatOf(goldenTable[1]) ===
+        '"golden-pose-available", "golden-pose-ordinary-failure", "golden-pose-varying"' &&
+      faceArm.includes(
+        "MediaPipeFaceLandmarkerHelperTrackingBackend face(goldenFaceConfig(selfPath));",
+      ) &&
+      faceArm.includes(
+        "const PreprocessedFrame prepared = preparer.prepare(cameraFrame, captureStoppedAt); const TrackingSample sample = face.track(prepared); lvk::tracker::writeMotionFrameJson(std::cout, sample); std::cout.flush();",
+      ) &&
+      !/authorizeLaunch|runMultiRegionCoordinator|ostringstream/.test(
+        faceArm,
+      ) &&
+      multiArm.includes(
+        "decision->authorizeLaunch(goldenFaceConfig(selfPath))",
+      ) &&
+      multiArm.includes(
+        "MediaPipeFaceLandmarkerHelperTrackingBackend face(*faceConfig);",
+      ) &&
+      multiArm.includes(
+        "lvk::tracker::createPreparedCoordinatorCapture(camera)",
+      ) &&
+      multiArm.includes("inputs.out = &std::cout;") &&
+      multiArm.includes("runMultiRegionCoordinator(inputs, options)") &&
+      !/ostringstream/.test(multiArm) &&
+      goldenCase.includes(
+        'goldenExpect(!faceOnly.out.empty() && faceOnly.out == multi.out, "G-BYTES",',
+      ) &&
+      [
+        "G-RUN",
+        "G-COUNT",
+        "G-ORDER",
+        "G-COMPLETE",
+        "G-V1",
+        "G-PRIVATE",
+        "G-FACE",
+        "G-POSE",
+      ].every((id) => goldenCase.includes(`"${id}"`)),
+    goldenAt > 0 ? "opencv-only" : "",
+  );
+
+  // MA-S10 (E6-QW-A): AG-Q wiring. The manifest parses and keeps R-D2-1 an
+  // owner decision; the uniquely named aggregation job always runs after
+  // every manifest producer job; each producer packs its evidence.
+  let manifestOk = false;
+  let producers = [];
+  try {
+    const manifest = JSON.parse(read(AGQ_MANIFEST));
+    producers = [...new Set(Object.values(manifest.suites).map((s) => s.job))];
+    manifestOk =
+      manifest.schema === "lvk-ag-q-windows-manifest/1" &&
+      manifest.activation.ownerDecisions.some((d) => d.id === "R-D2-1");
+  } catch {
+    manifestOk = false;
+  }
+  const workflow = read(FILES.workflow);
+  if (workflow === "") {
+    // An isolated tree without the workflow (the E6-D negative-control
+    // archives): not applicable, so a workflow mutation is never "detected"
+    // by its absence.
+    check("MA-S10", "ag-q-wiring", true, "not-applicable");
+    return results;
+  }
+  const jobBlock = (name) => {
+    const m = workflow.match(
+      new RegExp(
+        `\\n {2}${name}:\\n([\\s\\S]*?)(?=\\n {2}[a-z][a-z0-9-]*:\\n|$)`,
+      ),
+    );
+    return m ? m[1] : "";
+  };
+  const aggregator = jobBlock("ag-q-windows-evidence");
+  const needsList = aggregator.match(/\n {4}needs:\n((?: {6}- [a-z0-9-]+\n)+)/);
+  const needsJobs = needsList
+    ? [...needsList[1].matchAll(/- ([a-z0-9-]+)/g)].map((m) => m[1])
+    : [];
+  check(
+    "MA-S10",
+    "ag-q-wiring",
+    manifestOk &&
+      producers.length > 0 &&
+      workflow.split("\n  ag-q-windows-evidence:\n").length - 1 === 1 &&
+      /^ {4}if: always\(\)\n/.test(aggregator) &&
+      producers.every((job) => needsJobs.includes(job)) &&
+      needsJobs.length === producers.length &&
+      aggregator.includes("--ag-q-unpack-needs") &&
+      aggregator.includes(
+        "node tools/check-multi-region-activation.mjs --ag-q ",
+      ) &&
+      producers.every((job) => {
+        const body = jobBlock(job);
+        return (
+          body.includes(
+            `${AGQ_OUTPUT_KEY}: \${{ steps.ag-q.outputs.windows }}`,
+          ) &&
+          body.includes("--ag-q-pack") &&
+          body.includes("--ag-q-exec")
+        );
+      }),
+    `producers=${producers.length} needs=${needsJobs.length}`,
   );
   return results;
 }
@@ -563,11 +1099,1767 @@ function runBinary(binary) {
   return checks;
 }
 
+// ---------------------------------------------------------------------------
+// E6-QW-A: runtime negative controls detected by the prerequisite smoke or
+// by the integrated #589 replacement cases (an intended-assertion FAILED
+// line; a crash, timeout, or build failure is never a detection).
+// ---------------------------------------------------------------------------
+const PREREQUISITE_MUTATIONS = {
+  MP01: {
+    property: "the prerequisite predicate is not always true",
+    detector: "P03-boundaries",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (!sdkJobListCapability) {\n    return WindowsPrerequisiteVerdict::SdkCapabilityMissing;\n  }\n",
+        replace:
+          "  if (sdkJobListCapability || !sdkJobListCapability) {\n    return WindowsPrerequisiteVerdict::Met;\n  }\n",
+      },
+    ],
+  },
+  MP02: {
+    property: "an unsupported (below-minimum) workstation version is rejected",
+    detector: "P03-boundaries",
+    edits: [
+      {
+        file: FILES.prerequisiteHeader,
+        find: "kWindowsWorkstationMinimum{10, 0, 10240};",
+        replace: "kWindowsWorkstationMinimum{10, 0, 10000};",
+      },
+    ],
+  },
+  MP03: {
+    property: "an RtlGetVersion lookup failure is rejected",
+    detector: "P02-faults",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (!observation.apiResolved) {\n    return WindowsPrerequisiteVerdict::ApiUnavailable;\n  }\n",
+        replace:
+          "  if (!observation.apiResolved) {\n    return WindowsPrerequisiteVerdict::Met;\n  }\n",
+      },
+    ],
+  },
+  MP04: {
+    property: "an unknown product type is rejected",
+    detector: "P04-rejections",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (!workstation && !server) {\n",
+        replace: "  if (false) {\n",
+      },
+    ],
+  },
+};
+// Coordinator controls (tools/check-multi-region-coordinator.mjs MRxx) whose
+// intended assertion in E6-QW-A is the integrated test-53 case.
+const E6Q_COORDINATOR_CONTROLS = {
+  MR04: "P is stored before the launching call returns (premature P)",
+  MR07: "registry transfer is never release (missing exact release evidence)",
+  MR08: "no self-initiated exit while EE is false (premature EE)",
+  MR14: "the ownership hold stays until release (premature EE)",
+};
+
+function applyEdits(id, edits, rootArgument) {
+  if (!rootArgument || !existsSync(rootArgument)) fail("missing isolated tree");
+  const root = realpathSync(resolve(rootArgument));
+  const fromCheckout = relative(realpathSync(repoRoot), root);
+  if (
+    fromCheckout === "" ||
+    (!fromCheckout.startsWith("..") && !isAbsolute(fromCheckout))
+  ) {
+    fail("refusing to mutate this checkout; pass an isolated copy outside it");
+  }
+  for (const edit of edits) {
+    const file = join(root, edit.file);
+    const text = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+    const occurrences = text.split(edit.find).length - 1;
+    if (occurrences !== 1) {
+      fail(
+        `mutation ${id}: anchor in ${edit.file} occurs ${occurrences} times, expected 1`,
+      );
+    }
+    writeFileSync(
+      file,
+      text.replace(edit.find, () => edit.replace),
+    );
+  }
+}
+
+function expectPrerequisiteDetected(id, smoke) {
+  const mutation = PREREQUISITE_MUTATIONS[id];
+  if (!mutation) fail(`unknown prerequisite mutation ${id}`);
+  const result = spawnSync(resolve(smoke), [], {
+    encoding: "utf8",
+    timeout: 120000,
+    windowsHide: true,
+  });
+  if (result.error || result.signal || result.status === null) {
+    fail(`${id}: the smoke did not exit normally (not a detection)`);
+  }
+  const line = new RegExp(
+    `^\\[windows-prerequisite\\] case=${mutation.detector} evidence=\\S+ FAILED`,
+    "m",
+  );
+  if (result.status !== 1 || !line.test(result.stdout ?? "")) {
+    fail(`${id}: not detected by its intended case ${mutation.detector}`);
+  }
+  console.log(
+    `${PREFIX} OK mutation=${id} detected-by=${mutation.detector} (${mutation.property})`,
+  );
+}
+
+function expectE6qDetected(id, smoke) {
+  const property = E6Q_COORDINATOR_CONTROLS[id];
+  if (!property) fail(`unknown E6-QW-A coordinator control ${id}`);
+  const result = spawnSync(resolve(smoke), ["--windows-e6q", "test-53"], {
+    encoding: "utf8",
+    timeout: 300000,
+    windowsHide: true,
+  });
+  if (result.error || result.signal || result.status === null) {
+    fail(`${id}: test-53 did not exit normally (not a detection)`);
+  }
+  if (
+    result.status !== 1 ||
+    !/^\[windows-e6q\] case=test-53 evidence=integrated FAILED/m.test(
+      result.stdout ?? "",
+    )
+  ) {
+    fail(`${id}: not detected by its intended case test-53`);
+  }
+  console.log(`${PREFIX} OK mutation=${id} detected-by=test-53 (${property})`);
+}
+
+// E6-QW-A-R2 (F02): golden negative controls. Each changes what the
+// multi-region coordinator publishes (isolated copy only) and must be
+// detected by its intended golden assertion in golden-pose-available.
+const GOLDEN_MUTATIONS = {
+  MG01: {
+    property: "a changed public v1 field value is detected",
+    detector: "G-BYTES",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  std::ostringstream serialized;\n  writeMotionFrameJson(serialized, sample);\n",
+        replace:
+          "  std::ostringstream serialized;\n  TrackingSample lvkChanged = sample;\n  lvkChanged.mouthSmile = lvkChanged.mouthSmile * 0.5 + 0.125;\n  writeMotionFrameJson(serialized, lvkChanged);\n",
+      },
+    ],
+  },
+  MG02: {
+    property: "an added private Pose field is detected",
+    detector: "G-PRIVATE",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  const std::string line = serialized.str();\n",
+        replace:
+          '  std::string line = serialized.str();\n  line.insert(line.rfind(\'}\'), ",\\"upperBody\\":{\\"available\\":true}");\n',
+      },
+    ],
+  },
+  MG03: {
+    property: "an incorrect frame order is detected",
+    detector: "G-ORDER",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));\n",
+        replace:
+          "  static std::string lvkHeld;\n  if (frameIndex == 2) {\n    lvkHeld = line;\n    return true;\n  }\n  const std::string lvkOut = frameIndex == 3 ? line + lvkHeld : line;\n  in_.out->write(lvkOut.data(), static_cast<std::streamsize>(lvkOut.size()));\n",
+      },
+    ],
+  },
+  MG04: {
+    property: "an incorrect frame count is detected",
+    detector: "G-COUNT",
+    edits: [
+      {
+        file: FILES.coordinator,
+        find: "  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));\n",
+        replace:
+          "  if (frameIndex == 4) return true;\n  in_.out->write(line.data(), static_cast<std::streamsize>(line.size()));\n",
+      },
+    ],
+  },
+};
+
+function expectGoldenDetected(id, smoke) {
+  const mutation = GOLDEN_MUTATIONS[id];
+  if (!mutation) fail(`unknown golden mutation ${id}`);
+  const result = spawnSync(
+    resolve(smoke),
+    ["--windows-e6q", "golden-pose-available"],
+    { encoding: "utf8", timeout: 600000, windowsHide: true },
+  );
+  if (result.error || result.signal || result.status === null) {
+    fail(`${id}: the golden case did not exit normally (not a detection)`);
+  }
+  const reported =
+    /^\[windows-e6q\] case=golden-pose-available evidence=integrated FAILED/m.test(
+      result.stdout ?? "",
+    );
+  const intended = (result.stderr ?? "").includes(
+    `FAILED: [golden:${mutation.detector}] `,
+  );
+  // The arms must have run: a crash or a failed arm is not a detection.
+  const ran = !(result.stderr ?? "").includes("FAILED: [golden:G-RUN] ");
+  if (result.status !== 1 || !reported || !intended || !ran) {
+    fail(`${id}: not detected by its intended assertion ${mutation.detector}`);
+  }
+  console.log(
+    `${PREFIX} OK mutation=${id} detected-by=${mutation.detector} (${mutation.property})`,
+  );
+}
+
+// E6-QW-A-R2 (F01): transport negative controls. Each restores a defect in
+// an isolated copy of this script; the copy's own --ag-q-self-test must fail
+// exactly its intended transport vector and nothing else.
+const TRANSPORT_FILE = "tools/check-multi-region-activation.mjs";
+const TRANSPORT_MUTATIONS = {
+  MT01: {
+    property: "the producer pack never discards malformed rows",
+    detector: "T02",
+    // T03 (only malformed rows) checks the same property.
+    related: ["T03"],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: "  if (malformed.length > 0) {\n    fail(\n      `ag-q pack rejected: malformed=",
+        replace:
+          "  if (malformed.length < 0) {\n    fail(\n      `ag-q pack rejected: malformed=",
+      },
+    ],
+  },
+  MT02: {
+    property: "an undecodable producer output is never dropped silently",
+    detector: "T04",
+    related: [],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: "    if (text === null) {\n      transport.push(job);\n      continue;\n    }\n",
+        replace: "    if (text === null) {\n      continue;\n    }\n",
+      },
+    ],
+  },
+};
+
+function expectTransportDetected(id, rootArgument) {
+  const mutation = TRANSPORT_MUTATIONS[id];
+  if (!mutation) fail(`unknown transport mutation ${id}`);
+  const root = resolve(rootArgument ?? "");
+  const script = join(root, TRANSPORT_FILE);
+  if (!existsSync(script)) fail("missing isolated tree");
+  const result = spawnSync(process.execPath, [script, "--ag-q-self-test"], {
+    encoding: "utf8",
+    timeout: 600000,
+    windowsHide: true,
+  });
+  if (result.error || result.signal || result.status === null) {
+    fail(`${id}: the self-test did not exit normally (not a detection)`);
+  }
+  // Vector lines: "ag-q-self-test <Vnn> <name> ok|FAILED ..." and
+  // "ag-q-transport <Tnn> <name> ok|FAILED".
+  const lines = (result.stdout ?? "").split(/\r?\n/);
+  const vectorLines = lines
+    .map((line) =>
+      line.match(
+        /^\[mr-activation-check\] ag-q-(transport|self-test) ([VT]\d\d) \S+ (ok|FAILED)\b/,
+      ),
+    )
+    .filter(Boolean);
+  const failedVectors = vectorLines
+    .filter((m) => m[3] === "FAILED")
+    .map((m) => m[2]);
+  const transportRan =
+    vectorLines.filter((m) => m[1] === "transport").length ===
+    TRANSPORT_VECTOR_COUNT;
+  const allowed = [mutation.detector, ...mutation.related];
+  if (
+    result.status !== 1 ||
+    !transportRan ||
+    !failedVectors.includes(mutation.detector) ||
+    failedVectors.some((v) => !allowed.includes(v))
+  ) {
+    fail(
+      `${id}: not detected by its intended vector ${mutation.detector} (failed=${failedVectors.join(",") || "none"})`,
+    );
+  }
+  console.log(
+    `${PREFIX} OK mutation=${id} detected-by=${mutation.detector} (${mutation.property})`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// E6-QW-A: AG-Q(win) evidence. Producers wrap each qualification command
+// (--ag-q-exec) and emit one JSONL record per case, bound to the commit,
+// tree, run, attempt, job, profile, and OS build. The aggregation job
+// validates every record against the hand-authored manifest
+// (tools/ag-q-windows-manifest.json) and reports two states: AL-0
+// infrastructure (VALIDATED or FAILED) and full activation qualification
+// (QUALIFIED or BLOCKED).
+// ---------------------------------------------------------------------------
+const AGQ_SCHEMA = "lvk-ag-q-evidence/1";
+const AGQ_MANIFEST = "tools/ag-q-windows-manifest.json";
+const AGQ_OUTPUT_KEY = "ag-q-windows";
+const AGQ_FIELDS = [
+  "schema",
+  "platform",
+  "profile",
+  "osBuild",
+  "sha",
+  "tree",
+  "runId",
+  "attempt",
+  "job",
+  "suite",
+  "case",
+  "result",
+  "evidence",
+];
+
+function loadAgQManifest(root = repoRoot) {
+  const path = join(root, AGQ_MANIFEST);
+  if (!existsSync(path)) fail("the AG-Q manifest is missing");
+  const manifest = JSON.parse(readFileSync(path, "utf8"));
+  if (manifest.schema !== "lvk-ag-q-windows-manifest/1") {
+    fail("unexpected AG-Q manifest schema");
+  }
+  return manifest;
+}
+
+function gitOutput(args) {
+  const result = spawnSync("git", args, { cwd: repoRoot, encoding: "utf8" });
+  return result.status === 0 ? result.stdout.trim() : "";
+}
+
+function osBuildOf(release) {
+  const parts = String(release).split(".");
+  return parts.length >= 3 ? parts[2] : "";
+}
+
+function producerContext() {
+  const sha = gitOutput(["rev-parse", "HEAD"]);
+  return {
+    schema: AGQ_SCHEMA,
+    platform: process.platform,
+    profile: process.env.LVK_AG_Q_PROFILE ?? "local",
+    osBuild: osBuildOf(osRelease()),
+    sha,
+    tree: gitOutput(["rev-parse", "HEAD^{tree}"]),
+    runId: process.env.GITHUB_RUN_ID ?? "local",
+    attempt: process.env.GITHUB_RUN_ATTEMPT ?? "0",
+    job: process.env.GITHUB_JOB ?? process.env.LVK_AG_Q_JOB ?? "local",
+  };
+}
+
+// Each parser reads only the producer's fixed result lines; the evidence
+// type comes from the producer's own label where it prints one.
+function parseSuiteOutput(parser, stdout) {
+  const lines = stdout.replaceAll("\r\n", "\n").split("\n");
+  const records = new Map();
+  const add = (kase, result, evidence) => {
+    const prior = records.get(kase);
+    if (prior) {
+      // Repeated result lines of one case in one run fold into one record.
+      if (result !== "pass") prior.result = result;
+      if (prior.evidence !== evidence) prior.evidence = "inconsistent";
+      return;
+    }
+    records.set(kase, { case: kase, result, evidence });
+  };
+  const resultOf = (token) =>
+    token === "ok" || token === "PASS"
+      ? "pass"
+      : token === "not-run"
+        ? "not-run"
+        : "fail";
+  for (const line of lines) {
+    let m;
+    if (parser === "windows-job") {
+      m = line.match(/^\[windows-job-check\] (PASS|FAIL) ([a-z0-9-]+) \(/);
+      if (m) {
+        add(
+          m[2],
+          resultOf(m[1]),
+          m[2] === "observation-verdict" ? "synthetic-vector" : "os-runtime",
+        );
+      }
+    } else if (parser === "static" || parser === "activation") {
+      m = line.match(
+        /^\[[a-z-]+-check\] ((?:MA-S|WS|CS|PW|MS|S)\d+) [a-z0-9-]+ (ok|FAILED)\b/,
+      );
+      if (m) add(m[1], resultOf(m[2]), "static");
+      if (parser === "activation") {
+        m = line.match(
+          /^\[mr-activation-check\] OK static=\d+ runtime-checks=(\d+)/,
+        );
+        if (m) {
+          add(
+            "production-binary",
+            Number(m[1]) > 0 ? "pass" : "not-run",
+            "os-runtime",
+          );
+        }
+      }
+    } else if (parser === "containment-setup") {
+      m = line.match(
+        /^\[containment-setup-check\] ([RBIPFDA]\d\d) [a-z-]+ (ok|FAILED|not-run)(.*)$/,
+      );
+      if (m) {
+        add(
+          m[1],
+          resultOf(m[2]),
+          /\bsimulated=/.test(m[3]) ? "synthetic-vector" : "os-runtime",
+        );
+      }
+    } else if (parser === "cases") {
+      m = line.match(
+        /^\[(?:pose-lane-worker-check|mr-coordinator-check)\] ([a-z0-9-]+) (ok|FAILED|not-run)\b/,
+      );
+      if (m && m[1] !== "oracle") add(m[1], resultOf(m[2]), "os-runtime");
+    } else if (parser === "prefixed-evidence") {
+      m = line.match(
+        /^\[(?:windows-prerequisite|windows-e6q)\] case=(\S+) evidence=(\S+) (ok|FAILED)\b/,
+      );
+      if (m) add(m[1], resultOf(m[3]), m[2]);
+    }
+  }
+  return [...records.values()];
+}
+
+function runAgQExec(args) {
+  const separator = args.indexOf("--");
+  if (separator < 0 || separator === args.length - 1) {
+    fail(
+      "usage: --ag-q-exec <suite> [--case <id> --evidence <type>] -- <command...>",
+    );
+  }
+  const options = args.slice(0, separator);
+  const command = args.slice(separator + 1);
+  const suite = options[0];
+  const option = (name) => {
+    const at = options.indexOf(name);
+    return at >= 0 ? options[at + 1] : undefined;
+  };
+  const manifest = loadAgQManifest();
+  const definition = manifest.suites[suite];
+  if (!definition) fail(`unknown AG-Q suite ${suite}`);
+  const dir = process.env.LVK_AG_Q_EVIDENCE_DIR;
+  if (!dir) fail("LVK_AG_Q_EVIDENCE_DIR is not set");
+  const executable = /[\\/]/.test(command[0])
+    ? resolve(command[0])
+    : command[0] === "node"
+      ? process.execPath
+      : command[0];
+  const result = spawnSync(executable, command.slice(1), {
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  process.stdout.write(result.stdout ?? "");
+  process.stderr.write(result.stderr ?? "");
+  const exitCode =
+    result.error || result.status === null ? 1 : (result.status ?? 1);
+  const context = producerContext();
+  let records;
+  if (definition.parser === "single") {
+    const kase = option("--case");
+    const evidence = option("--evidence");
+    if (!kase || !evidence)
+      fail("a single-case suite needs --case and --evidence");
+    records = [
+      { case: kase, result: exitCode === 0 ? "pass" : "fail", evidence },
+    ];
+  } else {
+    records = parseSuiteOutput(definition.parser, result.stdout ?? "");
+    records.push({
+      case: "#exit",
+      result: exitCode === 0 ? "pass" : "fail",
+      evidence: "process-exit",
+    });
+  }
+  mkdirSync(dir, { recursive: true });
+  const lines = records
+    .map((r) => JSON.stringify({ ...context, suite, ...r }))
+    .join("\n");
+  appendFileSync(join(dir, `${suite}.jsonl`), `${lines}\n`);
+  console.log(
+    `${PREFIX} ag-q evidence suite=${suite} records=${records.length} exit=${exitCode}`,
+  );
+  process.exit(exitCode);
+}
+
+// Reads every JSONL row of an evidence directory. E6-QW-A-R2 (F01): a row
+// that does not parse, or parses to anything but a JSON object, is
+// malformed; malformed rows are reported to the caller, never dropped.
+function readEvidenceDir(dir) {
+  const records = [];
+  const malformed = [];
+  if (!existsSync(dir)) return { records, malformed, missing: true };
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.endsWith(".jsonl")) continue;
+    const text = readFileSync(join(dir, name), "utf8").replaceAll("\r\n", "\n");
+    text.split("\n").forEach((line, index) => {
+      if (line.trim() === "") return;
+      let value;
+      try {
+        value = JSON.parse(line);
+      } catch {
+        malformed.push(`${name}:${index + 1}`);
+        return;
+      }
+      if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        malformed.push(`${name}:${index + 1}`);
+        return;
+      }
+      records.push(value);
+    });
+  }
+  return { records, malformed, missing: false };
+}
+
+const AGQ_BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function encodeEvidence(records) {
+  const text = records.map((r) => JSON.stringify(r)).join("\n");
+  return gzipSync(Buffer.from(text, "utf8")).toString("base64");
+}
+
+// The packed job output back to its JSONL text, or null when the transport
+// damaged it (not strict base64, or not a complete gzip stream).
+function decodeEvidence(packed) {
+  if (
+    typeof packed !== "string" ||
+    packed.length === 0 ||
+    !AGQ_BASE64.test(packed)
+  ) {
+    return null;
+  }
+  try {
+    return gunzipSync(Buffer.from(packed, "base64")).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+// Producer side (F01): fail closed. A missing directory, any malformed row,
+// or no record at all produces no output line and a failed step, so the
+// producer job cannot succeed with evidence that never reaches aggregation.
+function packEvidence(dir) {
+  const { records, malformed, missing } = readEvidenceDir(dir);
+  if (missing) fail("ag-q pack rejected: the evidence directory is missing");
+  if (malformed.length > 0) {
+    fail(
+      `ag-q pack rejected: malformed=${malformed.length} (${malformed.slice(0, 5).join(",")})`,
+    );
+  }
+  if (records.length === 0) fail("ag-q pack rejected: no evidence records");
+  // One output line for $GITHUB_OUTPUT.
+  console.log(`windows=${encodeEvidence(records)}`);
+}
+
+// Aggregation side (F01): every decoded row is written exactly as received,
+// so a malformed row is rejected by --ag-q, never dropped here; an output
+// that does not decode is recorded in transport.json and rejected by --ag-q.
+// An absent output is left absent (the aggregation reports it missing).
+function unpackNeeds(dir) {
+  const raw = process.env.LVK_AG_Q_NEEDS;
+  if (!raw) fail("LVK_AG_Q_NEEDS is not set");
+  let needs;
+  try {
+    needs = JSON.parse(raw);
+  } catch {
+    fail("LVK_AG_Q_NEEDS is not JSON");
+  }
+  if (needs === null || typeof needs !== "object" || Array.isArray(needs)) {
+    fail("LVK_AG_Q_NEEDS is not a job map");
+  }
+  mkdirSync(dir, { recursive: true });
+  const results = {};
+  const transport = [];
+  for (const [job, value] of Object.entries(needs)) {
+    results[job] = value?.result ?? "missing";
+    const packed = value?.outputs?.[AGQ_OUTPUT_KEY];
+    if (packed === undefined || packed === null || packed === "") continue;
+    const text = decodeEvidence(packed);
+    if (text === null) {
+      transport.push(job);
+      continue;
+    }
+    writeFileSync(join(dir, `${job}.jsonl`), `${text}\n`);
+  }
+  writeFileSync(join(dir, "needs.json"), JSON.stringify(results));
+  writeFileSync(join(dir, "transport.json"), JSON.stringify(transport));
+  console.log(
+    `${PREFIX} ag-q unpacked jobs=${Object.keys(results).length} undecodable=${transport.length} into the evidence directory`,
+  );
+}
+
+function qualifiedSetNonEmpty(root = repoRoot) {
+  const header = stripComments(
+    existsSync(join(root, FILES.header))
+      ? readFileSync(join(root, FILES.header), "utf8")
+      : "",
+  );
+  const m = header.match(
+    /std::array<ContainmentPlatform,\s*(\d+)>\s*kMultiRegionQualifiedPlatforms/,
+  );
+  return !m || Number(m[1]) !== 0;
+}
+
+// The aggregation. Pure: the self-test drives it with synthetic vectors.
+function evaluateAgQ(manifest, input) {
+  const {
+    records,
+    malformed = [],
+    transport = [],
+    expected,
+    needs,
+    setNonEmpty,
+  } = input;
+  const reasons = [];
+  const reason = (code, detail) => reasons.push({ code, detail });
+  for (const name of malformed) reason("malformed", name);
+  // F01: a producer output the transport damaged (undecodable) is rejected.
+  for (const job of transport) reason("transport-malformed", job);
+  const activationProfiles = manifest.activation.profiles;
+  const producerJobs = [
+    ...new Set(Object.values(manifest.suites).map((s) => s.job)),
+  ].sort();
+  const multiCase = (suite) => manifest.suites[suite].parser !== "single";
+
+  // Manifest consistency: every requirement covered, observation-required
+  // requirements covered by an observation, no undeclared requirement.
+  const covering = new Map();
+  for (const [suite, def] of Object.entries(manifest.suites)) {
+    for (const [kase, c] of Object.entries(def.cases)) {
+      for (const req of c.req) {
+        if (!manifest.requirements[req]) {
+          reason("manifest-inconsistent", `${suite}/${kase} names ${req}`);
+          continue;
+        }
+        if (!covering.has(req)) covering.set(req, []);
+        covering.get(req).push({ suite, kase, evidence: c.evidence });
+      }
+      if (!manifest.evidenceTypes[c.evidence]) {
+        reason("manifest-inconsistent", `${suite}/${kase} evidence type`);
+      }
+    }
+  }
+  for (const req of Object.keys(manifest.requirements)) {
+    if (!covering.has(req)) reason("manifest-inconsistent", `${req} uncovered`);
+  }
+  for (const req of manifest.observationRequired) {
+    const cases = covering.get(req) ?? [];
+    if (
+      !cases.some((c) => !["synthetic-vector", "static"].includes(c.evidence))
+    ) {
+      reason("manifest-inconsistent", `${req} has no observation`);
+    }
+  }
+  // E6-QW-A-R2 (F02): FLAG-OFF and V1-GOLDEN are independent obligations.
+  // FLAG-OFF is only the baseline/candidate differential; V1-GOLDEN is only
+  // the dedicated Face-only versus multi-region golden suite (at least the
+  // three Pose conditions). Neither can stand in for the other.
+  for (const [req, suite, evidence, minimum] of [
+    ["FLAG-OFF", "flag-off-differential", "differential", 2],
+    ["V1-GOLDEN", "v1-golden", "integrated", 3],
+  ]) {
+    const cases = covering.get(req) ?? [];
+    if (
+      cases.length < minimum ||
+      cases.some((c) => c.suite !== suite || c.evidence !== evidence)
+    ) {
+      reason("manifest-inconsistent", `${req} is not exactly ${suite}`);
+    }
+  }
+
+  // Producer jobs (needs context).
+  if (needs) {
+    for (const job of producerJobs) {
+      if (!(job in needs)) reason("producer-missing", job);
+      else if (needs[job] !== "success")
+        reason("producer-not-success", `${job}=${needs[job]}`);
+    }
+  } else if (expected.requireNeeds) {
+    reason("producer-missing", "no needs context");
+  }
+
+  const seen = new Map();
+  const activationRecords = [];
+  for (const r of records) {
+    if (
+      r === null ||
+      typeof r !== "object" ||
+      AGQ_FIELDS.some((f) => typeof r[f] !== "string" || r[f] === "") ||
+      r.schema !== AGQ_SCHEMA
+    ) {
+      reason("malformed", "record fields");
+      continue;
+    }
+    const id = `${r.profile}|${r.job}|${r.suite}|${r.case}`;
+    if (seen.has(id)) {
+      reason("duplicate", id);
+      continue;
+    }
+    seen.set(id, r);
+    if (r.platform !== manifest.platform) reason("platform-mismatch", id);
+    if (r.sha !== expected.sha) reason("stale-sha", id);
+    if (r.tree !== expected.tree) reason("tree-mismatch", id);
+    if (r.runId !== expected.runId) reason("run-mismatch", id);
+    if (r.attempt !== expected.attempt) reason("attempt-mismatch", id);
+    const def = manifest.suites[r.suite];
+    if (!def) {
+      reason("unexpected", id);
+      continue;
+    }
+    if (r.profile !== manifest.hostedProfile) {
+      if (activationProfiles[r.profile]) activationRecords.push(r);
+      else reason("profile-mismatch", id);
+      continue;
+    }
+    if (r.job !== def.job) reason("job-mismatch", id);
+    if (r.case === "#exit") {
+      if (!multiCase(r.suite)) reason("unexpected", id);
+      else if (r.result !== "pass") reason("failed", id);
+      continue;
+    }
+    const declared = def.cases[r.case];
+    if (!declared) {
+      if ((def.notApplicable ?? []).includes(r.case)) {
+        if (r.result !== "not-run")
+          reason("unexpected", `${id} not-applicable`);
+      } else {
+        reason("unexpected", id);
+      }
+      continue;
+    }
+    if (r.evidence !== declared.evidence) {
+      reason("evidence-mismatch", `${id} ${r.evidence}!=${declared.evidence}`);
+    }
+    if (r.result === "not-run") reason("skipped", id);
+    else if (r.result !== "pass") reason("failed", id);
+  }
+  const hostedKey = (job, suite, kase) =>
+    `${manifest.hostedProfile}|${job}|${suite}|${kase}`;
+  const passing = new Set();
+  for (const [suite, def] of Object.entries(manifest.suites)) {
+    const expectedCases = [
+      ...Object.keys(def.cases),
+      ...(def.notApplicable ?? []),
+      ...(multiCase(suite) ? ["#exit"] : []),
+    ];
+    for (const kase of expectedCases) {
+      const r = seen.get(hostedKey(def.job, suite, kase));
+      if (!r) reason("missing", `${suite}/${kase}`);
+      else if (
+        r.result === "pass" &&
+        def.cases[kase] &&
+        r.evidence === def.cases[kase].evidence
+      ) {
+        passing.add(`${suite}/${kase}`);
+      }
+    }
+  }
+  const matrix = [...covering.entries()].map(([req, cases]) => {
+    const ok = cases.filter((c) => passing.has(`${c.suite}/${c.kase}`)).length;
+    return {
+      req,
+      cases: cases.length,
+      ok,
+      status: ok === cases.length ? "PASS" : "FAIL",
+    };
+  });
+  matrix.sort((a, b) => a.req.localeCompare(b.req));
+
+  // Full activation qualification (never inferred from hosted evidence).
+  const activation = [];
+  for (const [profile, p] of Object.entries(activationProfiles)) {
+    const mine = activationRecords.filter((r) => r.profile === profile);
+    if (mine.length === 0) {
+      activation.push({ id: p.requirement, profile, status: "NOT RUN" });
+      continue;
+    }
+    let ok = true;
+    for (const suite of p.suites) {
+      const def = manifest.suites[suite];
+      for (const [kase, c] of Object.entries(def.cases)) {
+        const r = mine.find((x) => x.suite === suite && x.case === kase);
+        if (
+          !r ||
+          r.result !== "pass" ||
+          r.evidence !== c.evidence ||
+          r.job !== def.job
+        ) {
+          ok = false;
+        }
+      }
+    }
+    const builds = mine.map((r) => Number(r.osBuild));
+    if (p.build !== undefined && builds.some((b) => b !== p.build)) ok = false;
+    if (p.minBuild !== undefined && builds.some((b) => b < p.minBuild))
+      ok = false;
+    if (p.maxBuild !== undefined && builds.some((b) => b > p.maxBuild))
+      ok = false;
+    activation.push({
+      id: p.requirement,
+      profile,
+      status: ok ? "PASS" : "FAIL",
+    });
+  }
+  const unresolved = manifest.activation.ownerDecisions.filter(
+    (d) => d.status !== "resolved",
+  );
+  const al0 = reasons.length === 0 ? "VALIDATED" : "FAILED";
+  const activationStatus =
+    al0 === "VALIDATED" &&
+    activation.every((a) => a.status === "PASS") &&
+    unresolved.length === 0
+      ? "QUALIFIED"
+      : "BLOCKED";
+  // Phase D-R2 test 64: a qualified set without its complete AG-C test
+  // list fails the checker.
+  const finalReasons = [...reasons];
+  if (setNonEmpty && activationStatus !== "QUALIFIED") {
+    finalReasons.push({
+      code: "activation-unqualified-set",
+      detail: "kMultiRegionQualifiedPlatforms is not empty",
+    });
+  }
+  return {
+    al0: finalReasons.length === 0 ? "VALIDATED" : "FAILED",
+    reasons: finalReasons,
+    matrix,
+    activation,
+    unresolved: unresolved.map((d) => d.id),
+    activationStatus,
+  };
+}
+
+function printAgQ(report) {
+  for (const row of report.matrix) {
+    console.log(
+      `${PREFIX} ag-q requirement ${row.req} ${row.status} cases=${row.ok}/${row.cases}`,
+    );
+  }
+  for (const a of report.activation) {
+    console.log(
+      `${PREFIX} ag-q activation ${a.id} profile=${a.profile} ${a.status}`,
+    );
+  }
+  for (const id of report.unresolved) {
+    console.log(`${PREFIX} ag-q owner-decision ${id} UNRESOLVED`);
+  }
+  const counts = new Map();
+  for (const r of report.reasons)
+    counts.set(r.code, (counts.get(r.code) ?? 0) + 1);
+  for (const r of report.reasons.slice(0, 40)) {
+    console.log(`${PREFIX} ag-q rejected ${r.code} ${r.detail}`);
+  }
+  console.log(
+    `${PREFIX} ag-q state-1 al0-infrastructure=${report.al0}${counts.size ? ` (${[...counts].map(([c, n]) => `${c}=${n}`).join(" ")})` : ""}`,
+  );
+  console.log(
+    `${PREFIX} ag-q state-2 activation-qualification=${report.activationStatus} not-run=${report.activation.filter((a) => a.status === "NOT RUN").length} unresolved=${report.unresolved.join(",") || "none"}`,
+  );
+}
+
+function runAgQ(args) {
+  const dir = resolve(args[0] ?? "");
+  const option = (name) => {
+    const at = args.indexOf(name);
+    return at >= 0 ? args[at + 1] : undefined;
+  };
+  const loaded = loadAgQManifest();
+  // --profile <id>: evaluate a local (non-CI) evidence run under its own
+  // profile label; the hosted profile is never claimed for it.
+  const profile = option("--profile");
+  if (
+    profile !== undefined &&
+    (profile === loaded.hostedProfile || loaded.activation.profiles[profile])
+  ) {
+    fail("--profile must not name the hosted or an activation profile");
+  }
+  const manifest = profile ? { ...loaded, hostedProfile: profile } : loaded;
+  const sha =
+    option("--expect-sha") ??
+    process.env.GITHUB_SHA ??
+    gitOutput(["rev-parse", "HEAD"]);
+  const expected = {
+    sha,
+    tree: option("--expect-tree") ?? gitOutput(["rev-parse", `${sha}^{tree}`]),
+    runId: option("--expect-run") ?? process.env.GITHUB_RUN_ID ?? "local",
+    attempt:
+      option("--expect-attempt") ?? process.env.GITHUB_RUN_ATTEMPT ?? "0",
+    requireNeeds: process.env.GITHUB_ACTIONS === "true",
+  };
+  if (!expected.sha || !expected.tree)
+    fail("cannot resolve the expected commit and tree");
+  const needsPath = join(dir, "needs.json");
+  const needs = existsSync(needsPath)
+    ? JSON.parse(readFileSync(needsPath, "utf8"))
+    : null;
+  const { records, malformed } = readEvidenceDir(dir);
+  // F01: transport.json lists the producer outputs that did not decode; with
+  // a needs context it must exist (written by --ag-q-unpack-needs).
+  const transportPath = join(dir, "transport.json");
+  let transport = [];
+  if (existsSync(transportPath)) {
+    try {
+      const listed = JSON.parse(readFileSync(transportPath, "utf8"));
+      transport = Array.isArray(listed)
+        ? listed.map((job) => String(job))
+        : ["transport.json"];
+    } catch {
+      transport = ["transport.json"];
+    }
+  } else if (needs) {
+    transport = ["transport.json missing"];
+  }
+  const report = evaluateAgQ(manifest, {
+    records,
+    malformed,
+    transport,
+    expected,
+    needs,
+    setNonEmpty: qualifiedSetNonEmpty(),
+  });
+  console.log(
+    `${PREFIX} ag-q records=${records.length} profile=${manifest.hostedProfile} run=${expected.runId} attempt=${expected.attempt} needs=${needs ? "checked" : "NOT CHECKED (local)"}`,
+  );
+  printAgQ(report);
+  if (report.al0 !== "VALIDATED")
+    fail("AG-Q AL-0 infrastructure evidence rejected");
+  if (
+    args.includes("--require-activation") &&
+    report.activationStatus !== "QUALIFIED"
+  ) {
+    fail("full activation qualification is BLOCKED");
+  }
+}
+
+// Synthetic vectors for the aggregation itself (never evidence for a
+// requirement: the self-test only proves the checker rejects bad evidence).
+function runAgQSelfTest() {
+  const manifest = loadAgQManifest();
+  const expected = {
+    sha: "a".repeat(40),
+    tree: "b".repeat(40),
+    runId: "1000",
+    attempt: "1",
+    requireNeeds: true,
+  };
+  const base = {
+    schema: AGQ_SCHEMA,
+    platform: manifest.platform,
+    profile: manifest.hostedProfile,
+    osBuild: "20348",
+    sha: expected.sha,
+    tree: expected.tree,
+    runId: expected.runId,
+    attempt: expected.attempt,
+  };
+  const valid = [];
+  for (const [suite, def] of Object.entries(manifest.suites)) {
+    for (const [kase, c] of Object.entries(def.cases)) {
+      valid.push({
+        ...base,
+        job: def.job,
+        suite,
+        case: kase,
+        result: "pass",
+        evidence: c.evidence,
+      });
+    }
+    for (const kase of def.notApplicable ?? []) {
+      valid.push({
+        ...base,
+        job: def.job,
+        suite,
+        case: kase,
+        result: "not-run",
+        evidence: "os-runtime",
+      });
+    }
+    if (def.parser !== "single") {
+      valid.push({
+        ...base,
+        job: def.job,
+        suite,
+        case: "#exit",
+        result: "pass",
+        evidence: "process-exit",
+      });
+    }
+  }
+  const jobs = [...new Set(Object.values(manifest.suites).map((s) => s.job))];
+  const allSuccess = Object.fromEntries(jobs.map((j) => [j, "success"]));
+  const clone = (list) => list.map((r) => ({ ...r }));
+  const pick = (list, suite, kase) =>
+    list.find((r) => r.suite === suite && r.case === kase);
+  const activationRecords = (profile, build, override = {}) => {
+    const p = manifest.activation.profiles[profile];
+    const out = [];
+    for (const suite of p.suites) {
+      const def = manifest.suites[suite];
+      for (const [kase, c] of Object.entries(def.cases)) {
+        out.push({
+          ...base,
+          profile,
+          osBuild: String(build),
+          job: def.job,
+          suite,
+          case: kase,
+          result: "pass",
+          evidence: c.evidence,
+          ...override,
+        });
+      }
+    }
+    return out;
+  };
+  const allProfiles = () => [
+    ...activationRecords("win11-client", 22631),
+    ...activationRecords("win10-10240", 10240),
+    ...activationRecords("server-2016", 14393),
+    ...activationRecords("predecessor-os", 9600),
+    ...activationRecords("min-os-probes", 14393),
+  ];
+  const resolvedManifest = {
+    ...manifest,
+    activation: {
+      ...manifest.activation,
+      ownerDecisions: manifest.activation.ownerDecisions.map((d) => ({
+        ...d,
+        status: "resolved",
+      })),
+    },
+  };
+  const vectors = [
+    [
+      "V00 complete-hosted-evidence",
+      () => ({ records: clone(valid) }),
+      { al0: "VALIDATED", activation: "BLOCKED" },
+    ],
+    [
+      "V01 missing",
+      () => ({
+        records: clone(valid).filter(
+          (r) => !(r.suite === "windows-e6q" && r.case === "t-r2-01-7"),
+        ),
+      }),
+      { code: "missing" },
+    ],
+    [
+      "V02 unexpected",
+      () => ({
+        records: [
+          ...clone(valid),
+          {
+            ...base,
+            job: "windows-qualification",
+            suite: "windows-e6q",
+            case: "t-r2-01-9",
+            result: "pass",
+            evidence: "integrated",
+          },
+        ],
+      }),
+      { code: "unexpected" },
+    ],
+    [
+      "V03 duplicated",
+      () => ({
+        records: [
+          ...clone(valid),
+          { ...pick(valid, "windows-e6q", "test-53") },
+        ],
+      }),
+      { code: "duplicate" },
+    ],
+    [
+      "V04 skipped",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-e6q", "test-54").result = "not-run";
+        return { records: l };
+      },
+      { code: "skipped" },
+    ],
+    [
+      "V05 failed",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-job", "host-job").result = "fail";
+        return { records: l };
+      },
+      { code: "failed" },
+    ],
+    [
+      "V06 cancelled-producer",
+      () => ({
+        records: clone(valid),
+        needs: { ...allSuccess, "windows-qualification": "cancelled" },
+      }),
+      { code: "producer-not-success" },
+    ],
+    [
+      "V07 skipped-producer",
+      () => ({
+        records: clone(valid),
+        needs: { ...allSuccess, "windows-cleanup": "skipped" },
+      }),
+      { code: "producer-not-success" },
+    ],
+    [
+      "V08 stale-sha",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-prerequisite", "P06-actual-observation").sha =
+          "c".repeat(40);
+        return { records: l };
+      },
+      { code: "stale-sha" },
+    ],
+    [
+      "V09 wrong-tree",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-prerequisite", "P06-actual-observation").tree =
+          "d".repeat(40);
+        return { records: l };
+      },
+      { code: "tree-mismatch" },
+    ],
+    [
+      "V10 wrong-run",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-e6q", "t-r2-01-5").runId = "999";
+        return { records: l };
+      },
+      { code: "run-mismatch" },
+    ],
+    [
+      "V11 wrong-attempt",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-e6q", "t-r2-01-5").attempt = "2";
+        return { records: l };
+      },
+      { code: "attempt-mismatch" },
+    ],
+    [
+      "V12 wrong-profile",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-job", "host-job").profile = "self-hosted-unknown";
+        return { records: l };
+      },
+      { code: "profile-mismatch" },
+    ],
+    [
+      "V13 wrong-job",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-e6q", "test-53").job = "multi-region-coordinator";
+        return { records: l };
+      },
+      { code: "job-mismatch" },
+    ],
+    [
+      "V14 missing-producer-job",
+      () => {
+        const n = { ...allSuccess };
+        delete n["windows-qualification"];
+        return { records: clone(valid), needs: n };
+      },
+      { code: "producer-missing" },
+    ],
+    [
+      "V15 synthetic-labeled-actual",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-prerequisite", "P03-boundaries").evidence =
+          "actual-os-observation";
+        return { records: l };
+      },
+      { code: "evidence-mismatch" },
+    ],
+    [
+      "V16 actual-replaced-by-synthetic",
+      () => {
+        const l = clone(valid);
+        pick(l, "windows-prerequisite", "P06-actual-observation").evidence =
+          "synthetic-vector";
+        return { records: l };
+      },
+      { code: "evidence-mismatch" },
+    ],
+    [
+      "V17 simulated-row-as-observation",
+      () => {
+        const l = clone(valid);
+        pick(l, "containment-setup", "R11").evidence = "os-runtime";
+        return { records: l };
+      },
+      { code: "evidence-mismatch" },
+    ],
+    [
+      "V18 wrong-platform",
+      () => {
+        const l = clone(valid);
+        pick(l, "pose-lane-worker", "slot").platform = "linux";
+        return { records: l };
+      },
+      { code: "platform-mismatch" },
+    ],
+    [
+      "V19 failed-producer-exit",
+      () => {
+        const l = clone(valid);
+        pick(l, "multi-region-coordinator", "#exit").result = "fail";
+        return { records: l };
+      },
+      { code: "failed" },
+    ],
+    [
+      "V20 malformed-record",
+      () => {
+        const l = clone(valid);
+        delete pick(l, "windows-job", "assignment").tree;
+        return { records: l };
+      },
+      { code: "malformed" },
+    ],
+    [
+      "V21 not-applicable-claimed-pass",
+      () => {
+        const l = clone(valid);
+        pick(l, "multi-region-coordinator", "class-unverified-unknown").result =
+          "pass";
+        return { records: l };
+      },
+      { code: "unexpected" },
+    ],
+    [
+      "V22 no-needs-context",
+      () => ({ records: clone(valid), needs: null }),
+      { code: "producer-missing" },
+    ],
+    [
+      "V23 test-64-set-without-ag-c",
+      () => ({ records: clone(valid), setNonEmpty: true }),
+      { code: "activation-unqualified-set" },
+    ],
+    [
+      "V24 all-profiles-but-r-d2-1-unresolved",
+      () => ({ records: [...clone(valid), ...allProfiles()] }),
+      { al0: "VALIDATED", activation: "BLOCKED" },
+    ],
+    [
+      "V25 synthetic-min-os-evidence",
+      () => ({
+        records: [
+          ...clone(valid),
+          ...allProfiles().map((r) =>
+            r.profile === "win10-10240" && r.case === "P06-actual-observation"
+              ? { ...r, evidence: "synthetic-vector" }
+              : r,
+          ),
+        ],
+        manifest: resolvedManifest,
+      }),
+      { al0: "VALIDATED", activation: "BLOCKED" },
+    ],
+    [
+      "V26 wrong-min-os-build",
+      () => ({
+        records: [
+          ...clone(valid),
+          ...allProfiles().map((r) =>
+            r.profile === "server-2016" ? { ...r, osBuild: "17763" } : r,
+          ),
+        ],
+        manifest: resolvedManifest,
+      }),
+      { al0: "VALIDATED", activation: "BLOCKED" },
+    ],
+    [
+      "V27 complete-activation-control",
+      () => ({
+        records: [...clone(valid), ...allProfiles()],
+        manifest: resolvedManifest,
+      }),
+      { al0: "VALIDATED", activation: "QUALIFIED" },
+    ],
+    // E6-QW-A-R2 (F02): golden evidence is its own obligation.
+    [
+      "V28 missing-golden-evidence",
+      () => ({ records: clone(valid).filter((r) => r.suite !== "v1-golden") }),
+      { code: "missing" },
+    ],
+    [
+      "V29 flag-off-reused-as-golden",
+      () => ({
+        records: clone(valid).filter((r) => r.suite !== "v1-golden"),
+        manifest: {
+          ...manifest,
+          suites: {
+            ...Object.fromEntries(
+              Object.entries(manifest.suites).filter(
+                ([suite]) => suite !== "v1-golden",
+              ),
+            ),
+            "flag-off-differential": {
+              ...manifest.suites["flag-off-differential"],
+              cases: Object.fromEntries(
+                Object.entries(
+                  manifest.suites["flag-off-differential"].cases,
+                ).map(([kase, c]) => [
+                  kase,
+                  { ...c, req: [...c.req, "V1-GOLDEN"] },
+                ]),
+              ),
+            },
+          },
+        },
+      }),
+      { code: "manifest-inconsistent" },
+    ],
+    [
+      "V30 differential-labeled-golden",
+      () => {
+        const l = clone(valid);
+        pick(l, "v1-golden", "golden-pose-varying").evidence = "differential";
+        return { records: l };
+      },
+      { code: "evidence-mismatch" },
+    ],
+  ];
+  let failures = 0;
+  for (const [name, build, want] of vectors) {
+    const v = build();
+    const report = evaluateAgQ(v.manifest ?? manifest, {
+      records: v.records,
+      malformed: [],
+      expected,
+      needs: v.needs === undefined ? allSuccess : v.needs,
+      setNonEmpty: v.setNonEmpty ?? false,
+    });
+    let ok;
+    if (want.code) {
+      ok =
+        report.al0 === "FAILED" &&
+        report.reasons.some((r) => r.code === want.code);
+    } else {
+      ok =
+        report.al0 === want.al0 && report.activationStatus === want.activation;
+    }
+    if (!ok) failures += 1;
+    console.log(
+      `${PREFIX} ag-q-self-test ${name} ${ok ? "ok" : "FAILED"} al0=${report.al0} activation=${report.activationStatus}${want.code ? ` expected-code=${want.code}` : ""}`,
+    );
+  }
+  const transportFailures = runTransportVectors(
+    manifest,
+    valid,
+    allSuccess,
+    expected,
+  );
+  if (failures > 0 || transportFailures > 0) {
+    fail(
+      `ag-q-self-test failed vectors=${failures} transport=${transportFailures}`,
+    );
+  }
+  console.log(
+    `${PREFIX} OK ag-q-self-test vectors=${vectors.length} transport=${TRANSPORT_VECTOR_COUNT}`,
+  );
+}
+
+// E6-QW-A-R2 (F01): the transport boundary itself. Each vector writes
+// producer evidence directories (one JSONL file per suite, as --ag-q-exec
+// writes them) under a temporary directory and drives this script's own
+// --ag-q-pack, --ag-q-unpack-needs, and --ag-q CLI as separate processes,
+// exactly as the producer and aggregation jobs do. Synthetic records: this
+// proves the transport rejects bad evidence; it is never requirement
+// evidence.
+const TRANSPORT_VECTOR_COUNT = 9;
+
+function runTransportVectors(manifest, valid, allSuccess, expected) {
+  const self = fileURLToPath(import.meta.url);
+  const baseEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.startsWith("GITHUB_") && !key.startsWith("LVK_AG_Q_"),
+    ),
+  );
+  const cli = (args, env = {}) =>
+    spawnSync(process.execPath, [self, ...args], {
+      encoding: "utf8",
+      env: { ...baseEnv, ...env },
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 120000,
+      windowsHide: true,
+    });
+  const root = mkdtempSync(join(tmpdir(), "lvk-ag-q-transport-"));
+  let sequence = 0;
+  const jobs = Object.keys(allSuccess).sort();
+  const byJob = (records) => {
+    const out = new Map(jobs.map((job) => [job, []]));
+    for (const r of records) out.get(r.job)?.push(r);
+    return out;
+  };
+  // One producer directory, one file per suite (append order kept).
+  const writeProducer = (records, extra = {}) => {
+    const dir = join(root, `producer-${(sequence += 1)}`);
+    mkdirSync(dir, { recursive: true });
+    const bySuite = new Map();
+    for (const r of records) {
+      if (!bySuite.has(r.suite)) bySuite.set(r.suite, []);
+      bySuite.get(r.suite).push(JSON.stringify(r));
+    }
+    for (const [suite, lines] of bySuite) {
+      writeFileSync(join(dir, `${suite}.jsonl`), `${lines.join("\n")}\n`);
+    }
+    for (const [name, text] of Object.entries(extra)) {
+      appendFileSync(join(dir, name), text);
+    }
+    return dir;
+  };
+  const pack = (dir) => {
+    const r = cli(["--ag-q-pack", dir]);
+    const m = (r.stdout ?? "").match(/^windows=(\S+)$/m);
+    return {
+      status: r.status,
+      packed: m ? m[1] : null,
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+    };
+  };
+  // Packs every producer job's records through the real CLI.
+  const packAll = (records) => {
+    const outputs = {};
+    let ok = true;
+    for (const [job, list] of byJob(records)) {
+      const p = pack(writeProducer(list));
+      ok = ok && p.status === 0 && p.packed !== null;
+      outputs[job] = p.packed;
+    }
+    return { ok, outputs };
+  };
+  const needsOf = (outputs, results = allSuccess) =>
+    Object.fromEntries(
+      jobs.map((job) => [
+        job,
+        {
+          result: results[job],
+          outputs:
+            outputs[job] === undefined || outputs[job] === null
+              ? {}
+              : { [AGQ_OUTPUT_KEY]: outputs[job] },
+        },
+      ]),
+    );
+  const aggregate = (needs) => {
+    const dir = join(root, `aggregate-${(sequence += 1)}`);
+    const u = cli(["--ag-q-unpack-needs", dir], {
+      LVK_AG_Q_NEEDS: JSON.stringify(needs),
+    });
+    const a = cli(
+      [
+        "--ag-q",
+        dir,
+        "--expect-sha",
+        expected.sha,
+        "--expect-tree",
+        expected.tree,
+        "--expect-run",
+        expected.runId,
+        "--expect-attempt",
+        expected.attempt,
+      ],
+      { GITHUB_ACTIONS: "true" },
+    );
+    const m = (a.stdout ?? "").match(
+      /ag-q state-1 al0-infrastructure=(\S+)(?: \(([^)]*)\))?/,
+    );
+    return {
+      unpack: u.status,
+      status: a.status,
+      al0: m ? m[1] : "none",
+      codes: m && m[2] ? m[2] : "",
+    };
+  };
+  const rejectedWith = (result, code) =>
+    result.unpack === 0 &&
+    result.status === 1 &&
+    result.al0 === "FAILED" &&
+    new RegExp(`(?:^| )${code}=\\d+`).test(result.codes);
+  const clone = (list) => list.map((r) => ({ ...r }));
+
+  const vectors = [
+    [
+      "T01",
+      "valid-round-trip",
+      () => {
+        const packed = packAll(clone(valid));
+        const result = aggregate(needsOf(packed.outputs));
+        return (
+          packed.ok &&
+          result.unpack === 0 &&
+          result.status === 0 &&
+          result.al0 === "VALIDATED"
+        );
+      },
+    ],
+    [
+      "T02",
+      "pack-rejects-malformed",
+      () => {
+        // Complete valid evidence plus one malformed row in one producer.
+        const list = clone(valid).filter(
+          (r) => r.job === "windows-qualification",
+        );
+        const p = pack(
+          writeProducer(list, {
+            "windows-e6q.jsonl": '{"schema":"lvk-ag-q-evidence/1",\n',
+          }),
+        );
+        if (
+          !(
+            p.status === 1 &&
+            p.packed === null &&
+            /ag-q pack rejected: malformed=1\b/.test(p.stderr)
+          )
+        ) {
+          return false;
+        }
+        // The producer job therefore fails without an output: rejected.
+        const others = packAll(
+          clone(valid).filter((r) => r.job !== "windows-qualification"),
+        );
+        const result = aggregate(
+          needsOf(
+            { ...others.outputs, "windows-qualification": null },
+            { ...allSuccess, "windows-qualification": "failure" },
+          ),
+        );
+        return rejectedWith(result, "producer-not-success");
+      },
+    ],
+    [
+      "T03",
+      "pack-rejects-only-malformed",
+      () => {
+        const dir = writeProducer([], {
+          "windows-e6q.jsonl": "not json\n[1,2]\n",
+        });
+        const p = pack(dir);
+        return (
+          p.status === 1 &&
+          p.packed === null &&
+          /ag-q pack rejected: malformed=2\b/.test(p.stderr)
+        );
+      },
+    ],
+    [
+      "T04",
+      "undecodable-output-rejected",
+      () => {
+        const packed = packAll(clone(valid));
+        const truncated = packed.outputs["windows-cleanup"];
+        const result = aggregate(
+          needsOf({
+            ...packed.outputs,
+            "windows-qualification": "%%not-base64%%",
+            "windows-cleanup":
+              typeof truncated === "string"
+                ? truncated.slice(0, truncated.length - 8)
+                : truncated,
+          }),
+        );
+        return rejectedWith(result, "transport-malformed");
+      },
+    ],
+    [
+      "T05",
+      "decoded-malformed-row-rejected",
+      () => {
+        // A damaged row inside an otherwise decodable output (bypassing the
+        // producer check) still reaches --ag-q and is rejected there.
+        const packed = packAll(clone(valid));
+        const list = clone(valid).filter(
+          (r) => r.job === "windows-qualification",
+        );
+        const text = `${list.map((r) => JSON.stringify(r)).join("\n")}\n{"schema":`;
+        const damaged = gzipSync(Buffer.from(text, "utf8")).toString("base64");
+        const result = aggregate(
+          needsOf({ ...packed.outputs, "windows-qualification": damaged }),
+        );
+        return rejectedWith(result, "malformed");
+      },
+    ],
+    [
+      "T06",
+      "missing-output-rejected",
+      () => {
+        const packed = packAll(clone(valid));
+        const empty = pack(writeProducer([]));
+        const result = aggregate(
+          needsOf({ ...packed.outputs, "pose-lane-worker": null }),
+        );
+        return (
+          empty.status === 1 &&
+          empty.packed === null &&
+          /no evidence records/.test(empty.stderr) &&
+          rejectedWith(result, "missing")
+        );
+      },
+    ],
+    [
+      "T07",
+      "duplicate-and-stale-rejected",
+      () => {
+        const records = clone(valid);
+        const twice = records.find((r) => r.suite === "windows-e6q");
+        const duplicated = aggregate(
+          needsOf(packAll([...records, { ...twice }]).outputs),
+        );
+        const stale = clone(valid);
+        stale.find((r) => r.suite === "v1-golden").sha = "c".repeat(40);
+        const staleResult = aggregate(needsOf(packAll(stale).outputs));
+        return (
+          rejectedWith(duplicated, "duplicate") &&
+          rejectedWith(staleResult, "stale-sha")
+        );
+      },
+    ],
+    [
+      "T08",
+      "failed-producer-rejected",
+      () => {
+        const packed = packAll(clone(valid));
+        const result = aggregate(
+          needsOf(packed.outputs, {
+            ...allSuccess,
+            "multi-region-coordinator": "failure",
+          }),
+        );
+        return rejectedWith(result, "producer-not-success");
+      },
+    ],
+    [
+      "T09",
+      "pack-rejects-missing-directory",
+      () => {
+        const p = pack(join(root, "never-created"));
+        return (
+          p.status === 1 &&
+          p.packed === null &&
+          /the evidence directory is missing/.test(p.stderr)
+        );
+      },
+    ],
+  ];
+  let failures = 0;
+  try {
+    for (const [id, name, run] of vectors) {
+      const ok = run();
+      if (!ok) failures += 1;
+      console.log(
+        `${PREFIX} ag-q-transport ${id} ${name} ${ok ? "ok" : "FAILED"}`,
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  if (vectors.length !== TRANSPORT_VECTOR_COUNT) failures += 1;
+  return failures;
+}
+
 const args = process.argv.slice(2);
 if (args[0] === "--list-mutations") {
   for (const [id, m] of Object.entries(MUTATIONS)) {
     console.log(`${id} static=${m.static} (${m.property})`);
   }
+  for (const [id, m] of Object.entries(PREREQUISITE_MUTATIONS)) {
+    console.log(`${id} runtime=${m.detector} (${m.property})`);
+  }
+  for (const [id, property] of Object.entries(E6Q_COORDINATOR_CONTROLS)) {
+    console.log(`${id} runtime=test-53 (${property})`);
+  }
+  for (const [id, m] of Object.entries(GOLDEN_MUTATIONS)) {
+    console.log(`${id} runtime=${m.detector} (${m.property})`);
+  }
+  for (const [id, m] of Object.entries(TRANSPORT_MUTATIONS)) {
+    console.log(`${id} self-test=${m.detector} (${m.property})`);
+  }
+  process.exit(0);
+}
+if (args[0] === "--apply-golden-mutation") {
+  const mutation = GOLDEN_MUTATIONS[args[1]];
+  if (!mutation) fail(`unknown golden mutation ${args[1]}`);
+  applyEdits(args[1], mutation.edits, args[2]);
+  console.log(
+    `${PREFIX} applied mutation ${args[1]} (${mutation.property}) to the isolated tree`,
+  );
+  process.exit(0);
+}
+if (args[0] === "--expect-golden-detected") {
+  expectGoldenDetected(args[1], args[2]);
+  process.exit(0);
+}
+if (args[0] === "--apply-transport-mutation") {
+  const mutation = TRANSPORT_MUTATIONS[args[1]];
+  if (!mutation) fail(`unknown transport mutation ${args[1]}`);
+  applyEdits(args[1], mutation.edits, args[2]);
+  console.log(
+    `${PREFIX} applied mutation ${args[1]} (${mutation.property}) to the isolated tree`,
+  );
+  process.exit(0);
+}
+if (args[0] === "--expect-transport-detected") {
+  expectTransportDetected(args[1], args[2]);
+  process.exit(0);
+}
+if (args[0] === "--apply-prerequisite-mutation") {
+  const mutation = PREREQUISITE_MUTATIONS[args[1]];
+  if (!mutation) fail(`unknown prerequisite mutation ${args[1]}`);
+  applyEdits(args[1], mutation.edits, args[2]);
+  console.log(
+    `${PREFIX} applied mutation ${args[1]} (${mutation.property}) to the isolated tree`,
+  );
+  process.exit(0);
+}
+if (args[0] === "--expect-prerequisite-detected") {
+  expectPrerequisiteDetected(args[1], args[2]);
+  process.exit(0);
+}
+if (args[0] === "--expect-e6q-detected") {
+  expectE6qDetected(args[1], args[2]);
+  process.exit(0);
+}
+if (args[0] === "--ag-q-exec") runAgQExec(args.slice(1));
+if (args[0] === "--ag-q-pack") {
+  packEvidence(resolve(args[1] ?? ""));
+  process.exit(0);
+}
+if (args[0] === "--ag-q-unpack-needs") {
+  unpackNeeds(resolve(args[1] ?? ""));
+  process.exit(0);
+}
+if (args[0] === "--ag-q") {
+  runAgQ(args.slice(1));
+  process.exit(0);
+}
+if (args[0] === "--ag-q-self-test") {
+  runAgQSelfTest();
   process.exit(0);
 }
 if (args[0] === "--apply-mutation") {

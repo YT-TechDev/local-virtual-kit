@@ -45,7 +45,12 @@
 #include "helper_message.h"
 #include "helper_process_cleanup_registry.h"
 #include "helper_process_session.h"
+#include "mediapipe_helper_route_config.h"
+#include "motion_frame_writer.h"
+#include "multi_region_coordinator.h"
+#include "pose_lane_worker.h"
 
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -54,6 +59,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -166,6 +173,15 @@ constexpr long long kNoFaceInference8FrameTs = 900005;   // no-face, 7.6 -> 8
 constexpr long long kNoDiagFrameTs = 900006;             // diag omitted -> 0
 constexpr long long kNegativeInferenceFrameTs = 900007;  // -5.0 -> 0
 constexpr long long kHugeInferenceFrameTs = 900008;      // 5e12 -> cap
+// E6-QW-A-R2 (F02): the MotionFrame v1 golden frames. Timestamps in
+// [kGoldenTsBase, kGoldenTsEnd) answer with values derived only from the
+// frame's position in the sequence and the checksum of its private frame
+// payload, so equal inputs give equal Face samples and the samples vary per
+// frame (one legitimate no-face frame).
+constexpr long long kGoldenTsBase = 5000000;
+constexpr long long kGoldenTsEnd = 5100000;
+constexpr long long kGoldenTsStep = 16;
+constexpr long long kGoldenLostFrame = 9;
 
 // Smoke-only injection budgets. Deliberately separate from, and far below, the
 // production defaults this change never touches (resultTimeoutMs 2000 /
@@ -283,6 +299,34 @@ void writeResultLine(
     std::cout << ",\"diag\":{\"inferenceMs\":" << inferenceMs << "}";
   }
   std::cout << ",\"frameAck\":{\"sequence\":" << ackSequence
+            << ",\"payloadBytes\":" << ackPayloadBytes
+            << ",\"checksum\":" << ackChecksum << "}}\n";
+  std::cout.flush();
+}
+
+// E6-QW-A-R2 (F02): one golden result. The same envelope as
+// writeResultLine, with per-frame values.
+void writeGoldenResultLine(long long requestId, long long frameTimestampMs,
+                           unsigned long long ackSequence,
+                           unsigned long long ackPayloadBytes,
+                           std::uint32_t ackChecksum) {
+  const long long k = (frameTimestampMs - kGoldenTsBase) / kGoldenTsStep;
+  const long long c = static_cast<long long>(ackChecksum % 1000u);
+  std::cout << std::fixed << std::setprecision(6);
+  std::cout << "{\"type\":\"result\",\"schemaVersion\":1,\"requestId\":"
+            << requestId << ",\"frameTimestampMs\":" << frameTimestampMs
+            << ",\"status\":\"tracking\",\"confidence\":"
+            << 0.55 + static_cast<double>(k % 9) * 0.05
+            << ",\"faceRotation\":{\"pitch\":"
+            << -0.9 + static_cast<double>(k % 11) * 0.18
+            << ",\"yaw\":" << -0.8 + static_cast<double>(c % 41) * 0.04
+            << ",\"roll\":" << -0.6 + static_cast<double>(k % 7) * 0.2
+            << "},\"eyes\":{\"leftOpen\":" << static_cast<double>(k % 10) * 0.1
+            << ",\"rightOpen\":" << static_cast<double>((k + 4) % 10) * 0.1
+            << "},\"mouth\":{\"open\":" << static_cast<double>(c % 97) / 100.0
+            << ",\"smile\":" << static_cast<double>((k * 13) % 100) / 100.0
+            << "},\"diag\":{\"inferenceMs\":" << static_cast<double>(k % 5)
+            << "},\"frameAck\":{\"sequence\":" << ackSequence
             << ",\"payloadBytes\":" << ackPayloadBytes
             << ",\"checksum\":" << ackChecksum << "}}\n";
   std::cout.flush();
@@ -406,6 +450,17 @@ int runRecoveryTestChild() {
       writeResultLine(
           requestId, frameTimestampMs, "lost", 0.0, ackSequence,
           ackPayloadBytes, checksum);
+      continue;
+    }
+    if (frameTimestampMs >= kGoldenTsBase && frameTimestampMs < kGoldenTsEnd) {
+      if ((frameTimestampMs - kGoldenTsBase) / kGoldenTsStep ==
+          kGoldenLostFrame) {
+        writeResultLine(requestId, frameTimestampMs, "lost", 0.0, ackSequence,
+                        ackPayloadBytes, checksum);
+      } else {
+        writeGoldenResultLine(requestId, frameTimestampMs, ackSequence,
+                              ackPayloadBytes, checksum);
+      }
       continue;
     }
     // Ordinary tracking frame.
@@ -2054,6 +2109,1604 @@ int runContainedReplacement(const std::string& selfPath,
 }
 #endif
 
+#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32)
+// ===========================================================================
+// v0.16.0 Phase E / E6-QW-A (AL-0): Windows qualification of the actual #589
+// replacement path (FrameHelperTrackingBackend) under a Contained decision.
+//
+//   --windows-e6q                runs every case below in its own process
+//   --windows-e6q <case>         one case in this process
+//
+// Cases:
+//   t-r2-01-5   replacement Face blocking: gen-1 hangs (ResultTimeout), the
+//               one #589 replacement starts contained and blocks natively
+//               (never reads stdin), the owned parent (this executable,
+//               "--e6q-parent-role") is terminated externally, and gen-2 must
+//               be gone within one absolute 2000 ms deadline, observed through
+//               exact process handles the harness opened while the parent
+//               still held them. Cleanup is verified separately.
+//   t-r2-01-7   JobListFailure injected into the replacement generation: no
+//               CreateProcess for it, the existing recovery-failed line, Face
+//               Lost, budget spent once, no uncontained fallback.
+//   test-53     runMultiRegionCoordinator() with the real backend as Face, the
+//               real E5 Pose worker (self-exec Pose child), and OpenCV-
+//               prepared frames: gen-1 ResultTimeout, then the replacement's
+//               verification fails (not-in-job) with an unconfirmed release.
+//               No prior Pose terminal latch. Controlled delayed release: the
+//               registry's Face-lane polling is held until hold slice 10.
+//   test-54     the same with an ordinary Pose terminal latch established
+//               first (Pose child exits before READY).
+//
+// Output: "[windows-e6q] case=<id> ok|FAILED evidence=<type> ..." on stdout,
+// failures as "[recovery-smoke] FAILED: ..." on stderr (std::clog). No pid,
+// HANDLE, path, or helper output is printed (pids cross the private parent
+// pipe only).
+// ===========================================================================
+constexpr const char* kWindowsE6qArg = "--windows-e6q";
+constexpr const char* kE6qParentRoleArg = "--e6q-parent-role";
+constexpr const char* kNativeBlockChildArg = "--lvk-e6q-native-block-child";
+constexpr const char* kE6qPrefix = "[windows-e6q] ";
+constexpr int kE6qContainmentDeadlineMs = 2000;
+constexpr int kE6qParentLineTimeoutMs = 30000;
+constexpr int kE6qCleanupConfirmMs = 5000;
+constexpr int kNativeBlockMaxMs = 120000;
+constexpr int kE6qParentLingerMs = 60000;
+constexpr long long kE6qAffectedFrame = 6;  // frame N (the replacement frame)
+constexpr long long kE6qSlowFrame = 5;      // gen-1 ResultTimeout frame
+constexpr long long kE6qReleaseAtSlice = 10;
+constexpr long long kE6qHoldBound = 4000;   // slices (~100 s) before _Exit(1)
+
+using lvk::tracker::CleanupKind;
+using lvk::tracker::CoordinatorCaptureSource;
+using lvk::tracker::CoordinatorFrame;
+using lvk::tracker::LaneTerminalOutcome;
+using lvk::tracker::MultiRegionCoordinatorInputs;
+using lvk::tracker::MultiRegionCoordinatorOptions;
+using lvk::tracker::PoseLaneWorker;
+using lvk::tracker::runMultiRegionCoordinator;
+namespace mr_seam = lvk::tracker::multi_region_test_seam;
+namespace integrity_seam = lvk::tracker::containment_integrity_test_seam;
+
+const char* e6qYesNo(bool value) { return value ? "yes" : "no"; }
+
+int e6qReport(const char* name, const char* evidence,
+              const std::string& details) {
+  std::cout << kE6qPrefix << "case=" << name << " evidence=" << evidence
+            << (gFailures == 0 ? " ok " : " FAILED ") << details << "\n";
+  std::cout.flush();
+  return gFailures == 0 ? 0 : 1;
+}
+
+// The gen-2 blocking fixture child: emits READY with the MediaPipe route
+// identity, then blocks natively. It never reads stdin, its frame endpoint,
+// or a stop request, so it cannot leave on stdin EOF when its parent dies;
+// only containment (or its bounded linger) ends it.
+int runNativeBlockChild() {
+  std::cout << "{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\""
+            << kMediaPipeFaceLandmarkerReadySource << "\"}\n";
+  std::cout.flush();
+  Sleep(kNativeBlockMaxMs);
+  return 0;
+}
+
+// --- Self-exec synthetic Pose child (the E6-D coordinator smoke contract) --
+#define LVK_E6Q_MARKER_ROOT "C:\\lvk-e6q-synthetic\\"
+constexpr const char* kE6qPoseNormal = LVK_E6Q_MARKER_ROOT "e6q-normal.py";
+// E6-QW-A-R2 (F02): a Pose child whose observed directions differ per
+// request (the golden varying-Pose case).
+constexpr const char* kE6qPoseVarying = LVK_E6Q_MARKER_ROOT "e6q-varying.py";
+constexpr const char* kE6qPoseExitBeforeReady =
+    LVK_E6Q_MARKER_ROOT "e6q-exit-before-ready.py";
+constexpr const char* kE6qPoseModel = LVK_E6Q_MARKER_ROOT "pose.task";
+
+bool e6qExtract(const std::string& line, const std::string& key,
+                long long& out) {
+  const std::string token = "\"" + key + "\":";
+  const std::size_t at = line.find(token);
+  if (at == std::string::npos) return false;
+  char* end = nullptr;
+  const char* begin = line.c_str() + at + token.size();
+  out = std::strtoll(begin, &end, 10);
+  return end != begin;
+}
+
+int runE6qPoseChild(char** argv) {
+  const std::string library = argv[6];
+  const std::string suffix = lvk::tracker::kMediaPipeHelperNativeFnvLibraryFileName;
+  if (std::string(argv[3]) != "--model-asset-path" ||
+      std::string(argv[4]) != kE6qPoseModel ||
+      std::string(argv[5]) != "--native-fnv-library-path" ||
+      library.size() < suffix.size() ||
+      library.compare(library.size() - suffix.size(), suffix.size(), suffix) !=
+          0) {
+    return 2;
+  }
+  const std::string script = argv[2];
+  if (script == kE6qPoseExitBeforeReady) return 1;
+  if (script != kE6qPoseNormal && script != kE6qPoseVarying) return 2;
+  const bool varying = script == kE6qPoseVarying;
+  const FrameHandle frameHandle = resolveFrameHandle();
+  if (frameHandle == kInvalidFrameHandle) return 1;
+  std::cout << "{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\""
+            << lvk::tracker::kMediaPipePoseLandmarkerReadySource << "\"}\n";
+  std::cout.flush();
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (line.find("\"type\":\"stop\"") != std::string::npos) {
+      std::cout << "{\"type\":\"stopping\",\"schemaVersion\":1,\"reason\":"
+                   "\"session-stop\"}\n{\"type\":\"stopped\",\"schemaVersion\":"
+                   "1,\"reason\":\"session-stop\"}\n";
+      std::cout.flush();
+      return 0;
+    }
+    if (line.find("\"type\":\"request\"") == std::string::npos) continue;
+    long long requestId = 0;
+    long long ts = 0;
+    if (!e6qExtract(line, "requestId", requestId) ||
+        !e6qExtract(line, "frameTimestampMs", ts)) {
+      return 1;
+    }
+    std::uint8_t headerBytes[lvk::tracker::kFramePacketHeaderBytes];
+    if (!readExactFrameBytes(frameHandle, headerBytes, sizeof(headerBytes))) {
+      return 1;
+    }
+    lvk::tracker::FramePacketHeader header;
+    if (lvk::tracker::decodeFramePacketHeader(headerBytes, sizeof(headerBytes),
+                                              header) !=
+        lvk::tracker::FramePacketDecodeStatus::Ok) {
+      return 1;
+    }
+    std::vector<std::uint8_t> payload(
+        static_cast<std::size_t>(header.payloadBytes));
+    if (!payload.empty() &&
+        !readExactFrameBytes(frameHandle, payload.data(), payload.size())) {
+      return 1;
+    }
+    const std::uint32_t checksum =
+        lvk::tracker::fnv1a32(payload.data(), payload.size());
+    // The fixed shoulder direction, or (varying) a unit direction that
+    // changes with the request.
+    std::ostringstream shoulder;
+    shoulder << std::fixed << std::setprecision(6);
+    if (varying) {
+      // A small arc keeps x > 0 (the parser's shoulder-line rule).
+      const double angle = static_cast<double>(requestId % 9) * 0.1;
+      shoulder << "{\"x\":" << std::cos(angle) << ",\"y\":" << std::sin(angle)
+               << ",\"z\":0.0}";
+    } else {
+      shoulder << "{\"x\":1.0,\"y\":0.0,\"z\":0.0}";
+    }
+    std::cout << "{\"type\":\"poseResult\",\"schemaVersion\":1,\"requestId\":"
+              << requestId << ",\"frameTimestampMs\":" << ts
+              << ",\"outcome\":\"observed\",\"parts\":{\"shoulderLine\":"
+              << shoulder.str()
+              << ",\"leftUpperArm\":{\"x\":0.0,\"y\":"
+                 "-1.0,\"z\":0.0},\"leftForearm\":{\"x\":0.0,\"y\":0.0,\"z\":"
+                 "1.0},\"rightUpperArm\":{\"x\":0.0,\"y\":-1.0,\"z\":0.0},"
+                 "\"rightForearm\":{\"x\":-1.0,\"y\":0.0,\"z\":0.0}},"
+                 "\"frameAck\":{\"sequence\":"
+              << requestId << ",\"payloadBytes\":" << payload.size()
+              << ",\"checksum\":" << checksum
+              << "},\"diag\":{\"inferenceMs\":1.000}}\n";
+    std::cout.flush();
+  }
+  return 0;
+}
+
+std::string e6qSelfPath() {
+  char buffer[MAX_PATH * 4];
+  const DWORD length =
+      GetModuleFileNameA(nullptr, buffer, static_cast<DWORD>(sizeof(buffer)));
+  if (length == 0 || length >= sizeof(buffer)) return std::string();
+  return std::string(buffer, length);
+}
+
+std::optional<HelperSessionConfig> e6qPoseRoute(const std::string& self,
+                                                const char* script) {
+  const std::optional<std::string> library =
+      lvk::tracker::resolveMediaPipeHelperNativeFnvLibraryPath();
+  if (!library) return std::nullopt;
+  lvk::tracker::MediaPipeHelperRouteConfigInput input;
+  input.pythonInterpreterPath = self;
+  input.helperScriptPath = script;
+  input.modelAssetPath = kE6qPoseModel;
+  input.nativeFnvLibraryPath = *library;
+  return lvk::tracker::createMediaPipePoseHelperRouteConfig(input);
+}
+
+// ---------------------------------------------------------------------------
+// T-R2-01-5: owned parent role (the fixture Native Core).
+
+void parentLine(const std::string& line) {
+  std::cout << "[parent] " << line << "\n";
+  std::cout.flush();
+}
+
+int runE6qParentRole(const std::string& selfPath) {
+  HelperSessionConfig base = baseChildConfig(selfPath);
+  base.exactArguments = {kNativeBlockChildArg};
+  ContainmentQualification qualification;
+  qualification.platformQualified = true;
+  qualification.platformPrerequisiteMet = true;
+  const ContainmentDecision decision = establishContainmentDecision(
+      ContainmentStartupRequest::MultiRegion, qualification);
+  const std::optional<HelperSessionConfig> config =
+      decision.kind() == ContainmentDecisionKind::Contained
+          ? decision.authorizeLaunch(base)
+          : std::nullopt;
+  if (!config) {
+    parentLine("failed stage=decision");
+    return 1;
+  }
+  MediaPipeFaceLandmarkerHelperTrackingBackend backend(*config);
+  if (!backend.start()) {
+    parentLine("failed stage=start");
+    return 1;
+  }
+  const unsigned long gen1 = backend.testOnlyWindowsChildProcessId();
+  parentLine("gen1 pid=" + std::to_string(gen1) + " in-job=" +
+             e6qYesNo(backend.testOnlyChildInWindowsJob()) + " integrity=" +
+             (backend.testOnlySessionLaunchIntegrity() ==
+                      HelperLaunchIntegrity::Verified
+                  ? "verified"
+                  : "other"));
+  // The harness opens its exact gen-1 handle while this process still holds
+  // the child, then acknowledges.
+  std::string ack;
+  if (!std::getline(std::cin, ack) || ack.rfind("go", 0) != 0) {
+    parentLine("failed stage=ack");
+    return 1;
+  }
+  bool resultTimeout = false;
+  std::string diagnostics;
+  {
+    StreamCapture stderrCapture(std::cerr);
+    // gen-1 blocks natively after READY: its result never arrives.
+    const TrackingSample timedOut = backend.track(makeValidFrame(5000));
+    resultTimeout = timedOut.status == TrackingStatus::Lost &&
+                    countOccurrences(stderrCapture.str(), kResultTimeoutLine) ==
+                        1;
+    // The following entry performs the single #589 replacement. The frame
+    // carries no image, so no exchange is attempted with gen-2: gen-2 stays
+    // in its native block, owned by this process.
+    backend.track(makeInvalidFrame(5001));
+    diagnostics = stderrCapture.str();
+  }
+  const bool cleanupConfirmed =
+      diagnostics.find(kRecoveryGen1CleanupConfirmedReleaseLine) !=
+      std::string::npos;
+  const bool recovered =
+      diagnostics.find(kRecoverySucceededLine) != std::string::npos;
+  parentLine(
+      "replacement gen2 pid=" +
+      std::to_string(backend.testOnlyWindowsChildProcessId()) + " in-job=" +
+      e6qYesNo(backend.testOnlyChildInWindowsJob()) + " integrity=" +
+      (backend.testOnlySessionLaunchIntegrity() ==
+               HelperLaunchIntegrity::Verified
+           ? "verified"
+           : "other") +
+      " budget=" + std::to_string(backend.testOnlyRemainingRecoveryBudget()) +
+      " result-timeout=" + e6qYesNo(resultTimeout) +
+      " recovery=" + (recovered ? "succeeded" : "other") +
+      " gen1-cleanup=" + (cleanupConfirmed ? "confirmed-release" : "other"));
+  // Hold every owned handle until terminated (bounded linger).
+  Sleep(kE6qParentLingerMs);
+  parentLine("failed stage=not-terminated");
+  return 1;
+}
+
+// --- Harness ----------------------------------------------------------------
+
+using E6qClock = std::chrono::steady_clock;
+
+struct E6qParent {
+  HANDLE process = nullptr;
+  HANDLE thread = nullptr;
+  HANDLE output = nullptr;
+  HANDLE input = nullptr;
+  std::string buffer;
+};
+
+void closeE6qParent(E6qParent& parent) {
+  for (HANDLE* handle :
+       {&parent.process, &parent.thread, &parent.output, &parent.input}) {
+    if (*handle != nullptr) {
+      CloseHandle(*handle);
+      *handle = nullptr;
+    }
+  }
+}
+
+HANDLE createE6qHostJob() {
+  HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  if (job == nullptr) return nullptr;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                               sizeof(limits))) {
+    CloseHandle(job);
+    return nullptr;
+  }
+  return job;
+}
+
+// The owned parent is created directly inside the harness job (JOB_LIST) with
+// an exact HANDLE_LIST (its stdin read end and merged output write end).
+bool launchE6qParent(HANDLE hostJob, const std::string& selfPath,
+                     E6qParent& parent) {
+  SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE outRead = nullptr;
+  HANDLE outWrite = nullptr;
+  HANDLE inRead = nullptr;
+  HANDLE inWrite = nullptr;
+  if (!CreatePipe(&outRead, &outWrite, &inherit, 0)) return false;
+  if (!CreatePipe(&inRead, &inWrite, &inherit, 0)) {
+    CloseHandle(outRead);
+    CloseHandle(outWrite);
+    return false;
+  }
+  SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+  std::vector<char> storage(size);
+  auto* attributes =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  HANDLE inherited[2] = {inRead, outWrite};
+  HANDLE jobs[1] = {hostJob};
+  bool ok =
+      InitializeProcThreadAttributeList(attributes, 2, 0, &size) != FALSE &&
+      UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                inherited, sizeof(inherited), nullptr,
+                                nullptr) != FALSE &&
+      UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                jobs, sizeof(jobs), nullptr, nullptr) != FALSE;
+  PROCESS_INFORMATION info{};
+  if (ok) {
+    STARTUPINFOEXA startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inRead;
+    startup.StartupInfo.hStdOutput = outWrite;
+    startup.StartupInfo.hStdError = outWrite;
+    startup.lpAttributeList = attributes;
+    std::string commandLine =
+        "\"" + selfPath + "\" " + kE6qParentRoleArg;
+    std::vector<char> buffer(commandLine.begin(), commandLine.end());
+    buffer.push_back('\0');
+    ok = CreateProcessA(nullptr, buffer.data(), nullptr, nullptr, TRUE,
+                        EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                        &startup.StartupInfo, &info) != FALSE;
+    DeleteProcThreadAttributeList(attributes);
+  }
+  CloseHandle(inRead);
+  CloseHandle(outWrite);
+  if (!ok) {
+    CloseHandle(outRead);
+    CloseHandle(inWrite);
+    return false;
+  }
+  parent.process = info.hProcess;
+  parent.thread = info.hThread;
+  parent.output = outRead;
+  parent.input = inWrite;
+  return true;
+}
+
+// Reads lines until one starting with "[parent] <prefix>" (bounded).
+bool awaitE6qParentLine(E6qParent& parent, const std::string& prefix,
+                        std::string& line) {
+  const auto start = E6qClock::now();
+  const std::string wanted = "[parent] " + prefix;
+  for (;;) {
+    std::size_t newline = parent.buffer.find('\n');
+    while (newline != std::string::npos) {
+      std::string next = parent.buffer.substr(0, newline);
+      parent.buffer.erase(0, newline + 1);
+      if (!next.empty() && next.back() == '\r') next.pop_back();
+      if (next.rfind("[parent] failed", 0) == 0) {
+        expect(false, "t-r2-01-5: parent " + next.substr(9));
+        return false;
+      }
+      if (next.rfind(wanted, 0) == 0) {
+        line = next.substr(9);
+        return true;
+      }
+      newline = parent.buffer.find('\n');
+    }
+    DWORD available = 0;
+    if (!PeekNamedPipe(parent.output, nullptr, 0, nullptr, &available,
+                       nullptr)) {
+      return false;
+    }
+    if (available > 0) {
+      char chunk[1024];
+      DWORD read = 0;
+      const DWORD want = available < sizeof(chunk) ? available : sizeof(chunk);
+      if (!ReadFile(parent.output, chunk, want, &read, nullptr) || read == 0) {
+        return false;
+      }
+      parent.buffer.append(chunk, read);
+      continue;
+    }
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(
+            E6qClock::now() - start)
+            .count() > kE6qParentLineTimeoutMs) {
+      return false;
+    }
+    Sleep(1);
+  }
+}
+
+std::string e6qField(const std::string& line, const std::string& key) {
+  const std::string token = " " + key + "=";
+  const std::size_t at = line.find(token);
+  if (at == std::string::npos) return {};
+  const std::size_t begin = at + token.size();
+  const std::size_t end = line.find(' ', begin);
+  return line.substr(begin, end == std::string::npos ? std::string::npos
+                                                     : end - begin);
+}
+
+// True only when a wait that started strictly before `deadline` returned
+// WAIT_OBJECT_0 and completed no later than it (full steady_clock precision,
+// the E0c-W acceptance rule).
+bool e6qWaitUntil(HANDLE handle, E6qClock::time_point deadline) {
+  for (;;) {
+    const auto start = E6qClock::now();
+    if (!(start < deadline)) return false;
+    const auto remaining =
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - start);
+    const DWORD result =
+        WaitForSingleObject(handle, static_cast<DWORD>(remaining.count()));
+    const auto completed = E6qClock::now();
+    if (result == WAIT_OBJECT_0) return completed <= deadline;
+    if (result != WAIT_TIMEOUT) return false;
+  }
+}
+
+HANDLE openExactChild(unsigned long pid) {
+  if (pid == 0) return nullptr;
+  return OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                     pid);
+}
+
+bool inHostJob(HANDLE process, HANDLE hostJob) {
+  BOOL member = FALSE;
+  return process != nullptr && IsProcessInJob(process, hostJob, &member) &&
+         member == TRUE;
+}
+
+long long hostJobActiveProcesses(HANDLE job) {
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+  if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                 &accounting, sizeof(accounting), nullptr)) {
+    return -1;
+  }
+  return static_cast<long long>(accounting.ActiveProcesses);
+}
+
+int caseE6qReplacementBlock(const std::string& selfPath) {
+  const char* name = "t-r2-01-5";
+  HANDLE hostJob = createE6qHostJob();
+  expect(hostJob != nullptr, "t-r2-01-5: the harness job is created");
+  if (hostJob == nullptr) return e6qReport(name, "integrated-harness", "");
+  E6qParent parent;
+  const bool launched = launchE6qParent(hostJob, selfPath, parent);
+  expect(launched, "t-r2-01-5: the owned parent starts");
+  std::string line;
+  HANDLE gen1 = nullptr;
+  HANDLE gen2 = nullptr;
+  unsigned long gen1Pid = 0;
+  unsigned long gen2Pid = 0;
+  bool reachedReplacement = false;
+  if (launched && awaitE6qParentLine(parent, "gen1 ", line)) {
+    gen1Pid = std::strtoul(e6qField(line, "pid").c_str(), nullptr, 10);
+    gen1 = openExactChild(gen1Pid);
+    expect(gen1 != nullptr && inHostJob(gen1, hostJob),
+           "t-r2-01-5: the harness holds gen-1's exact process handle");
+    expect(e6qField(line, "in-job") == "yes" &&
+               e6qField(line, "integrity") == "verified",
+           "t-r2-01-5: gen-1 is contained and verified");
+    DWORD written = 0;
+    WriteFile(parent.input, "go\n", 3, &written, nullptr);
+    if (awaitE6qParentLine(parent, "replacement ", line)) {
+      gen2Pid = std::strtoul(e6qField(line, "pid").c_str(), nullptr, 10);
+      // The parent still holds gen-2's handle, so its pid cannot have been
+      // reused; harness-job membership re-confirms the identity.
+      gen2 = openExactChild(gen2Pid);
+      reachedReplacement = gen2 != nullptr && gen2Pid != gen1Pid &&
+                           e6qField(line, "budget") == "0" &&
+                           e6qField(line, "recovery") == "succeeded";
+      expect(reachedReplacement,
+             "t-r2-01-5: the replacement generation was reached (a new gen-2 "
+             "child; the single recovery spent and succeeded)");
+      expect(e6qField(line, "result-timeout") == "yes" &&
+                 e6qField(line, "gen1-cleanup") == "confirmed-release",
+             "t-r2-01-5: gen-1 reached ResultTimeout and its release was "
+             "confirmed before the replacement");
+      expect(e6qField(line, "in-job") == "yes" &&
+                 e6qField(line, "integrity") == "verified",
+             "t-r2-01-5: gen-2 has exact holder-Job membership "
+             "(IsProcessInJob, verified before READY)");
+      expect(inHostJob(gen2, hostJob),
+             "t-r2-01-5: the harness holds gen-2's exact process handle");
+    }
+  }
+  expect(reachedReplacement || gen2 != nullptr,
+         "t-r2-01-5: the parent reports its blocking replacement generation");
+  bool gen2Gone = false;
+  bool gen1Gone = false;
+  bool parentGone = false;
+  long long msToGen2 = -1;
+  if (gen2 != nullptr) {
+    expect(WaitForSingleObject(gen2, 200) == WAIT_TIMEOUT,
+           "t-r2-01-5: gen-2 is blocking (alive) before the parent "
+           "termination");
+    const bool gen1AlreadyGone =
+        gen1 != nullptr && WaitForSingleObject(gen1, 0) == WAIT_OBJECT_0;
+    // One absolute deadline from immediately before the termination request.
+    const auto requestedAt = E6qClock::now();
+    const auto deadline =
+        requestedAt + std::chrono::milliseconds(kE6qContainmentDeadlineMs);
+    TerminateProcess(parent.process, 9);
+    parentGone = e6qWaitUntil(parent.process, deadline);
+    gen2Gone = parentGone && e6qWaitUntil(gen2, deadline);
+    if (gen2Gone) {
+      msToGen2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     E6qClock::now() - requestedAt)
+                     .count();
+    }
+    gen1Gone = gen1 != nullptr && e6qWaitUntil(gen1, deadline);
+    expect(parentGone,
+           "t-r2-01-5: the parent's termination is confirmed within the "
+           "deadline");
+    expect(gen2Gone,
+           "t-r2-01-5: the replacement generation exits within 2000 ms after "
+           "the parent termination request (exact handle)");
+    expect(gen1Gone,
+           "t-r2-01-5: gen-1 is confirmed gone within the same deadline "
+           "(exact handle)");
+    std::cout << kE6qPrefix << "t-r2-01-5 gen1-gone-before-kill="
+              << e6qYesNo(gen1AlreadyGone) << "\n";
+  }
+  // Fixture cleanup, verified separately (never part of the verdict above).
+  TerminateJobObject(hostJob, 1);
+  bool cleaned = false;
+  const auto cleanupStart = E6qClock::now();
+  while (std::chrono::duration_cast<std::chrono::milliseconds>(
+             E6qClock::now() - cleanupStart)
+             .count() < kE6qCleanupConfirmMs) {
+    if (hostJobActiveProcesses(hostJob) == 0) {
+      cleaned = true;
+      break;
+    }
+    Sleep(2);
+  }
+  expect(cleaned, "t-r2-01-5 cleanup: every owned fixture is confirmed gone");
+  for (HANDLE handle : {gen1, gen2}) {
+    if (handle != nullptr) CloseHandle(handle);
+  }
+  closeE6qParent(parent);
+  CloseHandle(hostJob);
+  return e6qReport(
+      name, "integrated-harness",
+      std::string("replacement-reached=") + e6qYesNo(reachedReplacement) +
+          " parent-confirmed=" + e6qYesNo(parentGone) +
+          " gen2-exited=" + e6qYesNo(gen2Gone) +
+          " gen1-gone=" + e6qYesNo(gen1Gone) +
+          " ms-to-gen2=" + std::to_string(msToGen2) +
+          " deadline-ms=" + std::to_string(kE6qContainmentDeadlineMs) +
+          " cleanup=" + (cleaned ? "confirmed" : "FAILED"));
+}
+
+// ---------------------------------------------------------------------------
+// T-R2-01-7: JobListFailure on the replacement generation.
+
+int caseE6qJobListFailure(const std::string& selfPath) {
+  const char* name = "t-r2-01-7";
+  const std::optional<HelperSessionConfig> config =
+      containedChildConfig(selfPath);
+  expect(config.has_value(), "t-r2-01-7: the Face configuration is authorized");
+  if (!config) return e6qReport(name, "integrated", "");
+  const HelperLaunchContainment policy = config->launchContainment;
+  MediaPipeFaceLandmarkerHelperTrackingBackend backend(*config);
+  expect(backend.start(), "t-r2-01-7: initial Face starts contained");
+  {
+    StreamCapture stderrCapture(std::cerr);
+    expect(backend.track(makeValidFrame(1000)).status ==
+               TrackingStatus::Tracking,
+           "t-r2-01-7: gen-1 healthy");
+    expect(backend.track(makeValidFrame(kSlowFrameTs)).status ==
+               TrackingStatus::Lost,
+           "t-r2-01-7: gen-1 reaches ResultTimeout");
+  }
+  volatile long phase[2] = {0, 0};
+  test_seam::setWindowsLaunchPhaseObserver(phase);
+  const test_seam::WindowsJobCounters before =
+      test_seam::windowsJobCountersForTest();
+  test_seam::setNextWindowsAttributeListFault(
+      test_seam::WindowsAttributeListFault::JobListFailure, CleanupLane::Face);
+  std::string diagnostics;
+  TrackingSample replacementFrame{};
+  {
+    StreamCapture stderrCapture(std::cerr);
+    replacementFrame = backend.track(makeValidFrame(1001));
+    diagnostics = stderrCapture.str();
+  }
+  const test_seam::WindowsJobCounters after =
+      test_seam::windowsJobCountersForTest();
+  const long createAttempts = phase[1];
+  expect(after.attributeListFailures - before.attributeListFailures == 1,
+         "t-r2-01-7: the JobListFailure is consumed by the replacement launch");
+  expect(createAttempts == 0 &&
+             after.containedLaunches == before.containedLaunches &&
+             after.createProcessFailures == before.createProcessFailures &&
+             after.membershipVerified == before.membershipVerified,
+         "t-r2-01-7: no CreateProcess for the rejected replacement");
+  expect(after.launches - before.launches == 1 &&
+             after.containedCreateWithoutJobList ==
+                 before.containedCreateWithoutJobList,
+         "t-r2-01-7: no uncontained fallback (one rejected attempt, no "
+         "launch without JOB_LIST)");
+  expect(diagnostics ==
+             std::string(kRecoveryGen1CleanupConfirmedReleaseLine) +
+                 kRecoveryFailedLaunchFailureLine,
+         "t-r2-01-7: the existing recovery-failed diagnostic");
+  expect(replacementFrame.status == TrackingStatus::Lost,
+         "t-r2-01-7: Face transitions to Lost");
+  expect(backend.testOnlyRemainingRecoveryBudget() == 0 &&
+             backend.testOnlySessionLaunchIntegrity() ==
+                 HelperLaunchIntegrity::FailedBeforeChild,
+         "t-r2-01-7: the recovery budget is spent and the replacement failed "
+         "before any child");
+  std::string laterDiagnostics;
+  {
+    StreamCapture stderrCapture(std::cerr);
+    for (int i = 0; i < 3; ++i) {
+      expect(backend.track(makeValidFrame(1002 + i)).status ==
+                 TrackingStatus::Lost,
+             "t-r2-01-7: Face stays Lost");
+    }
+    laterDiagnostics = stderrCapture.str();
+  }
+  const test_seam::WindowsJobCounters later =
+      test_seam::windowsJobCountersForTest();
+  test_seam::setWindowsLaunchPhaseObserver(nullptr);
+  expect(later.launches == after.launches && phase[1] == 0 &&
+             laterDiagnostics.find(kRecoveryOutcomePrefix) == std::string::npos,
+         "t-r2-01-7: the recovery budget was spent exactly once (no second "
+         "attempt)");
+  expect(backend.testOnlyRetainedContainment() == policy,
+         "t-r2-01-7: the retained policy is unchanged (no downgrade)");
+  expect(loadProcessIntegrity() == ProcessIntegrity::Intact &&
+             containedExitEligible(),
+         "t-r2-01-7: a launch rejected before any child is not a compromise");
+  backend.stop();
+  return e6qReport(name, "integrated",
+                   "create-attempts=" + std::to_string(createAttempts) +
+                       " attribute-failures=" +
+                       std::to_string(after.attributeListFailures -
+                                      before.attributeListFailures) +
+                       " budget=" +
+                       std::to_string(backend.testOnlyRemainingRecoveryBudget()));
+}
+
+// ---------------------------------------------------------------------------
+// Phase D-R2 tests 53 and 54 through the actual replacement path inside the
+// coordinator.
+
+struct E6qEvent {
+  mr_seam::Point point;
+  long long frame;
+};
+
+struct E6qControl {
+  std::vector<E6qEvent> events;
+  PoseLaneWorker* worker = nullptr;
+  bool requireOrdinaryFirst = false;
+  bool armed = false;
+  LaneTerminalOutcome laneAtArm = LaneTerminalOutcome::None;
+  LaneTerminalOutcome laneAtC0 = LaneTerminalOutcome::None;
+  // State observed when the affected frame's Face exchange returned.
+  bool affectedObserved = false;
+  bool compromisedAtAffected = false;
+  std::size_t compromisedChildrenAtAffected = 0;
+  std::size_t releasedChildrenAtAffected = 0;
+  std::size_t registryPendingAtAffected = 0;
+  long long transferredAtAffected = 0;
+  // Ownership hold.
+  long long holdSlices = 0;
+  bool released = false;
+  bool eeBeforeRelease = false;
+  std::uint64_t refusalsBeforeRelease = 0;
+};
+E6qControl gE6q;
+test_seam::WindowsJobCounters gE6qJobBefore{};
+
+std::size_t facePendingChildren() {
+  const HelperProcessCleanupRegistry::Snapshot snapshot =
+      HelperProcessCleanupRegistry::instance().snapshotForTest();
+  return snapshot.lanes[static_cast<std::size_t>(CleanupLane::Face)]
+      .pendingChildren;
+}
+
+void e6qOnPoint(mr_seam::Point point, const mr_seam::Context& context, void*) {
+  if (point != mr_seam::Point::HoldSlice) {
+    gE6q.events.push_back({point, context.frameIndex});
+  }
+  if (point == mr_seam::Point::FaceTrackReturned &&
+      context.frameIndex == kE6qSlowFrame && !gE6q.armed) {
+    // gen-1 has reached ResultTimeout in this frame. Before the following
+    // entry (the replacement), optionally wait for the ordinary Pose latch,
+    // then hold the registry's Face-lane polling and arm the replacement's
+    // unverified membership with an unconfirmed release.
+    if (gE6q.requireOrdinaryFirst) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(20000);
+      while (gE6q.worker != nullptr &&
+             gE6q.worker->terminalOutcomeMirror() !=
+                 LaneTerminalOutcome::OrdinaryFailure &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    gE6q.laneAtArm = gE6q.worker != nullptr
+                         ? gE6q.worker->terminalOutcomeMirror()
+                         : LaneTerminalOutcome::None;
+    HelperProcessCleanupRegistry::instance().holdCleanupForTest(
+        CleanupLane::Face, true);
+    armReplacementUnverified();
+    gE6qJobBefore = test_seam::windowsJobCountersForTest();
+    gE6q.armed = true;
+  }
+  if (point == mr_seam::Point::FaceTrackReturned &&
+      context.frameIndex == kE6qAffectedFrame) {
+    const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+    gE6q.affectedObserved = true;
+    gE6q.compromisedAtAffected =
+        loadProcessIntegrity() == ProcessIntegrity::Compromised;
+    gE6q.compromisedChildrenAtAffected = s.compromisedChildren;
+    gE6q.releasedChildrenAtAffected = s.releasedChildren;
+    gE6q.registryPendingAtAffected = facePendingChildren();
+    gE6q.transferredAtAffected =
+        test_seam::windowsJobCountersForTest().verificationFailuresTransferred -
+        gE6qJobBefore.verificationFailuresTransferred;
+  }
+  if (point == mr_seam::Point::C0Done && gE6q.worker != nullptr) {
+    gE6q.laneAtC0 = gE6q.worker->terminalOutcomeMirror();
+  }
+  if (point == mr_seam::Point::HoldSlice) {
+    ++gE6q.holdSlices;
+    if (!gE6q.released) {
+      if (containedExitEligible()) gE6q.eeBeforeRelease = true;
+      if (gE6q.holdSlices == kE6qReleaseAtSlice) {
+        // Controlled delayed release: the existing registry pump confirms
+        // the exact child on its next poll.
+        gE6q.refusalsBeforeRelease =
+            integrity_seam::snapshot().admissionRefusals;
+        gE6q.released = true;
+        HelperProcessCleanupRegistry::instance().holdCleanupForTest(
+            CleanupLane::Face, false);
+      }
+    }
+    if (gE6q.holdSlices >= kE6qHoldBound) {
+      expect(false, "test-53/54: the hold ended after the controlled release");
+      std::clog.flush();
+      std::_Exit(1);
+    }
+  }
+}
+
+void e6qOnWorkerCreated(PoseLaneWorker& worker, void*) {
+  gE6q.worker = &worker;
+}
+
+class E6qCapture final : public CoordinatorCaptureSource {
+ public:
+  bool start() override {
+    ++starts;
+    return true;
+  }
+  bool next(CoordinatorFrame& out) override {
+    const long long index = produced++;
+    const long long ts = index == kE6qSlowFrame ? kSlowFrameTs : 3000 + index;
+    out.preprocessed = makeValidFrame(ts);
+    out.preprocessed.cameraFrame.sequenceNumber = static_cast<int>(index);
+    out.frame = out.preprocessed.capturedFrame;
+    return true;
+  }
+  void stop() override { ++stops; }
+  int starts = 0;
+  int stops = 0;
+  long long produced = 0;
+};
+
+std::size_t e6qIndexOf(mr_seam::Point point, long long frame = -2) {
+  for (std::size_t i = 0; i < gE6q.events.size(); ++i) {
+    if (gE6q.events[i].point == point &&
+        (frame == -2 || gE6q.events[i].frame == frame)) {
+      return i;
+    }
+  }
+  return static_cast<std::size_t>(-1);
+}
+
+bool e6qReached(mr_seam::Point point, long long frame = -2) {
+  return e6qIndexOf(point, frame) != static_cast<std::size_t>(-1);
+}
+
+std::vector<std::string> e6qLines(const std::string& text) {
+  std::vector<std::string> lines;
+  std::string current;
+  for (const char ch : text) {
+    if (ch == '\n') {
+      lines.push_back(current);
+      current.clear();
+    } else {
+      current.push_back(ch);
+    }
+  }
+  expect(current.empty(), "test-53/54: no partial trailing MotionFrame line");
+  return lines;
+}
+
+int caseE6qCoordinatorReplacement(const std::string& selfPath, bool test54) {
+  const char* name = test54 ? "test-54" : "test-53";
+  const std::string label = name;
+  const std::optional<HelperSessionConfig> config =
+      containedChildConfig(selfPath);
+  const std::optional<ContainmentDecision> decision =
+      lvk::tracker::establishedContainmentDecision();
+  expect(config.has_value() && decision.has_value() &&
+             decision->kind() == ContainmentDecisionKind::Contained,
+         label + ": Contained decision and authorized Face configuration");
+  if (!config || !decision) return e6qReport(name, "integrated", "");
+  const HelperLaunchContainment policy = config->launchContainment;
+  MediaPipeFaceLandmarkerHelperTrackingBackend face(*config);
+  E6qCapture capture;
+  gE6q.requireOrdinaryFirst = test54;
+  std::ostringstream out;
+  std::ostringstream err;
+  MultiRegionCoordinatorInputs inputs;
+  inputs.decision = &*decision;
+  inputs.capture = &capture;
+  inputs.face = &face;
+  inputs.faceBackendLabel = "mediapipe-face-landmarker";
+  inputs.cameraSourceLabel = "synthetic";
+  const std::optional<HelperSessionConfig> pose = e6qPoseRoute(
+      e6qSelfPath(), test54 ? kE6qPoseExitBeforeReady : kE6qPoseNormal);
+  expect(pose.has_value(), label + ": the Pose route is authorized input");
+  if (pose) inputs.poseRouteConfig = *pose;
+  inputs.out = &out;
+  inputs.err = &err;
+  MultiRegionCoordinatorOptions options;
+  options.frameCount = 40;
+  mr_seam::install(&e6qOnPoint, nullptr, nullptr, nullptr, &e6qOnWorkerCreated);
+  int status = -1;
+  bool escaped = false;
+  {
+    StreamCapture stderrCapture(std::cerr);
+    try {
+      status = runMultiRegionCoordinator(inputs, options);
+    } catch (...) {
+      escaped = true;
+    }
+  }
+  const std::vector<std::string> lines = e6qLines(out.str());
+  const integrity_seam::IntegritySnapshot s = integrity_seam::snapshot();
+  const mr_seam::Counters c = mr_seam::counters();
+  const test_seam::WindowsJobCounters job =
+      test_seam::windowsJobCountersForTest();
+
+  expect(!escaped, label + ": no exception escapes the coordinator");
+  expect(status == 1, label + ": exit status 1");
+  if (test54) {
+    expect(gE6q.laneAtArm == LaneTerminalOutcome::OrdinaryFailure &&
+               gE6q.laneAtC0 == LaneTerminalOutcome::OrdinaryFailure,
+           label + ": an ordinary Pose terminal latch existed before the "
+                   "replacement and is never rewritten");
+  } else {
+    expect(gE6q.laneAtArm == LaneTerminalOutcome::None &&
+               gE6q.laneAtC0 == LaneTerminalOutcome::None,
+           label + ": no Pose terminal latch before or after the replacement");
+  }
+  expect(face.testOnlyRemainingRecoveryBudget() == 0 &&
+             face.testOnlyRetainedContainment() == policy &&
+             face.testOnlySessionLaunchIntegrity() ==
+                 HelperLaunchIntegrity::UnverifiedUnresolved,
+         label + ": the actual #589 replacement (one attempt, decided "
+                 "policy) is classified UnverifiedUnresolved");
+  expect(job.membershipNotInJob - gE6qJobBefore.membershipNotInJob == 1 &&
+             job.verificationFailuresTransferred -
+                     gE6qJobBefore.verificationFailuresTransferred ==
+                 1,
+         label + ": the replacement's not-in-job child was transferred to "
+                 "the registry (release unconfirmed)");
+  expect(gE6q.affectedObserved && gE6q.compromisedAtAffected &&
+             gE6q.compromisedChildrenAtAffected == 1 &&
+             gE6q.releasedChildrenAtAffected == 0 &&
+             gE6q.registryPendingAtAffected == 1 &&
+             gE6q.transferredAtAffected == 1,
+         label + ": P and the exact witness are stored, the transferred "
+                 "child is owned by the registry, and unreleased when the "
+                 "replacement call returns");
+  expect(e6qReached(mr_seam::Point::WriteBeforeP1, kE6qAffectedFrame) &&
+             !e6qReached(mr_seam::Point::WriteAfterP1, kE6qAffectedFrame) &&
+             c.framesSuppressedP1 == 1,
+         label + ": the affected frame N is suppressed at P1");
+  bool linesOk = static_cast<long long>(lines.size()) == kE6qAffectedFrame &&
+                 c.framesAdmitted == kE6qAffectedFrame;
+  for (const std::string& line : lines) {
+    linesOk = linesOk && !line.empty() && line.front() == '{' &&
+              line.back() == '}' &&
+              line.find("\"schemaVersion\":1") != std::string::npos &&
+              line.find("upperBody") == std::string::npos;
+  }
+  expect(linesOk, label + ": the previous public MotionFrame v1 lines are "
+                          "complete and nothing follows them");
+  const std::size_t c0 = e6qIndexOf(mr_seam::Point::C0Done);
+  const std::size_t c1 = e6qIndexOf(mr_seam::Point::C1);
+  const std::size_t cam = e6qIndexOf(mr_seam::Point::CameraStopReturned);
+  const std::size_t c2 = e6qIndexOf(mr_seam::Point::C2);
+  const std::size_t faceStop = e6qIndexOf(mr_seam::Point::FaceStopReturned);
+  const std::size_t c3 = e6qIndexOf(mr_seam::Point::C3);
+  const std::size_t joined = e6qIndexOf(mr_seam::Point::C3Joined);
+  const std::size_t holdEnter = e6qIndexOf(mr_seam::Point::HoldEnter);
+  const std::size_t holdExit = e6qIndexOf(mr_seam::Point::HoldExit);
+  const std::size_t ret = e6qIndexOf(mr_seam::Point::NormalReturn);
+  const std::size_t none = static_cast<std::size_t>(-1);
+  expect(c0 != none && c0 < c1 && c1 < cam && cam < c2 && c2 < faceStop &&
+             faceStop < c3 && c3 < joined,
+         label + ": the existing C0-C3 shutdown order (Pose stopped and its "
+                 "thread confirmed)");
+  expect(holdEnter != none && joined < holdEnter && holdEnter < holdExit &&
+             holdExit < ret && !e6qReached(mr_seam::Point::FastExit),
+         label + ": the ownership hold is entered after C3 and the exit "
+                 "returns normally after it");
+  expect(gE6q.released && !gE6q.eeBeforeRelease &&
+             gE6q.holdSlices >= kE6qReleaseAtSlice &&
+             gE6q.refusalsBeforeRelease >=
+                 static_cast<std::uint64_t>(kE6qReleaseAtSlice),
+         label + ": exit admission is denied while the release remains "
+                 "unconfirmed");
+  expect(s.compromisedChildren == 1 && s.releasedChildren == 1 &&
+             s.exitAdmitted && facePendingChildren() == 0,
+         label + ": exact release confirmation of the one compromised child "
+                 "precedes the admitted exit");
+  expect(capture.starts == 1 && capture.stops == 1,
+         label + ": one camera start and stop");
+  return e6qReport(
+      name, "integrated",
+      "status=" + std::to_string(status) +
+          " lines=" + std::to_string(lines.size()) +
+          " suppressedP1=" + std::to_string(c.framesSuppressedP1) +
+          " hold-slices=" + std::to_string(gE6q.holdSlices) +
+          " release-at-slice=" + std::to_string(kE6qReleaseAtSlice) +
+          " compromised=" + std::to_string(s.compromisedChildren) +
+          " released=" + std::to_string(s.releasedChildren));
+}
+
+// ---------------------------------------------------------------------------
+// E6-QW-A-R2 (F02): MotionFrame v1 golden. Face-only and multi-region
+// executions of the same Face route under controlled identical inputs must
+// publish byte-identical public MotionFrame v1 output.
+//
+//   --windows-e6q-golden            every golden case, each in its own process
+//   --windows-e6q golden-<case>     one golden case in this process
+//
+// Each case runs two arms as separate processes of this executable (the
+// decision latch is process-wide and must precede any helper launch):
+//   face-only     the main.cpp frame-helper Face loop: backend start, camera
+//                 start, per frame nextFrame -> CapturedFramePreparer.prepare
+//                 -> track -> writeMotionFrameJson(std::cout) -> flush, then
+//                 camera stop and backend stop. Uncontained (policy None), as
+//                 the Face-only route launches.
+//   multi-region  runMultiRegionCoordinator() under a Contained decision with
+//                 the same Face backend class and configuration (authorized
+//                 by the decision), the production capture owner
+//                 (createPreparedCoordinatorCapture), the real E5 Pose worker
+//                 and route, and std::cout as its output.
+// Both arms read the same deterministic GoldenCamera (pixels, timestamps,
+// frame sequence, nominal rate, and pacing) and answer through the same
+// self-exec Face child, whose results depend only on the frame. The driver
+// compares the arms' raw stdout bytes. Assertion IDs (stderr):
+//   G-RUN      both arms completed normally with status 0
+//   G-COUNT    equal frame count, one line per captured frame
+//   G-ORDER    capture order: the controlled timestamps, strictly increasing
+//   G-COMPLETE every line is one complete JSON object
+//   G-V1       public MotionFrame v1 only (no v2 emission)
+//   G-PRIVATE  no upper-body, Pose, helper, or integrity data
+//   G-FACE     the controlled Face samples vary (tracking and lost frames)
+//   G-POSE     the case's Pose condition held (available, ordinary failure,
+//              or differing observations)
+//   G-BYTES    multi-region stdout equals Face-only stdout byte for byte
+// Containment compromise is outside golden equivalence (LP-INT suppression
+// keeps its own tests: test-53/54 and the coordinator smoke).
+// ---------------------------------------------------------------------------
+constexpr const char* kWindowsE6qGoldenArg = "--windows-e6q-golden";
+constexpr const char* kGoldenArmArg = "--windows-e6q-golden-arm";
+constexpr int kGoldenFrames = 30;
+constexpr int kGoldenFramePeriodMs = 50;
+constexpr int kGoldenResultTimeoutMs = 5000;
+constexpr int kGoldenStopTimeoutMs = 2000;
+constexpr int kGoldenPoseReadyMs = 20000;
+constexpr DWORD kGoldenArmTimeoutMs = 180000;
+
+using lvk::tracker::CameraSource;
+using lvk::tracker::CameraSourceDiagnostics;
+using lvk::tracker::LaneStatus;
+using lvk::tracker::PoseLaneTestContext;
+using lvk::tracker::PoseLaneTestPoint;
+using lvk::tracker::UpperBodyRegionCounters;
+
+void goldenExpect(bool condition, const char* id, const std::string& what) {
+  expect(condition, std::string("[golden:") + id + "] " + what);
+}
+
+HelperSessionConfig goldenFaceConfig(const std::string& selfPath) {
+  HelperSessionConfig config = baseChildConfig(selfPath);
+  config.resultTimeoutMs = kGoldenResultTimeoutMs;
+  config.stopTimeoutMs = kGoldenStopTimeoutMs;
+  return config;
+}
+
+PoseLaneWorker* gGoldenWorker = nullptr;
+std::mutex gGoldenPoseMutex;
+std::vector<std::string> gGoldenPoseObservations;
+long long gGoldenPoseFailedExchanges = 0;
+LaneTerminalOutcome gGoldenPoseTerminal = LaneTerminalOutcome::None;
+bool gGoldenJoined = false;
+
+// The controlled camera: deterministic BGR24 pixels, timestamps, sequence,
+// nominal rate, and pacing; identical in both arms. Never a device.
+class GoldenCamera final : public CameraSource {
+ public:
+  bool start() override {
+    if (awaitPoseAvailable) {
+      // Fixture precondition (bounded): the Pose lane is Available before
+      // the first frame, so the case's Pose condition is established.
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(kGoldenPoseReadyMs);
+      while (!(gGoldenWorker != nullptr &&
+               gGoldenWorker->statusMirror() == LaneStatus::Available) &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      poseReady = gGoldenWorker != nullptr &&
+                  gGoldenWorker->statusMirror() == LaneStatus::Available;
+    }
+    running_ = true;
+    return true;
+  }
+  void stop() override { running_ = false; }
+  bool nextFrame(CameraFrame& frame) override {
+    if (!running_) return false;
+    if (produced_ > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(kGoldenFramePeriodMs));
+    }
+    const int index = produced_++;
+    cv::Mat image(6, 8, CV_8UC3);
+    for (int y = 0; y < image.rows; ++y) {
+      for (int x = 0; x < image.cols; ++x) {
+        image.at<cv::Vec3b>(y, x) =
+            cv::Vec3b(static_cast<unsigned char>((x * 29 + index * 7) & 0xFF),
+                      static_cast<unsigned char>((y * 53 + index * 11) & 0xFF),
+                      static_cast<unsigned char>((x * y + index * 3) & 0xFF));
+      }
+    }
+    frame = CameraFrame{index, kGoldenTsBase + index * kGoldenTsStep,
+                        image.cols, image.rows, 60.0, image};
+    return true;
+  }
+  CameraSourceDiagnostics diagnostics() const override {
+    return CameraSourceDiagnostics{};
+  }
+
+  bool awaitPoseAvailable = false;
+  bool poseReady = false;
+
+ private:
+  bool running_ = false;
+  int produced_ = 0;
+};
+
+// Arm 1: the Face-only output path of main.cpp (frame-helper route).
+int runGoldenFaceOnlyArm(const std::string& selfPath) {
+  MediaPipeFaceLandmarkerHelperTrackingBackend face(goldenFaceConfig(selfPath));
+  GoldenCamera camera;
+  CapturedFramePreparer preparer;
+  if (!face.start()) {
+    std::clog << "[golden-arm] arm=face-only status=1 reason=face-start\n";
+    return 1;
+  }
+  if (!camera.start()) {
+    face.stop();
+    std::clog << "[golden-arm] arm=face-only status=1 reason=camera-start\n";
+    return 1;
+  }
+  int written = 0;
+  for (long long frameIndex = 0; frameIndex < kGoldenFrames; ++frameIndex) {
+    CameraFrame cameraFrame{};
+    if (!camera.nextFrame(cameraFrame)) {
+      camera.stop();
+      face.stop();
+      std::clog << "[golden-arm] arm=face-only status=1 reason=capture\n";
+      return 1;
+    }
+    const auto captureStoppedAt = std::chrono::steady_clock::now();
+    const PreprocessedFrame prepared =
+        preparer.prepare(cameraFrame, captureStoppedAt);
+    const TrackingSample sample = face.track(prepared);
+    lvk::tracker::writeMotionFrameJson(std::cout, sample);
+    std::cout.flush();
+    ++written;
+  }
+  camera.stop();
+  face.stop();
+  std::clog << "[golden-arm] arm=face-only status=0 frames=" << written
+            << "\n";
+  return 0;
+}
+
+void goldenOnPoint(mr_seam::Point point, const mr_seam::Context&, void*) {
+  if (point == mr_seam::Point::C3Joined && gGoldenWorker != nullptr) {
+    gGoldenJoined = true;
+    gGoldenPoseTerminal = gGoldenWorker->terminalOutcomeMirror();
+  }
+}
+
+void goldenOnWorkerCreated(PoseLaneWorker& worker, void*) {
+  gGoldenWorker = &worker;
+  // Records each Pose exchange the worker completes (worker thread).
+  worker.testOnlyInstallHook(
+      [](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+        if (point != PoseLaneTestPoint::AfterExchange ||
+            context.outcome == nullptr) {
+          return;
+        }
+        std::lock_guard<std::mutex> lock(gGoldenPoseMutex);
+        if (!context.outcome->ok) {
+          ++gGoldenPoseFailedExchanges;
+          return;
+        }
+        std::ostringstream observed;
+        observed << std::fixed << std::setprecision(6);
+        for (const auto& part : context.outcome->result.parts) {
+          if (part) {
+            observed << part->x << "," << part->y << "," << part->z << ";";
+          } else {
+            observed << "-;";
+          }
+        }
+        gGoldenPoseObservations.push_back(observed.str());
+      });
+}
+
+const char* goldenTerminalName(LaneTerminalOutcome outcome) {
+  switch (outcome) {
+    case LaneTerminalOutcome::None: return "none";
+    case LaneTerminalOutcome::OrdinaryFailure: return "ordinary";
+    case LaneTerminalOutcome::ContainmentIntegrityFailure: return "integrity";
+  }
+  return "unknown";
+}
+
+// Arm 2: the multi-region coordinator with the same Face route.
+int runGoldenMultiRegionArm(const std::string& selfPath,
+                            const std::string& pose) {
+  const char* script = pose == "available"          ? kE6qPoseNormal
+                       : pose == "varying"          ? kE6qPoseVarying
+                       : pose == "ordinary-failure" ? kE6qPoseExitBeforeReady
+                                                    : nullptr;
+  if (script == nullptr) return 2;
+  // The Contained decision is established before any helper launch.
+  static_cast<void>(containedChildConfig(selfPath));
+  const std::optional<ContainmentDecision> decision =
+      lvk::tracker::establishedContainmentDecision();
+  if (!decision || decision->kind() != ContainmentDecisionKind::Contained) {
+    std::clog << "[golden-arm] arm=multi-region status=1 reason=decision\n";
+    return 1;
+  }
+  const std::optional<HelperSessionConfig> faceConfig =
+      decision->authorizeLaunch(goldenFaceConfig(selfPath));
+  const std::optional<HelperSessionConfig> poseConfig =
+      e6qPoseRoute(e6qSelfPath(), script);
+  if (!faceConfig || !poseConfig) {
+    std::clog << "[golden-arm] arm=multi-region status=1 reason=route\n";
+    return 1;
+  }
+  MediaPipeFaceLandmarkerHelperTrackingBackend face(*faceConfig);
+  GoldenCamera camera;
+  camera.awaitPoseAvailable = pose != "ordinary-failure";
+  const std::unique_ptr<CoordinatorCaptureSource> capture =
+      lvk::tracker::createPreparedCoordinatorCapture(camera);
+  MultiRegionCoordinatorInputs inputs;
+  inputs.decision = &*decision;
+  inputs.capture = capture.get();
+  inputs.face = &face;
+  inputs.faceBackendLabel = "mediapipe-face-landmarker";
+  inputs.cameraSourceLabel = "golden";
+  inputs.poseRouteConfig = *poseConfig;
+  inputs.out = &std::cout;
+  inputs.err = &std::cerr;
+  MultiRegionCoordinatorOptions options;
+  options.frameCount = kGoldenFrames;
+  mr_seam::install(&goldenOnPoint, nullptr, nullptr, nullptr,
+                   &goldenOnWorkerCreated);
+  const int status = runMultiRegionCoordinator(inputs, options);
+  std::cout.flush();
+  std::size_t results = 0;
+  std::size_t distinct = 0;
+  long long failed = 0;
+  {
+    std::lock_guard<std::mutex> lock(gGoldenPoseMutex);
+    results = gGoldenPoseObservations.size();
+    std::vector<std::string> unique = gGoldenPoseObservations;
+    std::sort(unique.begin(), unique.end());
+    distinct = static_cast<std::size_t>(
+        std::unique(unique.begin(), unique.end()) - unique.begin());
+    failed = gGoldenPoseFailedExchanges;
+  }
+  std::clog << "[golden-arm] arm=multi-region status=" << status
+            << " pose=" << pose << " pose-ready=" << e6qYesNo(camera.poseReady)
+            << " pose-joined=" << e6qYesNo(gGoldenJoined)
+            << " pose-results=" << results << " pose-distinct=" << distinct
+            << " pose-failed=" << failed
+            << " pose-terminal=" << goldenTerminalName(gGoldenPoseTerminal)
+            << " integrity="
+            << (loadProcessIntegrity() == ProcessIntegrity::Compromised
+                    ? "compromised"
+                    : "intact")
+            << "\n";
+  return status;
+}
+
+int runGoldenArm(int argc, char** argv) {
+  const std::string self = e6qSelfPath();
+  if (argc == 3 && std::string(argv[2]) == "face-only") {
+    return runGoldenFaceOnlyArm(self);
+  }
+  if (argc == 4 && std::string(argv[2]) == "multi-region") {
+    return runGoldenMultiRegionArm(self, argv[3]);
+  }
+  return 2;
+}
+
+// Runs one arm as a child process; returns its raw stdout and stderr bytes.
+struct GoldenArmRun {
+  bool completed = false;
+  DWORD exitCode = 1;
+  std::string out;
+  std::string err;
+};
+
+void goldenDrain(HANDLE pipe, std::string* sink) {
+  char chunk[4096];
+  DWORD read = 0;
+  while (ReadFile(pipe, chunk, sizeof(chunk), &read, nullptr) && read > 0) {
+    sink->append(chunk, read);
+  }
+}
+
+GoldenArmRun runGoldenArmProcess(const std::string& selfPath,
+                                 const std::string& arguments) {
+  GoldenArmRun run;
+  SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  HANDLE outRead = nullptr;
+  HANDLE outWrite = nullptr;
+  HANDLE errRead = nullptr;
+  HANDLE errWrite = nullptr;
+  if (!CreatePipe(&outRead, &outWrite, &inherit, 1 << 20)) return run;
+  if (!CreatePipe(&errRead, &errWrite, &inherit, 1 << 20)) {
+    CloseHandle(outRead);
+    CloseHandle(outWrite);
+    return run;
+  }
+  SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::vector<char> storage(size);
+  auto* attributes =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  HANDLE inherited[2] = {outWrite, errWrite};
+  bool ok =
+      InitializeProcThreadAttributeList(attributes, 1, 0, &size) != FALSE &&
+      UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                inherited, sizeof(inherited), nullptr,
+                                nullptr) != FALSE;
+  PROCESS_INFORMATION info{};
+  if (ok) {
+    STARTUPINFOEXA startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = nullptr;
+    startup.StartupInfo.hStdOutput = outWrite;
+    startup.StartupInfo.hStdError = errWrite;
+    startup.lpAttributeList = attributes;
+    std::string commandLine = "\"" + selfPath + "\" " + arguments;
+    std::vector<char> buffer(commandLine.begin(), commandLine.end());
+    buffer.push_back('\0');
+    ok = CreateProcessA(nullptr, buffer.data(), nullptr, nullptr, TRUE,
+                        EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                        &startup.StartupInfo, &info) != FALSE;
+    DeleteProcThreadAttributeList(attributes);
+  }
+  CloseHandle(outWrite);
+  CloseHandle(errWrite);
+  if (!ok) {
+    CloseHandle(outRead);
+    CloseHandle(errRead);
+    return run;
+  }
+  std::thread outReader(goldenDrain, outRead, &run.out);
+  std::thread errReader(goldenDrain, errRead, &run.err);
+  if (WaitForSingleObject(info.hProcess, kGoldenArmTimeoutMs) ==
+      WAIT_OBJECT_0) {
+    run.completed = GetExitCodeProcess(info.hProcess, &run.exitCode) != FALSE;
+  } else {
+    TerminateProcess(info.hProcess, 1);
+    WaitForSingleObject(info.hProcess, 5000);
+  }
+  outReader.join();
+  errReader.join();
+  CloseHandle(outRead);
+  CloseHandle(errRead);
+  CloseHandle(info.hThread);
+  CloseHandle(info.hProcess);
+  return run;
+}
+
+// Splits raw stdout into lines. A text-mode stream ends each line with
+// CR LF; the content between is compared as written.
+std::vector<std::string> goldenLines(const std::string& raw, bool& complete) {
+  std::vector<std::string> lines;
+  complete = raw.empty() || raw.back() == '\n';
+  std::size_t begin = 0;
+  while (begin < raw.size()) {
+    std::size_t end = raw.find('\n', begin);
+    if (end == std::string::npos) end = raw.size();
+    std::string line = raw.substr(begin, end - begin);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(line);
+    begin = end + 1;
+  }
+  return lines;
+}
+
+std::string goldenArmField(const std::string& err, const std::string& arm,
+                           const std::string& key) {
+  const std::string head = "[golden-arm] arm=" + arm + " ";
+  const std::size_t at = err.find(head);
+  if (at == std::string::npos) return std::string();
+  const std::size_t lineEnd = err.find('\n', at);
+  const std::string line = err.substr(at, lineEnd - at);
+  const std::string token = " " + key + "=";
+  const std::size_t field = line.find(token);
+  if (field == std::string::npos) return std::string();
+  const std::size_t valueAt = field + token.size();
+  const std::size_t valueEnd = line.find_first_of(" \r", valueAt);
+  return line.substr(valueAt, valueEnd == std::string::npos
+                                  ? std::string::npos
+                                  : valueEnd - valueAt);
+}
+
+long long goldenNumber(const std::string& text) {
+  if (text.empty()) return -1;
+  char* end = nullptr;
+  const long long value = std::strtoll(text.c_str(), &end, 10);
+  return end != text.c_str() && *end == '\0' ? value : -1;
+}
+
+long long goldenTimestamp(const std::string& line) {
+  const std::string token = "\"timestampMs\":";
+  const std::size_t at = line.find(token);
+  if (at == std::string::npos) return -1;
+  char* end = nullptr;
+  const char* begin = line.c_str() + at + token.size();
+  const long long value = std::strtoll(begin, &end, 10);
+  return end != begin ? value : -1;
+}
+
+int caseGolden(const std::string& selfPath, const char* name,
+               const std::string& pose) {
+  const GoldenArmRun faceOnly =
+      runGoldenArmProcess(selfPath, std::string(kGoldenArmArg) + " face-only");
+  const GoldenArmRun multi = runGoldenArmProcess(
+      selfPath, std::string(kGoldenArmArg) + " multi-region " + pose);
+  goldenExpect(faceOnly.completed && faceOnly.exitCode == 0 &&
+                   goldenArmField(faceOnly.err, "face-only", "status") == "0",
+               "G-RUN", "the Face-only arm completed with status 0");
+  goldenExpect(multi.completed && multi.exitCode == 0 &&
+                   goldenArmField(multi.err, "multi-region", "status") == "0",
+               "G-RUN", "the multi-region arm completed with status 0");
+
+  bool faceComplete = false;
+  bool multiComplete = false;
+  const std::vector<std::string> faceLines =
+      goldenLines(faceOnly.out, faceComplete);
+  const std::vector<std::string> multiLines =
+      goldenLines(multi.out, multiComplete);
+  goldenExpect(static_cast<int>(faceLines.size()) == kGoldenFrames &&
+                   multiLines.size() == faceLines.size(),
+               "G-COUNT",
+               "equal frame count: one public line per captured frame");
+  bool orderOk = true;
+  for (std::size_t i = 0; i < multiLines.size(); ++i) {
+    const long long expected =
+        kGoldenTsBase + static_cast<long long>(i) * kGoldenTsStep;
+    orderOk = orderOk && goldenTimestamp(multiLines[i]) == expected;
+  }
+  for (std::size_t i = 0; i < faceLines.size(); ++i) {
+    const long long expected =
+        kGoldenTsBase + static_cast<long long>(i) * kGoldenTsStep;
+    orderOk = orderOk && goldenTimestamp(faceLines[i]) == expected;
+  }
+  goldenExpect(orderOk, "G-ORDER",
+               "both arms publish the frames in capture order with the "
+               "controlled timestamps");
+  bool completeOk = faceComplete && multiComplete;
+  bool v1Ok = true;
+  bool privateOk = true;
+  const char* const privateTokens[] = {
+      "upperBody", "pose",      "Pose",       "parts",     "shoulder",
+      "Arm",       "Forearm",   "laneStatus", "integrity", "requestId",
+      "frameAck",  "inferenceMs", "captureSeq", "checksum",  "diag"};
+  for (const std::vector<std::string>* lines : {&faceLines, &multiLines}) {
+    for (const std::string& line : *lines) {
+      completeOk = completeOk && !line.empty() && line.front() == '{' &&
+                   line.back() == '}';
+      v1Ok = v1Ok && line.rfind("{\"schemaVersion\":1,", 0) == 0 &&
+             line.find("\"schemaVersion\":2") == std::string::npos;
+      for (const char* token : privateTokens) {
+        privateOk = privateOk && line.find(token) == std::string::npos;
+      }
+    }
+  }
+  goldenExpect(completeOk, "G-COMPLETE",
+               "every line is one complete JSON object");
+  goldenExpect(v1Ok, "G-V1", "public MotionFrame v1 only, no v2 emission");
+  goldenExpect(privateOk, "G-PRIVATE",
+               "no upper-body, Pose, helper, or integrity data is public");
+
+  std::vector<std::string> rotations;
+  std::size_t lost = 0;
+  std::size_t tracking = 0;
+  for (const std::string& line : faceLines) {
+    if (line.find("\"status\":\"lost\"") != std::string::npos) ++lost;
+    if (line.find("\"status\":\"tracking\"") != std::string::npos) ++tracking;
+    const std::size_t at = line.find("\"rotation\":");
+    if (at != std::string::npos) rotations.push_back(line.substr(at, 80));
+  }
+  std::sort(rotations.begin(), rotations.end());
+  const std::size_t distinctRotations = static_cast<std::size_t>(
+      std::unique(rotations.begin(), rotations.end()) - rotations.begin());
+  goldenExpect(lost == 1 && tracking + 1 == faceLines.size() &&
+                   distinctRotations >= 5,
+               "G-FACE",
+               "the controlled Face samples vary (tracking and one lost "
+               "frame)");
+
+  const std::string terminal =
+      goldenArmField(multi.err, "multi-region", "pose-terminal");
+  const long long results =
+      goldenNumber(goldenArmField(multi.err, "multi-region", "pose-results"));
+  const long long distinct =
+      goldenNumber(goldenArmField(multi.err, "multi-region", "pose-distinct"));
+  const long long failedExchanges =
+      goldenNumber(goldenArmField(multi.err, "multi-region", "pose-failed"));
+  const bool ready =
+      goldenArmField(multi.err, "multi-region", "pose-ready") == "yes";
+  const bool joined =
+      goldenArmField(multi.err, "multi-region", "pose-joined") == "yes";
+  const bool intact =
+      goldenArmField(multi.err, "multi-region", "integrity") == "intact";
+  bool poseOk = joined && intact;
+  if (pose == "available") {
+    poseOk = poseOk && ready && terminal == "none" && results >= 2 &&
+             distinct == 1 && failedExchanges == 0;
+  } else if (pose == "varying") {
+    poseOk = poseOk && ready && terminal == "none" && results >= 3 &&
+             distinct >= 3 && failedExchanges == 0;
+  } else {
+    poseOk = poseOk && terminal == "ordinary" && results == 0;
+  }
+  goldenExpect(poseOk, "G-POSE",
+               "the case's Pose condition held (" + pose + ")");
+  goldenExpect(!faceOnly.out.empty() && faceOnly.out == multi.out, "G-BYTES",
+               "multi-region stdout equals Face-only stdout byte for byte");
+  return e6qReport(
+      name, "integrated",
+      "frames=" + std::to_string(multiLines.size()) +
+          " bytes=" + std::to_string(multi.out.size()) +
+          " equal=" + e6qYesNo(faceOnly.out == multi.out) +
+          " pose-terminal=" + (terminal.empty() ? "?" : terminal) +
+          " pose-results=" + std::to_string(results) +
+          " pose-distinct=" + std::to_string(distinct));
+}
+
+// ---------------------------------------------------------------------------
+// Driver.
+
+const char* const kE6qCases[] = {"t-r2-01-5", "t-r2-01-7", "test-53",
+                                 "test-54"};
+
+int runE6qCase(const std::string& selfPath, const std::string& name) {
+  if (name == "t-r2-01-5") return caseE6qReplacementBlock(selfPath);
+  if (name == "t-r2-01-7") return caseE6qJobListFailure(selfPath);
+  if (name == "test-53") return caseE6qCoordinatorReplacement(selfPath, false);
+  if (name == "test-54") return caseE6qCoordinatorReplacement(selfPath, true);
+  // E6-QW-A-R2 (F02): the MotionFrame v1 golden cases.
+  if (name == "golden-pose-available") {
+    return caseGolden(selfPath, "golden-pose-available", "available");
+  }
+  if (name == "golden-pose-ordinary-failure") {
+    return caseGolden(selfPath, "golden-pose-ordinary-failure",
+                      "ordinary-failure");
+  }
+  if (name == "golden-pose-varying") {
+    return caseGolden(selfPath, "golden-pose-varying", "varying");
+  }
+  std::clog << "[recovery-smoke] unknown --windows-e6q case\n";
+  return 2;
+}
+
+// E6-QW-A-R2 (F02): the golden cases, run by --windows-e6q-golden only.
+const char* const kE6qGoldenCases[] = {"golden-pose-available",
+                                       "golden-pose-ordinary-failure",
+                                       "golden-pose-varying"};
+
+// Runs every listed case in its own process (the decision, the integrity
+// latch, and the Job holder are process-wide and final) under a finite wait.
+template <std::size_t N>
+int runE6qList(const std::string& selfPath, const char* const (&cases)[N]) {
+  int failed = 0;
+  for (const char* name : cases) {
+    std::string commandLine =
+        "\"" + selfPath + "\" " + kWindowsE6qArg + " " + name;
+    std::vector<char> buffer(commandLine.begin(), commandLine.end());
+    buffer.push_back('\0');
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessA(nullptr, buffer.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &startup, &info)) {
+      std::clog << "[recovery-smoke] FAILED: " << name << " could not start\n";
+      ++failed;
+      continue;
+    }
+    DWORD code = 1;
+    if (WaitForSingleObject(info.hProcess, 300000) != WAIT_OBJECT_0) {
+      TerminateProcess(info.hProcess, 1);
+      WaitForSingleObject(info.hProcess, 5000);
+      std::clog << "[recovery-smoke] FAILED: " << name << " watchdog\n";
+    }
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+    std::cout << kE6qPrefix << "result case=" << name << " exit=" << code
+              << "\n";
+    std::cout.flush();
+    if (code != 0) ++failed;
+  }
+  std::cout << kE6qPrefix << (failed == 0 ? "OK" : "FAILED") << " cases="
+            << N << " failed=" << failed << "\n";
+  return failed == 0 ? 0 : 1;
+}
+
+int runE6qAll(const std::string& selfPath) {
+  return runE6qList(selfPath, kE6qCases);
+}
+
+int runE6qGoldenAll(const std::string& selfPath) {
+  return runE6qList(selfPath, kE6qGoldenCases);
+}
+#endif
+
 int runTests(const std::string& selfPath) {
   testHealthyBaseline(selfPath);
   testExactOneTimeRecovery(selfPath);
@@ -2096,6 +3749,30 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == kContainedModeArg) {
     return runContainedReplacement(argv[0], argv[2]);
   }
+#ifdef _WIN32
+  // E6-QW-A (Windows qualification; test-target only).
+  if (argc >= 2 && std::string(argv[1]) == kNativeBlockChildArg) {
+    return runNativeBlockChild();
+  }
+  if (argc == 7 && std::string(argv[1]) == "-B") {
+    return runE6qPoseChild(argv);
+  }
+  if (argc == 2 && std::string(argv[1]) == kE6qParentRoleArg) {
+    return runE6qParentRole(e6qSelfPath());
+  }
+  if (argc == 2 && std::string(argv[1]) == kWindowsE6qArg) {
+    return runE6qAll(e6qSelfPath());
+  }
+  if (argc == 2 && std::string(argv[1]) == kWindowsE6qGoldenArg) {
+    return runE6qGoldenAll(e6qSelfPath());
+  }
+  if (argc >= 3 && std::string(argv[1]) == kGoldenArmArg) {
+    return runGoldenArm(argc, argv);
+  }
+  if (argc == 3 && std::string(argv[1]) == kWindowsE6qArg) {
+    return runE6qCase(e6qSelfPath(), argv[2]);
+  }
+#endif
 #endif
   return runTests(argv[0]);
 }
