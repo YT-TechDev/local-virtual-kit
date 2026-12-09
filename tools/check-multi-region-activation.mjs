@@ -1912,6 +1912,8 @@ function qualifiedSetNonEmpty(root = repoRoot) {
 // Everything here is hand-written from the adopted Windows policy
 // (docs/TRACKING_SPEC.md section 20), independently of the C++ predicate.
 const WINDOWS_CLIENT_POLICY = { major: 10, minor: 0, minimumBuild: 26200 };
+// PRODUCT_CORE (Home) and PRODUCT_PROFESSIONAL (Pro), exactly.
+const WINDOWS_CLIENT_EDITIONS = [101, 48];
 // The AL-1 requirements the manifest must declare, exactly.
 const CLIENT_SUITES = ["windows-prerequisite", "windows-e6q", "windows-job"];
 const ACTIVATION_POLICY = {
@@ -1927,6 +1929,7 @@ const ACTIVATION_POLICY = {
     verdict: "met",
     suites: CLIENT_SUITES,
     minimumProbes: true,
+    sameProfileAs: "ACT-WIN11-CLIENT",
   },
 };
 const REQUIRED_OWNER_DECISIONS = ["R-D2-1"];
@@ -2249,10 +2252,20 @@ function activationManifestProblems(manifest) {
       continue;
     }
     used.add(declared.profile);
+    const editions = p.os?.editions;
     const editionsOk =
       want.verdict === "met"
-        ? Array.isArray(p.os?.editions) && p.os.editions.length > 0
-        : p.os?.editions === undefined;
+        ? Array.isArray(editions) &&
+          editions.length === WINDOWS_CLIENT_EDITIONS.length &&
+          WINDOWS_CLIENT_EDITIONS.every((e) => editions.includes(e))
+        : editions === undefined;
+    if (!editionsOk) problems.push(`${id} editions`);
+    if (
+      want.sameProfileAs !== undefined &&
+      declared.profile !== requirements?.[want.sameProfileAs]?.profile
+    ) {
+      problems.push(`${id} is not bound to the ${want.sameProfileAs} profile`);
+    }
     if (
       typeof p.job !== "string" ||
       p.job === "" ||
@@ -2269,7 +2282,6 @@ function activationManifestProblems(manifest) {
       p.os.build !== want.build ||
       p.os.arch !== "x64" ||
       p.os.verdict !== want.verdict ||
-      !editionsOk ||
       Boolean(declared.minimumProbes) !== Boolean(want.minimumProbes)
     ) {
       problems.push(`${id} differs from the policy`);
@@ -2895,6 +2907,15 @@ function runAgQSelfTest() {
         reference: "self-test",
       })),
     },
+  };
+  const editionsCase = (editions) => () => {
+    const changed = structuredClone(resolvedManifest);
+    changed.activation.profiles["win11-client"].os.editions = editions;
+    return { records: clone(valid), manifest: changed };
+  };
+  const editionsRejected = {
+    code: "manifest-inconsistent",
+    detail: `${CLIENT} editions`,
   };
   const vectors = [
     [
@@ -3592,6 +3613,39 @@ function runAgQSelfTest() {
       }),
       { code: "manifest-inconsistent" },
     ],
+    // E6-QW-B1-R1 (F01): the client editions and the minimum-client profile
+    // are pinned by the evaluator, not taken from the manifest.
+    ["V67 extra-client-edition", editionsCase([48, 101, 4]), editionsRejected],
+    ["V68 missing-client-edition", editionsCase([48]), editionsRejected],
+    [
+      "V69 duplicate-client-edition",
+      editionsCase([48, 101, 48]),
+      editionsRejected,
+    ],
+    ["V70 repeated-single-edition", editionsCase([48, 48]), editionsRejected],
+    [
+      "V71 non-numeric-client-edition",
+      editionsCase(["48", "101"]),
+      editionsRejected,
+    ],
+    [
+      "V72 minimum-probes-on-another-profile",
+      () => {
+        // A second profile identical to the client's except for its job.
+        const split = structuredClone(resolvedManifest);
+        const { profiles, requirements } = split.activation;
+        profiles["other-client"] = {
+          ...structuredClone(profiles["win11-client"]),
+          job: "other-client-job",
+        };
+        requirements[MINIMUM].profile = "other-client";
+        return { records: clone(valid), manifest: split };
+      },
+      {
+        code: "manifest-inconsistent",
+        detail: `${MINIMUM} is not bound to the ${CLIENT} profile`,
+      },
+    ],
   ];
   let failures = 0;
   for (const [name, build, want] of vectors) {
@@ -3607,7 +3661,11 @@ function runAgQSelfTest() {
     if (want.code) {
       ok =
         report.al0 === "FAILED" &&
-        report.reasons.some((r) => r.code === want.code);
+        report.reasons.some(
+          (r) =>
+            r.code === want.code &&
+            (want.detail === undefined || r.detail === want.detail),
+        );
     } else {
       ok =
         report.al0 === want.al0 && report.activationStatus === want.activation;
