@@ -969,10 +969,12 @@ jobs:
   # the AL-0 activation guard against the OpenCV-enabled production binary,
   # the flag-off differential against the main baseline in both
   # configurations, and the E6-QW-A negative controls on isolated copies.
-  # No camera, MediaPipe, OBS, Electron, or hardware is exercised. The
-  # minimum-OS profiles (Windows 10 10240, Server 2016, a Windows 11 client,
-  # a predecessor OS) are not available on hosted runners: they are reported
-  # NOT RUN and keep activation qualification BLOCKED.
+  # No camera, MediaPipe, OBS, Electron, or hardware is exercised. E6-QW-B1:
+  # windows-latest is a Windows Server, which the admission predicate rejects;
+  # it is CI evidence, never client qualification. The activation profiles
+  # (Windows 11 25H2 x64 client, Windows 11 24H2 rejection) are not available
+  # on hosted runners: they are reported NOT RUN and keep activation
+  # qualification BLOCKED.
   windows-qualification:
     runs-on: windows-latest
     timeout-minutes: 240
@@ -1063,7 +1065,7 @@ jobs:
             node tools/check-multi-region-activation.mjs --apply-mutation "$mutation" "$work"
             node tools/check-multi-region-activation.mjs --ag-q-exec negative-controls --case "$mutation" --evidence negative-control -- node tools/check-multi-region-activation.mjs --static --root "$work" --expect-detected "$mutation"
           done
-          for mutation in MP01 MP02 MP03 MP04; do
+          for mutation in MP01 MP02 MP03 MP04 MP05 MP06 MP07 MP08 MP09; do
             work="$tmp/e6q-prerequisite-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core | tar -x -C "$work"
@@ -1084,8 +1086,10 @@ jobs:
           done
           # E6-QW-A-R2 (F01): the original malformed-row discard (MT01) and a
           # silently dropped undecodable output (MT02), each detected by its
-          # intended transport vector of the copy's own self-test.
-          for mutation in MT01 MT02; do
+          # intended transport vector of the copy's own self-test. E6-QW-B1
+          # (N01): MN01-MN06 restore the activation evaluator's original
+          # false positives, each detected by its intended vector.
+          for mutation in MT01 MT02 MN01 MN02 MN03 MN04 MN05 MN06; do
             work="$tmp/e6q-transport-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core tools .github | tar -x -C "$work"
@@ -1120,7 +1124,7 @@ jobs:
   # stale, mismatched, or falsely classified evidence against the
   # hand-authored manifest. It reports AL-0 infrastructure (VALIDATED or
   # FAILED; this job fails on FAILED) separately from full activation
-  # qualification, which stays BLOCKED while minimum-OS evidence is missing
+  # qualification, which stays BLOCKED while actual client evidence is missing
   # or R-D2-1 is unresolved. It never accepts a residual risk and does not
   # change branch protection.
   ag-q-windows-evidence:

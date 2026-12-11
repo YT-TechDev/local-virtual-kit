@@ -15,7 +15,8 @@ const char* windowsPrerequisiteVerdictLabel(
     WindowsPrerequisiteVerdict verdict) noexcept {
   switch (verdict) {
     case WindowsPrerequisiteVerdict::Met: return "met";
-    case WindowsPrerequisiteVerdict::NotWindowsBuild: return "not-windows-build";
+    case WindowsPrerequisiteVerdict::ArchitectureUnsupported:
+      return "architecture-unsupported";
     case WindowsPrerequisiteVerdict::SdkCapabilityMissing:
       return "sdk-capability-missing";
     case WindowsPrerequisiteVerdict::ApiUnavailable: return "api-unavailable";
@@ -23,19 +24,25 @@ const char* windowsPrerequisiteVerdictLabel(
     case WindowsPrerequisiteVerdict::NotNtPlatform: return "not-nt-platform";
     case WindowsPrerequisiteVerdict::UnknownProductType:
       return "unknown-product-type";
+    case WindowsPrerequisiteVerdict::ServerProduct: return "server-product";
+    case WindowsPrerequisiteVerdict::DomainControllerProduct:
+      return "domain-controller-product";
     case WindowsPrerequisiteVerdict::ZeroBuild: return "zero-build";
-    case WindowsPrerequisiteVerdict::BelowWorkstationMinimum:
-      return "below-workstation-minimum";
-    case WindowsPrerequisiteVerdict::BelowServerMinimum:
-      return "below-server-minimum";
+    case WindowsPrerequisiteVerdict::UnsupportedVersion:
+      return "unsupported-version";
+    case WindowsPrerequisiteVerdict::BelowClientMinimum:
+      return "below-client-minimum";
   }
   return "invalid";
 }
 
 WindowsPrerequisiteVerdict evaluateWindowsMultiRegionPrerequisite(
     const WindowsVersionObservation& observation,
-    bool sdkJobListCapability) noexcept {
-  if (!sdkJobListCapability) {
+    const WindowsBuildCapabilities& capabilities) noexcept {
+  if (!capabilities.x64) {
+    return WindowsPrerequisiteVerdict::ArchitectureUnsupported;
+  }
+  if (!capabilities.sdkJobList) {
     return WindowsPrerequisiteVerdict::SdkCapabilityMissing;
   }
   if (!observation.apiResolved) {
@@ -47,35 +54,37 @@ WindowsPrerequisiteVerdict evaluateWindowsMultiRegionPrerequisite(
   if (observation.platformId != kWindowsPlatformWin32Nt) {
     return WindowsPrerequisiteVerdict::NotNtPlatform;
   }
-  const bool workstation =
-      observation.productType == kWindowsProductWorkstation;
-  const bool server =
-      observation.productType == kWindowsProductServer ||
-      observation.productType == kWindowsProductDomainController;
-  if (!workstation && !server) {
+  if (observation.productType == kWindowsProductServer) {
+    return WindowsPrerequisiteVerdict::ServerProduct;
+  }
+  if (observation.productType == kWindowsProductDomainController) {
+    return WindowsPrerequisiteVerdict::DomainControllerProduct;
+  }
+  if (observation.productType != kWindowsProductWorkstation) {
     return WindowsPrerequisiteVerdict::UnknownProductType;
   }
   if (observation.build == 0) {
     return WindowsPrerequisiteVerdict::ZeroBuild;
   }
-  const WindowsVersionTuple version{observation.major, observation.minor,
-                                    observation.build};
-  if (workstation) {
-    return windowsVersionAtLeast(version, kWindowsWorkstationMinimum)
-               ? WindowsPrerequisiteVerdict::Met
-               : WindowsPrerequisiteVerdict::BelowWorkstationMinimum;
+  if (observation.major != kWindowsClientMajor ||
+      observation.minor != kWindowsClientMinor) {
+    return WindowsPrerequisiteVerdict::UnsupportedVersion;
   }
-  return windowsVersionAtLeast(version, kWindowsServerMinimum)
-             ? WindowsPrerequisiteVerdict::Met
-             : WindowsPrerequisiteVerdict::BelowServerMinimum;
+  if (observation.build < kWindowsClientMinimumBuild) {
+    return WindowsPrerequisiteVerdict::BelowClientMinimum;
+  }
+  return WindowsPrerequisiteVerdict::Met;
 }
 
-bool windowsSdkHasJobListCapability() noexcept {
-#if defined(_WIN32) && defined(PROC_THREAD_ATTRIBUTE_JOB_LIST)
-  return true;
-#else
-  return false;
+WindowsBuildCapabilities windowsBuildCapabilities() noexcept {
+  WindowsBuildCapabilities capabilities;
+#if defined(_WIN32) && defined(_M_X64) && !defined(_M_ARM64EC)
+  capabilities.x64 = true;
 #endif
+#if defined(_WIN32) && defined(PROC_THREAD_ATTRIBUTE_JOB_LIST)
+  capabilities.sdkJobList = true;
+#endif
+  return capabilities;
 }
 
 #ifdef _WIN32
@@ -143,7 +152,7 @@ WindowsVersionObservation observeWindowsVersion() noexcept {
 bool windowsMultiRegionPrerequisiteMet() noexcept {
 #ifdef _WIN32
   return evaluateWindowsMultiRegionPrerequisite(
-             observeWindowsVersion(), windowsSdkHasJobListCapability()) ==
+             observeWindowsVersion(), windowsBuildCapabilities()) ==
          WindowsPrerequisiteVerdict::Met;
 #else
   return false;

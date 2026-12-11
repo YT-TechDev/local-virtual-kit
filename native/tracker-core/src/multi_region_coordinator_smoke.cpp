@@ -990,6 +990,11 @@ struct CaseControl {
   PoseLaneWorker* worker = nullptr;
   // The lane terminal outcome and P as observed at C0 (worker still alive).
   LaneTerminalOutcome laneTerminalAtC0 = LaneTerminalOutcome::None;
+  // The lane terminal outcome after the confirmed join (C3Joined). P is stored
+  // before the lane latch by contract (Phase D-R2 section 4.3), so a P-driven
+  // shutdown can pass C0 while the worker is still between the two; only the
+  // join orders the worker's latch before the observation.
+  LaneTerminalOutcome laneTerminalAtJoin = LaneTerminalOutcome::None;
   // Bookkeeping.
   std::vector<seam::Point> points;
   long long writtenAfterInject = 0;
@@ -1061,6 +1066,9 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
   }
   if (point == seam::Point::C0Done && gControl.worker != nullptr) {
     gControl.laneTerminalAtC0 = gControl.worker->terminalOutcomeMirror();
+  }
+  if (point == seam::Point::C3Joined && gControl.worker != nullptr) {
+    gControl.laneTerminalAtJoin = gControl.worker->terminalOutcomeMirror();
   }
   if (point == seam::Point::HoldSlice) {
     ++gControl.holdSlices;
@@ -1481,7 +1489,7 @@ int casePoseCompromise() {
   expect(r.status == 1, "pose-compromise: exit 1");
   expect(!integrityIntact() && s.compromisedChildren == 1,
          "pose-compromise: P stored, one compromised child");
-  expect(gControl.laneTerminalAtC0 ==
+  expect(gControl.laneTerminalAtJoin ==
              LaneTerminalOutcome::ContainmentIntegrityFailure,
          "pose-compromise: the worker latches ContainmentIntegrityFailure "
          "(never OrdinaryFailure) for its compromised launch");
@@ -1926,7 +1934,7 @@ int casePoseReadyUnresolved() {
   expect(!integrityIntact() && s.compromisedChildren == 1,
          "pose-ready: a READY failure with unresolved release is a "
          "compromise (never Verified)");
-  expect(gControl.laneTerminalAtC0 ==
+  expect(gControl.laneTerminalAtJoin ==
              LaneTerminalOutcome::ContainmentIntegrityFailure,
          "pose-ready: the worker latches ContainmentIntegrityFailure");
   expect(s.releasedChildren == 1 && s.exitAdmitted,
@@ -2207,7 +2215,7 @@ int casePoseStartException(const char* name, bool unresolved) {
     expect(!integrityIntact() && s.compromisedChildren == 1,
            "pose-exception-compromise: the exceptional READY failure with "
            "unresolved release is a compromise");
-    expect(gControl.laneTerminalAtC0 ==
+    expect(gControl.laneTerminalAtJoin ==
                LaneTerminalOutcome::ContainmentIntegrityFailure,
            "pose-exception: a compromised Pose start exception latches "
            "ContainmentIntegrityFailure (never OrdinaryFailure)");
