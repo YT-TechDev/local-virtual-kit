@@ -920,6 +920,12 @@ function runStatic(root) {
       `${SRC}/multi_region_coordinator.cpp`,
       `${SRC}/multi_region_coordinator_smoke.cpp`,
       `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
+      // E6-QW-B4: the multi-region startup gate (compiled into
+      // lvk-tracker-core; reached only for a qualified host, never at AL-0)
+      // and its Windows-only qualification target.
+      `${SRC}/contained_tracker_admission.h`,
+      `${SRC}/contained_tracker_admission.cpp`,
+      `${SRC}/contained_admission_smoke.cpp`,
       FILES.main,
     ]);
     const offenders = [];
@@ -958,9 +964,14 @@ function runStatic(root) {
       !/ContainmentQualification\s*[{(a-zA-Z]|kMultiRegionQualifiedPlatforms|HelperLaunchContainment|test_seam/.test(
         mainCode,
       ) &&
+      // E6-QW-B4: main.cpp establishes through the admitted startup gate
+      // only (contained_tracker_admission.h; pinned by
+      // tools/check-multi-region-activation.mjs MA-S03/MA-S12).
       (mainCode.match(/establishContainmentDecision\s*\(/g) ?? []).length ===
-        1 &&
-      /establishContainmentDecision\(\s*lvk::tracker::ContainmentStartupRequest::MultiRegion,\s*lvk::tracker::multiRegionQualificationForHost\(\)\)/.test(
+        0 &&
+      (mainCode.match(/establishAdmittedMultiRegionDecision\s*\(/g) ?? [])
+        .length === 1 &&
+      /establishAdmittedMultiRegionDecision\(\s*lvk::tracker::multiRegionQualificationForHost\(\),\s*arguments\)/.test(
         mainCode,
       );
     check(
@@ -975,6 +986,7 @@ function runStatic(root) {
         JSON.stringify(selectorTargets) ===
           JSON.stringify(
             [
+              "lvk-contained-admission-smoke",
               "lvk-helper-containment-setup-smoke",
               "lvk-multi-region-coordinator-smoke",
               "lvk-pose-lane-worker-smoke",

@@ -272,7 +272,8 @@ jobs:
             lvk-helper-frame-transport-smoke lvk-helper-cleanup-lane-smoke \
             lvk-helper-process-supervision-smoke lvk-helper-pose-envelope-smoke \
             lvk-helper-pose-session-smoke lvk-helper-containment-setup-smoke \
-            lvk-windows-prerequisite-smoke lvk-helper-windows-external-job-smoke
+            lvk-windows-prerequisite-smoke lvk-helper-windows-external-job-smoke \
+            lvk-contained-admission-smoke
 
       - name: Tracker output, capabilities, and MotionFrame compatibility
         run: |
@@ -329,3 +330,23 @@ jobs:
           cmake -S apps/desktop/native/windows-job-owner -B apps/desktop/native/windows-job-owner/build
           cmake --build apps/desktop/native/windows-job-owner/build --config Release
           timeout 300 node tools/check-electron-windows-external-job-ownership.mjs --binding-only
+
+      # E6-QW-B4 (AL-0): the private admission capability between the adapter
+      # (above) and Native Core's startup gate, with the test-only
+      # qualification target and the production tracker's unchanged AL-0
+      # rejection; then the gate's static negative controls on isolated
+      # copies. Nested owner (test-seam allowance) on a Windows Server
+      # runner: regression only, not job-free or client qualification.
+      - name: Contained tracker admission
+        run: |
+          bin="$(cygpath -m "$PWD/$LVK_NATIVE_BIN")"
+          timeout 600 node tools/check-electron-contained-tracker-admission.mjs --binding-only --native-bin "$bin"
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          for mutation in MA19 MA20 MA21 MA22; do
+            work="$tmp/contained-admission-$mutation"
+            mkdir -p "$work"
+            git archive HEAD native/tracker-core tools .github | tar -x -C "$work"
+            node tools/check-multi-region-activation.mjs --static --root "$work" > /dev/null
+            node tools/check-multi-region-activation.mjs --apply-mutation "$mutation" "$work"
+            node tools/check-multi-region-activation.mjs --static --root "$work" --expect-detected "$mutation" | grep 'mutation='
+          done

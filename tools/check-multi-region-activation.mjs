@@ -104,6 +104,10 @@ const FILES = {
   prerequisite: `${SRC}/windows_multi_region_prerequisite.cpp`,
   recoverySmoke: `${SRC}/tracking_backend_result_timeout_recovery_smoke.cpp`,
   workflow: ".github/workflows/native-ci.yml",
+  // E6-QW-B4: the startup gate and the private admission capability check.
+  admissionHeader: `${SRC}/contained_tracker_admission.h`,
+  admission: `${SRC}/contained_tracker_admission.cpp`,
+  admissionSmoke: `${SRC}/contained_admission_smoke.cpp`,
 };
 
 const MUTATIONS = {
@@ -172,7 +176,7 @@ const MUTATIONS = {
     edits: [
       {
         file: FILES.main,
-        find: '    if (decision.kind() != lvk::tracker::ContainmentDecisionKind::Contained) {\n      std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\\n";\n      return lvk::tracker::kContainmentStartupAbortExitCode;\n    }\n',
+        find: '    if (!gate.decision.has_value()) {\n      std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\\n";\n      return lvk::tracker::kContainmentStartupAbortExitCode;\n    }\n',
         replace: "",
       },
     ],
@@ -320,6 +324,54 @@ const MUTATIONS = {
       },
     ],
   },
+  // E6-QW-B4 negative controls (static intended assertions, MA-S12).
+  MA19: {
+    property:
+      "admission evidence is examined only after both qualification conditions (AL-0 first)",
+    static: "MA-S12",
+    edits: [
+      {
+        file: FILES.admission,
+        find: "  if (!qualification.platformQualified ||\n      !qualification.platformPrerequisiteMet) {\n",
+        replace: "  if (false) {\n",
+      },
+    ],
+  },
+  MA20: {
+    property: "no environment value grants admission",
+    static: "MA-S12",
+    edits: [
+      {
+        file: FILES.admission,
+        find: "  std::size_t index = 0;\n  const ContainedAdmissionVerdict located = locateCapability(arguments, index);\n",
+        replace:
+          '  if (std::getenv("LVK_CONTAINED_ADMISSION") != nullptr) return ContainedAdmissionVerdict::Admitted;\n  std::size_t index = 0;\n  const ContainedAdmissionVerdict located = locateCapability(arguments, index);\n',
+      },
+    ],
+  },
+  MA21: {
+    property: "an unsignaled capability is denied without waiting",
+    static: "MA-S12",
+    edits: [
+      {
+        file: FILES.admission,
+        find: "    const DWORD wait = WaitForSingleObject(handle, 0);\n",
+        replace:
+          "    const DWORD wait = WaitForSingleObject(handle, INFINITE);\n",
+      },
+    ],
+  },
+  MA22: {
+    property: "the capability must be restricted to exactly SYNCHRONIZE",
+    static: "MA-S12",
+    edits: [
+      {
+        file: FILES.admission,
+        find: "  } else if (basic.grantedAccess != SYNCHRONIZE) {\n",
+        replace: "  } else if ((basic.grantedAccess & SYNCHRONIZE) == 0) {\n",
+      },
+    ],
+  },
 };
 
 function fail(message) {
@@ -441,8 +493,10 @@ function runStatic(root) {
   // with the exact decision call; Rejected exits with the fixed line before
   // runDevMultiRegion; nothing in main consults the environment for it.
   const mainBody = functionBody(main, "int main(int argc, char *argv[])") ?? "";
+  // E6-QW-B4: the gate goes through establishAdmittedMultiRegionDecision,
+  // which decides AL-0 first and is pinned by MA-S12.
   const gate =
-    'if (requestsDevMultiRegion(argc, argv)) { const lvk::tracker::ContainmentDecision decision = lvk::tracker::establishContainmentDecision( lvk::tracker::ContainmentStartupRequest::MultiRegion, lvk::tracker::multiRegionQualificationForHost()); if (decision.kind() != lvk::tracker::ContainmentDecisionKind::Contained) { std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\\n"; return lvk::tracker::kContainmentStartupAbortExitCode; } return runDevMultiRegion(argc, argv, decision); }';
+    'if (requestsDevMultiRegion(argc, argv)) { std::vector<char *> arguments(argv, argv + argc); const lvk::tracker::MultiRegionStartupGate gate = lvk::tracker::establishAdmittedMultiRegionDecision( lvk::tracker::multiRegionQualificationForHost(), arguments); if (!gate.decision.has_value()) { std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\\n"; return lvk::tracker::kContainmentStartupAbortExitCode; } return runDevMultiRegion(static_cast<int>(arguments.size()), arguments.data(), *gate.decision); }';
   const flat = mainBody.replace(/\s+/g, " ").trim();
   check(
     "MA-S03",
@@ -451,7 +505,8 @@ function runStatic(root) {
       `std::signal(SIGINT, handleStopSignal); std::signal(SIGTERM, handleStopSignal); ${gate}`,
     ) &&
       main.split("runDevMultiRegion(").length - 1 === 2 &&
-      main.split("establishContainmentDecision(").length - 1 === 1 &&
+      main.split("establishContainmentDecision(").length - 1 === 0 &&
+      main.split("establishAdmittedMultiRegionDecision(").length - 1 === 1 &&
       !/getenv|_wgetenv|GetEnvironmentVariable/.test(main),
   );
 
@@ -635,6 +690,9 @@ function runStatic(root) {
     // The coordinator qualification smoke records the host observation next
     // to the denied route (activation case).
     "multi_region_coordinator_smoke.cpp",
+    // E6-QW-B4: the admission qualification target's host-prerequisite
+    // tracker role composes the real predicate with the gate.
+    "contained_admission_smoke.cpp",
   ]);
   const prereqSmokeAt = cmake.indexOf(
     "add_executable(lvk-windows-prerequisite-smoke",
@@ -872,6 +930,92 @@ function runStatic(root) {
       ].every((id) => goldenCase.includes(`"${id}"`)),
     goldenAt > 0 ? "opencv-only" : "",
   );
+
+  // MA-S12 (E6-QW-B4): the multi-region startup gate and the private
+  // admission capability check. The gate decides AL-0 first (both
+  // qualification conditions, through E0d) before any admission evidence is
+  // examined, and consumes the capability before E0d prepares the inner Job;
+  // a denial establishes no decision. The capability must be an event handle
+  // with exactly SYNCHRONIZE, signaled at a zero-timeout check, and closed;
+  // the job-membership sanity check follows. Nothing reads the environment,
+  // a file, or the registry; seam symbols stay under the seam guard; the
+  // production tracker compiles the gate and never the qualification target,
+  // which exists only in a WIN32 block with the seam.
+  {
+    const admissionH = stripComments(read(FILES.admissionHeader));
+    const admissionC = stripComments(read(FILES.admission));
+    const flat = (text) => (text ?? "").replace(/\s+/g, " ").trim();
+    const gateBody = flat(
+      functionBody(
+        admissionC,
+        "MultiRegionStartupGate establishAdmittedMultiRegionDecision(",
+      ),
+    );
+    const capabilityBody = flat(
+      functionBody(
+        admissionC,
+        "ContainedAdmissionVerdict checkAndCloseCapability(HANDLE handle) noexcept",
+      ),
+    );
+    const seamGuard =
+      /#if defined\(LVK_HELPER_LIFECYCLE_TEST_SEAM\) && defined\(_WIN32\)|#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM/;
+    const seamUsesGuarded = (text) => {
+      const lines = text.split("\n");
+      let depth = 0;
+      let seamDepth = -1;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (/^#if/.test(trimmed)) {
+          depth += 1;
+          if (seamDepth < 0 && seamGuard.test(trimmed)) seamDepth = depth;
+        } else if (/^#endif/.test(trimmed)) {
+          if (depth === seamDepth) seamDepth = -1;
+          depth -= 1;
+        } else if (
+          /contained_admission_test_seam|g_membershipQuery|g_afterAdmissionHook/.test(
+            line,
+          ) &&
+          seamDepth < 0
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const smokeAt = cmake.indexOf(
+      "add_executable(lvk-contained-admission-smoke",
+    );
+    const smokeWinAt = cmake.lastIndexOf("if(WIN32)", smokeAt);
+    check(
+      "MA-S12",
+      "contained-admission-gate",
+      gateBody ===
+        "MultiRegionStartupGate gate; if (!qualification.platformQualified || !qualification.platformPrerequisiteMet) { const ContainmentDecision rejected = establishContainmentDecision( ContainmentStartupRequest::MultiRegion, qualification); static_cast<void>(rejected); return gate; } gate.admission = consumeContainedTrackerAdmission(arguments); if (gate.admission != ContainedAdmissionVerdict::Admitted) { return gate; } #if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32) if (const auto hook = g_afterAdmissionHook.load()) { hook(); } #endif const ContainmentDecision decision = establishContainmentDecision( ContainmentStartupRequest::MultiRegion, qualification); if (decision.kind() == ContainmentDecisionKind::Contained) { gate.decision.emplace(decision); } return gate;" &&
+        capabilityBody.includes(
+          "} else if (basic.grantedAccess != SYNCHRONIZE) { verdict = ContainedAdmissionVerdict::AccessMismatch; } else { const DWORD wait = WaitForSingleObject(handle, 0); if (wait == WAIT_TIMEOUT) { verdict = ContainedAdmissionVerdict::Unsignaled; } else if (wait != WAIT_OBJECT_0) { verdict = ContainedAdmissionVerdict::WaitFailed; } } if (CloseHandle(handle) == FALSE &&",
+        ) &&
+        capabilityBody.includes(
+          "if (!isEvent) { return ContainedAdmissionVerdict::ObjectTypeMismatch; }",
+        ) &&
+        flat(admissionC).includes(
+          "if (!queryOwnJobMembership(inJob)) { return ContainedAdmissionVerdict::MembershipQueryFailed; } if (!inJob) { return ContainedAdmissionVerdict::NotInJob; } return ContainedAdmissionVerdict::Admitted;",
+        ) &&
+        admissionC.split("establishContainmentDecision(").length - 1 === 2 &&
+        !/getenv|_wgetenv|GetEnvironmentVariable|RegOpenKey|RegGetValue|RegQueryValue|fopen|ifstream|_wfopen|CreateFile|LoadLibrary/.test(
+          admissionH + admissionC,
+        ) &&
+        seamUsesGuarded(admissionH) &&
+        seamUsesGuarded(admissionC) &&
+        tracker.includes("src/contained_tracker_admission.cpp") &&
+        !tracker.includes("contained_admission_smoke.cpp") &&
+        smokeAt > 0 &&
+        smokeWinAt > 0 &&
+        cmake.indexOf("endif()", smokeWinAt) > smokeAt &&
+        cmake.includes(
+          "target_compile_definitions(lvk-contained-admission-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)",
+        ),
+    );
+  }
 
   // MA-S10 (E6-QW-A): AG-Q wiring. The manifest parses and keeps R-D2-1 an
   // owner decision; the uniquely named aggregation job always runs after

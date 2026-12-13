@@ -13,6 +13,7 @@
 //      read back as exactly JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, and the owner
 //      verified not a member;
 //   3. the tracker is created with CreateProcessW, CREATE_SUSPENDED,
+//      CREATE_NO_WINDOW (its own windowless console, never a visible one),
 //      STARTUPINFOEX, the creation-time JOB_LIST {outer}, and a HANDLE_LIST of
 //      exactly its three stdio pipe ends; executable, argv, cwd, and the
 //      environment come from the plan unchanged, stdout and stderr are
@@ -27,6 +28,22 @@
 // exact handle; the session then needs a confirmed end like any other. There
 // is never a retry with weaker containment, no breakaway, and no pid-based
 // termination.
+//
+// Private admission capability (E6-QW-B4, opt-in per plan: `admission`):
+//   - before the tracker is created, one unnamed, manual-reset, initially
+//     unsignaled event; the owner keeps its only full handle (non-inheritable)
+//     and makes one inheritable duplicate restricted to SYNCHRONIZE;
+//   - the HANDLE_LIST grows by exactly that duplicate, and the locator
+//     (kAdmissionLocatorPrefix + its value) becomes argv[1]; the owner closes
+//     its copy of the duplicate once the tracker exists. JavaScript never sees
+//     the event, the duplicate, or the locator, and a plan whose own
+//     arguments carry the prefix is refused;
+//   - resume re-verifies exact outer membership, signals the event, confirms
+//     it signaled, and only then resumes; a failure terminates the exact
+//     tracker unresumed ('admission-signal-failed' or the membership stage).
+// Native Core consumes the capability before it prepares its inner Job
+// (native/tracker-core/src/contained_tracker_admission.h). The capability is
+// a launch-ordering token for a trusted local launcher, not authentication.
 //
 // Publication (E6-QW-B3-R1 F03): every fallible JavaScript resource of a
 // session (result object, session external, event function, output buffers)
@@ -110,6 +127,12 @@ constexpr DWORD kDrainPollMs = 5;
 constexpr DWORD kMaxWaitMs = 60000;
 constexpr DWORD kExpectedLimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 constexpr const char* kPublicationErrorCode = "ERR_LVK_JOB_OWNER_PUBLICATION";
+// Native Core's locator (contained_tracker_admission.h), followed by "0x" and
+// the inherited handle value in lowercase hexadecimal.
+constexpr const wchar_t* kAdmissionLocatorPrefix = L"--lvk-contained-admission=";
+// Any plan argument starting with this is refused: only the adapter places a
+// locator.
+constexpr const wchar_t* kAdmissionLocatorReserved = L"--lvk-contained-admission";
 
 // ---- Node-API function table ------------------------------------------------
 
@@ -721,6 +744,11 @@ struct Session {
   HANDLE process = nullptr;  // exact tracker handle
   HANDLE thread = nullptr;   // tracker primary thread, until resumed
   HANDLE stdinWrite = nullptr;
+  // E6-QW-B4: the owner's only full handle to the private admission event
+  // (non-inheritable); null when the plan did not request admission.
+  HANDLE admissionEvent = nullptr;
+  bool admissionRequested = false;
+  bool admissionSignaled = false;
   DWORD pid = 0;
   bool resumeAttempted = false;
   bool resumed = false;
@@ -742,6 +770,7 @@ struct Session {
     closeIfOpen(thread);
     closeIfOpen(process);
     closeIfOpen(stdinWrite);
+    closeIfOpen(admissionEvent);
     closeIfOpen(job);
   }
 
@@ -837,6 +866,7 @@ struct Plan {
   std::wstring cwd;
   bool inheritEnvironment = true;
   std::vector<std::wstring> env;
+  bool admission = false;  // E6-QW-B4: create the private admission capability
   bool allowNestedOwner = false;  // test seam only
   std::wstring fault;             // test seam only
 };
@@ -850,17 +880,31 @@ const char* parsePlan(napi_env env, napi_value value, Plan& plan) {
   napi_value args = nullptr;
   napi_value cwd = nullptr;
   napi_value environment = nullptr;
+  napi_value admission = nullptr;
   napi_value seam = nullptr;
   if (!readProperty(env, value, "file", file) ||
       !readProperty(env, value, "args", args) ||
       !readProperty(env, value, "cwd", cwd) ||
       !readProperty(env, value, "env", environment) ||
+      !readProperty(env, value, "admission", admission) ||
       !readProperty(env, value, "testSeam", seam)) {
     return "invalid-plan";
   }
   if (!readString(env, file, plan.file) || !isAbsoluteWindowsPath(plan.file) ||
       !readStringArray(env, args, plan.args) ||
       !readString(env, cwd, plan.cwd) || !isAbsoluteWindowsPath(plan.cwd)) {
+    return "invalid-plan";
+  }
+  // Only the adapter places an admission locator.
+  for (const std::wstring& arg : plan.args) {
+    if (arg.rfind(kAdmissionLocatorReserved, 0) == 0) {
+      return "invalid-plan";
+    }
+  }
+  if (!isNullish(env, admission) &&
+      (!typeOf(env, admission, napi_boolean) ||
+       napiTable().napi_get_value_bool(env, admission, &plan.admission) !=
+           napi_ok)) {
     return "invalid-plan";
   }
   if (!isNullish(env, environment)) {
@@ -1014,6 +1058,91 @@ class PreparedObservation {
   std::shared_ptr<Observation> observation_;
 };
 
+// "--lvk-contained-admission=0x" + at most 8 hex digits (a 32-bit
+// significant handle value).
+constexpr size_t kMaxLocatorChars = 40;
+
+// argv[0] (the executable), then the admission locator when present, then
+// the plan's arguments, quoted with the libuv/MSVCRT rule.
+std::wstring buildCommandLine(const Plan& plan, const std::wstring& locator) {
+  std::wstring commandLine;
+  appendQuotedArgument(commandLine, plan.file);
+  std::vector<std::wstring> leading;
+  if (!locator.empty()) {
+    leading.push_back(locator);
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    if (plan.fault == L"admission-locator-duplicated") {
+      leading.push_back(locator);
+    }
+#endif
+  }
+  for (const std::wstring& arg : leading) {
+    commandLine += L' ';
+    appendQuotedArgument(commandLine, arg);
+  }
+  for (const std::wstring& arg : plan.args) {
+    commandLine += L' ';
+    appendQuotedArgument(commandLine, arg);
+  }
+  return commandLine;
+}
+
+std::wstring locatorFor(HANDLE handle) {
+  wchar_t buffer[24] = {};
+  swprintf_s(buffer, L"0x%llx",
+             static_cast<unsigned long long>(
+                 reinterpret_cast<uintptr_t>(handle)));
+  return std::wstring(kAdmissionLocatorPrefix) + buffer;
+}
+
+// Creates the per-launch admission event (unnamed, manual reset, initially
+// unsignaled; the owner's handle non-inheritable) and its inheritable
+// SYNCHRONIZE-only duplicate for the tracker, and builds the locator.
+// Returns nullptr or a fixed refusal stage; nothing exists on refusal.
+const char* prepareAdmission(const Plan& plan, HANDLE stdinChildEnd,
+                             OwnedHandle& event, OwnedHandle& childEnd,
+                             std::wstring& locator) {
+  (void)stdinChildEnd;
+  bool simulatedFailure = false;
+  DWORD childAccess = SYNCHRONIZE;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  simulatedFailure = plan.fault == L"admission-setup-failure";
+  if (plan.fault == L"admission-full-access") {
+    childAccess = EVENT_ALL_ACCESS;  // a deliberately over-privileged grant
+  }
+#else
+  (void)plan;
+#endif
+  if (simulatedFailure) {
+    return "admission-setup-failed";
+  }
+  event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  DWORD flags = 0;
+  if (!event || GetHandleInformation(event.get(), &flags) == FALSE ||
+      (flags & HANDLE_FLAG_INHERIT) != 0 ||
+      WaitForSingleObject(event.get(), 0) != WAIT_TIMEOUT) {
+    return "admission-setup-failed";
+  }
+  if (DuplicateHandle(GetCurrentProcess(), event.get(), GetCurrentProcess(),
+                      childEnd.out(), childAccess, TRUE, 0) == FALSE ||
+      GetHandleInformation(childEnd.get(), &flags) == FALSE ||
+      (flags & HANDLE_FLAG_INHERIT) == 0 ||
+      reinterpret_cast<uintptr_t>(childEnd.get()) > 0xffffffffu) {
+    return "admission-setup-failed";
+  }
+  locator = locatorFor(childEnd.get());
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (plan.fault == L"admission-locator-omitted") {
+    locator.clear();
+  } else if (plan.fault == L"admission-locator-malformed") {
+    locator = std::wstring(kAdmissionLocatorPrefix) + L"0xZZ";
+  } else if (plan.fault == L"admission-locator-foreign") {
+    locator = locatorFor(stdinChildEnd);  // an inherited pipe, not the event
+  }
+#endif
+  return nullptr;
+}
+
 Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   Admission result;
   BOOL ownerInAnyJob = TRUE;
@@ -1032,13 +1161,10 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     result.stage = "invalid-plan";
     return result;
   }
-  std::wstring commandLine;
-  appendQuotedArgument(commandLine, plan.file);
-  for (const std::wstring& arg : plan.args) {
-    commandLine += L' ';
-    appendQuotedArgument(commandLine, arg);
-  }
-  if (commandLine.size() > kMaxCommandLineChars) {
+  // The command line without the locator: its bound is checked before
+  // anything is created (the locator adds at most kMaxLocatorChars).
+  if (buildCommandLine(plan, L"").size() + kMaxLocatorChars >
+      kMaxCommandLineChars) {
     result.stage = "invalid-plan";
     return result;
   }
@@ -1109,6 +1235,20 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     return result;
   }
 
+  // E6-QW-B4: the private admission capability, before the tracker exists.
+  OwnedHandle admissionEvent;
+  OwnedHandle admissionChildEnd;
+  std::wstring locator;
+  if (plan.admission) {
+    if (const char* failure = prepareAdmission(plan, stdinRead.get(),
+                                               admissionEvent,
+                                               admissionChildEnd, locator)) {
+      result.stage = failure;
+      return result;
+    }
+  }
+  const std::wstring commandLine = buildCommandLine(plan, locator);
+
   SIZE_T attributeBytes = 0;
   InitializeProcThreadAttributeList(nullptr, 2, 0, &attributeBytes);
   std::vector<char> attributeStorage(attributeBytes);
@@ -1120,13 +1260,17 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     result.stage = "attribute-failed";
     return result;
   }
-  HANDLE inherited[3] = {stdinRead.get(), stdoutWrite.get(),
-                         stderrWrite.get()};
+  // The explicit allowlist: the three stdio child ends, plus the admission
+  // capability's SYNCHRONIZE-only duplicate when the plan requested one.
+  HANDLE inherited[4] = {stdinRead.get(), stdoutWrite.get(),
+                         stderrWrite.get(), admissionChildEnd.get()};
+  const size_t inheritedCount = admissionChildEnd ? 4 : 3;
   HANDLE jobs[1] = {job.get()};
   const bool attributed =
       UpdateProcThreadAttribute(attributes, 0,
                                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
-                                sizeof(inherited), nullptr, nullptr) != FALSE &&
+                                inheritedCount * sizeof(HANDLE), nullptr,
+                                nullptr) != FALSE &&
       UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
                                 jobs, sizeof(jobs), nullptr, nullptr) != FALSE;
   if (!attributed) {
@@ -1148,8 +1292,7 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
 
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
-  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-  startup.StartupInfo.wShowWindow = SW_SHOWDEFAULT;
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   startup.StartupInfo.hStdInput = stdinRead.get();
   startup.StartupInfo.hStdOutput = stdoutWrite.get();
   startup.StartupInfo.hStdError = stderrWrite.get();
@@ -1159,8 +1302,14 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   PROCESS_INFORMATION info{};
   const BOOL created = CreateProcessW(
       plan.file.c_str(), commandBuffer.data(), nullptr, nullptr, TRUE,
+      // CREATE_NO_WINDOW (E6-QW-B4-R2): the console tracker gets its own
+      // windowless console whatever the owner is. A GUI-subsystem owner
+      // (Electron) has no console to share, and without this flag the
+      // system would allocate a visible one for the tracker, handed to the
+      // default terminal application. stdio stays on the explicit pipes;
+      // the helpers share the tracker's windowless console.
       CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
-          CREATE_UNICODE_ENVIRONMENT,
+          CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
       plan.inheritEnvironment ? nullptr : environment.data(),
       plan.cwd.c_str(), &startup.StartupInfo, &info);
   DeleteProcThreadAttributeList(attributes);
@@ -1168,6 +1317,7 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   stdinRead.reset();
   stdoutWrite.reset();
   stderrWrite.reset();
+  admissionChildEnd.reset();
   if (created == FALSE) {
     result.stage = "create-process-failed";
     return result;
@@ -1178,6 +1328,8 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   session->thread = info.hThread;
   session->pid = info.dwProcessId;
   session->stdinWrite = stdinWrite.release();
+  session->admissionEvent = admissionEvent.release();
+  session->admissionRequested = plan.admission;
   session->observation = prepared.handOver();
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   session->fault = plan.fault;
@@ -1343,6 +1495,36 @@ napi_value jsCreateSession(napi_env env, napi_callback_info info) {
   return throwTypeError(env, "createSession could not publish its result");
 }
 
+// Re-verifies exact outer membership, then signals the admission event and
+// confirms it signaled. Caller holds session.mutex. Returns nullptr or a fixed
+// refusal stage.
+const char* signalAdmission(Session& session) {
+  const Plan noFault;
+  if (const char* failure = verifyMembership(session, noFault)) {
+    return failure;
+  }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (session.fault == L"admission-unsignaled") {
+    return nullptr;  // resume without signaling: Native Core must deny
+  }
+  if (session.fault == L"admission-signal-failure") {
+    // A real SetEvent failure: a duplicate without EVENT_MODIFY_STATE.
+    OwnedHandle weak;
+    DuplicateHandle(GetCurrentProcess(), session.admissionEvent,
+                    GetCurrentProcess(), weak.out(), SYNCHRONIZE, FALSE, 0);
+    if (!weak || SetEvent(weak.get()) == FALSE) {
+      return "admission-signal-failed";
+    }
+  }
+#endif
+  if (SetEvent(session.admissionEvent) == FALSE ||
+      WaitForSingleObject(session.admissionEvent, 0) != WAIT_OBJECT_0) {
+    return "admission-signal-failed";
+  }
+  session.admissionSignaled = true;
+  return nullptr;
+}
+
 // Resumes a prepared tracker exactly once; the previous suspend count must be
 // one. Otherwise the tracker is terminated through its exact handle.
 napi_value jsResume(napi_env env, napi_callback_info info) {
@@ -1363,6 +1545,20 @@ napi_value jsResume(napi_env env, napi_callback_info info) {
     return out;
   }
   session->resumeAttempted = true;
+  // E6-QW-B4: the admission capability is signaled only now, after exact
+  // membership is verified again and the caller has committed generation
+  // ownership and observers (between createSession and resume), and before
+  // the single resume. Any failure ends the exact tracker unresumed.
+  if (session->admissionEvent != nullptr) {
+    const char* refusal = signalAdmission(*session);
+    if (refusal != nullptr) {
+      refuseCreatedTracker(*session);
+      setProperty(env, out, "resumed", boolValue(env, false));
+      setProperty(env, out, "stage", stringValue(env, refusal));
+      setProperty(env, out, "previousSuspendCount", numberValue(env, -1));
+      return out;
+    }
+  }
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   if (session->fault == L"resume-count") {
     SuspendThread(session->thread);  // a real second suspension
@@ -1682,6 +1878,84 @@ napi_value jsConfirmEnd(napi_env env, napi_callback_info info) {
 
 // ---- inspection -----------------------------------------------------------------
 
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+// How many handles (system-wide) refer to the admission event, from the
+// documented NtQueryObject(ObjectBasicInformation). One means only the owner
+// holds it: the tracker consumed and closed its duplicate, and no helper or
+// other child inherited it. -1 when the query is unavailable.
+double admissionHandleCount(HANDLE event) {
+  struct BasicInformation {
+    ULONG attributes;
+    ACCESS_MASK grantedAccess;
+    ULONG handleCount;
+    ULONG pointerCount;
+    ULONG reserved[10];
+  };
+  using QueryFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto query = reinterpret_cast<QueryFn>(reinterpret_cast<void*>(
+      ntdll != nullptr ? GetProcAddress(ntdll, "NtQueryObject") : nullptr));
+  BasicInformation basic{};
+  ULONG returned = 0;
+  if (query == nullptr ||
+      query(event, 0, &basic, sizeof(basic), &returned) < 0) {
+    return -1;
+  }
+  return static_cast<double>(basic.handleCount);
+}
+
+// The outer Job's members as sorted, lowercase image file names joined by
+// ',', from the job's own process list: an exact membership fact for
+// controlled fixtures, without any process id. "?" names a member whose
+// image could not be queried; empty when the list is unavailable.
+std::string outerMemberImages(HANDLE job) {
+  struct ProcessIdList {
+    DWORD assigned;
+    DWORD listed;
+    ULONG_PTR ids[64];
+  };
+  ProcessIdList list{};
+  if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, &list,
+                                sizeof(list), nullptr) == FALSE ||
+      list.listed != list.assigned) {
+    return std::string();
+  }
+  std::vector<std::string> names;
+  for (DWORD i = 0; i < list.listed; ++i) {
+    std::string name = "?";
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                       FALSE, static_cast<DWORD>(list.ids[i]));
+    if (process != nullptr) {
+      wchar_t path[MAX_PATH] = {};
+      DWORD length = MAX_PATH;
+      if (QueryFullProcessImageNameW(process, 0, path, &length) != FALSE) {
+        const wchar_t* base = path;
+        for (const wchar_t* p = path; *p != L'\0'; ++p) {
+          if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        name.clear();
+        for (const wchar_t* p = base; *p != L'\0'; ++p) {
+          const wchar_t c = *p;
+          name.push_back(c < 0x80 ? static_cast<char>(c >= L'A' && c <= L'Z'
+                                                          ? c - L'A' + L'a'
+                                                          : c)
+                                  : '?');
+        }
+      }
+      CloseHandle(process);
+    }
+    names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  std::string joined;
+  for (const std::string& name : names) {
+    if (!joined.empty()) joined.push_back(',');
+    joined += name;
+  }
+  return joined;
+}
+#endif
+
 // Fixed facts about a session for diagnostics and tests. Never a handle value.
 napi_value jsInspect(napi_env env, napi_callback_info info) {
   size_t argc = 1;
@@ -1719,6 +1993,23 @@ napi_value jsInspect(napi_env env, napi_callback_info info) {
     setProperty(env, out, "stderrPeak",
                 numberValue(env, static_cast<double>(o.streams[1].peak)));
   }
+  // 'none' (not requested), 'unsignaled', or 'signaled': the event's own
+  // state while the owner holds it, afterwards the recorded one. Never a
+  // handle.
+  const bool signaledNow =
+      session->admissionEvent != nullptr
+          ? WaitForSingleObject(session->admissionEvent, 0) == WAIT_OBJECT_0
+          : session->admissionSignaled;
+  setProperty(env, out, "admission",
+              stringValue(env, !session->admissionRequested ? "none"
+                               : signaledNow                ? "signaled"
+                                                            : "unsignaled"));
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (session->admissionEvent != nullptr) {
+    setProperty(env, out, "admissionHandleCount",
+                numberValue(env, admissionHandleCount(session->admissionEvent)));
+  }
+#endif
   setProperty(env, out, "jobHeld", boolValue(env, session->job != nullptr));
   if (session->job == nullptr) {
     return out;
@@ -1760,6 +2051,10 @@ napi_value jsInspect(napi_env env, napi_callback_info info) {
     setProperty(env, out, "outerTotal",
                 numberValue(env, accounting.TotalProcesses));
   }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  setProperty(env, out, "outerMembers",
+              stringValue(env, outerMemberImages(session->job).c_str()));
+#endif
   return out;
 }
 

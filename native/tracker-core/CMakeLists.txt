@@ -77,6 +77,9 @@ add_executable(lvk-tracker-core
   # E6-QW-A: the Windows runtime prerequisite, evaluated only for a host in
   # the compiled qualified-platform set, which is empty at AL-0.
   src/windows_multi_region_prerequisite.cpp
+  # E6-QW-B4: the multi-region startup gate and the private admission
+  # capability check, examined only for a qualified host, so never at AL-0.
+  src/contained_tracker_admission.cpp
   src/tracker.cpp
   src/tracking_backend.cpp
   src/tracking_sample_factory.cpp
@@ -507,6 +510,34 @@ if(WIN32)
 
   if(MSVC)
     target_compile_options(lvk-helper-windows-external-job-smoke PRIVATE /W4)
+  endif()
+endif()
+
+# v0.16.0 Phase E / E6-QW-B4 (AL-0): contained tracker admission
+# qualification. Windows only; test seam only. Runs the shared startup gate
+# with named qualification evidence, in-process admission vectors, and the
+# tracker role that the Electron adapter launches
+# (tools/check-electron-contained-tracker-admission.mjs). No production
+# target is changed except that lvk-tracker-core compiles the gate.
+if(WIN32)
+  add_executable(lvk-contained-admission-smoke
+    src/contained_admission_smoke.cpp
+    src/contained_tracker_admission.cpp
+    src/containment_setup.cpp
+    src/containment_integrity.cpp
+    src/helper_frame_packet.cpp
+    src/helper_message.cpp
+    src/helper_process_cleanup_registry.cpp
+    src/helper_process_session.cpp
+    src/windows_multi_region_prerequisite.cpp
+  )
+
+  target_compile_features(lvk-contained-admission-smoke PRIVATE cxx_std_17)
+  target_link_libraries(lvk-contained-admission-smoke PRIVATE Threads::Threads)
+  target_compile_definitions(lvk-contained-admission-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+
+  if(MSVC)
+    target_compile_options(lvk-contained-admission-smoke PRIVATE /W4)
   endif()
 endif()
 
@@ -1031,7 +1062,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       # executables compiling helper_process_session.cpp.
       lvk-helper-windows-job-smoke
       # E6-QW-B2-R1: Windows-only as well, listed for the same reason.
-      lvk-helper-windows-external-job-smoke)
+      lvk-helper-windows-external-job-smoke
+      # E6-QW-B4: Windows-only as well, listed for the same reason.
+      lvk-contained-admission-smoke)
     if(TARGET ${lvk_child_path_target})
       target_link_options(${lvk_child_path_target} PRIVATE "LINKER:-z,now")
     endif()

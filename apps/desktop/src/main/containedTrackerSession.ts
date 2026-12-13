@@ -16,6 +16,12 @@
 // drain and discard. A session whose native publication failed is retained
 // (session-less) until the adapter confirms its end.
 //
+// E6-QW-B4: a plan may request the private admission capability
+// (privateAdmission). The adapter then creates it, hands the tracker a
+// SYNCHRONIZE-only inherited handle and its locator, and signals it inside
+// resume() after re-verifying exact membership. The capability, its handle,
+// and its locator never reach JavaScript.
+//
 // Nothing here is reachable from the renderer, the preload, IPC, persisted
 // settings, or an environment variable. At AL-0 there is no production
 // caller: index.ts never constructs a launcher, so the legacy Face-only route
@@ -40,6 +46,8 @@ export interface NativeSessionPlan {
   args: string[]
   cwd: string
   env: string[] | null
+  /** E6-QW-B4: create the private admission capability for this launch. */
+  admission?: boolean
   testSeam?: { allowNestedOwner?: boolean; fault?: string }
 }
 
@@ -65,6 +73,8 @@ export interface NativeSessionFacts {
   resumeAttempted: boolean
   resumed: boolean
   previousSuspendCount: number
+  /** E6-QW-B4: 'none' (not requested), 'unsignaled', or 'signaled'. */
+  admission?: 'none' | 'unsignaled' | 'signaled'
   jobHeld: boolean
   limitFlags?: number
   limitFlagsExact?: boolean
@@ -206,6 +216,8 @@ export const CONTAINED_ADMISSION_STAGES = [
   'not-member',
   'membership-inexact',
   'observer-failed',
+  'admission-setup-failed',
+  'admission-signal-failed',
   'resume-count',
   'publication-failed',
   'unpublished-unresolved',
@@ -219,6 +231,16 @@ function toAdmissionStage(stage: string): ContainedAdmissionStage {
     ? (stage as ContainedAdmissionStage)
     : 'adapter-error'
 }
+
+// The stages resume() can refuse with (E6-QW-B4: the admission signal and
+// the membership re-verification that precedes it).
+const RESUME_REFUSAL_STAGES: readonly string[] = [
+  'resume-count',
+  'admission-signal-failed',
+  'membership-query-failed',
+  'not-member',
+  'membership-inexact'
+]
 
 type SessionState = 'prepared' | 'running' | 'refused' | 'released'
 type ConfirmationMode = 'request' | 'recheck'
@@ -420,7 +442,9 @@ export class ContainedTrackerProcess extends EventEmitter {
     try {
       const result = this.#binding.resume(this.#session)
       resumed = result.resumed === true && result.previousSuspendCount === 1
-      stage = result.stage === 'resume-count' ? 'resume-count' : 'adapter-error'
+      stage = RESUME_REFUSAL_STAGES.includes(result.stage)
+        ? (result.stage as ContainedAdmissionStage)
+        : 'adapter-error'
     } catch {
       resumed = false
     }
@@ -647,6 +671,11 @@ export interface ContainedTrackerLaunchPlan {
   cwd: string
   /** Omitted: the tracker inherits the owner's environment, as spawn() does. */
   env?: NodeJS.ProcessEnv
+  /**
+   * E6-QW-B4: request the private admission capability (the contained
+   * multi-region route). Omitted: none is created and argv is unchanged.
+   */
+  privateAdmission?: boolean
 }
 
 export type ContainedTrackerPreparation =
@@ -712,6 +741,7 @@ export class WindowsContainedTrackerLauncher implements ContainedTrackerLauncher
           args: [...plan.args],
           cwd: plan.cwd,
           env: toEnvironmentEntries(plan.env),
+          ...(plan.privateAdmission === true ? { admission: true } : {}),
           ...(this.#testSeam ? { testSeam: this.#testSeam } : {})
         },
         sink
