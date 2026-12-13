@@ -327,7 +327,7 @@ const groupS = async () => {
           "windows_job_owner.cpp",
         ),
         "utf8",
-      );
+      ).replace(/\r\n/g, "\n"); // a CRLF checkout (core.autocrlf)
       const seamAt = source.indexOf(
         '#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM\n  if (session->admissionEvent != nullptr) {\n    setProperty(env, out, "admissionHandleCount"',
       );
