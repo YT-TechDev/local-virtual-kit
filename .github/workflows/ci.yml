@@ -272,7 +272,7 @@ jobs:
             lvk-helper-frame-transport-smoke lvk-helper-cleanup-lane-smoke \
             lvk-helper-process-supervision-smoke lvk-helper-pose-envelope-smoke \
             lvk-helper-pose-session-smoke lvk-helper-containment-setup-smoke \
-            lvk-windows-prerequisite-smoke
+            lvk-windows-prerequisite-smoke lvk-helper-windows-external-job-smoke
 
       - name: Tracker output, capabilities, and MotionFrame compatibility
         run: |
@@ -308,3 +308,13 @@ jobs:
         run: |
           "$LVK_NATIVE_BIN/lvk-windows-prerequisite-smoke.exe"
           node tools/check-multi-region-activation.mjs --ag-q-self-test
+
+      # E6-QW-B2-R1 (AL-0): external per-session Job ownership with a
+      # test-only owner (nested profile: the owner runs inside the smoke's
+      # harness job). Regression on a Windows Server runner only; not Windows
+      # client qualification and not a resolution of R-D2-1. The helper path
+      # must be absolute.
+      - name: External Job ownership (test owner)
+        run: |
+          bin="$(cygpath -m "$PWD/$LVK_NATIVE_BIN")"
+          timeout 600 "$bin/lvk-helper-windows-external-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --case external-owner --iterations 3

@@ -487,6 +487,29 @@ if(WIN32)
   endif()
 endif()
 
+# v0.16.0 Phase E / E6-QW-B2-R1 (AL-0): external per-session Job ownership
+# qualification (test-only owner, outer-only fixture, owner-kill
+# checkpoints, gated restart). Windows only; reuses the E0c-W smoke harness
+# by inclusion; no production target is changed.
+if(WIN32)
+  add_executable(lvk-helper-windows-external-job-smoke
+    src/helper_frame_packet.cpp
+    src/helper_message.cpp
+    src/helper_process_cleanup_registry.cpp
+    src/containment_integrity.cpp
+    src/helper_process_session.cpp
+    src/helper_windows_external_job_smoke.cpp
+  )
+
+  target_compile_features(lvk-helper-windows-external-job-smoke PRIVATE cxx_std_17)
+  target_link_libraries(lvk-helper-windows-external-job-smoke PRIVATE Threads::Threads)
+  target_compile_definitions(lvk-helper-windows-external-job-smoke PRIVATE LVK_HELPER_LIFECYCLE_TEST_SEAM=1)
+
+  if(MSVC)
+    target_compile_options(lvk-helper-windows-external-job-smoke PRIVATE /W4)
+  endif()
+endif()
+
 # v0.16.0 Phase E / E0d: containment-mode selection (ContainmentSetup)
 # qualification (one case per process, driven by
 # tools/check-native-containment-setup.mjs). containment_setup.cpp is compiled
@@ -1006,7 +1029,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       # E0c-W: Windows-only target (never defined on Linux; skipped by the
       # if(TARGET) guard). Listed so the list keeps equal to the set of
       # executables compiling helper_process_session.cpp.
-      lvk-helper-windows-job-smoke)
+      lvk-helper-windows-job-smoke
+      # E6-QW-B2-R1: Windows-only as well, listed for the same reason.
+      lvk-helper-windows-external-job-smoke)
     if(TARGET ${lvk_child_path_target})
       target_link_options(${lvk_child_path_target} PRIVATE "LINKER:-z,now")
     endif()
