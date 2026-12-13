@@ -571,6 +571,10 @@ export class NativePipelineManager {
   // E6-QW-B3 (AL-0): the launcher of the dormant contained tracker route.
   // index.ts passes none, so production has no contained route.
   private readonly containedTrackerLauncher: ContainedTrackerLauncher | null
+  // E6-QW-B3-R1: retires the current contained run's output with the run, so
+  // its bounded adapter buffers drain and discard instead of holding the
+  // tracker's writes.
+  private retireContainedOutput: (() => void) | null = null
 
   constructor(options: { containedTrackerLauncher?: ContainedTrackerLauncher } = {}) {
     this.containedTrackerLauncher = options.containedTrackerLauncher ?? null
@@ -984,6 +988,7 @@ export class NativePipelineManager {
       // Generation ownership and every observer are committed before the
       // tracker runs; resume() is the only call that lets it run.
       this.trackerProcess = trackerProcess
+      this.retireContainedOutput = () => trackerProcess.retireOutput()
       this.attachProcessHandlers('tracker', trackerProcess, generation)
       this.attachContainedTrackerHandlers(trackerProcess)
 
@@ -1038,6 +1043,7 @@ export class NativePipelineManager {
       }
       if (this.trackerProcess !== trackerProcess) {
         // Never committed: stop it unresumed and keep it until its end.
+        trackerProcess.retireOutput()
         trackerProcess.kill('SIGTERM')
         this.retainContainedUntilReleased(trackerProcess)
       }
@@ -1154,6 +1160,9 @@ export class NativePipelineManager {
     this.trackerStdoutReader = null
     this.trackerStderrReader?.close()
     this.trackerStderrReader = null
+    const retireContainedOutput = this.retireContainedOutput
+    this.retireContainedOutput = null
+    retireContainedOutput?.()
   }
 
   // Stops the bridge session started by `generation`, and only that one.

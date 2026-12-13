@@ -10,6 +10,12 @@
 // with zero active processes. The tracker's exit alone is only reported as
 // 'tracker-exit'.
 //
+// E6-QW-B3-R1: stdout and stderr are pulled from the adapter's bounded
+// per-stream buffers only while the Readable wants data (backpressure), and
+// retireOutput() hands a retired generation's output back to the adapter to
+// drain and discard. A session whose native publication failed is retained
+// (session-less) until the adapter confirms its end.
+//
 // Nothing here is reachable from the renderer, the preload, IPC, persisted
 // settings, or an environment variable. At AL-0 there is no production
 // caller: index.ts never constructs a launcher, so the legacy Face-only route
@@ -68,6 +74,14 @@ export interface NativeSessionFacts {
   trackerInOuter?: boolean
   outerActive?: number
   outerTotal?: number
+  eventsOpen?: boolean
+  activeObservers?: number
+  outputRetired?: boolean
+  outputCapacity?: number
+  stdoutBuffered?: number
+  stderrBuffered?: number
+  stdoutPeak?: number
+  stderrPeak?: number
 }
 
 export interface WindowsJobOwnerBinding {
@@ -89,6 +103,11 @@ export interface WindowsJobOwnerBinding {
     trackerWaitMs: number,
     drainWaitMs: number
   ): Promise<NativeConfirmResult>
+  /** A Buffer, null at the end (or after retirement), or false: nothing yet. */
+  readOutput(session: NativeJobOwnerSession, stream: 0 | 1, maxBytes: number): Buffer | null | false
+  retireOutput(session: NativeJobOwnerSession): void
+  /** Confirms retained unpublished sessions (non-blocking); returns how many remain. */
+  sweepUnpublished(): number
   inspect(session: NativeJobOwnerSession): NativeSessionFacts
 }
 
@@ -99,6 +118,9 @@ const BINDING_FUNCTIONS = [
   'terminateTracker',
   'terminateJob',
   'confirmEnd',
+  'readOutput',
+  'retireOutput',
+  'sweepUnpublished',
   'inspect'
 ] as const
 
@@ -184,6 +206,8 @@ export const CONTAINED_ADMISSION_STAGES = [
   'membership-inexact',
   'observer-failed',
   'resume-count',
+  'publication-failed',
+  'unpublished-unresolved',
   'adapter-error'
 ] as const
 
@@ -198,10 +222,13 @@ function toAdmissionStage(stage: string): ContainedAdmissionStage {
 type SessionState = 'prepared' | 'running' | 'refused' | 'released'
 type ConfirmationMode = 'request' | 'recheck'
 
-// Push-fed: the adapter's reader threads deliver chunks; read() pulls nothing.
-function createPushStream(): Readable {
-  return new Readable({ read: () => undefined })
-}
+// The adapter throws this when an admitted session could not be published;
+// its tracker is terminated and retained until the adapter confirms its end.
+const PUBLICATION_ERROR_CODE = 'ERR_LVK_JOB_OWNER_PUBLICATION'
+// Readable buffering above the adapter's bounded per-stream buffer.
+export const CONTAINED_OUTPUT_HIGH_WATER_MARK = 64 * 1024
+const OUTPUT_READ_BYTES = 64 * 1024
+type OutputStream = 0 | 1
 
 /**
  * One contained tracker session. Created suspended and verified by
@@ -209,15 +236,16 @@ function createPushStream(): Readable {
  * ownership and attaches its observers, then calls resume() exactly once.
  */
 export class ContainedTrackerProcess extends EventEmitter {
-  readonly stdout = createPushStream()
-  readonly stderr = createPushStream()
+  readonly stdout: Readable
+  readonly stderr: Readable
   readonly pid: number
   // Non-null only once ownership is released (see the module comment).
   exitCode: number | null = null
   signalCode: NodeJS.Signals | null = null
 
   readonly #binding: WindowsJobOwnerBinding
-  readonly #session: NativeJobOwnerSession
+  // null: an unpublished session, retained until the adapter confirms its end.
+  readonly #session: NativeJobOwnerSession | null
   #state: SessionState
   #refusalStage: ContainedAdmissionStage | null = null
   #trackerExitCode: number | null = null
@@ -227,11 +255,14 @@ export class ContainedTrackerProcess extends EventEmitter {
   #confirmAgain: ConfirmationMode | null = null
   #recheckTimer: NodeJS.Timeout | null = null
   #unresolved = false
+  readonly #outputWanted: [boolean, boolean] = [false, false]
+  readonly #outputEnded: [boolean, boolean] = [false, false]
+  #outputRetired = false
 
   /** @internal Use WindowsContainedTrackerLauncher.prepare(). */
   constructor(
     binding: WindowsJobOwnerBinding,
-    session: NativeJobOwnerSession,
+    session: NativeJobOwnerSession | null,
     pid: number,
     state: 'prepared' | 'refused',
     refusalStage: ContainedAdmissionStage | null
@@ -242,6 +273,14 @@ export class ContainedTrackerProcess extends EventEmitter {
     this.pid = pid
     this.#state = state
     this.#refusalStage = refusalStage
+    this.stdout = this.#createOutput(0)
+    this.stderr = this.#createOutput(1)
+    if (session === null) {
+      // Nothing of an unpublished session is ever readable.
+      this.#outputRetired = true
+      this.stdout.push(null)
+      this.stderr.push(null)
+    }
     if (state === 'refused') {
       // Terminated unresumed by the adapter; the end still needs confirmation.
       this.#scheduleConfirmation('request')
@@ -290,7 +329,80 @@ export class ContainedTrackerProcess extends EventEmitter {
   }
 
   inspect(): NativeSessionFacts {
+    if (this.#session === null) {
+      return {
+        phase: this.released ? 'released' : 'refused',
+        resumeAttempted: false,
+        resumed: false,
+        previousSuspendCount: -1,
+        jobHeld: !this.released
+      }
+    }
     return this.#binding.inspect(this.#session)
+  }
+
+  /**
+   * Retires output consumption (the manager retired this generation): the
+   * adapter discards buffered output and keeps draining the pipes until EOF,
+   * so a retired consumer never blocks the tracker. Idempotent.
+   */
+  retireOutput(): void {
+    if (this.#outputRetired) {
+      return
+    }
+    this.#outputRetired = true
+    if (this.#session !== null) {
+      try {
+        this.#binding.retireOutput(this.#session)
+      } catch {
+        // Session finalization retires it as well.
+      }
+    }
+    this.stdout.destroy()
+    this.stderr.destroy()
+  }
+
+  // Pulled only while the Readable wants more: push() returning false stops
+  // the pull until read() is called again, and the adapter's bounded buffer
+  // then back-pressures the tracker. Nothing is dropped from an active stream.
+  #createOutput(stream: OutputStream): Readable {
+    return new Readable({
+      highWaterMark: CONTAINED_OUTPUT_HIGH_WATER_MARK,
+      read: () => {
+        this.#outputWanted[stream] = true
+        this.#pullOutput(stream)
+      }
+    })
+  }
+
+  #pullOutput(stream: OutputStream): void {
+    const readable = stream === 0 ? this.stdout : this.stderr
+    while (
+      this.#outputWanted[stream] &&
+      !this.#outputEnded[stream] &&
+      !this.#outputRetired &&
+      this.#session !== null &&
+      !readable.destroyed
+    ) {
+      let chunk: Buffer | null | false
+      try {
+        chunk = this.#binding.readOutput(this.#session, stream, OUTPUT_READ_BYTES)
+      } catch {
+        // Never a silent end: an unreadable active stream is an error.
+        this.#outputEnded[stream] = true
+        readable.destroy(new Error('contained tracker output is unavailable'))
+        return
+      }
+      if (chunk === false) {
+        return // the adapter sends a readable wake-up when bytes arrive
+      }
+      if (chunk === null || !Buffer.isBuffer(chunk)) {
+        this.#outputEnded[stream] = true
+        readable.push(null)
+        return
+      }
+      this.#outputWanted[stream] = readable.push(chunk)
+    }
   }
 
   /**
@@ -299,7 +411,7 @@ export class ContainedTrackerProcess extends EventEmitter {
    * like any other; there is never a retry.
    */
   resume(): boolean {
-    if (this.#state !== 'prepared') {
+    if (this.#state !== 'prepared' || this.#session === null) {
       return false
     }
     let resumed = false
@@ -350,17 +462,11 @@ export class ContainedTrackerProcess extends EventEmitter {
 
   #handleNativeEvent(kind: string, payload: unknown): void {
     switch (kind) {
-      case 'stdout':
-        if (Buffer.isBuffer(payload)) this.stdout.push(payload)
+      case 'stdout-readable':
+        this.#pullOutput(0)
         return
-      case 'stdout-end':
-        this.stdout.push(null)
-        return
-      case 'stderr':
-        if (Buffer.isBuffer(payload)) this.stderr.push(payload)
-        return
-      case 'stderr-end':
-        this.stderr.push(null)
+      case 'stderr-readable':
+        this.#pullOutput(1)
         return
       case 'tracker-exit': {
         if (this.#trackerExitCode !== null) return
@@ -376,6 +482,9 @@ export class ContainedTrackerProcess extends EventEmitter {
   }
 
   #tryTerminateTracker(): void {
+    if (this.#session === null) {
+      return // the adapter already terminated an unpublished tracker
+    }
     try {
       this.#binding.terminateTracker(this.#session, TERMINATION_EXIT_CODE)
     } catch {
@@ -384,6 +493,9 @@ export class ContainedTrackerProcess extends EventEmitter {
   }
 
   #tryTerminateJob(): void {
+    if (this.#session === null) {
+      return
+    }
     try {
       this.#binding.terminateJob(this.#session, TERMINATION_EXIT_CODE)
     } catch {
@@ -459,10 +571,33 @@ export class ContainedTrackerProcess extends EventEmitter {
   }
 
   async #confirm(trackerWaitMs: number, drainWaitMs: number): Promise<NativeConfirmResult | null> {
+    if (this.#session === null) {
+      return this.#confirmUnpublished()
+    }
     try {
       return await this.#binding.confirmEnd(this.#session, trackerWaitMs, drainWaitMs)
     } catch {
       return null
+    }
+  }
+
+  // An unpublished session is confirmed by the adapter itself (exact exit and
+  // zero active outer processes); never by a wait here.
+  #confirmUnpublished(): NativeConfirmResult | null {
+    let remaining: number
+    try {
+      remaining = this.#binding.sweepUnpublished()
+    } catch {
+      return null
+    }
+    const confirmed = remaining === 0
+    return {
+      busy: false,
+      trackerExited: confirmed,
+      drained: confirmed,
+      released: confirmed,
+      outerActive: confirmed ? 0 : -1,
+      exitCode: null
     }
   }
 
@@ -580,8 +715,21 @@ export class WindowsContainedTrackerLauncher implements ContainedTrackerLauncher
         },
         sink
       )
-    } catch {
-      return { kind: 'refused', stage: 'adapter-error', process: null }
+    } catch (error) {
+      // A thrown createSession may have created a tracker whose session could
+      // not be published (the adapter retains it). Either way the adapter
+      // confirms the end before any later admission; until then this
+      // session-less handle is the owner's record of it.
+      const stage: ContainedAdmissionStage =
+        (error as { code?: unknown } | null)?.code === PUBLICATION_ERROR_CODE
+          ? 'publication-failed'
+          : 'adapter-error'
+      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', stage)
+      return { kind: 'refused', stage, process: session }
+    }
+    if (typeof admission !== 'object' || admission === null) {
+      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', 'adapter-error')
+      return { kind: 'refused', stage: 'adapter-error', process: session }
     }
     const stage = toAdmissionStage(admission.stage)
     if (admission.prepared && admission.session !== null && stage === 'prepared') {

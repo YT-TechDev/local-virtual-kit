@@ -13,6 +13,12 @@
 # No Node.js headers, import library, download, or third-party dependency:
 # the Node-API C ABI subset is declared in src/node_api_abi.h and resolved
 # from the host executable at load time.
+#
+# ABI verification (E6-QW-B3-R1, optional, never part of the shipped build):
+# configure with -DLVK_NODE_API_HEADERS_DIR=<official headers>/include/node
+# (an official Node.js or Electron headers tarball, checked against its
+# SHASUMS256.txt) and build lvk_node_api_abi_check; src/node_api_abi_check.cpp
+# static_asserts every declaration against the official headers.
 cmake_minimum_required(VERSION 3.20)
 project(lvk_windows_job_owner LANGUAGES CXX)
 
@@ -45,3 +51,18 @@ lvk_add_windows_job_owner(lvk_windows_job_owner)
 lvk_add_windows_job_owner(lvk_windows_job_owner_test_seam)
 target_compile_definitions(lvk_windows_job_owner_test_seam PRIVATE
   LVK_WINDOWS_JOB_OWNER_TEST_SEAM=1)
+
+set(LVK_NODE_API_HEADERS_DIR "" CACHE PATH
+  "Official Node-API headers (include/node) to verify src/node_api_abi.h against; empty skips the check")
+if(LVK_NODE_API_HEADERS_DIR)
+  if(NOT EXISTS "${LVK_NODE_API_HEADERS_DIR}/node_api.h")
+    message(FATAL_ERROR "LVK_NODE_API_HEADERS_DIR has no node_api.h")
+  endif()
+  add_library(lvk_node_api_abi_check OBJECT src/node_api_abi_check.cpp)
+  target_include_directories(lvk_node_api_abi_check PRIVATE
+    "${LVK_NODE_API_HEADERS_DIR}")
+  if(MSVC)
+    target_compile_options(lvk_node_api_abi_check PRIVATE
+      /W4 /WX /permissive- /utf-8 /EHsc)
+  endif()
+endif()

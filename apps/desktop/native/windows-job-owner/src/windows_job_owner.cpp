@@ -28,6 +28,14 @@
 // is never a retry with weaker containment, no breakaway, and no pid-based
 // termination.
 //
+// Publication (E6-QW-B3-R1 F03): every fallible JavaScript resource of a
+// session (result object, session external, event function, output buffers)
+// is created before the tracker. If publishing the admitted session still
+// fails, the exact tracker is terminated and the session is retained
+// process-wide; every later admission is refused ('unpublished-unresolved')
+// until its exit and drain are confirmed. Closing its Job is never treated as
+// that confirmation.
+//
 // A session end is released only by confirmEnd: confirmed exit of the exact
 // tracker handle and a successful outer accounting query reporting zero
 // active processes. The owner retains no process handle other than the
@@ -36,14 +44,33 @@
 // garbage-collected unreleased session) is only the kernel backstop of
 // KILL_ON_JOB_CLOSE, never a confirmed completion.
 //
+// Output (E6-QW-B3-R1 F01): stdout and stderr are pulled. Each stream has a
+// fixed ring of kOutputBufferBytes; its reader thread reads only into free
+// ring space, so a paused consumer back-pressures the pipe and the tracker's
+// writes, and nothing is dropped from an active stream. readOutput() hands
+// bytes to JavaScript only when JavaScript asks for them. retireOutput() (a
+// retired generation, or a dropped session) switches both readers to
+// draining and discarding until end of file, so a retired consumer never
+// blocks the tracker. Termination observation never waits on output.
+//
+// Notification (E6-QW-B3-R1 F02): one thread-safe function per session
+// carries only coalesced wake-ups (at most one queued call, no payload). The
+// JavaScript thread holds its only reference; observer threads never acquire
+// or release it. Every call goes through Observation::mutex while the
+// reference is known live: the reference ends at the owner's release, at a
+// napi_closing result (the call consumed it; the function is never touched
+// again), or at the function's finalizer (environment teardown), whichever
+// comes first, and exactly once.
+//
 // Every blocking wait runs off the JavaScript thread: confirmEnd in a
 // Node-API async work item, stdout/stderr reads and the exit wait on owned
-// threads that deliver through one thread-safe function per session.
+// threads.
 //
 // No Job or process handle value ever reaches JavaScript; sessions are opaque
 // externals. LVK_WINDOWS_JOB_OWNER_TEST_SEAM (the separate *_test_seam target
-// only) adds a nested-owner allowance, fault injection, and exact-handle
-// observation for synthetic fixtures; the production target has none of it.
+// only) adds a nested-owner allowance, fault injection, a thread-safe
+// function lifetime ledger, and exact-handle observation for synthetic
+// fixtures; the production target has none of it.
 
 #ifndef _WIN32
 #error "lvk_windows_job_owner is Windows-only"
@@ -52,11 +79,14 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -72,11 +102,14 @@ namespace {
 constexpr size_t kAutoLength = SIZE_MAX;
 constexpr DWORD kPipeBufferBytes = 65536;
 constexpr DWORD kReadChunkBytes = 65536;
-constexpr size_t kEventQueueMax = 32;
+// Per-stream bound of undelivered output held by the adapter.
+constexpr size_t kOutputBufferBytes = 1u << 20;
+constexpr uint32_t kMaxReadOutputBytes = 1u << 20;
 constexpr size_t kMaxCommandLineChars = 32766;
 constexpr DWORD kDrainPollMs = 5;
 constexpr DWORD kMaxWaitMs = 60000;
 constexpr DWORD kExpectedLimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+constexpr const char* kPublicationErrorCode = "ERR_LVK_JOB_OWNER_PUBLICATION";
 
 // ---- Node-API function table ------------------------------------------------
 
@@ -179,6 +212,14 @@ napi_value stringValue(napi_env env, const char* text) {
 void setProperty(napi_env env, napi_value object, const char* name,
                  napi_value value) {
   napi.napi_set_named_property(env, object, name, value);
+}
+
+// A property publication whose failure matters: false unless both the value
+// exists and the property was set.
+bool publishProperty(napi_env env, napi_value object, const char* name,
+                     napi_value value) {
+  return value != nullptr &&
+         napi.napi_set_named_property(env, object, name, value) == napi_ok;
 }
 
 napi_value throwTypeError(napi_env env, const char* message) {
@@ -345,15 +386,260 @@ bool buildEnvironmentBlock(std::vector<std::wstring> entries,
   return true;
 }
 
-// ---- session ------------------------------------------------------------------
+// ---- observation: bounded output and coalesced notification ---------------------
 
-enum class EventKind { Stdout, StdoutEnd, Stderr, StderrEnd, TrackerExit };
-
-struct Event {
-  EventKind kind = EventKind::StdoutEnd;
-  std::vector<char> bytes;
-  DWORD code = 0;
+enum NoteBits : unsigned {
+  kNoteStdout = 1u << 0,
+  kNoteStderr = 1u << 1,
+  kNoteTrackerExit = 1u << 2,
+  kNoteObserversDone = 1u << 3,
 };
+
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+// Shadow state of the session's thread-safe function, kept independently of
+// the guard that production relies on, so a call after the reference ended
+// is counted even if that guard is wrong.
+enum class Ledger { Unopened, Open, Closing, OwnerReleased, Finalized };
+std::atomic<uint32_t> g_lifetimeViolations{0};
+
+void ledgerCheckLive(Ledger ledger) {
+  if (ledger != Ledger::Open) {
+    g_lifetimeViolations.fetch_add(1);
+  }
+}
+#endif
+
+// A fixed ring of kOutputBufferBytes and the reader's scratch chunk, both
+// allocated before the tracker exists.
+struct OutputStream {
+  std::unique_ptr<char[]> ring;
+  std::unique_ptr<char[]> scratch;
+  size_t head = 0;
+  size_t size = 0;
+  size_t peak = 0;
+  bool eof = false;
+  bool wanted = false;  // JavaScript asked and found nothing: wake on data
+};
+
+struct Observation {
+  std::mutex mutex;
+  std::condition_variable space;
+  OutputStream streams[2];
+  bool retired = false;  // output consumption retired: drain and discard
+  unsigned pending = 0;
+  bool wakeQueued = false;
+  napi_threadsafe_function events = nullptr;
+  bool eventsOpen = false;  // the owner's single reference is live
+  int activeObservers = 0;
+  bool released = false;  // mirrors the session's confirmed release
+  DWORD exitCode = 0;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  Ledger ledger = Ledger::Unopened;
+  bool phantomReference = false;
+#endif
+};
+
+// The only place a thread-safe function call is made. Caller holds
+// o.mutex. Returns the call status, or napi_ok without a call when the
+// reference is no longer live.
+napi_status postWakeLocked(Observation& o, bool& called) {
+  called = false;
+  if (!o.eventsOpen) {
+    return napi_ok;
+  }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  ledgerCheckLive(o.ledger);
+#endif
+  called = true;
+  const napi_status status = napi.napi_call_threadsafe_function(
+      o.events, nullptr, napi_tsfn_nonblocking);
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (status == napi_closing) {
+    o.ledger = Ledger::Closing;
+  }
+#endif
+  if (status == napi_closing) {
+    // The environment is closing the function and this call consumed the
+    // reference: the function may be freed at any time and is never touched
+    // again, not even to release it.
+    o.eventsOpen = false;
+    o.events = nullptr;
+  }
+  return status;
+}
+
+// Caller holds o.mutex.
+void wakeLocked(Observation& o, unsigned bits) {
+  o.pending |= bits;
+  if (o.wakeQueued) {
+    return;
+  }
+  bool called = false;
+  // Any failure other than napi_closing keeps the bits for the next wake.
+  o.wakeQueued = postWakeLocked(o, called) == napi_ok && called;
+}
+
+// JavaScript thread only. Ends the owner's reference exactly once: when
+// `force`, or once the session is released and every observer has finished.
+void closeEventsOnJsThread(Observation& o, bool force) {
+  napi_threadsafe_function events = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(o.mutex);
+    if (!o.eventsOpen ||
+        (!force && !(o.released && o.activeObservers == 0))) {
+      return;
+    }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    ledgerCheckLive(o.ledger);
+    o.ledger = Ledger::OwnerReleased;
+#endif
+    o.eventsOpen = false;
+    events = o.events;
+    o.events = nullptr;
+  }
+  // Released outside the lock; no thread can call it any more.
+  napi.napi_release_threadsafe_function(events, napi_tsfn_release);
+}
+
+// The thread-safe function's finalizer: it runs on the JavaScript thread
+// before the function is freed, including at environment teardown.
+void finalizeEvents(napi_env, void* data, void*) {
+  auto* holder = static_cast<std::shared_ptr<Observation>*>(data);
+  {
+    std::lock_guard<std::mutex> lock((*holder)->mutex);
+    (*holder)->eventsOpen = false;
+    (*holder)->events = nullptr;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    (*holder)->ledger = Ledger::Finalized;
+#endif
+  }
+  delete holder;
+}
+
+void retireOutput(Observation& o) {
+  {
+    std::lock_guard<std::mutex> lock(o.mutex);
+    o.retired = true;
+    for (OutputStream& stream : o.streams) {
+      stream.head = 0;
+      stream.size = 0;
+      stream.wanted = false;
+    }
+  }
+  o.space.notify_all();
+}
+
+// Caller holds o.mutex.
+void finishObserverLocked(Observation& o) {
+  if (--o.activeObservers == 0) {
+    wakeLocked(o, kNoteObserversDone);
+  }
+}
+
+// Coalesced wake-up: the bits say what changed; JavaScript pulls the rest.
+void deliverWake(napi_env env, napi_value callback, void* context, void*) {
+  if (env == nullptr || callback == nullptr || context == nullptr) {
+    return;  // environment teardown: no per-call payload to free
+  }
+  auto* o = static_cast<Observation*>(context);
+  unsigned bits = 0;
+  DWORD exitCode = 0;
+  {
+    std::lock_guard<std::mutex> lock(o->mutex);
+    bits = o->pending;
+    o->pending = 0;
+    o->wakeQueued = false;
+    exitCode = o->exitCode;
+  }
+  const auto notify = [&](const char* label, napi_value payload) {
+    napi_value argv[2] = {stringValue(env, label), payload};
+    napi.napi_call_function(env, undefinedValue(env), callback, 2, argv,
+                            nullptr);
+  };
+  if ((bits & kNoteTrackerExit) != 0) {
+    notify("tracker-exit", numberValue(env, static_cast<double>(exitCode)));
+  }
+  if ((bits & kNoteStdout) != 0) {
+    notify("stdout-readable", undefinedValue(env));
+  }
+  if ((bits & kNoteStderr) != 0) {
+    notify("stderr-readable", undefinedValue(env));
+  }
+  if ((bits & kNoteObserversDone) != 0) {
+    notify("observers-done", undefinedValue(env));
+  }
+  closeEventsOnJsThread(*o, false);
+}
+
+// Reads one pipe into its ring. Never reads more than the ring can hold, so
+// a paused consumer stops the reads (and, through the full pipe, the
+// tracker's writes). After retirement every read is discarded until EOF.
+void readerMain(std::shared_ptr<Observation> o, HANDLE pipe, int index) {
+  OutputStream& stream = o->streams[index];
+  const unsigned note = index == 0 ? kNoteStdout : kNoteStderr;
+  for (;;) {
+    DWORD want = kReadChunkBytes;
+    {
+      std::unique_lock<std::mutex> lock(o->mutex);
+      o->space.wait(lock, [&] {
+        return o->retired || stream.size < kOutputBufferBytes;
+      });
+      if (!o->retired) {
+        want = static_cast<DWORD>(std::min<size_t>(
+            kReadChunkBytes, kOutputBufferBytes - stream.size));
+      }
+    }
+    DWORD read = 0;
+    if (ReadFile(pipe, stream.scratch.get(), want, &read, nullptr) == FALSE) {
+      break;  // ERROR_BROKEN_PIPE: every write end is closed
+    }
+    if (read == 0) {
+      continue;
+    }
+    std::lock_guard<std::mutex> lock(o->mutex);
+    if (o->retired) {
+      continue;  // drained and discarded
+    }
+    const size_t tail = (stream.head + stream.size) % kOutputBufferBytes;
+    const size_t first = std::min<size_t>(read, kOutputBufferBytes - tail);
+    std::memcpy(stream.ring.get() + tail, stream.scratch.get(), first);
+    std::memcpy(stream.ring.get(), stream.scratch.get() + first, read - first);
+    stream.size += read;
+    stream.peak = std::max(stream.peak, stream.size);
+    if (stream.wanted) {
+      stream.wanted = false;
+      wakeLocked(*o, note);
+    }
+  }
+  CloseHandle(pipe);
+  std::lock_guard<std::mutex> lock(o->mutex);
+  stream.eof = true;
+  if (stream.wanted) {
+    stream.wanted = false;
+    wakeLocked(*o, note);
+  }
+  finishObserverLocked(*o);
+}
+
+// Observes the tracker's exit through its own duplicate of the exact handle.
+// This is notification only; release requires confirmEnd. It shares no
+// queue with output, so output congestion cannot delay it.
+void exitWaiterMain(std::shared_ptr<Observation> o, HANDLE process) {
+  const bool exited = WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0;
+  DWORD code = 0xffffffffu;
+  if (exited && GetExitCodeProcess(process, &code) == FALSE) {
+    code = 0xffffffffu;
+  }
+  CloseHandle(process);
+  std::lock_guard<std::mutex> lock(o->mutex);
+  if (exited) {
+    o->exitCode = code;
+    wakeLocked(*o, kNoteTrackerExit);
+  }
+  finishObserverLocked(*o);
+}
+
+// ---- session ------------------------------------------------------------------
 
 enum class Phase { Prepared, Running, Refused, Released };
 
@@ -371,6 +657,7 @@ const char* phaseLabel(Phase phase) {
   return "unknown";
 }
 
+// Lock order: Session::mutex before Observation::mutex, never the reverse.
 struct Session {
   std::mutex mutex;
   Phase phase = Phase::Released;
@@ -385,8 +672,8 @@ struct Session {
   bool confirmInFlight = false;
   bool exitCodeKnown = false;
   DWORD exitCode = 0;
-  napi_threadsafe_function events = nullptr;
-  bool ownerEventReference = false;
+  bool unpublished = false;
+  std::shared_ptr<Observation> observation;
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   std::wstring fault;
 #endif
@@ -401,29 +688,29 @@ struct Session {
     closeIfOpen(stdinWrite);
     closeIfOpen(job);
   }
+
+  // Confirmed end: the Job is empty, so closing it ends nothing.
+  void releaseLocked() {
+    closeHandlesLocked();
+    phase = Phase::Released;
+    std::lock_guard<std::mutex> lock(observation->mutex);
+    observation->released = true;
+  }
 };
 
 struct SessionRef {
   std::shared_ptr<Session> session;
 };
 
-void releaseOwnerEventReference(Session& session) {
-  napi_threadsafe_function events = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(session.mutex);
-    if (!session.ownerEventReference) {
-      return;
-    }
-    session.ownerEventReference = false;
-    events = session.events;
-  }
-  napi.napi_release_threadsafe_function(events, napi_tsfn_release);
-}
-
+// The session's JavaScript owner is gone (garbage collection or environment
+// teardown): retire output so the readers drain to EOF, and end the owner's
+// event reference. Without a confirmed end, the session's last reference
+// closes the outer Job: the KILL_ON_JOB_CLOSE backstop.
 void finalizeSessionRef(napi_env, void* data, void*) {
   auto* ref = static_cast<SessionRef*>(data);
   if (ref->session) {
-    releaseOwnerEventReference(*ref->session);
+    retireOutput(*ref->session->observation);
+    closeEventsOnJsThread(*ref->session->observation, true);
   }
   delete ref;
 }
@@ -438,89 +725,53 @@ std::shared_ptr<Session> sessionFromValue(napi_env env, napi_value value) {
   return static_cast<SessionRef*>(data)->session;
 }
 
-// ---- observation threads ---------------------------------------------------------
+// ---- unpublished retention (F03) -------------------------------------------------
 
-void deliverEvent(napi_env env, napi_value callback, void*, void* data) {
-  std::unique_ptr<Event> event(static_cast<Event*>(data));
-  if (env == nullptr || callback == nullptr) {
-    return;
-  }
-  const char* label = "stdout-end";
-  napi_value payload = undefinedValue(env);
-  switch (event->kind) {
-    case EventKind::Stdout:
-    case EventKind::Stderr: {
-      label = event->kind == EventKind::Stdout ? "stdout" : "stderr";
-      void* copy = nullptr;
-      napi.napi_create_buffer_copy(env, event->bytes.size(),
-                                   event->bytes.data(), &copy, &payload);
-      break;
-    }
-    case EventKind::StdoutEnd:
-      label = "stdout-end";
-      break;
-    case EventKind::StderrEnd:
-      label = "stderr-end";
-      break;
-    case EventKind::TrackerExit:
-      label = "tracker-exit";
-      payload = numberValue(env, static_cast<double>(event->code));
-      break;
-  }
-  napi_value argv[2] = {stringValue(env, label), payload};
-  napi.napi_call_function(env, undefinedValue(env), callback, 2, argv,
-                          nullptr);
-}
+std::mutex g_unpublishedMutex;
+std::vector<std::shared_ptr<Session>> g_unpublished;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+// 'publication-failure-held': the retained session stays unconfirmed until
+// testSeamReleaseUnpublishedHold(), so refusal is observable deterministically.
+std::atomic<bool> g_seamUnpublishedHold{false};
+#endif
 
-bool postEvent(napi_threadsafe_function events, std::unique_ptr<Event> event) {
-  if (napi.napi_call_threadsafe_function(events, event.get(),
-                                         napi_tsfn_blocking) != napi_ok) {
-    return false;
-  }
-  event.release();
-  return true;
-}
-
-void readerMain(HANDLE pipe, napi_threadsafe_function events, EventKind data,
-                EventKind end) {
-  std::vector<char> buffer(kReadChunkBytes);
-  bool delivering = true;
-  for (;;) {
-    DWORD read = 0;
-    if (ReadFile(pipe, buffer.data(), kReadChunkBytes, &read, nullptr) ==
-        FALSE) {
-      break;  // ERROR_BROKEN_PIPE: every write end is closed
-    }
-    if (read == 0 || !delivering) {
-      continue;  // zero-length write, or the environment is closing
-    }
-    auto event = std::make_unique<Event>();
-    event->kind = data;
-    event->bytes.assign(buffer.data(), buffer.data() + read);
-    delivering = postEvent(events, std::move(event));
-  }
-  CloseHandle(pipe);
-  if (delivering) {
-    auto event = std::make_unique<Event>();
-    event->kind = end;
-    postEvent(events, std::move(event));
-  }
-  napi.napi_release_threadsafe_function(events, napi_tsfn_release);
-}
-
-// Observes the tracker's exit through its own duplicate of the exact handle.
-// This is notification only; release requires confirmEnd.
-void exitWaiterMain(HANDLE process, napi_threadsafe_function events) {
-  if (WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0) {
-    auto event = std::make_unique<Event>();
-    event->kind = EventKind::TrackerExit;
-    if (GetExitCodeProcess(process, &event->code) == FALSE) {
-      event->code = 0xffffffffu;
-    }
-    postEvent(events, std::move(event));
-  }
-  CloseHandle(process);
-  napi.napi_release_threadsafe_function(events, napi_tsfn_release);
+// Non-blocking: a retained session ends only on a confirmed exit of its
+// exact tracker and a successful accounting query with zero active
+// processes. Returns how many remain retained.
+size_t sweepUnpublished() {
+  std::lock_guard<std::mutex> lock(g_unpublishedMutex);
+  g_unpublished.erase(
+      std::remove_if(g_unpublished.begin(), g_unpublished.end(),
+                     [](const std::shared_ptr<Session>& session) {
+                       std::lock_guard<std::mutex> sessionLock(session->mutex);
+                       if (session->phase == Phase::Released) {
+                         return true;
+                       }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+                       if (session->fault == L"publication-failure-held" &&
+                           g_seamUnpublishedHold.load()) {
+                         return false;
+                       }
+#endif
+                       JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+                       const bool confirmed =
+                           session->process != nullptr &&
+                           session->job != nullptr &&
+                           WaitForSingleObject(session->process, 0) ==
+                               WAIT_OBJECT_0 &&
+                           QueryInformationJobObject(
+                               session->job,
+                               JobObjectBasicAccountingInformation,
+                               &accounting, sizeof(accounting),
+                               nullptr) != FALSE &&
+                           accounting.ActiveProcesses == 0;
+                       if (confirmed) {
+                         session->releaseLocked();
+                       }
+                       return confirmed;
+                     }),
+      g_unpublished.end());
+  return g_unpublished.size();
 }
 
 // ---- admission ------------------------------------------------------------------
@@ -642,11 +893,65 @@ const char* verifyMembership(Session& session, const Plan& plan) {
 }
 
 // Terminates a created, unresumed tracker through its exact handle. The
-// session keeps every handle and needs confirmEnd.
+// session keeps every handle and needs a confirmed end.
 void refuseCreatedTracker(Session& session) {
   TerminateProcess(session.process, 1);
   session.phase = Phase::Refused;
 }
+
+// The session's observation and event function, created before the tracker
+// exists. Until handed to a session, destruction ends the owner's reference.
+class PreparedObservation {
+ public:
+  PreparedObservation() = default;
+  PreparedObservation(const PreparedObservation&) = delete;
+  PreparedObservation& operator=(const PreparedObservation&) = delete;
+  ~PreparedObservation() {
+    if (observation_) {
+      closeEventsOnJsThread(*observation_, true);
+    }
+  }
+
+  bool create(napi_env env, napi_value onEvent, bool phantomReference) {
+    try {
+      auto observation = std::make_shared<Observation>();
+      for (OutputStream& stream : observation->streams) {
+        stream.ring.reset(new char[kOutputBufferBytes]);
+        stream.scratch.reset(new char[kReadChunkBytes]);
+      }
+      observation_ = std::move(observation);
+    } catch (const std::bad_alloc&) {
+      return false;
+    }
+    auto* holder = new (std::nothrow) std::shared_ptr<Observation>(observation_);
+    if (holder == nullptr) {
+      return false;
+    }
+    napi_threadsafe_function events = nullptr;
+    // max_queue_size 0 never blocks a caller; wake-ups are coalesced, so at
+    // most one call is ever queued.
+    if (napi.napi_create_threadsafe_function(
+            env, onEvent, nullptr, stringValue(env, "lvkWindowsJobOwnerEvents"),
+            0, phantomReference ? 2 : 1, holder, finalizeEvents,
+            observation_.get(), deliverWake, &events) != napi_ok) {
+      delete holder;
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(observation_->mutex);
+    observation_->events = events;
+    observation_->eventsOpen = true;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    observation_->ledger = Ledger::Open;
+    observation_->phantomReference = phantomReference;
+#endif
+    return true;
+  }
+
+  std::shared_ptr<Observation> handOver() { return std::move(observation_); }
+
+ private:
+  std::shared_ptr<Observation> observation_;
+};
 
 Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   Admission result;
@@ -674,6 +979,18 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   }
   if (commandLine.size() > kMaxCommandLineChars) {
     result.stage = "invalid-plan";
+    return result;
+  }
+
+  // Observation exists before the tracker: output rings, scratch chunks, and
+  // the event function. A failure here creates nothing.
+  bool phantomReference = false;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  phantomReference = plan.fault == L"environment-closing";
+#endif
+  PreparedObservation prepared;
+  if (!prepared.create(env, onEvent, phantomReference)) {
+    result.stage = "observer-failed";
     return result;
   }
 
@@ -757,6 +1074,17 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     return result;
   }
 
+  // Everything the session needs after creation that can fail is allocated
+  // here, before the tracker exists.
+  std::shared_ptr<Session> session;
+  try {
+    session = std::make_shared<Session>();
+  } catch (const std::bad_alloc&) {
+    DeleteProcThreadAttributeList(attributes);
+    result.stage = "observer-failed";
+    return result;
+  }
+
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
   startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -784,17 +1112,18 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     return result;
   }
 
-  auto session = std::make_shared<Session>();
   session->job = job.release();
   session->process = info.hProcess;
   session->thread = info.hThread;
   session->pid = info.dwProcessId;
   session->stdinWrite = stdinWrite.release();
+  session->observation = prepared.handOver();
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   session->fault = plan.fault;
 #endif
   result.childCreated = true;
   result.session = session;
+  Observation& observation = *session->observation;
 
   std::lock_guard<std::mutex> lock(session->mutex);
   if (const char* failure = verifyMembership(*session, plan)) {
@@ -803,19 +1132,7 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     return result;
   }
 
-  // Observation exists before the tracker runs.
-  napi_value resourceName = stringValue(env, "lvkWindowsJobOwnerEvents");
-  napi_threadsafe_function events = nullptr;
-  if (napi.napi_create_threadsafe_function(
-          env, onEvent, nullptr, resourceName, kEventQueueMax, 1, nullptr,
-          nullptr, nullptr, deliverEvent, &events) != napi_ok) {
-    refuseCreatedTracker(*session);
-    result.stage = "observer-failed";
-    return result;
-  }
-  session->events = events;
-  session->ownerEventReference = true;
-
+  // Observation runs before the tracker does.
   OwnedHandle exitWatch;
   if (DuplicateHandle(GetCurrentProcess(), session->process,
                       GetCurrentProcess(), exitWatch.out(),
@@ -825,36 +1142,36 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
     result.stage = "observer-failed";
     return result;
   }
-  struct Observer {
-    HANDLE handle;
-    int role;  // 0 stdout, 1 stderr, 2 exit
-  };
-  Observer observers[3] = {{stdoutRead.release(), 0},
-                           {stderrRead.release(), 1},
-                           {exitWatch.release(), 2}};
+  HANDLE observerHandles[3] = {stdoutRead.release(), stderrRead.release(),
+                               exitWatch.release()};
   bool started = true;
-  for (Observer& observer : observers) {
-    if (!started ||
-        napi.napi_acquire_threadsafe_function(events) != napi_ok) {
-      started = false;
-      CloseHandle(observer.handle);
-      continue;
+  for (int role = 0; role < 3; ++role) {
+    HANDLE handle = observerHandles[role];
+    bool startThis = started;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    if (plan.fault == L"observer-partial" && role == 1) {
+      startThis = false;  // a deterministic partial observer start
     }
-    try {
-      if (observer.role == 2) {
-        std::thread(exitWaiterMain, observer.handle, events).detach();
-      } else {
-        std::thread(readerMain, observer.handle, events,
-                    observer.role == 0 ? EventKind::Stdout : EventKind::Stderr,
-                    observer.role == 0 ? EventKind::StdoutEnd
-                                       : EventKind::StderrEnd)
-            .detach();
+#endif
+    if (startThis) {
+      {
+        std::lock_guard<std::mutex> observationLock(observation.mutex);
+        ++observation.activeObservers;
       }
-    } catch (...) {
-      started = false;
-      napi.napi_release_threadsafe_function(events, napi_tsfn_release);
-      CloseHandle(observer.handle);
+      try {
+        if (role == 2) {
+          std::thread(exitWaiterMain, session->observation, handle).detach();
+        } else {
+          std::thread(readerMain, session->observation, handle, role).detach();
+        }
+        continue;  // the thread owns the handle
+      } catch (...) {
+        std::lock_guard<std::mutex> observationLock(observation.mutex);
+        --observation.activeObservers;
+      }
     }
+    started = false;
+    CloseHandle(handle);
   }
   if (!started) {
     refuseCreatedTracker(*session);
@@ -868,6 +1185,29 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   return result;
 }
 
+// Publication failed after the tracker existed: end the exact tracker, keep
+// the session (process and Job) retained process-wide until a confirmed end,
+// and leave nothing reachable from JavaScript.
+void retainUnpublished(const std::shared_ptr<Session>& session) {
+  {
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (session->phase != Phase::Released && session->process != nullptr) {
+      TerminateProcess(session->process, 1);
+      session->phase = Phase::Refused;
+    }
+    session->unpublished = true;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    if (session->fault == L"publication-failure-held") {
+      g_seamUnpublishedHold.store(true);
+    }
+#endif
+  }
+  retireOutput(*session->observation);
+  closeEventsOnJsThread(*session->observation, true);
+  std::lock_guard<std::mutex> lock(g_unpublishedMutex);
+  g_unpublished.push_back(session);
+}
+
 napi_value jsCreateSession(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2] = {nullptr, nullptr};
@@ -876,34 +1216,63 @@ napi_value jsCreateSession(napi_env env, napi_callback_info info) {
       argc < 2 || !typeOf(env, argv[1], napi_function)) {
     return throwTypeError(env, "createSession(plan, onEvent) expected");
   }
+  // Publication resources first: nothing exists yet if these fail.
   napi_value out = nullptr;
-  napi.napi_create_object(env, &out);
+  if (napi.napi_create_object(env, &out) != napi_ok) {
+    return throwTypeError(env, "createSession could not allocate its result");
+  }
+  auto* ref = new (std::nothrow) SessionRef{};
+  napi_value sessionValue = nullptr;
+  if (ref == nullptr ||
+      napi.napi_create_external(env, ref, finalizeSessionRef, nullptr,
+                                &sessionValue) != napi_ok) {
+    delete ref;
+    return throwTypeError(env, "createSession could not allocate its session");
+  }
+
   Plan plan;
   Admission result;
   if (const char* invalid = parsePlan(env, argv[0], plan)) {
     result.stage = invalid;
+  } else if (sweepUnpublished() > 0) {
+    // An earlier unpublished session is not confirmed ended yet.
+    result.stage = "unpublished-unresolved";
   } else {
     result = admit(env, plan, argv[1]);
   }
-  napi_value sessionValue = nullValue(env);
-  if (result.session) {
-    auto* ref = new SessionRef{result.session};
-    if (napi.napi_create_external(env, ref, finalizeSessionRef, nullptr,
-                                  &sessionValue) != napi_ok) {
-      // Unreachable in practice; the Session destructor is the backstop.
-      delete ref;
-      sessionValue = nullValue(env);
-    }
+  ref->session = result.session;
+
+  bool published =
+      publishProperty(env, out, "prepared", boolValue(env, result.prepared)) &&
+      publishProperty(env, out, "stage", stringValue(env, result.stage)) &&
+      publishProperty(env, out, "childCreated",
+                      boolValue(env, result.childCreated)) &&
+      publishProperty(env, out, "pid",
+                      numberValue(env, result.session
+                                           ? static_cast<double>(
+                                                 result.session->pid)
+                                           : 0.0)) &&
+      publishProperty(env, out, "session",
+                      result.session ? sessionValue : nullValue(env));
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if ((plan.fault == L"publication-failure" ||
+       plan.fault == L"publication-failure-held") &&
+      result.session) {
+    published = false;
   }
-  setProperty(env, out, "prepared", boolValue(env, result.prepared));
-  setProperty(env, out, "stage", stringValue(env, result.stage));
-  setProperty(env, out, "childCreated", boolValue(env, result.childCreated));
-  setProperty(env, out, "pid",
-              numberValue(env, result.session
-                                   ? static_cast<double>(result.session->pid)
-                                   : 0.0));
-  setProperty(env, out, "session", sessionValue);
-  return out;
+#endif
+  if (published) {
+    return out;
+  }
+  if (result.session) {
+    ref->session.reset();
+    retainUnpublished(result.session);
+    napi.napi_throw_error(env, kPublicationErrorCode,
+                          "contained session could not be published; its "
+                          "tracker is terminated and retained until confirmed");
+    return nullptr;
+  }
+  return throwTypeError(env, "createSession could not publish its result");
 }
 
 // Resumes a prepared tracker exactly once; the previous suspend count must be
@@ -987,6 +1356,85 @@ napi_value jsTerminateJob(napi_env env, napi_callback_info info) {
     return boolValue(env, false);
   }
   return boolValue(env, TerminateJobObject(session->job, code) != FALSE);
+}
+
+// ---- output -------------------------------------------------------------------
+
+// Pulls up to maxBytes of one stream (0 stdout, 1 stderr): a Buffer, null at
+// the end of the stream (or after retirement), or false when nothing is
+// buffered yet; a 'stdout-readable'/'stderr-readable' wake-up follows.
+napi_value jsReadOutput(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3] = {nullptr, nullptr, nullptr};
+  napi.napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  const std::shared_ptr<Session> session = sessionFromValue(env, argv[0]);
+  uint32_t index = 0;
+  uint32_t maxBytes = 0;
+  if (!session || argc < 3 || !readUint32(env, argv[1], index) || index > 1 ||
+      !readUint32(env, argv[2], maxBytes) || maxBytes == 0 ||
+      maxBytes > kMaxReadOutputBytes) {
+    return throwTypeError(env, "readOutput(session, stream, maxBytes) expected");
+  }
+  Observation& o = *session->observation;
+  std::vector<char> bytes;
+  bool ended = false;
+  {
+    std::lock_guard<std::mutex> lock(o.mutex);
+    OutputStream& stream = o.streams[index];
+    if (o.retired) {
+      ended = true;
+    } else if (stream.size > 0) {
+      const size_t count = std::min<size_t>(maxBytes, stream.size);
+      try {
+        bytes.resize(count);
+      } catch (const std::bad_alloc&) {
+        return throwTypeError(env, "readOutput could not allocate");
+      }
+      const size_t first =
+          std::min<size_t>(count, kOutputBufferBytes - stream.head);
+      std::memcpy(bytes.data(), stream.ring.get() + stream.head, first);
+      std::memcpy(bytes.data() + first, stream.ring.get(), count - first);
+      stream.head = (stream.head + count) % kOutputBufferBytes;
+      stream.size -= count;
+    } else if (stream.eof) {
+      ended = true;
+    } else {
+      stream.wanted = true;
+    }
+  }
+  if (ended) {
+    return nullValue(env);
+  }
+  if (bytes.empty()) {
+    return boolValue(env, false);
+  }
+  o.space.notify_all();
+  napi_value buffer = nullptr;
+  void* copy = nullptr;
+  if (napi.napi_create_buffer_copy(env, bytes.size(), bytes.data(), &copy,
+                                   &buffer) != napi_ok) {
+    return throwTypeError(env, "readOutput could not publish output");
+  }
+  return buffer;
+}
+
+// Retires output consumption: buffered output is discarded and the readers
+// keep draining the pipes until EOF, so the tracker is never blocked by a
+// retired consumer. Irreversible.
+napi_value jsRetireOutput(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
+  napi.napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  const std::shared_ptr<Session> session = sessionFromValue(env, argv[0]);
+  if (!session) {
+    return throwTypeError(env, "retireOutput(session) expected");
+  }
+  retireOutput(*session->observation);
+  return undefinedValue(env);
+}
+
+napi_value jsSweepUnpublished(napi_env env, napi_callback_info) {
+  return numberValue(env, static_cast<double>(sweepUnpublished()));
 }
 
 // ---- confirmed end -------------------------------------------------------------
@@ -1112,17 +1560,17 @@ void executeConfirm(napi_env, void* data) {
   work->exitCodeKnown = session.exitCodeKnown;
   work->exitCode = session.exitCode;
   if (work->trackerExited && work->drained) {
-    // Confirmed end: the Job is empty, so closing it ends nothing.
-    session.closeHandlesLocked();
-    session.phase = Phase::Released;
+    session.releaseLocked();
     work->released = true;
   }
 }
 
 void completeConfirm(napi_env env, napi_status, void* data) {
   std::unique_ptr<ConfirmWork> work(static_cast<ConfirmWork*>(data));
-  if (work->released && !work->alreadyReleased) {
-    releaseOwnerEventReference(*work->session);
+  if (work->released) {
+    // Ends the owner's event reference once every observer has finished;
+    // otherwise the last observer's wake-up does it.
+    closeEventsOnJsThread(*work->session->observation, false);
   }
   napi_value out = nullptr;
   napi.napi_create_object(env, &out);
@@ -1189,6 +1637,24 @@ napi_value jsInspect(napi_env env, napi_callback_info info) {
   setProperty(env, out, "resumed", boolValue(env, session->resumed));
   setProperty(env, out, "previousSuspendCount",
               numberValue(env, session->previousSuspendCount));
+  {
+    Observation& o = *session->observation;
+    std::lock_guard<std::mutex> observationLock(o.mutex);
+    setProperty(env, out, "eventsOpen", boolValue(env, o.eventsOpen));
+    setProperty(env, out, "activeObservers",
+                numberValue(env, o.activeObservers));
+    setProperty(env, out, "outputRetired", boolValue(env, o.retired));
+    setProperty(env, out, "outputCapacity",
+                numberValue(env, static_cast<double>(kOutputBufferBytes)));
+    setProperty(env, out, "stdoutBuffered",
+                numberValue(env, static_cast<double>(o.streams[0].size)));
+    setProperty(env, out, "stderrBuffered",
+                numberValue(env, static_cast<double>(o.streams[1].size)));
+    setProperty(env, out, "stdoutPeak",
+                numberValue(env, static_cast<double>(o.streams[0].peak)));
+    setProperty(env, out, "stderrPeak",
+                numberValue(env, static_cast<double>(o.streams[1].peak)));
+  }
   setProperty(env, out, "jobHeld", boolValue(env, session->job != nullptr));
   if (session->job == nullptr) {
     return out;
@@ -1242,7 +1708,7 @@ napi_value jsOwnerProfile(napi_env env, napi_callback_info) {
 }
 
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-// ---- test seam: exact-handle observation of fixture processes --------------------
+// ---- test seam: exact-handle observation and lifetime probes ----------------------
 
 struct ExactProcess {
   HANDLE handle = nullptr;
@@ -1263,6 +1729,81 @@ napi_value jsTestSeamClearFault(napi_env env, napi_callback_info info) {
   }
   std::lock_guard<std::mutex> lock(session->mutex);
   session->fault.clear();
+  return undefinedValue(env);
+}
+
+// Calls to the event function made after its reference ended, process-wide.
+napi_value jsTestSeamLifetimeViolations(napi_env env, napi_callback_info) {
+  return numberValue(env, static_cast<double>(g_lifetimeViolations.load()));
+}
+
+// Reproduces what an environment's teardown does to a session's event
+// function (a session created with the 'environment-closing' fault holds a
+// second, never-used reference): the function starts closing while a
+// reference is held, so the next call returns napi_closing and the function
+// is freed without the owner. Two observer-side posts follow; the first must
+// see napi_closing, the second must not call at all.
+napi_value jsTestSeamSimulateEnvironmentClosing(napi_env env,
+                                                napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
+  napi.napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  const std::shared_ptr<Session> session = sessionFromValue(env, argv[0]);
+  if (!session) {
+    return throwTypeError(env, "testSeamSimulateEnvironmentClosing(session)");
+  }
+  Observation& o = *session->observation;
+  const char* first = "not-run";
+  const char* second = "not-run";
+  {
+    std::lock_guard<std::mutex> lock(o.mutex);
+    if (o.eventsOpen && o.phantomReference) {
+      o.phantomReference = false;
+      napi.napi_release_threadsafe_function(o.events, napi_tsfn_abort);
+      bool called = false;
+      const napi_status status = postWakeLocked(o, called);
+      first = !called ? "skipped"
+                      : status == napi_closing ? "closing" : "other";
+      const napi_status again = postWakeLocked(o, called);
+      second = !called ? "skipped"
+                       : again == napi_closing ? "closing" : "other";
+    }
+  }
+  napi_value out = nullptr;
+  napi.napi_create_object(env, &out);
+  setProperty(env, out, "first", stringValue(env, first));
+  setProperty(env, out, "second", stringValue(env, second));
+  return out;
+}
+
+// Aggregate facts about retained unpublished sessions (never a handle):
+// how many, whether every exact tracker has exited, whether every outer Job
+// is still held.
+napi_value jsTestSeamUnpublishedFacts(napi_env env, napi_callback_info) {
+  size_t retained = 0;
+  bool allExited = true;
+  bool allJobsHeld = true;
+  {
+    std::lock_guard<std::mutex> lock(g_unpublishedMutex);
+    for (const std::shared_ptr<Session>& session : g_unpublished) {
+      std::lock_guard<std::mutex> sessionLock(session->mutex);
+      ++retained;
+      allExited = allExited && session->process != nullptr &&
+                  WaitForSingleObject(session->process, 0) == WAIT_OBJECT_0;
+      allJobsHeld = allJobsHeld && session->job != nullptr;
+    }
+  }
+  napi_value out = nullptr;
+  napi.napi_create_object(env, &out);
+  setProperty(env, out, "retained",
+              numberValue(env, static_cast<double>(retained)));
+  setProperty(env, out, "allTrackersExited", boolValue(env, allExited));
+  setProperty(env, out, "allJobsHeld", boolValue(env, allJobsHeld));
+  return out;
+}
+
+napi_value jsTestSeamReleaseUnpublishedHold(napi_env env, napi_callback_info) {
+  g_seamUnpublishedHold.store(false);
   return undefinedValue(env);
 }
 
@@ -1360,12 +1901,13 @@ void exportFunction(napi_env env, napi_value exports, const char* name,
 
 }  // namespace
 
-extern "C" __declspec(dllexport) int32_t node_api_module_get_api_version_v1() {
-  return 8;
+extern "C" __declspec(dllexport) int32_t LVK_NAPI_CDECL
+node_api_module_get_api_version_v1() {
+  return LVK_NODE_API_MODULE_VERSION;
 }
 
-extern "C" __declspec(dllexport) napi_value napi_register_module_v1(
-    napi_env env, napi_value exports) {
+extern "C" __declspec(dllexport) napi_value LVK_NAPI_CDECL
+napi_register_module_v1(napi_env env, napi_value exports) {
   if (!resolveNapi()) {
     // Without the host's Node-API nothing can be exported; the loader sees
     // an empty module and reports the adapter unavailable.
@@ -1374,15 +1916,28 @@ extern "C" __declspec(dllexport) napi_value napi_register_module_v1(
   setProperty(env, exports, "flavor",
               stringValue(env, LVK_WINDOWS_JOB_OWNER_TEST_SEAM ? "test-seam"
                                                                : "production"));
+  setProperty(env, exports, "outputBufferCapacity",
+              numberValue(env, static_cast<double>(kOutputBufferBytes)));
   exportFunction(env, exports, "ownerProfile", jsOwnerProfile);
   exportFunction(env, exports, "createSession", jsCreateSession);
   exportFunction(env, exports, "resume", jsResume);
   exportFunction(env, exports, "terminateTracker", jsTerminateTracker);
   exportFunction(env, exports, "terminateJob", jsTerminateJob);
   exportFunction(env, exports, "confirmEnd", jsConfirmEnd);
+  exportFunction(env, exports, "readOutput", jsReadOutput);
+  exportFunction(env, exports, "retireOutput", jsRetireOutput);
+  exportFunction(env, exports, "sweepUnpublished", jsSweepUnpublished);
   exportFunction(env, exports, "inspect", jsInspect);
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   exportFunction(env, exports, "testSeamClearFault", jsTestSeamClearFault);
+  exportFunction(env, exports, "testSeamLifetimeViolations",
+                 jsTestSeamLifetimeViolations);
+  exportFunction(env, exports, "testSeamSimulateEnvironmentClosing",
+                 jsTestSeamSimulateEnvironmentClosing);
+  exportFunction(env, exports, "testSeamUnpublishedFacts",
+                 jsTestSeamUnpublishedFacts);
+  exportFunction(env, exports, "testSeamReleaseUnpublishedHold",
+                 jsTestSeamReleaseUnpublishedHold);
   exportFunction(env, exports, "testSeamOpenExact", jsTestSeamOpenExact);
   exportFunction(env, exports, "testSeamWaitExact", jsTestSeamWaitExact);
 #endif

@@ -115,6 +115,7 @@ const fixtureDir = join(tmpRoot, "fixture cwd");
 const fixtureScript = join(fixtureDir, "tracker-fixture.cjs");
 const helperScript = join(fixtureDir, "helper-fixture.cjs");
 const ownerScript = join(tmpRoot, "owner-fixture.cjs");
+const lifetimeScript = join(tmpRoot, "lifetime-fixture.cjs");
 
 const TRACKER_FIXTURE = String.raw`"use strict";
 const { spawn } = require("node:child_process");
@@ -128,11 +129,48 @@ if (helper === "outer-only") {
   err("[fixture] helper-pid=" + child.pid);
 }
 err("[fixture] stderr-marker");
-let n = 0;
-setInterval(() => {
-  process.stdout.write('{"fixture":"stdout-marker","n":' + n++ + "}\n");
-}, 20);
-if (mode === "crash") setTimeout(() => process.exit(3), 800);
+if (mode === "flood") {
+  // Unbounded output with backpressure; total bytes written go to a progress
+  // file so the checker can see whether the writes are blocked.
+  const { writeFileSync } = require("node:fs");
+  const progress = vectors[0];
+  let written = 0;
+  let line = 0;
+  const chunk = () => {
+    let text = "";
+    while (text.length < 65536) text += "flood:" + line++ + ":" + "x".repeat(48) + "\n";
+    return text;
+  };
+  const pump = () => {
+    for (;;) {
+      const text = chunk();
+      const ok = process.stdout.write(text);
+      written += text.length;
+      writeFileSync(progress, String(written));
+      if (!ok) return void process.stdout.once("drain", pump);
+    }
+  };
+  pump();
+} else if (mode === "count") {
+  // Exactly N sequenced lines, then a natural exit (code 0).
+  const total = Number(vectors[0]);
+  let i = 0;
+  const pad = "y".repeat(100);
+  const pump = () => {
+    while (i < total) {
+      if (!process.stdout.write("count:" + i++ + ":" + pad + "\n")) {
+        return void process.stdout.once("drain", pump);
+      }
+    }
+  };
+  pump();
+} else {
+  let n = 0;
+  setInterval(() => {
+    process.stdout.write('{"fixture":"stdout-marker","n":' + n++ + "}\n");
+  }, 20);
+  if (mode === "crash") setTimeout(() => process.exit(3), 800);
+}
 `;
 
 const HELPER_FIXTURE = `"use strict";\nsetInterval(() => {}, 1000);\n`;
@@ -153,9 +191,13 @@ const admission = b.createSession(
     env: null,
     testSeam: { allowNestedOwner: true },
   },
-  (kind, payload) => {
-    if (kind !== "stderr" || reported) return;
-    text += payload.toString();
+  (kind) => {
+    if (kind !== "stderr-readable" || reported) return;
+    for (;;) {
+      const chunk = b.readOutput(admission.session, 1, 65536);
+      if (chunk === false || chunk === null) break;
+      text += chunk.toString();
+    }
     const match = /helper-pid=(\d+)/.exec(text);
     if (!match) return;
     reported = true;
@@ -174,8 +216,87 @@ if (!admission.prepared) {
   process.stdout.write(JSON.stringify({ refused: admission.stage }) + "\n");
   process.exit(2);
 }
+b.readOutput(admission.session, 1, 65536);
 b.resume(admission.session);
 setInterval(() => {}, 1000);
+`;
+
+// E6-QW-B3-R1 F02: owner processes whose own exit or environment teardown is
+// the observation. Each prints one JSON line.
+const LIFETIME_FIXTURE = String.raw`"use strict";
+const { dirname, join } = require("node:path");
+const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
+const load = (adapter) => { const m = { exports: {} }; process.dlopen(m, adapter); return m.exports; };
+const report = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const plan = (fixture, mode, vectors, fault) => ({
+  file: process.execPath, args: [fixture, mode, "none", "unused", ...vectors],
+  cwd: dirname(fixture), env: null,
+  testSeam: { allowNestedOwner: true, ...(fault ? { fault } : {}) },
+});
+const drain = (b, session, stream) => {
+  for (;;) { const c = b.readOutput(session, stream, 65536); if (c === false || c === null) return; }
+};
+const floodSession = (b, fixture) => {
+  const progress = join(dirname(fixture), "lifetime-progress-" + process.pid + "-" + (isMainThread ? "m" : "w"));
+  const a = b.createSession(plan(fixture, "flood", [progress]), (kind) => { if (kind === "stderr-readable") drain(b, a.session, 1); });
+  drain(b, a.session, 1); // stdout is never read: its buffer fills and stays full
+  b.resume(a.session);
+  return a;
+};
+const untilReleased = async (b, session) => {
+  for (let i = 0; i < 20; i += 1) { if ((await b.confirmEnd(session, 1000, 1000)).released) return true; }
+  return false;
+};
+const waitClosed = async (b, session) => {
+  for (let i = 0; i < 300; i += 1) { const f = b.inspect(session); if (!f.eventsOpen && f.activeObservers === 0) return f; await sleep(10); }
+  return b.inspect(session);
+};
+if (!isMainThread) {
+  const b = load(workerData.adapter);
+  const a = floodSession(b, workerData.fixture);
+  setTimeout(() => parentPort.postMessage({ pid: a.pid, prepared: a.prepared }), 500);
+  setInterval(() => {}, 1000);
+} else {
+  const [mode, adapter, fixture] = process.argv.slice(2);
+  const b = load(adapter);
+  (async () => {
+    if (mode === "release" || mode === "partial") {
+      const fault = mode === "partial" ? "observer-partial" : undefined;
+      let lines = 0; let session = null;
+      const a = b.createSession(plan(fixture, "count", ["2000"], fault), (kind) => {
+        if (kind === "stdout-readable") { for (;;) { const c = b.readOutput(session, 0, 65536); if (c === false || c === null) break; lines += c.toString().split("\n").length - 1; } }
+        else if (kind === "stderr-readable") drain(b, session, 1);
+      });
+      session = a.session;
+      if (mode === "release") { drain(b, session, 0); drain(b, session, 1); b.resume(session); }
+      const released = await untilReleased(b, session);
+      const facts = await waitClosed(b, session);
+      report({ stage: a.stage, childCreated: a.childCreated, released, lines, eventsOpen: facts.eventsOpen, activeObservers: facts.activeObservers, violations: b.testSeamLifetimeViolations() });
+      return; // nothing else keeps the loop alive: the process must exit by itself
+    }
+    if (mode === "exit-active") {
+      const a = floodSession(b, fixture);
+      await sleep(500);
+      const exact = b.testSeamOpenExact(a.pid);
+      report({ pid: a.pid, creation: exact && exact.creationTime, prepared: a.prepared, buffered: b.inspect(a.session).stdoutBuffered });
+      process.stdin.once("data", () => process.exit(0));
+      return;
+    }
+    if (mode === "worker-terminate") {
+      const worker = new Worker(__filename, { workerData: { adapter, fixture } });
+      const message = await new Promise((resolve) => worker.once("message", resolve));
+      const exact = b.testSeamOpenExact(message.pid);
+      const aliveBefore = exact !== null && !(await b.testSeamWaitExact(exact.process, 0));
+      await worker.terminate();
+      const ended = exact !== null && (await b.testSeamWaitExact(exact.process, 3000));
+      await sleep(200);
+      report({ prepared: message.prepared, aliveBefore, ended, violations: b.testSeamLifetimeViolations() });
+      return;
+    }
+    report({ error: "unknown mode" });
+  })().catch((error) => { report({ error: String(error && error.message || error).slice(0, 200) }); });
+}
 `;
 
 const QUOTING_VECTORS = [
@@ -207,22 +328,48 @@ const fixturePlan = (
 
 const NESTED = { allowNestedOwner: true };
 
-// Collects a raw-binding session's events.
-const openSession = (binding, plan) => {
+// Collects a raw-binding session's output by pulling it (stdout only while
+// `pullStdout` and not `paused`) and records its notifications.
+const openSession = (binding, plan, { pullStdout = true } = {}) => {
   const ev = {
     stdout: [],
     stderr: [],
     stdoutEnd: false,
     stderrEnd: false,
     trackerExit: null,
+    observersDone: false,
+    paused: !pullStdout,
+  };
+  let session = null;
+  const pull = (stream) => {
+    if (session === null || (stream === 0 && ev.paused)) return;
+    for (;;) {
+      const chunk = binding.readOutput(session, stream, 65536);
+      if (chunk === false) return;
+      if (chunk === null) {
+        if (stream === 0) ev.stdoutEnd = true;
+        else ev.stderrEnd = true;
+        return;
+      }
+      (stream === 0 ? ev.stdout : ev.stderr).push(chunk);
+    }
   };
   const admission = binding.createSession(plan, (kind, payload) => {
-    if (kind === "stdout") ev.stdout.push(payload);
-    else if (kind === "stderr") ev.stderr.push(payload);
-    else if (kind === "stdout-end") ev.stdoutEnd = true;
-    else if (kind === "stderr-end") ev.stderrEnd = true;
+    if (kind === "stdout-readable") pull(0);
+    else if (kind === "stderr-readable") pull(1);
     else if (kind === "tracker-exit") ev.trackerExit = payload;
+    else if (kind === "observers-done") ev.observersDone = true;
   });
+  session = admission.session;
+  pull(0);
+  pull(1);
+  ev.pause = () => {
+    ev.paused = true;
+  };
+  ev.unpause = () => {
+    ev.paused = false;
+    pull(0);
+  };
   ev.stdoutText = () => Buffer.concat(ev.stdout).toString("utf8");
   ev.stderrText = () => Buffer.concat(ev.stderr).toString("utf8");
   ev.field = (name) => {
@@ -674,6 +821,392 @@ const groupA = async () => {
     },
   );
 
+  // ---- E6-QW-B3-R1 F01: bounded output ownership ----------------------------------
+
+  const readProgress = (path) => {
+    try {
+      return Number(readFileSync(path, "utf8")) || 0;
+    } catch {
+      return 0;
+    }
+  };
+  const capacity = seam.outputBufferCapacity;
+  // What a blocked writer can have handed off beyond the adapter's ring: the
+  // pipe buffer and the fixture's own stream buffering. Generous, but finite.
+  const WRITER_SLACK = 512 * 1024;
+
+  await runCase(
+    "A",
+    "A15 paused consumer: bounded buffer, blocked writer, exit still observed",
+    async () => {
+      assert(capacity === 1048576, `capacity ${capacity}`);
+      const progress = join(fixtureDir, "progress-a15");
+      const { admission, ev } = openSession(
+        seam,
+        fixturePlan("flood", "none", { seam: NESTED, vectors: [progress] }),
+        { pullStdout: false },
+      );
+      assert(admission.prepared, `prepared (stage=${admission.stage})`);
+      seam.resume(admission.session);
+      assert(
+        await waitFor(
+          () => seam.inspect(admission.session).stdoutBuffered === capacity,
+          8000,
+        ),
+        "the bounded buffer fills",
+      );
+      await sleep(300);
+      const first = readProgress(progress);
+      await sleep(500);
+      const second = readProgress(progress);
+      const facts = seam.inspect(admission.session);
+      assert(second === first, "the writer is blocked (backpressure)");
+      assert(
+        first <= capacity + WRITER_SLACK,
+        `bytes written while paused are bounded (${Math.ceil(first / 1024)} KiB)`,
+      );
+      assert(
+        facts.stdoutPeak <= capacity && facts.stdoutBuffered <= capacity,
+        "buffer never exceeds its bound",
+      );
+      assert(ev.stdout.length === 0, "nothing delivered to a paused consumer");
+      assert(ev.trackerExit === null, "tracker still running");
+      const started = Date.now();
+      seam.terminateTracker(admission.session, 1);
+      assert(
+        await waitFor(() => ev.trackerExit !== null, 2000),
+        "tracker exit observed while output is congested",
+      );
+      const exitLag = Date.now() - started;
+      const end = await seam.confirmEnd(admission.session, 2000, 2000);
+      assert(end.released, "released");
+      const held = seam.inspect(admission.session);
+      assert(
+        held.activeObservers >= 1 && held.eventsOpen,
+        "the parked reader and its event reference remain until retirement",
+      );
+      seam.retireOutput(admission.session);
+      assert(
+        await waitFor(() => {
+          const f = seam.inspect(admission.session);
+          return (
+            f.activeObservers === 0 && !f.eventsOpen && f.stdoutBuffered === 0
+          );
+        }, 3000),
+        "retirement drains to EOF, observers finish, event reference ends",
+      );
+      return `buffer=${capacity} B bound held (peak=${facts.stdoutPeak === capacity ? "full" : "below"}), writer blocked under ${Math.ceil((capacity + WRITER_SLACK) / 1024)} KiB, exit observed ${exitLag < 100 ? "<100" : "<2000"} ms, retired: drained and closed`;
+    },
+  );
+
+  await runCase(
+    "A",
+    "A16 retired consumer: output drained and discarded, writer not blocked",
+    async () => {
+      const progress = join(fixtureDir, "progress-a16");
+      const { admission } = openSession(
+        seam,
+        fixturePlan("flood", "none", { seam: NESTED, vectors: [progress] }),
+        { pullStdout: false },
+      );
+      seam.resume(admission.session);
+      assert(
+        await waitFor(
+          () => seam.inspect(admission.session).stdoutBuffered === capacity,
+          8000,
+        ),
+        "the bounded buffer fills",
+      );
+      const before = readProgress(progress);
+      seam.retireOutput(admission.session);
+      assert(
+        seam.readOutput(admission.session, 0, 65536) === null,
+        "a retired stream reads as ended",
+      );
+      assert(
+        await waitFor(
+          () => readProgress(progress) > before + 8 * capacity,
+          5000,
+        ),
+        "the writer keeps writing after retirement",
+      );
+      const facts = seam.inspect(admission.session);
+      assert(
+        facts.outputRetired && facts.stdoutBuffered === 0,
+        "nothing is buffered after retirement",
+      );
+      seam.terminateJob(admission.session, 1);
+      assert(
+        (await seam.confirmEnd(admission.session, 2000, 2000)).released,
+        "released",
+      );
+      assert(
+        await waitFor(() => {
+          const f = seam.inspect(admission.session);
+          return f.activeObservers === 0 && !f.eventsOpen;
+        }, 3000),
+        "observers finish, event reference ends",
+      );
+      return "retired: buffer 0, writer advanced over 8 MiB, released, observers closed";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A17 slow consumer: complete, ordered, uncorrupted stream",
+    async () => {
+      const total = 60000;
+      const { admission, ev } = openSession(
+        seam,
+        fixturePlan("count", "none", {
+          seam: NESTED,
+          vectors: [String(total)],
+        }),
+      );
+      seam.resume(admission.session);
+      for (let i = 0; i < 4; i += 1) {
+        ev.pause();
+        await sleep(250);
+        ev.unpause();
+        await sleep(50);
+      }
+      assert(await waitFor(() => ev.stdoutEnd, 20000), "stream ends");
+      const text = ev.stdoutText();
+      const lines = text.split("\n");
+      assert(lines.pop() === "", "ends with a newline");
+      assert(lines.length === total, `line count ${lines.length}`);
+      const pad = "y".repeat(100);
+      for (let i = 0; i < total; i += 1) {
+        if (lines[i] !== `count:${i}:${pad}`) {
+          throw new Error(`line ${i} differs`);
+        }
+      }
+      const facts = seam.inspect(admission.session);
+      assert(facts.stdoutPeak <= capacity, "bounded");
+      assert(await waitFor(() => ev.trackerExit !== null, 5000), "exit");
+      assert(ev.trackerExit === 0, `exit code ${ev.trackerExit}`);
+      assert(
+        (await seam.confirmEnd(admission.session, 2000, 2000)).released,
+        "released",
+      );
+      return `${total} lines (${Math.round(text.length / 1048576)} MiB) exact and in order across 4 pauses, peak ${facts.stdoutPeak === capacity ? "reached" : "below"} the bound`;
+    },
+  );
+
+  // ---- E6-QW-B3-R1 F02: Node-API shutdown safety ----------------------------------
+
+  const runLifetime = (mode, { handshake = false } = {}) =>
+    new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        [lifetimeScript, mode, SEAM_ADAPTER, fixtureScript],
+        { stdio: ["pipe", "pipe", "ignore"] },
+      );
+      let text = "";
+      let report = null;
+      const started = Date.now();
+      const timer = setTimeout(() => child.kill("SIGKILL"), 20000);
+      child.stdout.on("data", async (chunk) => {
+        text += chunk.toString();
+        if (report !== null || !text.includes("\n")) return;
+        report = JSON.parse(text.split("\n")[0]);
+        if (handshake) {
+          report.exact = report.pid ? seam.testSeamOpenExact(report.pid) : null;
+          child.stdin.write("go\n");
+        }
+      });
+      child.on("exit", (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, report, ms: Date.now() - started });
+      });
+    });
+
+  await runCase(
+    "A",
+    "A18 normal release ends the event reference; the owner exits by itself",
+    async () => {
+      const before = seam.testSeamLifetimeViolations();
+      const run = await runLifetime("release");
+      const r = run.report ?? {};
+      assert(!r.error, `error: ${r.error}`);
+      assert(r.released && r.lines === 2000, "released with all output");
+      assert(
+        r.eventsOpen === false && r.activeObservers === 0,
+        "observers finished and reference ended",
+      );
+      assert(r.violations === 0, `child lifetime violations ${r.violations}`);
+      assert(run.code === 0 && run.signal === null, `exit ${run.code}`);
+      assert(
+        seam.testSeamLifetimeViolations() === before,
+        "no violations here",
+      );
+      return "released, observers=0, reference ended, owner exited on its own (code 0)";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A19 partial observer startup: refused, confirmed, no leaked reference",
+    async () => {
+      const run = await runLifetime("partial");
+      const r = run.report ?? {};
+      assert(!r.error, `error: ${r.error}`);
+      assert(
+        r.stage === "observer-failed" && r.childCreated && r.released,
+        `stage=${r.stage}`,
+      );
+      assert(
+        r.eventsOpen === false && r.activeObservers === 0,
+        "started observers finished and the reference ended",
+      );
+      assert(r.violations === 0, `violations ${r.violations}`);
+      assert(run.code === 0 && run.signal === null, `exit ${run.code}`);
+      return "stage=observer-failed, end confirmed, owner exited on its own (code 0)";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A20 environment closing: napi_closing ends the reference, never touched again",
+    async () => {
+      const before = seam.testSeamLifetimeViolations();
+      const { admission } = openSession(
+        seam,
+        fixturePlan("serve", "none", {
+          seam: { ...NESTED, fault: "environment-closing" },
+        }),
+      );
+      assert(admission.prepared, "prepared");
+      const probe = seam.testSeamSimulateEnvironmentClosing(admission.session);
+      assert(
+        probe.first === "closing" && probe.second === "skipped",
+        `first=${probe.first} second=${probe.second}`,
+      );
+      assert(seam.inspect(admission.session).eventsOpen === false, "ended");
+      seam.terminateTracker(admission.session, 1);
+      assert(
+        (await seam.confirmEnd(admission.session, 2000, 2000)).released,
+        "released without notifications",
+      );
+      await sleep(200);
+      assert(
+        seam.testSeamLifetimeViolations() === before,
+        "no call after the reference ended",
+      );
+      return "first call napi_closing, second call skipped, release confirmed, violations=0";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A21 owner exit with congested output: clean exit, Job backstop ends the tracker",
+    async () => {
+      const run = await runLifetime("exit-active", { handshake: true });
+      const r = run.report ?? {};
+      assert(!r.error, `error: ${r.error}`);
+      assert(r.prepared && r.buffered > 0, "flooding, consumer paused");
+      assert(
+        r.exact && r.exact.creationTime === r.creation,
+        "exact tracker identity",
+      );
+      assert(run.code === 0 && run.signal === null, `owner exit ${run.code}`);
+      assert(
+        await seam.testSeamWaitExact(r.exact.process, OWNER_KILL_BUDGET_MS),
+        "tracker ended by KILL_ON_JOB_CLOSE",
+      );
+      return "owner process.exit(0) with a full buffer: exit code 0, tracker ended";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A22 worker environment teardown with congested output",
+    async () => {
+      const run = await runLifetime("worker-terminate");
+      const r = run.report ?? {};
+      assert(!r.error, `error: ${r.error}`);
+      assert(r.prepared && r.aliveBefore, "worker session running");
+      assert(r.ended, "worker teardown ended the tracker (Job backstop)");
+      assert(r.violations === 0, `violations ${r.violations}`);
+      assert(run.code === 0 && run.signal === null, `exit ${run.code}`);
+      return "worker terminated: no crash, tracker ended, violations=0, owner exited on its own";
+    },
+  );
+
+  // ---- E6-QW-B3-R1 F03: admission publication failure ------------------------------
+
+  await runCase(
+    "A",
+    "A23 publication failure: tracker ended, ownership retained, admission refused",
+    async () => {
+      let thrown = null;
+      try {
+        seam.createSession(
+          fixturePlan("serve", "none", {
+            seam: { ...NESTED, fault: "publication-failure-held" },
+          }),
+          () => {},
+        );
+      } catch (error) {
+        thrown = error;
+      }
+      assert(
+        thrown?.code === "ERR_LVK_JOB_OWNER_PUBLICATION",
+        `publication error (${thrown?.code})`,
+      );
+      assert(
+        await waitFor(
+          () => seam.testSeamUnpublishedFacts().allTrackersExited,
+          2000,
+        ),
+        "the exact tracker was terminated",
+      );
+      const facts = seam.testSeamUnpublishedFacts();
+      assert(
+        facts.retained === 1 && facts.allJobsHeld,
+        "process and Job retained",
+      );
+      const refused = openSession(
+        seam,
+        fixturePlan("serve", "none", { seam: NESTED }),
+      ).admission;
+      assert(
+        refused.stage === "unpublished-unresolved" && !refused.childCreated,
+        `stage=${refused.stage}`,
+      );
+      assert(seam.sweepUnpublished() === 1, "still retained");
+      seam.testSeamReleaseUnpublishedHold();
+      assert(seam.sweepUnpublished() === 0, "confirmed end releases it");
+      const admitted = openSession(
+        seam,
+        fixturePlan("serve", "none", { seam: NESTED }),
+      ).admission;
+      assert(admitted.prepared, `admitted again (stage=${admitted.stage})`);
+      seam.terminateTracker(admitted.session, 1);
+      assert(
+        (await seam.confirmEnd(admitted.session, 2000, 2000)).released,
+        "released",
+      );
+      let plain = null;
+      try {
+        seam.createSession(
+          fixturePlan("serve", "none", {
+            seam: { ...NESTED, fault: "publication-failure" },
+          }),
+          () => {},
+        );
+      } catch (error) {
+        plain = error;
+      }
+      assert(plain?.code === "ERR_LVK_JOB_OWNER_PUBLICATION", "thrown again");
+      assert(
+        await waitFor(() => seam.sweepUnpublished() === 0, 3000),
+        "an unheld unpublished session is confirmed by the adapter",
+      );
+      return "thrown, exact tracker terminated, Job retained, next admission refused (unpublished-unresolved) until confirmed, then admitted";
+    },
+  );
+
   return { profile, seam };
 };
 
@@ -1030,6 +1563,7 @@ const groupB = async (profile) => {
         "helper ended (exact handle)",
       );
       assert(tracker.exitCode === 3, `tracker exit code ${tracker.exitCode}`);
+      assert(tracker.inspect().outputRetired, "output retired with the run");
       const restart = env.manager.startContainedTracker(plan());
       assert(
         restart.nativeTrackerStatus === "running",
@@ -1203,6 +1737,177 @@ const groupB = async (profile) => {
     },
   );
 
+  // ---- E6-QW-B3-R1 -----------------------------------------------------------------
+
+  const readProgress = (path) => {
+    try {
+      return Number(readFileSync(path, "utf8")) || 0;
+    } catch {
+      return 0;
+    }
+  };
+
+  await runCase(
+    "B",
+    "B11 Readable backpressure: paused consumer bounded, resumed without loss",
+    async () => {
+      const progress = join(fixtureDir, "progress-b11");
+      const prep = seamLauncher().prepare({
+        executablePath: process.execPath,
+        args: [fixtureScript, "flood", "none", helperScript, progress],
+        cwd: fixtureDir,
+      });
+      assert(prep.kind === "prepared", "prepared");
+      const tracker = prep.process;
+      const capacity = seamBinding.outputBufferCapacity;
+      const hwm = session.CONTAINED_OUTPUT_HIGH_WATER_MARK;
+      let received = 0;
+      let text = "";
+      let pauseOnce = true;
+      tracker.stdout.on("data", (chunk) => {
+        received += chunk.length;
+        if (text.length < 4096) text += chunk.toString("latin1");
+        if (pauseOnce && received > 256 * 1024) {
+          pauseOnce = false;
+          tracker.stdout.pause();
+        }
+      });
+      tracker.resume();
+      assert(
+        await waitFor(
+          () => tracker.inspect().stdoutBuffered === capacity,
+          8000,
+        ),
+        "adapter buffer fills behind the paused Readable",
+      );
+      await sleep(300);
+      const first = readProgress(progress);
+      await sleep(400);
+      assert(readProgress(progress) === first, "writer blocked");
+      assert(
+        tracker.stdout.readableLength <= hwm + 65536,
+        `Readable buffer ${tracker.stdout.readableLength} bounded`,
+      );
+      assert(text.startsWith("flood:0:"), "stream starts at the first line");
+      const pausedAt = received;
+      try {
+        tracker.stdout.resume();
+        assert(
+          await waitFor(() => received > pausedAt + 4 * capacity, 5000),
+          "resumed flow continues",
+        );
+      } finally {
+        tracker.retireOutput();
+        const exited = new Promise((resolve) => tracker.once("exit", resolve));
+        tracker.kill("SIGKILL");
+        await exited;
+      }
+      assert(tracker.released, "released");
+      return `paused: Readable<=${hwm / 1024}+64 KiB, adapter=${capacity / 1048576} MiB, writer blocked; resumed: flowing; released`;
+    },
+  );
+
+  await runCase(
+    "B",
+    "B12 a retired generation retires its contained output",
+    async () => {
+      const progress = join(fixtureDir, "progress-b12");
+      const env = createEnv(seamLauncher());
+      const status = env.manager.startContainedTracker({
+        executablePath: process.execPath,
+        args: [fixtureScript, "flood", "none", helperScript, progress],
+        cwd: fixtureDir,
+      });
+      assert(status.nativeTrackerStatus === "running", "running");
+      const tracker = env.manager.trackerProcess;
+      assert(await waitFor(() => readProgress(progress) > 0, 5000), "writing");
+      const stopped = await env.manager.stop();
+      assert(stopped.nativeTrackerStatus === "exited", "stopped");
+      const facts = tracker.inspect();
+      assert(
+        facts.outputRetired &&
+          tracker.stdout.destroyed &&
+          tracker.stderr.destroyed,
+        "output retired with the run",
+      );
+      assert(tracker.released, "released");
+      assert(
+        await waitFor(() => {
+          const f = tracker.inspect();
+          return f.activeObservers === 0 && !f.eventsOpen;
+        }, 3000),
+        "observers finished, event reference ended",
+      );
+      const crashEnv = createEnv(seamLauncher());
+      crashEnv.manager.startContainedTracker(plan("crash"));
+      const crashed = crashEnv.manager.trackerProcess;
+      assert(
+        await waitFor(() => crashed.trackerExited, 6000),
+        "tracker exit observed",
+      );
+      assert(crashed.inspect().outputRetired, "retired at the tracker's exit");
+      assert(await waitFor(() => crashed.released, 6000), "released");
+      return "stop and unexpected exit both retire output; observers closed";
+    },
+  );
+
+  await runCase(
+    "B",
+    "B13 publication failure: retained, restart refused until confirmed",
+    async () => {
+      const env = createEnv(seamLauncher("publication-failure-held"));
+      const refused = env.manager.startContainedTracker(plan());
+      assert(
+        /stage=publication-failed/.test(refused.lastError) &&
+          env.starts.length === 0 &&
+          env.spawnCalls === 0,
+        `refused: ${refused.lastError}`,
+      );
+      assert(
+        env.manager.unresolvedTrackerProcesses.size === 1,
+        "retained by the manager",
+      );
+      assert(
+        env.manager.startContainedTracker(plan()).lastError ===
+          UNRESOLVED_START_ERROR,
+        "restart refused",
+      );
+      const other = createEnv(seamLauncher());
+      assert(
+        /stage=unpublished-unresolved/.test(
+          other.manager.startContainedTracker(plan()).lastError,
+        ),
+        "the adapter refuses any admission meanwhile",
+      );
+      seamBinding.testSeamReleaseUnpublishedHold();
+      assert(
+        await waitFor(
+          () => env.manager.unresolvedTrackerProcesses.size === 0,
+          4000,
+        ),
+        "released after the adapter confirms",
+      );
+      assert(
+        env.manager.startContainedTracker(plan()).lastError !==
+          UNRESOLVED_START_ERROR,
+        "the manager no longer refuses",
+      );
+      // That attempt (same faulting launcher) is retained again; confirm it.
+      seamBinding.testSeamReleaseUnpublishedHold();
+      assert(
+        await waitFor(
+          () => env.manager.unresolvedTrackerProcesses.size === 0,
+          4000,
+        ),
+        "released again",
+      );
+      const restart = other.manager.startContainedTracker(plan());
+      assert(restart.nativeTrackerStatus === "running", "admission resumes");
+      await other.manager.stop();
+      return "stage=publication-failed, retained, restarts refused (manager and adapter), admitted after confirmation";
+    },
+  );
+
   return { session };
 };
 
@@ -1213,7 +1918,7 @@ const { app } = require("electron");
 const { writeFileSync } = require("node:fs");
 const [resultPath, sessionBundle, productionAdapter, seamAdapter, fixture, helper, cwd] = process.argv.slice(2);
 const out = { electron: process.versions.electron, runAsNode: process.env.ELECTRON_RUN_AS_NODE === "1" };
-const finish = () => { writeFileSync(resultPath, JSON.stringify(out)); app.exit(0); };
+const finish = () => { writeFileSync(resultPath, JSON.stringify(out)); setTimeout(() => app.quit(), 1500); };
 setTimeout(() => { out.timeout = true; finish(); }, 30000).unref();
 app.whenReady().then(async () => {
   try {
@@ -1259,6 +1964,17 @@ app.whenReady().then(async () => {
       out.released = tracker.released;
       out.signal = tracker.signalCode;
     }
+    // R1: quit with an active, congested contained session.
+    const flood = seamLauncher.prepare({ ...plan, args: [fixture, "flood", "none", helper, require("node:path").join(cwd, "progress-c02")] });
+    if (flood.kind === "prepared") {
+      flood.process.resume();
+      const deadline = Date.now() + 8000;
+      while (flood.process.inspect().stdoutBuffered < seam.outputBufferCapacity && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      out.floodFull = flood.process.inspect().stdoutBuffered === seam.outputBufferCapacity;
+      out.floodPid = flood.process.pid;
+      out.floodCreation = (seam.testSeamOpenExact(flood.process.pid) || {}).creationTime;
+      out.violations = seam.testSeamLifetimeViolations();
+    }
   } catch (error) {
     out.error = String(error && error.message || error).slice(0, 200);
   }
@@ -1298,7 +2014,9 @@ const groupC = async (profile, built) => {
       const env = { ...process.env };
       delete env.ELECTRON_RUN_AS_NODE;
       const started = Date.now();
-      const result = spawnSync(
+      const seamBinding = loadAdapter(SEAM_ADAPTER);
+      let floodExact = null;
+      const child = spawn(
         electronExe,
         [
           mainScript,
@@ -1310,10 +2028,25 @@ const groupC = async (profile, built) => {
           helperScript,
           fixtureDir,
         ],
-        { env, timeout: 60000, stdio: "ignore", windowsHide: true },
+        { env, stdio: "ignore", windowsHide: true },
       );
-      assert(existsSync(resultPath), `no result (status ${result.status})`);
-      const out = JSON.parse(readFileSync(resultPath, "utf8"));
+      const killTimer = setTimeout(() => child.kill("SIGKILL"), 60000);
+      // The result is written about 1.5 s before Electron quits with its
+      // contained flood session still active; its tracker is opened exactly
+      // meanwhile.
+      const exited = new Promise((resolve) =>
+        child.once("exit", (code, signal) => resolve({ code, signal })),
+      );
+      await waitFor(() => existsSync(resultPath), 60000, 50);
+      await sleep(50);
+      const out = existsSync(resultPath)
+        ? JSON.parse(readFileSync(resultPath, "utf8"))
+        : {};
+      if (out.floodPid)
+        floodExact = seamBinding.testSeamOpenExact(out.floodPid);
+      const result = await exited;
+      clearTimeout(killTimer);
+      assert(Object.keys(out).length > 0, `no result (status ${result.code})`);
       assert(!out.error, `error: ${out.error}`);
       assert(!out.timeout, "timed out");
       assert(out.runAsNode === false, "real Electron main process");
@@ -1346,7 +2079,24 @@ const groupC = async (profile, built) => {
         out.maxGapMs < 200,
         `main-process event loop gap ${out.maxGapMs} ms`,
       );
-      return `electron=${out.electron}, owner-profile=${out.ownerProfile}, production=${out.productionStage}, seam session released, max gap under 200 ms, ${Math.ceil((Date.now() - started) / 1000)} s`;
+      assert(out.floodFull, "quit-time session flooding with a full buffer");
+      assert(out.violations === 0, `lifetime violations ${out.violations}`);
+      assert(
+        floodExact !== null && floodExact.creationTime === out.floodCreation,
+        "exact quit-time tracker identity",
+      );
+      assert(
+        result.code === 0 && result.signal === null,
+        `Electron quit cleanly (code ${result.code})`,
+      );
+      assert(
+        await seamBinding.testSeamWaitExact(
+          floodExact.process,
+          OWNER_KILL_BUDGET_MS,
+        ),
+        "the quit-time tracker ended (Job backstop)",
+      );
+      return `electron=${out.electron}, owner-profile=${out.ownerProfile}, production=${out.productionStage}, seam session released, max gap under 200 ms; quit with a congested session: exit 0, tracker ended, violations=0; ${Math.ceil((Date.now() - started) / 1000)} s`;
     },
   );
 };
@@ -1361,6 +2111,7 @@ spawnSync(process.execPath, [
 writeFileSync(fixtureScript, TRACKER_FIXTURE);
 writeFileSync(helperScript, HELPER_FIXTURE);
 writeFileSync(ownerScript, OWNER_FIXTURE);
+writeFileSync(lifetimeScript, LIFETIME_FIXTURE);
 
 let exitCode = 0;
 try {
