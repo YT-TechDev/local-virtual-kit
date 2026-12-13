@@ -24,9 +24,10 @@
 //       Reports whether a handle with that value is an event in this process.
 //
 // Output is fixed tokens only ("[admission] ..." on stdout; FAILED lines on
-// stderr). No handle value or path is printed; the tracker role's one
-// "[admission-internal] helper-pid=" line is consumed by the checker's owner
-// fixtures for exact-handle observation and never printed by the checker. A refused gate writes
+// stderr). No handle value or path is printed; the tracker role's
+// "[admission-internal] helper-pid=" and "probe-pid=" lines are consumed by
+// the checker's owner fixtures for exact-handle observation and never
+// printed by the checker. A refused gate writes
 // the unchanged OD-17(b) line to stderr and exits with its code, as
 // lvk-tracker-core does.
 
@@ -580,7 +581,20 @@ int runTrackerRole(int argc, char* argv[]) {
   std::string report;
   const bool probed = startProbe(self, locatorValue.empty() ? "0" : locatorValue,
                                  probe, report);
+  std::cout << "[admission-internal] probe-pid="
+            << (probed ? GetProcessId(probe.process) : 0) << "\n";
   line(std::string("probe started=") + yesNo(probed) + " " + report);
+  // The console this contained tree runs on (E6-QW-B4-R2): whether it has
+  // a window, and how many processes share it. A private, windowless
+  // console is shared by exactly the tracker, its helper, and the probe.
+  const HWND consoleWindow = GetConsoleWindow();
+  DWORD consoleProcesses[64] = {};
+  const DWORD consoleCount = GetConsoleProcessList(consoleProcesses, 64);
+  line(std::string("console window=") +
+       (consoleWindow == nullptr                 ? "none"
+        : IsWindowVisible(consoleWindow) != FALSE ? "visible"
+                                                  : "hidden") +
+       " processes=" + std::to_string(consoleCount));
   line("ready");
   const bool stopped = waitForStop(30000);
   const auto disposition =

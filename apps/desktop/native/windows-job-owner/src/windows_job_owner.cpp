@@ -13,6 +13,7 @@
 //      read back as exactly JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, and the owner
 //      verified not a member;
 //   3. the tracker is created with CreateProcessW, CREATE_SUSPENDED,
+//      CREATE_NO_WINDOW (its own windowless console, never a visible one),
 //      STARTUPINFOEX, the creation-time JOB_LIST {outer}, and a HANDLE_LIST of
 //      exactly its three stdio pipe ends; executable, argv, cwd, and the
 //      environment come from the plan unchanged, stdout and stderr are
@@ -1291,8 +1292,7 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
 
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
-  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-  startup.StartupInfo.wShowWindow = SW_SHOWDEFAULT;
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   startup.StartupInfo.hStdInput = stdinRead.get();
   startup.StartupInfo.hStdOutput = stdoutWrite.get();
   startup.StartupInfo.hStdError = stderrWrite.get();
@@ -1302,8 +1302,14 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   PROCESS_INFORMATION info{};
   const BOOL created = CreateProcessW(
       plan.file.c_str(), commandBuffer.data(), nullptr, nullptr, TRUE,
+      // CREATE_NO_WINDOW (E6-QW-B4-R2): the console tracker gets its own
+      // windowless console whatever the owner is. A GUI-subsystem owner
+      // (Electron) has no console to share, and without this flag the
+      // system would allocate a visible one for the tracker, handed to the
+      // default terminal application. stdio stays on the explicit pipes;
+      // the helpers share the tracker's windowless console.
       CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT |
-          CREATE_UNICODE_ENVIRONMENT,
+          CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
       plan.inheritEnvironment ? nullptr : environment.data(),
       plan.cwd.c_str(), &startup.StartupInfo, &info);
   DeleteProcThreadAttributeList(attributes);
@@ -1897,6 +1903,57 @@ double admissionHandleCount(HANDLE event) {
   }
   return static_cast<double>(basic.handleCount);
 }
+
+// The outer Job's members as sorted, lowercase image file names joined by
+// ',', from the job's own process list: an exact membership fact for
+// controlled fixtures, without any process id. "?" names a member whose
+// image could not be queried; empty when the list is unavailable.
+std::string outerMemberImages(HANDLE job) {
+  struct ProcessIdList {
+    DWORD assigned;
+    DWORD listed;
+    ULONG_PTR ids[64];
+  };
+  ProcessIdList list{};
+  if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, &list,
+                                sizeof(list), nullptr) == FALSE ||
+      list.listed != list.assigned) {
+    return std::string();
+  }
+  std::vector<std::string> names;
+  for (DWORD i = 0; i < list.listed; ++i) {
+    std::string name = "?";
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                       FALSE, static_cast<DWORD>(list.ids[i]));
+    if (process != nullptr) {
+      wchar_t path[MAX_PATH] = {};
+      DWORD length = MAX_PATH;
+      if (QueryFullProcessImageNameW(process, 0, path, &length) != FALSE) {
+        const wchar_t* base = path;
+        for (const wchar_t* p = path; *p != L'\0'; ++p) {
+          if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        name.clear();
+        for (const wchar_t* p = base; *p != L'\0'; ++p) {
+          const wchar_t c = *p;
+          name.push_back(c < 0x80 ? static_cast<char>(c >= L'A' && c <= L'Z'
+                                                          ? c - L'A' + L'a'
+                                                          : c)
+                                  : '?');
+        }
+      }
+      CloseHandle(process);
+    }
+    names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  std::string joined;
+  for (const std::string& name : names) {
+    if (!joined.empty()) joined.push_back(',');
+    joined += name;
+  }
+  return joined;
+}
 #endif
 
 // Fixed facts about a session for diagnostics and tests. Never a handle value.
@@ -1994,6 +2051,10 @@ napi_value jsInspect(napi_env env, napi_callback_info info) {
     setProperty(env, out, "outerTotal",
                 numberValue(env, accounting.TotalProcesses));
   }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  setProperty(env, out, "outerMembers",
+              stringValue(env, outerMemberImages(session->job).c_str()));
+#endif
   return out;
 }
 

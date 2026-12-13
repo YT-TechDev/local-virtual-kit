@@ -6,6 +6,7 @@
 //
 //   node tools/check-electron-contained-tracker-admission.mjs
 //       [--adapter-dir <dir>] [--native-bin <dir>] [--binding-only]
+//       [--electron <electron.exe>]
 //
 // Groups:
 //   S  static: the locator and capability stay inside the adapter and Native
@@ -16,6 +17,13 @@
 //      invalid, and unsignaled capability, membership refusal, capability
 //      setup and signal failure, cleanup after a refused launch, owner
 //      termination during admission, and non-inheritance by helpers.
+//   W  console isolation (E6-QW-B4-R2): the tracker is created with
+//      CREATE_NO_WINDOW, so under any owner (Node, electron.exe as Node, and
+//      an actual Electron main process) it runs on its own windowless
+//      console shared only by its helper and probe, the outer Job holds
+//      exactly {tracker, its console host, helper, probe}, no default
+//      terminal (OpenConsole.exe / WindowsTerminal.exe) is started, and an
+//      owner terminated during admission leaves none of them behind.
 //   P  production lvk-tracker-core: AL-0 rejection is byte-for-byte the
 //      same with and without the capability; CLI text and environment values
 //      alone never admit.
@@ -23,6 +31,8 @@
 //      electron-vite: admitted run, refused admission retained until
 //      confirmed, restart fencing, stale generations.
 // --binding-only skips group B (no electron-vite), for the Windows CI runner.
+// The Electron main-process owner cases (W) run when an Electron executable
+// is available (--electron, or the desktop workspace's electron package).
 //
 // Positive admission uses only the qualification target's named
 // qualification evidence (a compile-time test seam): the compiled
@@ -80,6 +90,28 @@ const ABORT_LINE = "[multi-region] containment unavailable; startup aborted";
 const LOCATOR_PREFIX = "--lvk-contained-admission=";
 const OWNER_KILL_BUDGET_MS = 2000;
 const NESTED = { allowNestedOwner: true };
+// The outer Job of an admitted tracker-role run at ready, as the seam fact
+// outerMembers (sorted image names): the tracker and the worst-case probe
+// (the same image), the contained helper, and the console host of the
+// tracker's own windowless console (CREATE_NO_WINDOW). Nothing else.
+const EXPECTED_MEMBERS = [
+  "conhost.exe",
+  "lvk-contained-admission-smoke.exe",
+  "lvk-contained-admission-smoke.exe",
+  "lvk-synthetic-helper.exe",
+].join(",");
+// The tracker's console: no window, shared by exactly tracker, helper, probe.
+const EXPECTED_CONSOLE = "console window=none processes=3";
+const resolveElectron = () => {
+  const explicit = argAfter("--electron");
+  if (explicit) return existsSync(explicit) ? explicit : null;
+  try {
+    const path = createRequire(join(desktopDir, "package.json"))("electron");
+    return typeof path === "string" && existsSync(path) ? path : null;
+  } catch {
+    return null;
+  }
+};
 
 // ---- harness ------------------------------------------------------------------
 
@@ -364,6 +396,7 @@ const groupN = async () => {
   for (const name of NATIVE_CASES) {
     await runCase("N", `N ${name}`, () => {
       const result = spawnSync(SMOKE, ["--case", name, HELPER], {
+        windowsHide: true,
         encoding: "utf8",
         timeout: 60000,
       });
@@ -390,7 +423,8 @@ process.dlopen(m, adapter);
 const b = m.exports;
 let out = "";
 let session = null;
-const report = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const report = (value) =>
+  process.stdout.write("[owner-report] " + JSON.stringify(value) + "\n");
 const pull = () => {
   if (!session) return;
   for (;;) {
@@ -415,7 +449,13 @@ if (mode !== "prepared" && a.prepared) {
     if (out.includes(want)) {
       clearInterval(t);
       const h = /\[admission-internal\] helper-pid=(\d+)/.exec(out);
-      report({ resumed: r.resumed, reached: true, helperPid: h ? Number(h[1]) : 0, facts: b.inspect(session) });
+      const p = /\[admission-internal\] probe-pid=(\d+)/.exec(out);
+      const c = /\[admission\] (console [^\r\n]*)/.exec(out);
+      report({
+        resumed: r.resumed, reached: true,
+        helperPid: h ? Number(h[1]) : 0, probePid: p ? Number(p[1]) : 0,
+        console: c ? c[1] : "", facts: b.inspect(session),
+      });
     }
   }, 10);
 }
@@ -424,12 +464,20 @@ setInterval(() => {}, 1000);
 
 const ownerScript = join(tmpRoot, "admission-owner.cjs");
 
-// Starts an owner fixture and collects its JSON report lines.
-const startOwner = (mode, stopFile) => {
+// Starts an owner fixture and collects its JSON report lines. The owner is
+// this runtime (Node, or electron.exe as Node), or with `electron` an actual
+// Electron main process (GUI subsystem, no console of its own).
+const startOwner = (mode, stopFile, electron = null) => {
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(
-    process.execPath,
+    electron ?? process.execPath,
     [ownerScript, SEAM_ADAPTER, SMOKE, HELPER, stopFile, mode, tmpRoot],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      ...(electron ? { env } : {}),
+    },
   );
   const reports = [];
   let buffer = "";
@@ -437,10 +485,13 @@ const startOwner = (mode, stopFile) => {
     buffer += chunk;
     let at;
     while ((at = buffer.indexOf("\n")) >= 0) {
-      const text = buffer.slice(0, at);
+      const text = buffer.slice(0, at).replace(/\r$/, "");
       buffer = buffer.slice(at + 1);
+      // An Electron main process writes its own lines too: only the
+      // fixture's marked lines are reports.
+      if (!text.startsWith("[owner-report] ")) continue;
       try {
-        reports.push(JSON.parse(text));
+        reports.push(JSON.parse(text.slice("[owner-report] ".length)));
       } catch {
         reports.push({ error: "unparsable" });
       }
@@ -449,6 +500,126 @@ const startOwner = (mode, stopFile) => {
   child.stderr.resume();
   const exited = new Promise((resolve) => child.once("exit", resolve));
   return { child, reports, exited };
+};
+
+// Console hosts whose parent is the given (live, exactly held) process.
+// Internal to exact-handle observation: never printed.
+const consoleHostsOf = (pid) => {
+  const result = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Get-CimInstance Win32_Process -Filter "Name='conhost.exe' and ParentProcessId=${Number(pid)}" | ForEach-Object { $_.ProcessId }`,
+    ],
+    { windowsHide: true, encoding: "utf8", timeout: 60000 },
+  );
+  return (result.stdout ?? "")
+    .split(/\r?\n/)
+    .map((text) => Number(text.trim()))
+    .filter((value) => value > 0);
+};
+
+// Default-terminal hosts present system-wide (Windows Terminal delegation).
+const terminalHostCount = () => {
+  let count = 0;
+  for (const image of ["OpenConsole.exe", "WindowsTerminal.exe"]) {
+    const result = spawnSync(
+      "tasklist.exe",
+      ["/FI", `IMAGENAME eq ${image}`, "/FO", "CSV", "/NH"],
+      { windowsHide: true, encoding: "utf8", timeout: 60000 },
+    );
+    count += (result.stdout ?? "")
+      .split(/\r?\n/)
+      .filter((text) =>
+        text.toLowerCase().startsWith(`"${image.toLowerCase()}"`),
+      ).length;
+  }
+  return count;
+};
+
+// Terminates an owner fixture at one point of the admission and confirms,
+// through exact handles opened while each process was alive, that the
+// tracker and every other outer member it had at that point ended.
+const ownerTermination = async (seam, mode, electron = null) => {
+  const stopFile = newStopFile();
+  const terminalsBefore = terminalHostCount();
+  const owner = startOwner(mode, stopFile, electron);
+  const want = mode === "prepared" ? 1 : 2;
+  try {
+    assert(
+      await waitFor(() => owner.reports.length >= want, 30000),
+      "owner reports",
+    );
+    const first = owner.reports[0];
+    assert(first.stage === "prepared" && first.pid > 0, `stage=${first.stage}`);
+    const exact = [["tracker", seam.testSeamOpenExact(first.pid)]];
+    assert(exact[0][1] !== null, "exact tracker handle");
+    let consoleText = "";
+    if (mode === "prepared") {
+      assert(
+        first.facts.admission === "unsignaled",
+        "unsignaled while prepared",
+      );
+      assert(
+        first.facts.outerMembers === "lvk-contained-admission-smoke.exe",
+        `outer members while prepared: ${first.facts.outerMembers}`,
+      );
+    } else {
+      const second = owner.reports[1];
+      assert(second.resumed && second.reached, "reached the pause point");
+      assert(
+        second.facts.admission === "signaled",
+        "signaled before the pause point",
+      );
+      if (mode === "running") {
+        assert(second.helperPid > 0 && second.probePid > 0, "helper and probe");
+        exact.push(["helper", seam.testSeamOpenExact(second.helperPid)]);
+        exact.push(["probe", seam.testSeamOpenExact(second.probePid)]);
+        assert(second.facts.admissionHandleCount === 1, "capability consumed");
+        assert(
+          second.facts.outerMembers === EXPECTED_MEMBERS &&
+            second.facts.outerActive === 4,
+          `outer members: ${second.facts.outerMembers}`,
+        );
+        assert(second.console === EXPECTED_CONSOLE, second.console);
+        consoleText = second.console;
+      } else {
+        assert(second.helperPid === 0, "no helper before the gate completes");
+        assert(
+          second.facts.outerMembers ===
+            "conhost.exe,lvk-contained-admission-smoke.exe",
+          `outer members in the gate: ${second.facts.outerMembers}`,
+        );
+      }
+      const hosts = consoleHostsOf(first.pid);
+      assert(
+        hosts.length === 1,
+        `console hosts of the tracker: ${hosts.length}`,
+      );
+      exact.push(["console host", seam.testSeamOpenExact(hosts[0])]);
+    }
+    for (const [name, handle] of exact) {
+      assert(handle !== null, `exact ${name} handle`);
+    }
+    assert(
+      terminalHostCount() === terminalsBefore,
+      "no default terminal host started",
+    );
+    owner.child.kill();
+    await owner.exited;
+    for (const [name, handle] of exact) {
+      assert(
+        await seam.testSeamWaitExact(handle.process, OWNER_KILL_BUDGET_MS),
+        `${name} ended within ${OWNER_KILL_BUDGET_MS} ms`,
+      );
+    }
+    return `${exact.map(([name]) => name).join(", ")} ended within ${OWNER_KILL_BUDGET_MS} ms${consoleText ? `; ${consoleText}` : ""}`;
+  } finally {
+    owner.child.kill();
+    writeFileSync(stopFile, "");
+  }
 };
 
 const groupA = async () => {
@@ -566,11 +737,14 @@ const groupA = async () => {
           atReadyFacts.admissionHandleCount === 1,
         `at ready: ${atReadyFacts.admission}/${atReadyFacts.admissionHandleCount}`,
       );
-      // Tracker, helper, and probe; a GUI-subsystem owner (electron.exe) also
-      // gives the console tracker its own conhost.exe, which joins the Job.
       assert(
-        atReadyFacts.outerActive >= 3,
-        `outer members ${atReadyFacts.outerActive}`,
+        atReadyFacts.outerActive === 4 &&
+          atReadyFacts.outerMembers === EXPECTED_MEMBERS,
+        `outer members ${atReadyFacts.outerMembers}`,
+      );
+      assert(
+        lineValue(facts.out, "console ") === EXPECTED_CONSOLE.slice(8),
+        "a private windowless console",
       );
       assert(
         /done stopped=yes disposition=confirmed-release/.test(facts.out),
@@ -581,7 +755,7 @@ const groupA = async () => {
         facts.confirm.released && facts.confirm.exitCode === 0,
         "released, exit 0",
       );
-      return `handles 2->1 (owner only) with tracker, helper, and all-inherit probe alive; outer=${atReadyFacts.outerActive}; exit 0`;
+      return "handles 2->1 (owner only) with tracker, helper, and all-inherit probe alive; outer={tracker, console host, helper, probe}; windowless console; exit 0";
     },
   );
 
@@ -762,73 +936,34 @@ const groupA = async () => {
   );
 
   for (const mode of ["prepared", "gate", "running"]) {
-    await runCase(
-      "A",
-      `A16 owner termination during admission (${mode})`,
-      async () => {
-        const stopFile = newStopFile();
-        const owner = startOwner(mode, stopFile);
-        const want = mode === "prepared" ? 1 : 2;
-        assert(
-          await waitFor(() => owner.reports.length >= want, 15000),
-          "owner reports",
-        );
-        const first = owner.reports[0];
-        assert(
-          first.stage === "prepared" && first.pid > 0,
-          `stage=${first.stage}`,
-        );
-        const tracker = seam.testSeamOpenExact(first.pid);
-        assert(tracker !== null, "exact tracker handle");
-        let helper = null;
-        if (mode === "prepared") {
-          assert(
-            first.facts.admission === "unsignaled",
-            "unsignaled while prepared",
-          );
-        } else {
-          const second = owner.reports[1];
-          assert(second.resumed && second.reached, "reached the pause point");
-          assert(
-            second.facts.admission === "signaled",
-            "signaled before the pause point",
-          );
-          if (mode === "running") {
-            assert(second.helperPid > 0, "helper started");
-            helper = seam.testSeamOpenExact(second.helperPid);
-            assert(helper !== null, "exact helper handle");
-            assert(
-              second.facts.admissionHandleCount === 1,
-              "capability consumed",
-            );
-          } else {
-            assert(
-              second.helperPid === 0,
-              "no helper before the gate completes",
-            );
-          }
-        }
-        const killedAt = Date.now();
-        owner.child.kill();
-        await owner.exited;
-        assert(
-          await seam.testSeamWaitExact(tracker.process, OWNER_KILL_BUDGET_MS),
-          "tracker ended",
-        );
-        if (helper) {
-          assert(
-            await seam.testSeamWaitExact(helper.process, OWNER_KILL_BUDGET_MS),
-            "helper ended",
-          );
-        }
-        const elapsed = Date.now() - killedAt;
-        writeFileSync(stopFile, "");
-        return `tracker${helper ? " and helper" : ""} ended within ${elapsed < OWNER_KILL_BUDGET_MS ? "budget" : "?"}`;
-      },
+    await runCase("A", `A16 owner termination during admission (${mode})`, () =>
+      ownerTermination(seam, mode),
     );
   }
 
   return { seam, production, profile };
+};
+
+// ---- group W: console isolation under an actual Electron main process ----------
+
+const groupW = async (seam) => {
+  const electron = resolveElectron();
+  if (!seam || !electron) {
+    record(
+      "W",
+      "W Electron main-process owner",
+      "not-run",
+      seam ? "no Electron executable" : "no adapter",
+    );
+    return;
+  }
+  for (const mode of ["prepared", "gate", "running"]) {
+    await runCase(
+      "W",
+      `W01 Electron main-process owner: windowless console, exact cleanup (${mode})`,
+      () => ownerTermination(seam, mode, electron),
+    );
+  }
 };
 
 // ---- group P: production tracker -----------------------------------------------
@@ -836,6 +971,7 @@ const groupA = async () => {
 const groupP = async (seam) => {
   const direct = (args, env) =>
     spawnSync(TRACKER, args, {
+      windowsHide: true,
       timeout: 30000,
       env: env ?? process.env,
       encoding: "buffer",
@@ -922,7 +1058,7 @@ const groupP = async (seam) => {
             `${LOCATOR_PREFIX}0x${value.toString(16)}`,
             ...trackerRole(newStopFile()),
           ],
-          { encoding: "utf8", timeout: 30000 },
+          { windowsHide: true, encoding: "utf8", timeout: 30000 },
         );
         runs += 1;
         const v = verdictOf(forged.stdout);
@@ -933,6 +1069,7 @@ const groupP = async (seam) => {
         verdicts.add(v[1]);
       }
       const envOnly = spawnSync(SMOKE, trackerRole(newStopFile()), {
+        windowsHide: true,
         encoding: "utf8",
         timeout: 30000,
         env: { ...process.env, LVK_CONTAINED_ADMISSION: "0x4" },
@@ -1146,7 +1283,7 @@ const groupB = async () => {
         await waitFor(
           () =>
             seamBinding.inspect(native).admissionHandleCount === 1 &&
-            seamBinding.inspect(native).outerActive >= 3,
+            seamBinding.inspect(native).outerMembers === EXPECTED_MEMBERS,
           15000,
         ),
         "admitted: capability consumed with tracker, helper, probe alive",
@@ -1289,6 +1426,7 @@ try {
   await groupS();
   await groupN();
   const { seam } = await groupA();
+  await groupW(seam);
   await groupP(seam);
   if (bindingOnly) {
     record("B", "B session and manager", "not-run", "--binding-only");
