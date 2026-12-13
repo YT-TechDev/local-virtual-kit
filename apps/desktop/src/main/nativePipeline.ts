@@ -1,8 +1,17 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import nodeProcess from 'node:process'
 import { createInterface, type Interface as RlInterface } from 'node:readline'
+import type { Readable } from 'node:stream'
+// E6-QW-B3: type-only. The contained route's module is never bundled into the
+// production main process at AL-0; a launcher is injected only by its tests.
+import type {
+  ContainedAdmissionStage,
+  ContainedTrackerLauncher,
+  ContainedTrackerLaunchPlan,
+  ContainedTrackerProcess
+} from './containedTrackerSession'
 import type {
   LvkRuntimeStatus,
   MotionBridgeStatus,
@@ -35,7 +44,37 @@ const PREVIOUS_TRACKER_UNRESOLVED_ERROR =
   'The previous native tracker has not confirmed its exit yet. Stop the pipeline if it is still active, wait for the tracker to exit, then start again.'
 const TRACKER_EXIT_UNCONFIRMED_MESSAGE =
   'Native MotionFrame pipeline stopped, but the native tracker has not confirmed its exit yet. A new start waits for that exit.'
+// E6-QW-B3 (AL-0): fixed texts of the dormant contained tracker route. The
+// only interpolated value is a fixed admission stage label.
+const CONTAINED_ROUTE_UNAVAILABLE_ERROR =
+  'The contained native tracker route is not available in this build.'
+const CONTAINED_LAUNCH_REFUSED_ERROR =
+  'The contained native tracker launch was refused; nothing was started without containment.'
+const CONTAINED_STARTING_MESSAGE = 'Starting contained native MotionFrame pipeline.'
+const CONTAINED_RUNNING_MESSAGE = `Contained native pipeline started. Open ${PREVIEW_NATIVE_URL} to preview native MotionFrames.`
+const CONTAINED_TRACKER_EXIT_MESSAGE =
+  'Native tracker stopped unexpectedly. Its contained session is released only after its exit and Job drain are confirmed.'
 const MAX_STATUS_MESSAGE_LENGTH = 360
+
+// The narrow tracker-session shape this manager drives: a spawn() child
+// (legacy routes) or a ContainedTrackerProcess (E6-QW-B3). For a contained
+// session, 'exit' and a non-null exitCode/signalCode mean released ownership
+// (confirmed tracker exit and confirmed outer Job drain), never the tracker's
+// exit alone.
+interface TrackerProcessHandle {
+  readonly stdout: Readable
+  readonly stderr: Readable
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  kill(signal?: NodeJS.Signals | number): boolean
+  on(event: 'error', listener: (error: Error) => void): this
+  on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
+  removeListener(
+    event: 'exit',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void
+  ): this
+}
 const DEFAULT_CAMERA_FPS = 60
 const DEFAULT_CAMERA_WIDTH = 640
 const DEFAULT_CAMERA_HEIGHT = 480
@@ -369,7 +408,7 @@ function isActiveStatus(status: NativeTrackerStatus | MotionBridgeStatus): boole
   return status === 'starting' || status === 'running' || status === 'stopping'
 }
 
-function hasExited(processRef: ChildProcessWithoutNullStreams): boolean {
+function hasExited(processRef: TrackerProcessHandle): boolean {
   return processRef.exitCode !== null || processRef.signalCode !== null
 }
 
@@ -501,20 +540,17 @@ export async function queryNativeRuntimeCapabilities(): Promise<NativeRuntimeCap
 
 export class NativePipelineManager {
   private status = createInitialStatus()
-  private trackerProcess: ChildProcessWithoutNullStreams | null = null
+  private trackerProcess: TrackerProcessHandle | null = null
   // P3b-F01: trackers retired by a stop or quit without a confirmed exit (the
   // force-kill timeout only requests SIGKILL). Each stays owned until its own
   // 'exit', and no new start may begin before then, so this holds at most one.
-  private readonly unresolvedTrackerProcesses = new Set<ChildProcessWithoutNullStreams>()
+  private readonly unresolvedTrackerProcesses = new Set<TrackerProcessHandle>()
   // P3b-R1-F01: the one termination sequence of each tracker (SIGTERM, then
   // SIGKILL after FORCE_KILL_TIMEOUT_MS). A later stop of the same tracker,
   // for example after a bridge failure, joins it; a sequence that already
   // escalated is never restarted. Weakly held, so nothing is retained after
   // the tracker itself is released.
-  private readonly trackerTerminations = new WeakMap<
-    ChildProcessWithoutNullStreams,
-    Promise<void>
-  >()
+  private readonly trackerTerminations = new WeakMap<TrackerProcessHandle, Promise<void>>()
   private trackerStdoutReader: TrackerStdoutReader | null = null
   private trackerStderrReader: RlInterface | null = null
   private isStopping = false
@@ -532,6 +568,17 @@ export class NativePipelineManager {
   // current pipeline lifetime. Reset on every new pipeline start; never
   // persisted, never containing raw stderr outside the fixed matched forms.
   private helperSessionDiagnostics: string[] = []
+  // E6-QW-B3 (AL-0): the launcher of the dormant contained tracker route.
+  // index.ts passes none, so production has no contained route.
+  private readonly containedTrackerLauncher: ContainedTrackerLauncher | null
+  // E6-QW-B3-R1: retires the current contained run's output with the run, so
+  // its bounded adapter buffers drain and discard instead of holding the
+  // tracker's writes.
+  private retireContainedOutput: (() => void) | null = null
+
+  constructor(options: { containedTrackerLauncher?: ContainedTrackerLauncher } = {}) {
+    this.containedTrackerLauncher = options.containedTrackerLauncher ?? null
+  }
 
   getStatus(): LvkRuntimeStatus {
     return { ...this.status }
@@ -864,6 +911,190 @@ export class NativePipelineManager {
     this.stopBridgeSession(bridgeGeneration)
   }
 
+  // E6-QW-B3 (AL-0): the dormant contained tracker route. It has no IPC,
+  // renderer, preload, settings, or environment entry, and without an
+  // injected launcher (production) it always refuses. A refused contained
+  // launch never falls back to spawn(). Stop, quit, bounded stdout framing,
+  // stderr diagnostics, and bridge retirement are the legacy ones.
+  startContainedTracker(plan: ContainedTrackerLaunchPlan): LvkRuntimeStatus {
+    if (
+      isActiveStatus(this.status.nativeTrackerStatus) ||
+      isActiveStatus(this.status.motionBridgeStatus)
+    ) {
+      return this.getStatus()
+    }
+
+    if (this.ownsUnresolvedResources()) {
+      this.status = { ...this.status, lastError: PREVIOUS_TRACKER_UNRESOLVED_ERROR }
+      return this.getStatus()
+    }
+
+    const launcher = this.containedTrackerLauncher
+    if (launcher === null) {
+      this.status = {
+        ...this.status,
+        nativeTrackerStatus: 'error',
+        motionBridgeStatus: 'not_started',
+        startupWarning: 'none',
+        lastError: CONTAINED_ROUTE_UNAVAILABLE_ERROR
+      }
+      return this.getStatus()
+    }
+
+    // Created suspended, exact membership verified, not yet running.
+    const preparation = launcher.prepare(plan)
+    if (preparation.kind === 'refused') {
+      if (preparation.process !== null) {
+        this.retainContainedUntilReleased(preparation.process)
+      }
+      this.status = {
+        ...this.status,
+        nativeTrackerStatus: 'error',
+        motionBridgeStatus: 'not_started',
+        startupWarning: 'none',
+        lastError: this.containedRefusalError(preparation.stage)
+      }
+      return this.getStatus()
+    }
+
+    const trackerProcess = preparation.process
+    const generation = this.beginRun()
+    this.isStopping = false
+    this.helperSessionDiagnostics = []
+    this.status = {
+      ...createInitialStatus(),
+      nativeTrackerStatus: 'starting',
+      motionBridgeStatus: 'starting',
+      lastMessage: CONTAINED_STARTING_MESSAGE
+    }
+
+    try {
+      startMotionBridgeServer((error) => {
+        if (!this.isStopping && this.currentRunGeneration === generation) {
+          this.clearNoFrameStartupTimer()
+          this.status = {
+            ...this.status,
+            motionBridgeStatus: 'error',
+            startupWarning: 'none',
+            lastError: `Motion bridge server error: ${truncateStatusMessage(error.message)}`
+          }
+          this.trackerStdoutReader?.close()
+          this.trackerStdoutReader = null
+          void this.terminateProcess(this.trackerProcess)
+          this.stopBridgeSession(generation)
+        }
+      })
+
+      // Generation ownership and every observer are committed before the
+      // tracker runs; resume() is the only call that lets it run.
+      this.trackerProcess = trackerProcess
+      this.retireContainedOutput = () => trackerProcess.retireOutput()
+      this.attachProcessHandlers('tracker', trackerProcess, generation)
+      this.attachContainedTrackerHandlers(trackerProcess)
+
+      this.trackerStderrReader = createInterface({
+        input: trackerProcess.stderr,
+        crlfDelay: Infinity,
+        terminal: false
+      })
+      this.trackerStderrReader.on('line', (line: string) => {
+        if (this.currentRunGeneration === generation) {
+          this.handleTrackerStderrLine(line)
+        }
+      })
+
+      this.trackerStdoutReader = createTrackerStdoutReader(trackerProcess.stdout, (line) => {
+        if (publishMotionFrameLine(line)) {
+          this.handleValidMotionFrameReceived()
+        }
+      })
+
+      if (!trackerProcess.resume()) {
+        // Terminated unresumed by the adapter; owned until its confirmed end.
+        this.trackerProcess = null
+        this.retainContainedUntilReleased(trackerProcess)
+        this.retireCurrentRun()
+        this.stopBridgeSession(generation)
+        this.status = {
+          ...this.status,
+          nativeTrackerStatus: 'error',
+          motionBridgeStatus: 'exited',
+          startupWarning: 'none',
+          lastError: this.containedRefusalError(trackerProcess.refusalStage ?? 'adapter-error')
+        }
+        return this.getStatus()
+      }
+
+      this.armNoFrameStartupTimer()
+      this.status = {
+        ...this.status,
+        nativeTrackerStatus: 'running',
+        motionBridgeStatus: 'running',
+        lastMessage: CONTAINED_RUNNING_MESSAGE
+      }
+    } catch (error) {
+      this.clearNoFrameStartupTimer()
+      this.status = {
+        ...this.status,
+        nativeTrackerStatus: 'error',
+        motionBridgeStatus: 'error',
+        startupWarning: 'none',
+        lastError: error instanceof Error ? error.message : 'Failed to start native pipeline.'
+      }
+      if (this.trackerProcess !== trackerProcess) {
+        // Never committed: stop it unresumed and keep it until its end.
+        trackerProcess.retireOutput()
+        trackerProcess.kill('SIGTERM')
+        this.retainContainedUntilReleased(trackerProcess)
+      }
+      this.retireCurrentRun()
+      this.stopBridgeSession(generation)
+      void this.stop()
+    }
+
+    return this.getStatus()
+  }
+
+  private containedRefusalError(stage: ContainedAdmissionStage): string {
+    return `${CONTAINED_LAUNCH_REFUSED_ERROR} (stage=${stage})`
+  }
+
+  // A contained session that is not (or no longer) the current tracker stays
+  // owned until its confirmed release ('exit'), which alone ends retention.
+  private retainContainedUntilReleased(trackerProcess: ContainedTrackerProcess): void {
+    if (trackerProcess.released) {
+      return
+    }
+    this.unresolvedTrackerProcesses.add(trackerProcess)
+    trackerProcess.once('exit', () => {
+      this.unresolvedTrackerProcesses.delete(trackerProcess)
+    })
+  }
+
+  // The exact tracker's exit is reported before release. It retires the run
+  // and its bridge like an unexpected legacy exit, but ownership moves to the
+  // unresolved set until the session's confirmed release.
+  private attachContainedTrackerHandlers(trackerProcess: ContainedTrackerProcess): void {
+    trackerProcess.on('tracker-exit', (code: number) => {
+      if (this.trackerProcess !== trackerProcess) {
+        return
+      }
+      this.trackerProcess = null
+      this.unresolvedTrackerProcesses.add(trackerProcess)
+      this.clearNoFrameStartupTimer()
+      if (!this.isStopping) {
+        this.status = {
+          ...this.status,
+          nativeTrackerStatus: code === 0 ? 'exited' : 'error',
+          startupWarning: 'none',
+          lastError: `Native tracker stopped unexpectedly (code ${code}): check stderr output or rebuild and retry.`
+        }
+        this.terminateBridgeAfterTrackerExit()
+        this.status = { ...this.status, lastMessage: CONTAINED_TRACKER_EXIT_MESSAGE }
+      }
+    })
+  }
+
   // The body of the single owning stop. It owns exactly the tracker and the
   // bridge session it captures here; it never clears or stops anything that
   // replaced them.
@@ -929,6 +1160,9 @@ export class NativePipelineManager {
     this.trackerStdoutReader = null
     this.trackerStderrReader?.close()
     this.trackerStderrReader = null
+    const retireContainedOutput = this.retireContainedOutput
+    this.retireContainedOutput = null
+    retireContainedOutput?.()
   }
 
   // Stops the bridge session started by `generation`, and only that one.
@@ -944,7 +1178,7 @@ export class NativePipelineManager {
 
   // Keeps ownership of a retired tracker whose exit is not confirmed. Returns
   // true when it is retained.
-  private retainIfUnresolved(childProcess: ChildProcessWithoutNullStreams | null): boolean {
+  private retainIfUnresolved(childProcess: TrackerProcessHandle | null): boolean {
     if (!childProcess || hasExited(childProcess)) {
       return false
     }
@@ -955,10 +1189,7 @@ export class NativePipelineManager {
 
   // True only for the tracker spawned by the current run and still owned by
   // this manager: identity, not status, decides.
-  private ownsCurrentTracker(
-    generation: number,
-    childProcess: ChildProcessWithoutNullStreams
-  ): boolean {
+  private ownsCurrentTracker(generation: number, childProcess: TrackerProcessHandle): boolean {
     return this.currentRunGeneration === generation && this.trackerProcess === childProcess
   }
 
@@ -974,7 +1205,7 @@ export class NativePipelineManager {
 
   private attachProcessHandlers(
     kind: 'tracker',
-    childProcess: ChildProcessWithoutNullStreams,
+    childProcess: TrackerProcessHandle,
     generation: number
   ): void {
     // tracker stdout is consumed by the bounded TB-1 reader created in start()
@@ -1121,9 +1352,7 @@ export class NativePipelineManager {
     }
   }
 
-  private async terminateProcess(
-    childProcess: ChildProcessWithoutNullStreams | null
-  ): Promise<void> {
+  private async terminateProcess(childProcess: TrackerProcessHandle | null): Promise<void> {
     if (!childProcess || hasExited(childProcess)) {
       return
     }
@@ -1158,7 +1387,7 @@ export class NativePipelineManager {
   }
 
   private killProcess(
-    childProcess: ChildProcessWithoutNullStreams | null,
+    childProcess: TrackerProcessHandle | null,
     signal: NodeJS.Signals = 'SIGKILL'
   ): void {
     if (!childProcess || hasExited(childProcess)) {
