@@ -1,4 +1,5 @@
 #include "camera_source.h"
+#include "contained_tracker_admission.h"
 #include "containment_setup.h"
 #include "face_detector.h"
 #include "frame_preprocessor.h"
@@ -1115,16 +1116,21 @@ int main(int argc, char *argv[]) {
   // fixed diagnostic and exits 1 here: no option is interpreted further, and
   // no helper, camera, or MotionFrame exists. Without the flag this block is
   // skipped and the existing startup below is unchanged.
+  // E6-QW-B4: for a qualified host only, the private admission capability of
+  // the external owner is a third mandatory condition, consumed (and its
+  // locator removed) before E0d prepares the inner Job
+  // (contained_tracker_admission.h).
   if (requestsDevMultiRegion(argc, argv)) {
-    const lvk::tracker::ContainmentDecision decision =
-        lvk::tracker::establishContainmentDecision(
-            lvk::tracker::ContainmentStartupRequest::MultiRegion,
-            lvk::tracker::multiRegionQualificationForHost());
-    if (decision.kind() != lvk::tracker::ContainmentDecisionKind::Contained) {
+    std::vector<char *> arguments(argv, argv + argc);
+    const lvk::tracker::MultiRegionStartupGate gate =
+        lvk::tracker::establishAdmittedMultiRegionDecision(
+            lvk::tracker::multiRegionQualificationForHost(), arguments);
+    if (!gate.decision.has_value()) {
       std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\n";
       return lvk::tracker::kContainmentStartupAbortExitCode;
     }
-    return runDevMultiRegion(argc, argv, decision);
+    return runDevMultiRegion(static_cast<int>(arguments.size()),
+                             arguments.data(), *gate.decision);
   }
 
   if (argc == 2 &&
