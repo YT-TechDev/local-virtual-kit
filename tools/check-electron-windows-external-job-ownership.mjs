@@ -249,10 +249,17 @@ const untilReleased = async (b, session) => {
   return false;
 };
 const waitClosed = async (b, session) => {
-  for (let i = 0; i < 300; i += 1) { const f = b.inspect(session); if (!f.eventsOpen && f.activeObservers === 0) return f; await sleep(10); }
+  for (let i = 0; i < 300; i += 1) { const f = b.inspect(session); if (f.eventReferences === 0 && f.eventsFinalized && f.activeObservers === 0) return f; await sleep(10); }
   return b.inspect(session);
 };
-if (!isMainThread) {
+if (!isMainThread && workerData.register) {
+  // Arrive at the barrier, then register at the same time as the others.
+  Atomics.add(workerData.barrier, 0, 1);
+  while (Atomics.load(workerData.barrier, 0) < workerData.workers) Atomics.wait(workerData.barrier, 0, Atomics.load(workerData.barrier, 0), 5);
+  const first = load(workerData.adapter);
+  const again = load(workerData.adapter);
+  parentPort.postMessage({ flavor: first.flavor, again: again.flavor });
+} else if (!isMainThread) {
   const b = load(workerData.adapter);
   const a = floodSession(b, workerData.fixture);
   setTimeout(() => parentPort.postMessage({ pid: a.pid, prepared: a.prepared }), 500);
@@ -272,7 +279,7 @@ if (!isMainThread) {
       if (mode === "release") { drain(b, session, 0); drain(b, session, 1); b.resume(session); }
       const released = await untilReleased(b, session);
       const facts = await waitClosed(b, session);
-      report({ stage: a.stage, childCreated: a.childCreated, released, lines, eventsOpen: facts.eventsOpen, activeObservers: facts.activeObservers, violations: b.testSeamLifetimeViolations() });
+      report({ stage: a.stage, childCreated: a.childCreated, released, lines, eventReferences: facts.eventReferences, eventsFinalized: facts.eventsFinalized, activeObservers: facts.activeObservers, violations: b.testSeamLifetimeViolations() });
       return; // nothing else keeps the loop alive: the process must exit by itself
     }
     if (mode === "exit-active") {
@@ -281,6 +288,40 @@ if (!isMainThread) {
       const exact = b.testSeamOpenExact(a.pid);
       report({ pid: a.pid, creation: exact && exact.creationTime, prepared: a.prepared, buffered: b.inspect(a.session).stdoutBuffered });
       process.stdin.once("data", () => process.exit(0));
+      return;
+    }
+    if (mode === "concurrent-registration") {
+      // Observers of a running session stay active while 8 workers register
+      // the module at the same instant (a shared barrier), twice each.
+      const total = 30000;
+      let text = ""; let ended = false; let session = null;
+      const a = b.createSession(plan(fixture, "count", [String(total)]), (kind) => {
+        if (kind === "stdout-readable") { for (;;) { const c = b.readOutput(session, 0, 65536); if (c === false) break; if (c === null) { ended = true; break; } text += c.toString(); } }
+        else if (kind === "stderr-readable") drain(b, session, 1);
+      });
+      session = a.session;
+      drain(b, session, 0); drain(b, session, 1);
+      b.resume(session);
+      const workers = 8;
+      const barrier = new Int32Array(new SharedArrayBuffer(4));
+      const results = await Promise.all(Array.from({ length: workers }, () => new Promise((resolve) => {
+        const w = new Worker(__filename, { workerData: { adapter, register: true, barrier, workers } });
+        w.once("message", (m) => { resolve(m); w.terminate(); });
+        w.once("error", (e) => resolve({ error: String(e && e.message || e) }));
+      })));
+      for (let i = 0; i < 1000 && !ended; i += 1) await sleep(10);
+      const released = await untilReleased(b, session);
+      const facts = await waitClosed(b, session);
+      const lines = text.split("\n"); lines.pop();
+      const pad = "y".repeat(100);
+      const exact = lines.length === total && lines.every((line, i) => line === "count:" + i + ":" + pad);
+      report({
+        prepared: a.prepared, workers: results.length,
+        workerFlavors: results.every((m) => m.flavor === "test-seam" && m.again === "test-seam"),
+        workerErrors: results.filter((m) => m.error).length,
+        exact, released, eventReferences: facts.eventReferences, eventsFinalized: facts.eventsFinalized,
+        resolutions: b.testSeamNapiResolutions(), violations: b.testSeamLifetimeViolations(),
+      });
       return;
     }
     if (mode === "worker-terminate") {
@@ -882,7 +923,9 @@ const groupA = async () => {
       assert(end.released, "released");
       const held = seam.inspect(admission.session);
       assert(
-        held.activeObservers >= 1 && held.eventsOpen,
+        held.activeObservers >= 1 &&
+          held.eventReferences >= 1 &&
+          !held.eventsFinalized,
         "the parked reader and its event reference remain until retirement",
       );
       seam.retireOutput(admission.session);
@@ -890,7 +933,10 @@ const groupA = async () => {
         await waitFor(() => {
           const f = seam.inspect(admission.session);
           return (
-            f.activeObservers === 0 && !f.eventsOpen && f.stdoutBuffered === 0
+            f.activeObservers === 0 &&
+            f.eventReferences === 0 &&
+            f.eventsFinalized &&
+            f.stdoutBuffered === 0
           );
         }, 3000),
         "retirement drains to EOF, observers finish, event reference ends",
@@ -943,7 +989,11 @@ const groupA = async () => {
       assert(
         await waitFor(() => {
           const f = seam.inspect(admission.session);
-          return f.activeObservers === 0 && !f.eventsOpen;
+          return (
+            f.activeObservers === 0 &&
+            f.eventReferences === 0 &&
+            f.eventsFinalized
+          );
         }, 3000),
         "observers finish, event reference ends",
       );
@@ -1031,7 +1081,9 @@ const groupA = async () => {
       assert(!r.error, `error: ${r.error}`);
       assert(r.released && r.lines === 2000, "released with all output");
       assert(
-        r.eventsOpen === false && r.activeObservers === 0,
+        r.eventReferences === 0 &&
+          r.eventsFinalized === true &&
+          r.activeObservers === 0,
         "observers finished and reference ended",
       );
       assert(r.violations === 0, `child lifetime violations ${r.violations}`);
@@ -1056,7 +1108,9 @@ const groupA = async () => {
         `stage=${r.stage}`,
       );
       assert(
-        r.eventsOpen === false && r.activeObservers === 0,
+        r.eventReferences === 0 &&
+          r.eventsFinalized === true &&
+          r.activeObservers === 0,
         "started observers finished and the reference ended",
       );
       assert(r.violations === 0, `violations ${r.violations}`);
@@ -1082,18 +1136,38 @@ const groupA = async () => {
         probe.first === "closing" && probe.second === "skipped",
         `first=${probe.first} second=${probe.second}`,
       );
-      assert(seam.inspect(admission.session).eventsOpen === false, "ended");
+      assert(
+        await waitFor(
+          () => seam.inspect(admission.session).eventsFinalized,
+          2000,
+        ),
+        "the closing function is finalized",
+      );
+      const whileHeld = seam.inspect(admission.session);
+      assert(
+        whileHeld.activeObservers === 3 && whileHeld.eventReferences === 3,
+        "finalized while every observer still holds its reference",
+      );
+      // The observers now end (exit notification, EOF, observers-done) after
+      // the function is gone: they must neither call nor release it.
       seam.terminateTracker(admission.session, 1);
       assert(
         (await seam.confirmEnd(admission.session, 2000, 2000)).released,
         "released without notifications",
       );
+      assert(
+        await waitFor(() => {
+          const f = seam.inspect(admission.session);
+          return f.activeObservers === 0 && f.eventReferences === 0;
+        }, 3000),
+        "observers ended and dropped their references",
+      );
       await sleep(200);
       assert(
         seam.testSeamLifetimeViolations() === before,
-        "no call after the reference ended",
+        "no call or release after the function closed",
       );
-      return "first call napi_closing, second call skipped, release confirmed, violations=0";
+      return "probe call napi_closing then skipped; finalized with 3 observer references held; observers shut down without touching it; violations=0";
     },
   );
 
@@ -1130,6 +1204,34 @@ const groupA = async () => {
       assert(r.violations === 0, `violations ${r.violations}`);
       assert(run.code === 0 && run.signal === null, `exit ${run.code}`);
       return "worker terminated: no crash, tracker ended, violations=0, owner exited on its own";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A24 concurrent module registration with active observers",
+    async () => {
+      const run = await runLifetime("concurrent-registration");
+      const r = run.report ?? {};
+      assert(!r.error, `error: ${r.error}`);
+      assert(r.prepared, "session admitted");
+      assert(
+        r.workers === 8 && r.workerErrors === 0 && r.workerFlavors,
+        "8 workers registered twice each",
+      );
+      assert(r.resolutions === 1, `table resolved ${r.resolutions} times`);
+      assert(r.exact && r.released, "the active session's stream is exact");
+      assert(
+        r.eventReferences === 0 && r.eventsFinalized,
+        "observers released their references",
+      );
+      assert(r.violations === 0, `violations ${r.violations}`);
+      assert(run.code === 0 && run.signal === null, `exit ${run.code}`);
+      assert(
+        seam.testSeamNapiResolutions() === 1,
+        "resolved once in this process too",
+      );
+      return "16 concurrent registrations during an active session: table resolved once, stream exact, released, references 0, violations=0";
     },
   );
 
@@ -1834,7 +1936,11 @@ const groupB = async (profile) => {
       assert(
         await waitFor(() => {
           const f = tracker.inspect();
-          return f.activeObservers === 0 && !f.eventsOpen;
+          return (
+            f.activeObservers === 0 &&
+            f.eventReferences === 0 &&
+            f.eventsFinalized
+          );
         }, 3000),
         "observers finished, event reference ended",
       );

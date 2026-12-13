@@ -74,7 +74,8 @@ export interface NativeSessionFacts {
   trackerInOuter?: boolean
   outerActive?: number
   outerTotal?: number
-  eventsOpen?: boolean
+  eventReferences?: number
+  eventsFinalized?: boolean
   activeObservers?: number
   outputRetired?: boolean
   outputCapacity?: number
