@@ -107,7 +107,8 @@ struct OwnerConfig {
   bool killOnClose = true;
   std::string verifyFault = "none";   // none | not-member | query-failure
   std::string resolveFault = "none";  // none | termination-unconfirmed |
-                                      // drain-unconfirmed
+                                      // drain-unconfirmed |
+                                      // helper-termination-unconfirmed
 };
 
 std::string trackerArguments(const std::string& kind) {
@@ -553,6 +554,9 @@ void ownerStop(const OwnerConfig& config, OwnerState& state) {
 }
 
 // "reap": after the tracker was terminated externally; nothing is killed.
+// A drained end is resolved only when the retained helper handle (if any)
+// also confirms its exact termination. An undrained end stays
+// drain-unconfirmed (a live survivor is never waited out here).
 void ownerReap(const OwnerConfig& config, OwnerState& state) {
   const bool trackerExited =
       confirmExit(config.resolveFault, state.tracker.process, kOwnerWaitMs);
@@ -561,11 +565,27 @@ void ownerReap(const OwnerConfig& config, OwnerState& state) {
                                     kSurvivorCheckMs, active);
   const bool helperAlive = state.helper != nullptr &&
                            WaitForSingleObject(state.helper, 0) == WAIT_TIMEOUT;
-  settle(state, trackerExited, drained);
+  // Test-only fault: only the retained helper's confirmation fails.
+  const std::string helperFault =
+      config.resolveFault == "helper-termination-unconfirmed"
+          ? "termination-unconfirmed"
+          : config.resolveFault;
+  std::string helperConfirmation = "none";
+  bool helperExited = true;
+  if (state.helper != nullptr) {
+    if (drained) {
+      helperExited = confirmExit(helperFault, state.helper, kOwnerWaitMs);
+      helperConfirmation = helperExited ? "confirmed" : "unconfirmed";
+    } else {
+      helperConfirmation = "not-checked";
+    }
+  }
+  settle(state, trackerExited && helperExited, drained);
   parentLine(std::string("owner-reap tracker-exited=") + yesNo(trackerExited) +
              " drain=" + (drained ? "confirmed" : "unconfirmed") +
              " outer-active=" + std::to_string(active) +
              " helper-alive=" + yesNo(helperAlive) +
+             " helper-termination=" + helperConfirmation +
              " resolved=" + yesNo(state.resolved) + " reason=" + state.reason);
 }
 
@@ -1141,6 +1161,7 @@ void scenarioTrackerKillInner() {
                fieldValue(reap, "tracker-exited") == "yes" &&
                fieldValue(reap, "drain") == "confirmed" &&
                fieldValue(reap, "outer-active") == "0" &&
+               fieldValue(reap, "helper-termination") == "confirmed" &&
                fieldValue(reap, "resolved") == "yes",
            tag + ": the owner confirms exit and drain");
     sendCommand(owner, "close");
@@ -1153,6 +1174,60 @@ void scenarioTrackerKillInner() {
            " drain=" + fieldValue(reap, "drain") +
            " host-empty=" + hostState(hostJob));
   }
+  finishHost(hostJob, tag, &v, 1);
+  closeParent(owner);
+}
+
+// R2 (F01): tracker exit and drain are confirmed, but the retained helper
+// handle's exact termination confirmation fails. The end stays unresolved
+// and restart is refused.
+void scenarioReapHelperUnconfirmed() {
+  const std::string tag = "r4-reap-helper-termination-unconfirmed";
+  HANDLE hostJob = createHostJob({});
+  OwnedParent owner;
+  SessionView v;
+  const bool launched = launchParent(
+      hostJob,
+      ownerArgs("blocking", true, "none", "helper-termination-unconfirmed"),
+      nullptr, owner);
+  expect(launched, tag + ": the owner starts");
+  if (launched && readAdmitted(owner, hostJob, tag, {}, v)) {
+    const auto deadline = containmentDeadlineFromNow();
+    TerminateProcess(v.tracker, 9);
+    const bool trackerGone = waitUntilDeadline(v.tracker, deadline);
+    const bool helperGone = waitUntilDeadline(v.helper, deadline);
+    expect(trackerGone && helperGone,
+           tag + ": the driver's exact handles see tracker and helper gone");
+    sendCommand(owner, "reap");
+    std::string reap;
+    expect(awaitParentLine(owner, "owner-reap", reap) &&
+               fieldValue(reap, "tracker-exited") == "yes" &&
+               fieldValue(reap, "drain") == "confirmed" &&
+               fieldValue(reap, "outer-active") == "0" &&
+               fieldValue(reap, "helper-termination") == "unconfirmed" &&
+               fieldValue(reap, "resolved") == "no" &&
+               fieldValue(reap, "reason") == "termination-unconfirmed",
+           tag + ": a drained end without confirmed helper termination is "
+                 "not resolved");
+    const long long totalBefore = jobTotalProcesses(hostJob);
+    sendCommand(owner, "restart");
+    std::string refused;
+    expect(awaitParentLine(owner, "owner-restart", refused) &&
+               fieldValue(refused, "result") == "refused" &&
+               fieldValue(refused, "reason") == "termination-unconfirmed",
+           tag + ": restart is refused");
+    expect(jobTotalProcesses(hostJob) == totalBefore,
+           tag + ": a refused restart creates no process");
+    report("b2r1 " + tag + " drain=" + fieldValue(reap, "drain") +
+           " helper-termination=" + fieldValue(reap, "helper-termination") +
+           " end-resolved=" + fieldValue(reap, "resolved") +
+           " restart=" + fieldValue(refused, "result") +
+           " reason=" + fieldValue(refused, "reason"));
+  }
+  sendCommand(owner, "close");
+  expect(WaitForSingleObject(owner.process, kParentExitTimeoutMs) ==
+             WAIT_OBJECT_0,
+         tag + ": the owner exits");
   finishHost(hostJob, tag, &v, 1);
   closeParent(owner);
 }
@@ -1378,6 +1453,7 @@ void caseExternalOwner() {
   scenarioUnconfirmedEnd("drain-unconfirmed");
   scenarioRefusedThenRestart("termination-unconfirmed");
   scenarioRefusedThenRestart("none");
+  scenarioReapHelperUnconfirmed();
 }
 
 // Returns false when the job-free profile cannot be established here.
