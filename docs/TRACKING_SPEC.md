@@ -1479,6 +1479,59 @@ Daily CI runs `--case external-owner --iterations 3` on its Windows Server runne
 ### 20.8 Not established here
 
 - Actual camera, MediaPipe, OBS, Electron GUI, and hardware: not exercised.
-- E6-QW-B2-R1: a job-free owner profile, a Windows 11 25H2 client (build 26200), a production (Electron or other) owner, and R-D2-1 resolution: not established.
+- E6-QW-B2-R1: a job-free owner profile, a Windows 11 25H2 client (build 26200), and R-D2-1 resolution: not established. The Electron owner adapter exists dormant at AL-0 (section 20.9); its own gaps are listed there.
 - A Windows 11 25H2 client (build 26200), the Windows 11 24H2 rejection, and the minimum-client manifest and compat probes: NOT RUN. Activation qualification is BLOCKED.
 - R-D2-1 (OD-D11 Option C) remains an owner decision. OD-E0b-R2-C-01 is unchanged (AL-0 only). AL-1 requires a separate owner decision.
+
+### 20.9 E6-QW-B3: Electron external Job owner adapter (AL-0)
+
+Status: AL-0, dormant. The Electron main process can own the outer Job of section 20.7 through a small Windows Node-API adapter, and `NativePipelineManager` can drive such a contained session. Nothing activates it: there is no production caller, no IPC/preload/renderer/settings/environment entry, and no fallback from a refused contained launch to `spawn()`. The legacy Face-only route, the capabilities probe, Native Core (inner Job, helpers, cleanup registry, `P`, EE, deadlines), OD-D11 Option C, the empty qualified-platform set, and MotionFrame v1 are unchanged. R-D2-1 is not resolved.
+
+Components:
+
+- `apps/desktop/native/windows-job-owner/` (CMake, MSVC `/W4 /WX`, static CRT): the targets `lvk_windows_job_owner` (production) and `lvk_windows_job_owner_test_seam` (the same source with `LVK_WINDOWS_JOB_OWNER_TEST_SEAM=1`). The Node-API C ABI subset is declared in `node_api_abi.h` and resolved from the host executable at load. There are no Node headers, import library, download, or dependency. Build with `pnpm build:electron-windows-job-owner`.
+- `apps/desktop/src/main/containedTrackerSession.ts`: the flavor-checked loader (`process.dlopen`; a test-seam build is never accepted as production), `ContainedTrackerProcess`, and `WindowsContainedTrackerLauncher`.
+- `nativePipeline.ts`: the narrow `TrackerProcessHandle` type, an optional constructor launcher (none in `index.ts`), and `startContainedTracker()`. The contained module is a type-only import, so the production main bundle and its require set are unchanged.
+
+Admission (`createSession` then `resume`; each refusal is a fixed stage label):
+
+1. The owner must be verified job-free: `IsProcessInJob(self, NULL)` succeeds and reports no job. Otherwise the stage is `owner-in-job` or `owner-profile-unverified`.
+2. One unnamed Job per session, created with a non-inheritable handle. Its limits are set and read back as exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and the owner is verified not to be a member.
+3. `CreateProcessW` with `CREATE_SUSPENDED`, `STARTUPINFOEXW`, `JOB_LIST {outer}`, and a `HANDLE_LIST` of exactly the three stdio child ends. The pipes are created non-inheritable, and only the child ends are made inheritable. Executable and cwd must be absolute. argv is quoted with the libuv/MSVCRT rule. The environment is either inherited (as `spawn()` does without `env`) or a sorted block with keys validated. stdout and stderr stay separate.
+4. Before the tracker runs: `IsProcessInJob(tracker, outer)` must be true and the outer process list must be exactly `{tracker}`.
+5. Observation (two reader threads and an exit waiter that deliver through one thread-safe function) exists before resume. The manager commits generation ownership, handlers, and readers between `prepare()` and `resume()`.
+6. `resume()` runs exactly once and requires a previous suspend count of 1.
+
+Any refusal after the child exists terminates it unresumed through its exact handle. Its end is then confirmed like any other, and it stays owned until then. Every API result and handle is checked.
+
+Lifecycle:
+
+- `ContainedTrackerProcess` `exit` and a non-null `exitCode`/`signalCode` mean released ownership. Release requires the exact tracker handle signaled and a successful outer accounting query reporting zero active processes. The owner retains no other process handle. The tracker's exit alone is only `tracker-exit`: the manager retires the run and its bridge and moves the session to its unresolved set.
+- `kill('SIGTERM')` terminates the exact tracker. `kill('SIGKILL')` (the manager's existing escalation after `FORCE_KILL_TIMEOUT_MS`, and quit cleanup) calls `TerminateJobObject` and keeps the Job until confirmation. A tracker exit that does not drain within 250 ms is always force-cleaned. Bounds: 1500 ms for the tracker, 2000 ms after force cleanup.
+- An unconfirmed end keeps the session, its tracker handle, and its outer Job, and refuses restart. A zero-wait observation every 1000 ms can release it later. There is no new launch and no automatic restart.
+- Waits run in Node-API async work or on owned threads, never on the main event loop.
+- Closing the last Job handle (owner death or an unreleased, garbage-collected session) is only the kernel backstop of `KILL_ON_JOB_CLOSE`.
+- No Job or process handle value reaches JavaScript. Sessions are opaque externals.
+
+Qualification (`tools/check-electron-windows-external-job-ownership.mjs`, synthetic Node.js tracker/helper fixtures, fixed-token output):
+
+| Group                                        | Cases                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A: adapter                                   | A01 load, flavors, no seam exports in production; A02 owner profile; A03 production refuses a nested owner (`owner-in-job`, no child) or admits a job-free one; A04 production refuses seam plans; A05 seam refuses a nested owner without the allowance; A06 invalid plans; A07 admission facts (flags exactly `0x2000`, no breakaway, non-inheritable, owner outside, outer = {tracker}, no output before resume, previous count 1, resume once, argv/cwd/env preserved, stdout/stderr separate, Job closed after release); A08 inherited environment; A09 `not-member` / `query-failure` refusals; A10 previous count 2 refused; A11 bounded wait off the event loop; A12 tracker exit with a surviving outer-only helper is not a release, `TerminateJobObject` ends it; A13 `termination-unconfirmed` / `drain-unconfirmed` keep ownership; A14 owner termination ends the tracker and an outer-only helper (exact handles, pid plus creation time) |
+| B: session and manager (electron-vite build) | B01 loader flavors; B02 AL-0 refusal without a launcher (no spawn, no bridge); B03 production launcher, no fallback; B04 framing, stderr, stop, release, restart; B05 crash with a surviving helper (restart refused until release); B06 unconfirmed end refuses restart until a later confirmed release; B08 stale `tracker-exit`, `exit`, and bridge error after a replacement; B09 refused admissions owned until confirmed; B10 quit cleanup                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| C: Electron main process                     | C01 `electron.exe` (not `ELECTRON_RUN_AS_NODE`) loads the production adapter, applies the profile rule, runs and releases a seam session, main-loop gap under 200 ms during a bounded native wait                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+The test seam (target-local) adds only the nested-owner allowance, the faults `not-member`, `query-failure`, `resume-count`, `termination-unconfirmed`, and `drain-unconfirmed`, and exact-handle observation (`testSeamOpenExact`, `testSeamWaitExact`, `testSeamClearFault`). Daily CI builds both targets on its Windows Server runner and runs group A (`--binding-only`) as regression only.
+
+Observations on the development host (Windows 11 Pro 10.0.26300, nested owner profile):
+
+- The production adapter refused with `owner-in-job` in Node.js, Electron-as-Node, and the Electron main process. Admitted cases used the seam allowance. No breakaway was requested.
+- After a confirmed drain, an outer-only helper's exact handle became signaled within 50 ms (not immediately). A zero active count can precede the process object's signal. Release does not depend on helper handles the owner does not hold.
+- A locally built `lvk-tracker-core` (dummy camera; not rebuilt at this change) ran admitted under the outer Job through the seam adapter and was released after a confirmed end.
+
+Not established here:
+
+- A job-free owner (the production admission path): NOT RUN locally. Every owner observed so far was nested.
+- Windows 11 25H2 client build 26200, Windows 11 24H2 rejection, and AG-Q(win) evidence. Windows Server and build 26300 results are not client qualification.
+- Packaged staging of the `.node` module (an electron-builder/packaging decision), the actual multi-region tracker, camera, MediaPipe, OBS, and an Electron GUI start through the contained route.
+- R-D2-1 resolution and AL-1. Both remain separate owner decisions.

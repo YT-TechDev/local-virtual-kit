@@ -318,3 +318,14 @@ jobs:
         run: |
           bin="$(cygpath -m "$PWD/$LVK_NATIVE_BIN")"
           timeout 600 "$bin/lvk-helper-windows-external-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --case external-owner --iterations 3
+
+      # E6-QW-B3 (AL-0): the Electron main-process external Job owner adapter
+      # (Node-API, no dependency) with synthetic fixtures, under the runner's
+      # Node.js. The runner is nested, so the production adapter must refuse
+      # (owner-in-job) and admitted cases use the test-seam build. Regression
+      # only; the session/manager and Electron groups run locally.
+      - name: Electron external Job owner adapter
+        run: |
+          cmake -S apps/desktop/native/windows-job-owner -B apps/desktop/native/windows-job-owner/build
+          cmake --build apps/desktop/native/windows-job-owner/build --config Release
+          timeout 300 node tools/check-electron-windows-external-job-ownership.mjs --binding-only
