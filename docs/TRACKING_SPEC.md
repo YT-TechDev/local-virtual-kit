@@ -956,7 +956,7 @@ Status: AL-0, dormant. E0d implements the pre-launch `ContainmentSetup` decision
 - A multi-region request is evaluated in this order. Every step that does not end in `Contained` ends in `Rejected`, with no edge to `LegacyFaceOnly` and no weaker policy:
   1. Platform: macOS (OD-15) and unsupported platforms are rejected.
   2. Qualification: the caller-supplied `platformQualified` (membership of the compiled qualified-platform set; E6-D introduces it empty, and E6-Q(p) adds p).
-  3. Prerequisite: the caller-supplied `platformPrerequisiteMet` (Windows 10 / Server 2016 or newer; on Linux, a libc identity recorded by G-L1, C-N02).
+  3. Prerequisite: the caller-supplied `platformPrerequisiteMet` (on Windows, the x64 client admission predicate of section 20.1; on Linux, a libc identity recorded by G-L1, C-N02).
   4. Capability, established by the component itself. Windows: exactly one `prepareWindowsJobContainment()` call, and `Contained` only for `Ready`. Linux: a Linux build only. The build target alone is never qualification.
 - Qualification and capability are separate. E0d evaluates neither the Windows version nor the libc identity. Both are inputs that default to false (deny), and E0d never derives them from the build target, a flag, an environment variable, a file, or a download. Refused qualification or prerequisites never create a Job Object.
 - Selection success is not launch success. It proves neither child-side `prctl` and exec on Linux nor Job membership on Windows. Each launch still runs the existing E0b / E0c-W fail-closed path.
@@ -1271,41 +1271,42 @@ The S11, WS07, CS05, PW01/PW04, region-model, Pose-envelope, and frame-bridge gu
 ### 19.5 Not established here
 
 - Real webcam / OpenCV camera loop, actual MediaPipe Pose, OBS, Electron GUI, and hardware were not exercised by E6-D qualification (synthetic helper and synthetic capture only).
-- Supported-platform activation, the G-L1 prerequisite predicate, and AG-C(p): E6-Q. The Windows 10 / Server 2016 predicate and the Windows AG-Q evidence pipeline: E6-QW-A (section 20), still AL-0.
+- Supported-platform activation, the G-L1 prerequisite predicate, and AG-C(p): E6-Q. The Windows client admission predicate and the Windows AG-Q evidence pipeline: E6-QW-A and E6-QW-B1 (section 20), still AL-0.
 - Public v2 output and renderer consumption: E7a–E7c.
 - Existing residuals (R2-R1, OD-E0b-R2-C-01, OD-E0b-R-01, G-L1 limits, R-D2-1 under OD-D11 Option C) are unchanged. The E6-D-R1 Linux READY-based classification is qualified on the CI reference libc only; G-L1 is not established beyond it, and R-D2-1 is not accepted here.
 - OD-E0b-R2-C-01 reassessment: E6-D adds ownership transitions (witness attachment, registry-confirmed witness release, and READY-failure resolution inside `start()`), so the §15.3 trigger "E5/E6 integration introduces new ownership transitions" applies. E6-D-R2 records evidence only. The reassessment and any change to the acceptance remain owner decisions; the decision text in §15.3 is unchanged.
 
-## 20. Windows activation qualification evidence (v0.16.0 E6-QW-A, AL-0)
+## 20. Windows activation qualification evidence (v0.16.0 E6-QW-A / E6-QW-B1, AL-0)
 
-Status: AL-0. `kMultiRegionQualifiedPlatforms` stays empty, so `--dev-multi-region` still writes the fixed OD-17(b) line and exits 1 on every host. E6-QW-A adds the Windows runtime prerequisite predicate, the missing integrated lifecycle cases, and the AG-Q(win) evidence pipeline. It does not activate Windows (AL-1), does not change MotionFrame, the helper protocol, the Job mechanism, or ownership, and accepts no residual risk.
+Status: AL-0. `kMultiRegionQualifiedPlatforms` stays empty, so `--dev-multi-region` still writes the fixed OD-17(b) line and exits 1 on every host. E6-QW-A adds the Windows runtime prerequisite predicate, the missing integrated lifecycle cases, and the AG-Q(win) evidence pipeline. It does not activate Windows (AL-1), does not change MotionFrame, the helper protocol, the Job mechanism, or ownership, and accepts no residual risk. E6-QW-B1 revises the prerequisite to the Windows 11 25H2 x64 client policy and validates the activation profiles from observed evidence (N01, section 20.6).
 
 ### 20.1 Windows runtime prerequisite
 
-`windows_multi_region_prerequisite.{h,cpp}` is a pure predicate over one observation of `ntdll.dll!RtlGetVersion`.
+`windows_multi_region_prerequisite.{h,cpp}` is a pure predicate over two compile-time capabilities (an x64 build, the SDK's `PROC_THREAD_ATTRIBUTE_JOB_LIST`) and one observation of `ntdll.dll!RtlGetVersion`.
 
 - Resolution: `GetModuleHandleW(L"ntdll.dll")` (the already loaded module, never loaded by name or path) and `GetProcAddress`.
 - Query: a zero-initialized `RTL_OSVERSIONINFOEXW` with `dwOSVersionInfoSize` set.
-- Decision order: SDK `PROC_THREAD_ATTRIBUTE_JOB_LIST` capability → API resolved → successful status → `VER_PLATFORM_WIN32_NT` → known product type (workstation, server, domain controller) → nonzero build → minimum.
-- Minimums, compared lexicographically on (major, minor, build): workstation (10, 0, 10240); server and domain controller (10, 0, 14393).
+- Admission: an x64 build on `VER_NT_WORKSTATION`, version exactly 10.0, build 26200 (Windows 11 25H2) or later.
+- Decision order: x64 build → SDK `PROC_THREAD_ATTRIBUTE_JOB_LIST` capability → API resolved → successful status → `VER_PLATFORM_WIN32_NT` → not a server → not a domain controller → known product type → nonzero build → exactly 10.0 → build floor. Servers and domain controllers are rejected at every build.
+- Admission is not product support. A later client build is admitted at run time, but the formally qualified product is only the configuration with recorded evidence: initially Windows 11 25H2 x64 Home / Pro, build 26200. Windows Server is a hosted CI environment, not a supported production host.
 - No marketing-name branching, no `GetVersionEx` / `VerifyVersionInfo` / manifest fallback, and no environment, file, registry, or remote override.
 
 `multiRegionQualificationForHost()` sets `platformPrerequisiteMet = platformQualified && hostRuntimePrerequisiteMet(host)`. The predicate is therefore evaluated only for a host in the compiled set. At AL-0 it is never evaluated in production and the route stays denied. Linux (G-L1) and other platforms remain unimplemented and denied. A met prerequisite is not containment evidence.
 
 `lvk-windows-prerequisite-smoke` (Windows, test seam) covers:
 
-| Case | Evidence              | Content                                                                           |
-| ---- | --------------------- | --------------------------------------------------------------------------------- |
-| P01  | synthetic vector      | the EX structure is zeroed and sized                                              |
-| P02  | synthetic vector      | missing API, failed status, not queried                                           |
-| P03  | synthetic vector      | boundary tuples around both minimums                                              |
-| P04  | synthetic vector      | unknown product types, non-NT platforms, missing SDK capability                   |
-| P05  | actual OS observation | the production entry equals the predicate of the actual observation               |
-| P06  | actual OS observation | the runner's version, build, product type, and verdict                            |
-| P07  | actual compat probe   | a child under `__COMPAT_LAYER=WIN7RTM`; its observation and verdict are recorded  |
-| P08  | actual manifest probe | embedded manifest, `supportedOS` entries, and the legacy `GetVersionExW` contrast |
+| Case | Evidence              | Content                                                                                |
+| ---- | --------------------- | -------------------------------------------------------------------------------------- |
+| P01  | synthetic vector      | the EX structure is zeroed and sized                                                   |
+| P02  | synthetic vector      | missing API, failed status, not queried                                                |
+| P03  | synthetic vector      | 26199 / 26200 / 26201, other versions, and servers and domain controllers at any build |
+| P04  | synthetic vector      | unknown product types, non-NT platforms, missing SDK capability, non-x64 build         |
+| P05  | actual OS observation | the production entry equals the predicate of the actual observation                    |
+| P06  | actual OS observation | the runner's version, build, product type, and verdict                                 |
+| P07  | actual compat probe   | a child under `__COMPAT_LAYER=WIN7RTM`; its observation and verdict are recorded       |
+| P08  | actual manifest probe | embedded manifest, `supportedOS` entries, and the legacy `GetVersionExW` contrast      |
 
-Compatibility mode: on the development host (Windows 11, 10.0.26300, workstation) the WIN7RTM child observed 6.1.7600 through `RtlGetVersion`. The predicate rejected it (`below-workstation-minimum`). `RtlGetVersion` is therefore not immune to compatibility layers, and the predicate fails closed under them. No immunity is claimed.
+Compatibility mode: on the development host (Windows 11, 10.0.26300, workstation) the WIN7RTM child observed 6.1.7600 through `RtlGetVersion`. The predicate rejected it (`unsupported-version`). `RtlGetVersion` is therefore not immune to compatibility layers, and the predicate fails closed under them. No immunity is claimed.
 
 ### 20.2 Integrated lifecycle cases
 
@@ -1357,15 +1358,15 @@ The Windows leg packs its records into a job output. The `ag-q-windows-evidence`
 It reports two states:
 
 1. AL-0 infrastructure: `VALIDATED` or `FAILED`. The job fails on `FAILED`.
-2. Full activation qualification: `QUALIFIED` or `BLOCKED`. It stays `BLOCKED` while any minimum-OS profile is NOT RUN or R-D2-1 is unresolved. Required profiles: a Windows 11 client, Windows 10 10240, Server 2016, predecessor-OS rejection, and manifest/compat probes on the minimum OSes. GitHub-hosted `windows-latest` is none of these profiles.
+2. Full activation qualification: `QUALIFIED` or `BLOCKED`. It stays `BLOCKED` while any activation requirement of section 20.6 is not PASS or R-D2-1 is unresolved. GitHub-hosted `windows-latest` is none of its profiles.
 
-Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` drives 28 synthetic vectors through the same aggregation, each rejected with its intended reason code. The activation-profile semantics (for example, verdict checks for predecessor rejection) are a skeleton until those environments exist.
+Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` drives synthetic vectors (V00–V66) through the same aggregation, each rejected with its intended reason code.
 
 ### 20.4 Checks and negative controls
 
 - `tools/check-multi-region-activation.mjs`:
   - MA-S02: the qualification evaluates the prerequisite only inside the compiled set.
-  - MA-S08: the pinned predicate, resolution, structure, minimums, seam scope, and callers.
+  - MA-S08: the pinned predicate, resolution, structure, client policy, seam scope, and callers.
   - MA-S09: the four integrated cases and their intended assertions.
   - MA-S10: AG-Q CI wiring.
 - Negative controls run on isolated copies and must be detected by their intended assertion:
@@ -1375,6 +1376,8 @@ Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-
   - MA15: missing producer job.
   - MA16: v2 or private-field leakage.
   - MP01–MP04 (runtime, prerequisite smoke): always-true predicate, below-minimum accepted, API lookup failure accepted, unknown product type accepted.
+  - MP05–MP09 (runtime, prerequisite smoke): server or domain controller above the floor accepted, newer major accepted, the floor itself rejected, non-x64 build accepted.
+  - MN01–MN06 (evaluator self-test): the N01 false positives of section 20.6.
   - MR04, MR07, MR08, MR14 (runtime, `test-53`): premature `P`, transfer as release, premature EE, hold exit.
   - AG-Q record faults: the self-test vectors.
 - Guards widened only to name the OpenCV recovery smoke target for the integrated cases: PW01/PW04, the region model, and the Pose envelope. The guard checks themselves are unchanged.
@@ -1422,8 +1425,33 @@ Negative controls added:
 - MT01 (the original malformed-row discard in pack) and MT02 (an undecodable output silently dropped by unpack): the copy's own self-test fails T02 (with T03) or T04, and nothing else.
 - AG-Q self-test V28–V30: missing golden evidence, flag-off evidence reused as golden (manifest), and differential evidence labeled as golden.
 
-### 20.6 Not established here
+### 20.6 E6-QW-B1: client activation evidence (N01)
+
+Before E6-QW-B1 the activation evaluator checked pass tokens and a numeric build range. It ignored the product type, the observed verdict, the producer's status, extra cases, and `#exit`; a non-numeric build passed the range; and an empty profile set passed vacuously. A hosted Windows Server run could therefore satisfy a client profile.
+
+| Requirement               | Profile          | Required operating system                              | Verdict                |
+| ------------------------- | ---------------- | ------------------------------------------------------ | ---------------------- |
+| ACT-WIN11-CLIENT          | `win11-client`   | Windows 11 25H2 x64 Home / Pro, exactly build 26200    | `met`                  |
+| ACT-PREDECESSOR-REJECTION | `predecessor-os` | Windows 11 24H2 x64 workstation, exactly build 26100   | `below-client-minimum` |
+| ACT-MANIFEST-COMPAT-MIN   | `win11-client`   | the same client, with an effective compatibility layer | `met`                  |
+
+A requirement is PASS only when:
+
+- the profile's own producer job succeeded, and every record comes from it and carries this candidate's SHA, tree, run, and attempt;
+- the records are exactly the expected suites, cases, evidence types, and `#exit` rows;
+- the P05–P08 observations, carried verbatim in the records, are well formed, mutually consistent, and from a successful direct `RtlGetVersion` query;
+- product type, edition, version, architecture, and verdict match the profile. Numbers are strict decimal integers, and the build is exact: 26300, or any other later build, is admitted but is not 26200 evidence.
+
+The evaluator pins these requirements independently of the manifest, so an empty, extra, or weakened declaration fails AL-0 validation. The hosted observation is pinned as a rejected Windows Server. An owner decision counts as resolved only with a reference.
+
+The producer jobs do not exist: no client runner is provisioned. Until then the three requirements are NOT RUN and activation is BLOCKED. The E6-QW-A profiles (Windows 10 10240, Server 2016, a predecessor below 10240, and the former minimum-OS probes) were never run; the manifest keeps them as deferred, NOT RUN, with reasons.
+
+Daily CI runs the prerequisite smoke and `--ag-q-self-test` as regression checks only. Evidence is collected only by the manually dispatched Native CI.
+
+Negative controls: MN01 (server as client), MN02 (verdict ignored), MN03 (producer status ignored), MN04 (unexpected case ignored), MN05 (non-decimal number accepted), MN06 (ineffective compatibility layer accepted).
+
+### 20.7 Not established here
 
 - Actual camera, MediaPipe, OBS, Electron GUI, and hardware: not exercised.
-- Windows 10 10240, Server 2016, a Windows 11 client in CI, a predecessor OS, and the minimum-OS manifest and compat probes: NOT RUN. Activation qualification is BLOCKED.
+- A Windows 11 25H2 client (build 26200), the Windows 11 24H2 rejection, and the minimum-client manifest and compat probes: NOT RUN. Activation qualification is BLOCKED.
 - R-D2-1 (OD-D11 Option C) remains an owner decision. OD-E0b-R2-C-01 is unchanged (AL-0 only). AL-1 requires a separate owner decision.

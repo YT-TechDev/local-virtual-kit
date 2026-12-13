@@ -1,23 +1,28 @@
 #pragma once
 
-// v0.16.0 Phase E / E6-QW-A (AL-0): the Windows runtime prerequisite predicate
-// for multi-region containment (Phase C-R2 platform gates: Windows 10 /
-// Windows Server 2016 or newer, the first releases with
-// PROC_THREAD_ATTRIBUTE_JOB_LIST and nested Job Objects).
+// v0.16.0 Phase E / E6-QW-A, revised by E6-QW-B1 (AL-0): the Windows runtime
+// admission predicate for multi-region containment.
 //
-// The predicate is a pure function of one observation of the documented
-// user-mode ntdll.dll!RtlGetVersion interface, resolved from the already
-// loaded system module (never loaded by path, never a manifest-dependent API
-// such as GetVersionEx, and never an environment, file, registry, or remote
-// override). It does not branch on marketing names.
+// The predicate is a pure function of two compile-time capabilities and one
+// observation of the documented user-mode ntdll.dll!RtlGetVersion interface,
+// resolved from the already loaded system module (never loaded by path, never
+// a manifest-dependent API such as GetVersionEx, and never an environment,
+// file, registry, or remote override). It does not branch on marketing names.
 //
-//   workstation (VER_NT_WORKSTATION)                minimum (10, 0, 10240)
-//   server / domain controller (VER_NT_SERVER,
-//                               VER_NT_DOMAIN_CONTROLLER) minimum (10, 0, 14393)
+// Admission (owner policy, E6-QW-B): an x64 build on a Windows 11 25H2 or
+// later client,
 //
-// Tuples are compared lexicographically. A missing API, a failed status, a
-// non-NT platform, an unknown product type, a zero build, a build without the
-// JOB_LIST SDK capability, or a version below the minimum is rejected.
+//   wProductType == VER_NT_WORKSTATION, version exactly 10.0, build >= 26200.
+//
+// Windows Server and domain controllers are rejected at every build. A
+// missing API, a failed status, a non-NT platform, an unknown product type, a
+// zero build, any other major.minor (older or newer, until it is reviewed), a
+// build without the JOB_LIST SDK capability, or a non-x64 build is rejected.
+//
+// Runtime admission is not product support. A later client build is admitted
+// by this predicate, but formally qualified product support is only the
+// configuration with recorded evidence: initially Windows 11 25H2 (build
+// 26200) x64 Home / Pro (docs/TRACKING_SPEC.md section 20).
 //
 // The prerequisite is evaluated only for a host that belongs to the compiled
 // qualified-platform set (multiRegionQualificationForHost()); at AL-0 that set
@@ -42,15 +47,17 @@ struct WindowsVersionObservation {
 
 enum class WindowsPrerequisiteVerdict : std::uint8_t {
   Met,
-  NotWindowsBuild,         // compiled for a non-Windows target
-  SdkCapabilityMissing,    // no PROC_THREAD_ATTRIBUTE_JOB_LIST in this SDK
-  ApiUnavailable,          // RtlGetVersion not resolved
-  QueryFailed,             // not queried, or a non-success status
-  NotNtPlatform,           // dwPlatformId != VER_PLATFORM_WIN32_NT
-  UnknownProductType,      // not workstation, server, or domain controller
-  ZeroBuild,               // dwBuildNumber == 0
-  BelowWorkstationMinimum, // workstation below (10, 0, 10240)
-  BelowServerMinimum,      // server / DC below (10, 0, 14393)
+  ArchitectureUnsupported,    // this binary is not an x64 Windows build
+  SdkCapabilityMissing,       // no PROC_THREAD_ATTRIBUTE_JOB_LIST in this SDK
+  ApiUnavailable,             // RtlGetVersion not resolved
+  QueryFailed,                // not queried, or a non-success status
+  NotNtPlatform,              // dwPlatformId != VER_PLATFORM_WIN32_NT
+  UnknownProductType,         // not workstation, server, or domain controller
+  ServerProduct,              // VER_NT_SERVER, at any build
+  DomainControllerProduct,    // VER_NT_DOMAIN_CONTROLLER, at any build
+  ZeroBuild,                  // dwBuildNumber == 0
+  UnsupportedVersion,         // major.minor is not exactly 10.0
+  BelowClientMinimum,         // a 10.0 workstation below build 26200
 };
 
 const char* windowsPrerequisiteVerdictLabel(
@@ -63,38 +70,29 @@ inline constexpr std::uint8_t kWindowsProductWorkstation = 1; // VER_NT_WORKSTAT
 inline constexpr std::uint8_t kWindowsProductDomainController = 2;
 inline constexpr std::uint8_t kWindowsProductServer = 3;      // VER_NT_SERVER
 
-struct WindowsVersionTuple {
-  std::uint32_t major;
-  std::uint32_t minor;
-  std::uint32_t build;
+// The admitted client line: exactly 10.0, from Windows 11 25H2 (26200).
+inline constexpr std::uint32_t kWindowsClientMajor = 10;
+inline constexpr std::uint32_t kWindowsClientMinor = 0;
+inline constexpr std::uint32_t kWindowsClientMinimumBuild = 26200;
+
+// Compile-time facts about this binary (no runtime input).
+struct WindowsBuildCapabilities {
+  bool x64 = false;         // an x64 (not ARM64EC) Windows build
+  bool sdkJobList = false;  // the SDK defines PROC_THREAD_ATTRIBUTE_JOB_LIST
 };
-inline constexpr WindowsVersionTuple kWindowsWorkstationMinimum{10, 0, 10240};
-inline constexpr WindowsVersionTuple kWindowsServerMinimum{10, 0, 14393};
+WindowsBuildCapabilities windowsBuildCapabilities() noexcept;
 
-// Lexicographic (major, minor, build) comparison.
-constexpr bool windowsVersionAtLeast(const WindowsVersionTuple& value,
-                                     const WindowsVersionTuple& minimum) {
-  return value.major != minimum.major   ? value.major > minimum.major
-         : value.minor != minimum.minor ? value.minor > minimum.minor
-                                        : value.build >= minimum.build;
-}
-
-// Pure predicate. `sdkJobListCapability` is the compile-time SDK capability
-// (windowsSdkHasJobListCapability() in production).
+// Pure predicate. Production passes windowsBuildCapabilities().
 WindowsPrerequisiteVerdict evaluateWindowsMultiRegionPrerequisite(
     const WindowsVersionObservation& observation,
-    bool sdkJobListCapability) noexcept;
-
-// True only for a Windows build whose SDK defines
-// PROC_THREAD_ATTRIBUTE_JOB_LIST (the attribute the containment launch uses).
-bool windowsSdkHasJobListCapability() noexcept;
+    const WindowsBuildCapabilities& capabilities) noexcept;
 
 // One observation of ntdll.dll!RtlGetVersion (zero-initialized
 // RTL_OSVERSIONINFOEXW with its size set). Non-Windows builds return an
 // observation with apiResolved == false.
 WindowsVersionObservation observeWindowsVersion() noexcept;
 
-// The production prerequisite: evaluate(observe(), SDK capability) == Met.
+// The production prerequisite: evaluate(observe(), build capabilities) == Met.
 // Called only for a host in the compiled qualified-platform set.
 bool windowsMultiRegionPrerequisiteMet() noexcept;
 

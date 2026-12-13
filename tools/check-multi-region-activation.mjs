@@ -61,6 +61,16 @@
 // byte for byte), never by the flag-off differential; MA-S11 pins the
 // golden arms and the OpenCV-only scope of the production route.
 //
+// E6-QW-B1 (AL-0): the Windows 11 25H2 x64 client policy. MA-S08 pins the
+// revised admission predicate. N01: the activation profiles are validated
+// from structured observed evidence (the P05-P08 values of the
+// windows-prerequisite suite, carried in each record's "observation"), not
+// from a pass token and a numeric range: trusted producer job and status,
+// exact suite / case / exit set, strict numbers, product type, edition,
+// version, architecture, and verdict. Controls MP05-MP09 (predicate) and
+// MN01-MN06 (evaluator; --apply-transport-mutation /
+// --expect-transport-detected).
+//
 // Output holds fixed tokens and counts only.
 import { spawnSync } from "node:child_process";
 import {
@@ -187,7 +197,7 @@ const MUTATIONS = {
     edits: [
       {
         file: FILES.prerequisite,
-        find: "  return evaluateWindowsMultiRegionPrerequisite(\n             observeWindowsVersion(), windowsSdkHasJobListCapability()) ==\n         WindowsPrerequisiteVerdict::Met;\n",
+        find: "  return evaluateWindowsMultiRegionPrerequisite(\n             observeWindowsVersion(), windowsBuildCapabilities()) ==\n         WindowsPrerequisiteVerdict::Met;\n",
         replace: "  return true;\n",
       },
     ],
@@ -568,9 +578,11 @@ function runStatic(root) {
   // MA-S08 (E6-QW-A): the Windows runtime prerequisite predicate. One
   // RtlGetVersion observation from the already loaded ntdll.dll, a
   // zero-initialized RTL_OSVERSIONINFOEXW with its size set, the pinned
-  // decision order and minimums, no manifest-dependent API, no override
-  // input, the test seam only under its guard, and only the coordinator
-  // (inside hostRuntimePrerequisiteMet) calls the production entry.
+  // decision order and client policy (x64 build, workstation, exactly 10.0,
+  // build >= 26200; server and domain controller rejected at any build), no
+  // manifest-dependent API, no override input, the test seam only under its
+  // guard, and only the coordinator (inside hostRuntimePrerequisiteMet)
+  // calls the production entry.
   const preH = stripComments(read(FILES.prerequisiteHeader));
   const preC = stripComments(read(FILES.prerequisite));
   const flatOf = (text) => (text ?? "").replace(/\s+/g, " ").trim();
@@ -583,8 +595,11 @@ function runStatic(root) {
   const entryBody = flatOf(
     functionBody(preC, "bool windowsMultiRegionPrerequisiteMet() noexcept"),
   );
-  const atLeastBody = flatOf(
-    functionBody(preH, "constexpr bool windowsVersionAtLeast("),
+  const capabilitiesBody = flatOf(
+    functionBody(
+      preC,
+      "WindowsBuildCapabilities windowsBuildCapabilities() noexcept",
+    ),
   );
   const seamGuard =
     "#if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32)";
@@ -629,16 +644,21 @@ function runStatic(root) {
     "MA-S08",
     "windows-prerequisite-predicate",
     evaluateBody ===
-      "if (!sdkJobListCapability) { return WindowsPrerequisiteVerdict::SdkCapabilityMissing; } if (!observation.apiResolved) { return WindowsPrerequisiteVerdict::ApiUnavailable; } if (!observation.queried || observation.status != 0) { return WindowsPrerequisiteVerdict::QueryFailed; } if (observation.platformId != kWindowsPlatformWin32Nt) { return WindowsPrerequisiteVerdict::NotNtPlatform; } const bool workstation = observation.productType == kWindowsProductWorkstation; const bool server = observation.productType == kWindowsProductServer || observation.productType == kWindowsProductDomainController; if (!workstation && !server) { return WindowsPrerequisiteVerdict::UnknownProductType; } if (observation.build == 0) { return WindowsPrerequisiteVerdict::ZeroBuild; } const WindowsVersionTuple version{observation.major, observation.minor, observation.build}; if (workstation) { return windowsVersionAtLeast(version, kWindowsWorkstationMinimum) ? WindowsPrerequisiteVerdict::Met : WindowsPrerequisiteVerdict::BelowWorkstationMinimum; } return windowsVersionAtLeast(version, kWindowsServerMinimum) ? WindowsPrerequisiteVerdict::Met : WindowsPrerequisiteVerdict::BelowServerMinimum;" &&
+      "if (!capabilities.x64) { return WindowsPrerequisiteVerdict::ArchitectureUnsupported; } if (!capabilities.sdkJobList) { return WindowsPrerequisiteVerdict::SdkCapabilityMissing; } if (!observation.apiResolved) { return WindowsPrerequisiteVerdict::ApiUnavailable; } if (!observation.queried || observation.status != 0) { return WindowsPrerequisiteVerdict::QueryFailed; } if (observation.platformId != kWindowsPlatformWin32Nt) { return WindowsPrerequisiteVerdict::NotNtPlatform; } if (observation.productType == kWindowsProductServer) { return WindowsPrerequisiteVerdict::ServerProduct; } if (observation.productType == kWindowsProductDomainController) { return WindowsPrerequisiteVerdict::DomainControllerProduct; } if (observation.productType != kWindowsProductWorkstation) { return WindowsPrerequisiteVerdict::UnknownProductType; } if (observation.build == 0) { return WindowsPrerequisiteVerdict::ZeroBuild; } if (observation.major != kWindowsClientMajor || observation.minor != kWindowsClientMinor) { return WindowsPrerequisiteVerdict::UnsupportedVersion; } if (observation.build < kWindowsClientMinimumBuild) { return WindowsPrerequisiteVerdict::BelowClientMinimum; } return WindowsPrerequisiteVerdict::Met;" &&
       entryBody ===
-        "#ifdef _WIN32 return evaluateWindowsMultiRegionPrerequisite( observeWindowsVersion(), windowsSdkHasJobListCapability()) == WindowsPrerequisiteVerdict::Met; #else return false; #endif" &&
-      atLeastBody ===
-        "return value.major != minimum.major ? value.major > minimum.major : value.minor != minimum.minor ? value.minor > minimum.minor : value.build >= minimum.build;" &&
+        "#ifdef _WIN32 return evaluateWindowsMultiRegionPrerequisite( observeWindowsVersion(), windowsBuildCapabilities()) == WindowsPrerequisiteVerdict::Met; #else return false; #endif" &&
+      capabilitiesBody ===
+        "WindowsBuildCapabilities capabilities; #if defined(_WIN32) && defined(_M_X64) && !defined(_M_ARM64EC) capabilities.x64 = true; #endif #if defined(_WIN32) && defined(PROC_THREAD_ATTRIBUTE_JOB_LIST) capabilities.sdkJobList = true; #endif return capabilities;" &&
+      preH.includes("bool x64 = false;") &&
+      preH.includes("bool sdkJobList = false;") &&
       preH.includes(
-        "inline constexpr WindowsVersionTuple kWindowsWorkstationMinimum{10, 0, 10240};",
+        "inline constexpr std::uint32_t kWindowsClientMajor = 10;",
       ) &&
       preH.includes(
-        "inline constexpr WindowsVersionTuple kWindowsServerMinimum{10, 0, 14393};",
+        "inline constexpr std::uint32_t kWindowsClientMinor = 0;",
+      ) &&
+      preH.includes(
+        "inline constexpr std::uint32_t kWindowsClientMinimumBuild = 26200;",
       ) &&
       preH.includes(
         "inline constexpr std::uint32_t kWindowsPlatformWin32Nt = 2;",
@@ -657,9 +677,6 @@ function runStatic(root) {
       ) &&
       flatOf(preC).includes(
         "RTL_OSVERSIONINFOEXW info; std::memset(&info, 0, sizeof(info)); info.dwOSVersionInfoSize = sizeof(info);",
-      ) &&
-      preC.includes(
-        "#if defined(_WIN32) && defined(PROC_THREAD_ATTRIBUTE_JOB_LIST)",
       ) &&
       !/LoadLibrary|GetVersionEx|VerifyVersionInfo|VersionHelpers|IsWindows\w*OrGreater|getenv|_wgetenv|GetEnvironmentVariable|RegOpenKey|RegGetValue|RegQueryValue|fopen|ifstream|_wfopen|CreateFile/.test(
         preH + preC,
@@ -1111,20 +1128,20 @@ const PREREQUISITE_MUTATIONS = {
     edits: [
       {
         file: FILES.prerequisite,
-        find: "  if (!sdkJobListCapability) {\n    return WindowsPrerequisiteVerdict::SdkCapabilityMissing;\n  }\n",
+        find: "  if (!capabilities.x64) {\n    return WindowsPrerequisiteVerdict::ArchitectureUnsupported;\n  }\n",
         replace:
-          "  if (sdkJobListCapability || !sdkJobListCapability) {\n    return WindowsPrerequisiteVerdict::Met;\n  }\n",
+          "  if (capabilities.x64 || !capabilities.x64) {\n    return WindowsPrerequisiteVerdict::Met;\n  }\n",
       },
     ],
   },
   MP02: {
-    property: "an unsupported (below-minimum) workstation version is rejected",
+    property: "a below-minimum client build (26199) is rejected",
     detector: "P03-boundaries",
     edits: [
       {
         file: FILES.prerequisiteHeader,
-        find: "kWindowsWorkstationMinimum{10, 0, 10240};",
-        replace: "kWindowsWorkstationMinimum{10, 0, 10000};",
+        find: "kWindowsClientMinimumBuild = 26200;",
+        replace: "kWindowsClientMinimumBuild = 26199;",
       },
     ],
   },
@@ -1146,8 +1163,78 @@ const PREREQUISITE_MUTATIONS = {
     edits: [
       {
         file: FILES.prerequisite,
-        find: "  if (!workstation && !server) {\n",
+        find: "  if (observation.productType != kWindowsProductWorkstation) {\n",
         replace: "  if (false) {\n",
+      },
+    ],
+  },
+  // E6-QW-B1: the client policy's own boundaries.
+  MP05: {
+    property: "a server at or above the client floor is rejected",
+    detector: "P03-boundaries",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (observation.productType == kWindowsProductServer) {\n",
+        replace:
+          "  if (observation.productType == kWindowsProductServer &&\n      observation.build < kWindowsClientMinimumBuild) {\n",
+      },
+      {
+        file: FILES.prerequisite,
+        find: "  if (observation.productType != kWindowsProductWorkstation) {\n",
+        replace:
+          "  if (observation.productType != kWindowsProductWorkstation &&\n      observation.productType != kWindowsProductServer) {\n",
+      },
+    ],
+  },
+  MP06: {
+    property: "a domain controller at or above the client floor is rejected",
+    detector: "P03-boundaries",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (observation.productType == kWindowsProductDomainController) {\n",
+        replace:
+          "  if (observation.productType == kWindowsProductDomainController &&\n      observation.build < kWindowsClientMinimumBuild) {\n",
+      },
+      {
+        file: FILES.prerequisite,
+        find: "  if (observation.productType != kWindowsProductWorkstation) {\n",
+        replace:
+          "  if (observation.productType != kWindowsProductWorkstation &&\n      observation.productType != kWindowsProductDomainController) {\n",
+      },
+    ],
+  },
+  MP07: {
+    property: "an unreviewed newer major version is rejected",
+    detector: "P03-boundaries",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (observation.major != kWindowsClientMajor ||\n",
+        replace: "  if (observation.major < kWindowsClientMajor ||\n",
+      },
+    ],
+  },
+  MP08: {
+    property: "the client floor itself (26200) is admitted",
+    detector: "P03-boundaries",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (observation.build < kWindowsClientMinimumBuild) {\n",
+        replace: "  if (observation.build <= kWindowsClientMinimumBuild) {\n",
+      },
+    ],
+  },
+  MP09: {
+    property: "a non-x64 build is rejected",
+    detector: "P04-rejections",
+    edits: [
+      {
+        file: FILES.prerequisite,
+        find: "  if (!capabilities.x64) {\n    return WindowsPrerequisiteVerdict::ArchitectureUnsupported;\n  }\n",
+        replace: "",
       },
     ],
   },
@@ -1345,6 +1432,82 @@ const TRANSPORT_MUTATIONS = {
       },
     ],
   },
+  // E6-QW-B1 (N01): each control restores one original activation-evaluator
+  // false positive and must fail its intended self-test vector.
+  MN01: {
+    property: "a server observation never qualifies a client profile",
+    detector: "V31",
+    // V50 checks the same property of the hosted profile.
+    related: ["V50"],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: '  if (os.productType !== undefined && seen.product !== os.productType) {\n    add("wrong-sku", "product");\n  }\n',
+        replace: "",
+      },
+    ],
+  },
+  MN02: {
+    property: "the profile's expected verdict is required",
+    detector: "V33",
+    related: [],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: '  if (os.verdict !== undefined && actual.verdict !== os.verdict) {\n    add("wrong-verdict", actual.verdict);\n  }\n',
+        replace: "",
+      },
+    ],
+  },
+  MN03: {
+    property: "the profile's own producer job must have succeeded",
+    detector: "V34",
+    // V35 (failed producer) and V58 (no needs context): the same property.
+    related: ["V35", "V58"],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: '  if (producer !== "success") add("producer-not-success", p.job);\n',
+        replace: "",
+      },
+    ],
+  },
+  MN04: {
+    property: "an unexpected activation record is rejected",
+    detector: "V37",
+    related: [],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: '    if (!want) {\n      add("unexpected", key);\n      continue;\n    }\n',
+        replace: "    if (!want) continue;\n",
+      },
+    ],
+  },
+  MN05: {
+    property: "activation numbers are strict decimal integers",
+    detector: "V42",
+    related: [],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: '  if (typeof value !== "string" || !AGQ_UINT.test(value)) return null;\n',
+        replace: '  if (typeof value !== "string") return null;\n',
+      },
+    ],
+  },
+  MN06: {
+    property: "an ineffective compatibility layer is not a minimum-OS probe",
+    detector: "V47",
+    related: [],
+    edits: [
+      {
+        file: TRANSPORT_FILE,
+        find: '  if (compat && compat["observation-changed"] !== "yes") {\n    add("compat-not-lowered", "P07-compat-probe");\n  }\n',
+        replace: "",
+      },
+    ],
+  },
 };
 
 function expectTransportDetected(id, rootArgument) {
@@ -1456,20 +1619,43 @@ function producerContext() {
   };
 }
 
+// E6-QW-B1 (N01): the observed key=value tokens of a result line, verbatim.
+// Anything that is not a clean, unique token list becomes a marker the
+// evaluator rejects (never repaired or dropped here).
+function parseObservation(text) {
+  const observation = {};
+  for (const token of (text ?? "").split(" ")) {
+    const m = token.match(/^([a-z][a-z-]*)=(\S+)$/);
+    if (!m || Object.hasOwn(observation, m[1])) return { "#malformed": "yes" };
+    observation[m[1]] = m[2];
+  }
+  return observation;
+}
+
 // Each parser reads only the producer's fixed result lines; the evidence
 // type comes from the producer's own label where it prints one.
 function parseSuiteOutput(parser, stdout) {
   const lines = stdout.replaceAll("\r\n", "\n").split("\n");
   const records = new Map();
-  const add = (kase, result, evidence) => {
+  const add = (kase, result, evidence, observation) => {
     const prior = records.get(kase);
     if (prior) {
       // Repeated result lines of one case in one run fold into one record.
       if (result !== "pass") prior.result = result;
-      if (prior.evidence !== evidence) prior.evidence = "inconsistent";
+      if (
+        prior.evidence !== evidence ||
+        JSON.stringify(prior.observation) !== JSON.stringify(observation)
+      ) {
+        prior.evidence = "inconsistent";
+      }
       return;
     }
-    records.set(kase, { case: kase, result, evidence });
+    records.set(kase, {
+      case: kase,
+      result,
+      evidence,
+      ...(observation === undefined ? {} : { observation }),
+    });
   };
   const resultOf = (token) =>
     token === "ok" || token === "PASS"
@@ -1523,9 +1709,18 @@ function parseSuiteOutput(parser, stdout) {
       if (m && m[1] !== "oracle") add(m[1], resultOf(m[2]), "os-runtime");
     } else if (parser === "prefixed-evidence") {
       m = line.match(
-        /^\[(?:windows-prerequisite|windows-e6q)\] case=(\S+) evidence=(\S+) (ok|FAILED)\b/,
+        /^\[(windows-prerequisite|windows-e6q)\] case=(\S+) evidence=(\S+) (ok|FAILED)\b ?(.*)$/,
       );
-      if (m) add(m[1], resultOf(m[3]), m[2]);
+      if (m) {
+        add(
+          m[2],
+          resultOf(m[4]),
+          m[3],
+          m[1] === "windows-prerequisite" && m[3].startsWith("actual-")
+            ? parseObservation(m[5])
+            : undefined,
+        );
+      }
     }
   }
   return [...records.values()];
@@ -1713,6 +1908,416 @@ function qualifiedSetNonEmpty(root = repoRoot) {
   return !m || Number(m[1]) !== 0;
 }
 
+// E6-QW-B1 (N01): activation-profile validation from observed evidence.
+// Everything here is hand-written from the adopted Windows policy
+// (docs/TRACKING_SPEC.md section 20), independently of the C++ predicate.
+const WINDOWS_CLIENT_POLICY = { major: 10, minor: 0, minimumBuild: 26200 };
+// PRODUCT_CORE (Home) and PRODUCT_PROFESSIONAL (Pro), exactly.
+const WINDOWS_CLIENT_EDITIONS = [101, 48];
+// The AL-1 requirements the manifest must declare, exactly.
+const CLIENT_SUITES = ["windows-prerequisite", "windows-e6q", "windows-job"];
+const ACTIVATION_POLICY = {
+  "ACT-WIN11-CLIENT": { build: 26200, verdict: "met", suites: CLIENT_SUITES },
+  "ACT-PREDECESSOR-REJECTION": {
+    build: 26100,
+    verdict: "below-client-minimum",
+    suites: ["windows-prerequisite"],
+  },
+  // Bound to the minimum supported client itself, never to another profile.
+  "ACT-MANIFEST-COMPAT-MIN": {
+    build: 26200,
+    verdict: "met",
+    suites: CLIENT_SUITES,
+    minimumProbes: true,
+    sameProfileAs: "ACT-WIN11-CLIENT",
+  },
+};
+const REQUIRED_OWNER_DECISIONS = ["R-D2-1"];
+const HOSTED_PROFILE = "github-windows-latest";
+const OBSERVATION_SUITE = "windows-prerequisite";
+const OBSERVATION_FIELDS = {
+  "P05-production-entry": ["prerequisite", "verdict"],
+  "P06-actual-observation": [
+    "source",
+    "api",
+    "queried",
+    "status",
+    "platform",
+    "product",
+    "major",
+    "minor",
+    "build",
+    "edition",
+    "arch",
+    "native-arch",
+    "verdict",
+  ],
+  "P07-compat-probe": [
+    "layer",
+    "plain-version",
+    "plain-product",
+    "plain-verdict",
+    "layered-version",
+    "layered-product",
+    "layered-verdict",
+    "observation-changed",
+  ],
+  "P08-manifest-probe": [
+    "embedded",
+    "supportedos-entries",
+    "legacy-version",
+    "rtl-version",
+    "legacy-differs",
+    "verdict",
+  ],
+};
+const AGQ_UINT = /^(?:0|[1-9]\d{0,9})$/;
+
+// A canonical unsigned 32-bit decimal integer, or null.
+function strictUint(value) {
+  if (typeof value !== "string" || !AGQ_UINT.test(value)) return null;
+  const n = Number(value);
+  return n <= 0xffffffff ? n : null;
+}
+
+function strictVersion(value) {
+  const parts = String(value).split(".").map(strictUint);
+  return parts.length === 3 && parts.every((n) => n !== null)
+    ? { major: parts[0], minor: parts[1], build: parts[2] }
+    : null;
+}
+
+// The verdict the policy gives a successful NT observation.
+function windowsPolicyVerdict({ product, major, minor, build }) {
+  if (product === 3) return "server-product";
+  if (product === 2) return "domain-controller-product";
+  if (product !== 1) return "unknown-product-type";
+  if (build === 0) return "zero-build";
+  if (
+    major !== WINDOWS_CLIENT_POLICY.major ||
+    minor !== WINDOWS_CLIENT_POLICY.minor
+  ) {
+    return "unsupported-version";
+  }
+  return build >= WINDOWS_CLIENT_POLICY.minimumBuild
+    ? "met"
+    : "below-client-minimum";
+}
+
+// Validates the P05-P08 observations of one profile. `byCase` maps a case to
+// its record; `os` holds the profile's expected operating system (absent
+// members are not constrained). Returns the rejection reasons.
+function observationReasons(byCase, os) {
+  const reasons = [];
+  const add = (code, detail) => reasons.push({ code, detail });
+  const observed = {};
+  for (const [kase, fields] of Object.entries(OBSERVATION_FIELDS)) {
+    const o = byCase.get(kase)?.observation;
+    if (o === undefined) {
+      add("observation-missing", kase);
+    } else if (
+      o === null ||
+      typeof o !== "object" ||
+      Array.isArray(o) ||
+      Object.keys(o).length !== fields.length ||
+      fields.some((f) => typeof o[f] !== "string" || o[f] === "")
+    ) {
+      add("observation-malformed", kase);
+    } else {
+      observed[kase] = o;
+    }
+  }
+  const actual = observed["P06-actual-observation"];
+  if (!actual) return reasons;
+  const seen = {};
+  for (const f of [
+    "status",
+    "platform",
+    "product",
+    "major",
+    "minor",
+    "build",
+    "edition",
+  ]) {
+    seen[f] = strictUint(actual[f]);
+  }
+  if (Object.values(seen).some((n) => n === null)) {
+    add("observation-malformed", "P06-actual-observation numbers");
+    return reasons;
+  }
+  // The source is the process's own successful RtlGetVersion observation of
+  // an NT platform.
+  if (
+    actual.source !== "direct" ||
+    actual.api !== "yes" ||
+    actual.queried !== "yes" ||
+    seen.status !== 0 ||
+    seen.platform !== 2
+  ) {
+    add("observation-source", "P06-actual-observation");
+  }
+  // The runner's own build (recorded by the producer) is the observed one.
+  for (const [kase, r] of byCase) {
+    if (strictUint(r.osBuild) !== seen.build) add("os-build-mismatch", kase);
+  }
+  if (actual.verdict !== windowsPolicyVerdict(seen)) {
+    add("verdict-inconsistent", "P06-actual-observation");
+  }
+  if (os.productType !== undefined && seen.product !== os.productType) {
+    add("wrong-sku", "product");
+  }
+  if (os.editions !== undefined && !os.editions.includes(seen.edition)) {
+    add("wrong-sku", "edition");
+  }
+  for (const f of ["major", "minor", "build"]) {
+    if (os[f] !== undefined && seen[f] !== os[f]) add("wrong-build", f);
+  }
+  if (
+    os.arch !== undefined &&
+    (actual.arch !== os.arch || actual["native-arch"] !== os.arch)
+  ) {
+    add("wrong-architecture", "P06-actual-observation");
+  }
+  if (os.verdict !== undefined && actual.verdict !== os.verdict) {
+    add("wrong-verdict", actual.verdict);
+  }
+  // P05, P07, and P08 describe the same host.
+  const version = `${actual.major}.${actual.minor}.${actual.build}`;
+  const entry = observed["P05-production-entry"];
+  if (
+    entry &&
+    (entry.verdict !== actual.verdict ||
+      entry.prerequisite !== (actual.verdict === "met" ? "met" : "not-met"))
+  ) {
+    add("probe-inconsistent", "P05-production-entry");
+  }
+  const compat = observed["P07-compat-probe"];
+  if (compat) {
+    const layered = strictVersion(compat["layered-version"]);
+    const product = strictUint(compat["layered-product"]);
+    if (layered === null || product === null) {
+      add("observation-malformed", "P07-compat-probe numbers");
+    } else if (
+      compat.layer !== "WIN7RTM" ||
+      compat["plain-version"] !== version ||
+      compat["plain-product"] !== actual.product ||
+      compat["plain-verdict"] !== actual.verdict ||
+      compat["layered-verdict"] !==
+        windowsPolicyVerdict({ product, ...layered }) ||
+      compat["observation-changed"] !==
+        (compat["layered-version"] === version ? "no" : "yes") ||
+      (compat["observation-changed"] === "yes" &&
+        compat["layered-verdict"] === "met")
+    ) {
+      add("probe-inconsistent", "P07-compat-probe");
+    }
+  }
+  const manifestProbe = observed["P08-manifest-probe"];
+  if (manifestProbe) {
+    if (
+      strictUint(manifestProbe["supportedos-entries"]) === null ||
+      strictVersion(manifestProbe["legacy-version"]) === null ||
+      !["yes", "no"].includes(manifestProbe.embedded)
+    ) {
+      add("observation-malformed", "P08-manifest-probe");
+    } else if (
+      manifestProbe["rtl-version"] !== version ||
+      manifestProbe.verdict !== actual.verdict ||
+      manifestProbe["legacy-differs"] !==
+        (manifestProbe["legacy-version"] === version ? "no" : "yes")
+    ) {
+      add("probe-inconsistent", "P08-manifest-probe");
+    }
+  }
+  return reasons;
+}
+
+// The additional minimum-OS obligation: a compatibility layer that took
+// effect (and was rejected, above), and a real embedded manifest.
+function minimumProbeReasons(byCase) {
+  const reasons = [];
+  const add = (code, detail) => reasons.push({ code, detail });
+  const compat = byCase.get("P07-compat-probe")?.observation;
+  if (compat && compat["observation-changed"] !== "yes") {
+    add("compat-not-lowered", "P07-compat-probe");
+  }
+  const manifestProbe = byCase.get("P08-manifest-probe")?.observation;
+  if (manifestProbe && manifestProbe.embedded !== "yes") {
+    add("manifest-not-embedded", "P08-manifest-probe");
+  }
+  return reasons;
+}
+
+// The records one profile must hold, exactly: every declared case, every
+// not-applicable row, and the exit record of every multi-case suite.
+function expectedProfileRecords(manifest, suites) {
+  const expected = new Map();
+  for (const suite of suites) {
+    const def = manifest.suites[suite];
+    for (const [kase, c] of Object.entries(def.cases)) {
+      expected.set(`${suite}/${kase}`, {
+        suite,
+        case: kase,
+        result: "pass",
+        evidence: c.evidence,
+      });
+    }
+    for (const kase of def.notApplicable ?? []) {
+      expected.set(`${suite}/${kase}`, {
+        suite,
+        case: kase,
+        result: "not-run",
+        evidence: "os-runtime",
+      });
+    }
+    if (def.parser !== "single") {
+      expected.set(`${suite}/#exit`, {
+        suite,
+        case: "#exit",
+        result: "pass",
+        evidence: "process-exit",
+      });
+    }
+  }
+  return expected;
+}
+
+// One activation profile: NOT RUN without any evidence, PASS only when its
+// trusted producer succeeded and its records are exactly the expected ones,
+// bound to this candidate, from the expected operating system.
+function evaluateProfile(manifest, profile, records, needs, expected) {
+  const p = manifest.activation.profiles[profile];
+  const mine = records.filter((r) => r.profile === profile);
+  const producer = needs ? needs[p.job] : undefined;
+  const byCase = new Map();
+  if (mine.length === 0 && (producer === undefined || producer === "skipped")) {
+    return { status: "NOT RUN", reasons: [], byCase };
+  }
+  const reasons = [];
+  const add = (code, detail) => reasons.push({ code, detail });
+  if (producer !== "success") add("producer-not-success", p.job);
+  const wanted = expectedProfileRecords(manifest, p.suites);
+  const present = new Set();
+  for (const r of mine) {
+    const key = `${r.suite}/${r.case}`;
+    if (r.job !== p.job) add("job-mismatch", `${key} ${r.job}`);
+    if (["sha", "tree", "runId", "attempt"].some((f) => r[f] !== expected[f])) {
+      add("identity-mismatch", key);
+    }
+    const want = wanted.get(key);
+    if (!want) {
+      add("unexpected", key);
+      continue;
+    }
+    if (present.has(key)) add("duplicate", key);
+    present.add(key);
+    if (r.evidence !== want.evidence) add("evidence-mismatch", key);
+    if (r.result !== want.result) {
+      add(r.result === "not-run" ? "skipped" : "failed", key);
+    }
+    if (strictUint(r.osBuild) !== p.os.build) add("wrong-build", key);
+    if (r.suite === OBSERVATION_SUITE) byCase.set(r.case, r);
+  }
+  for (const key of wanted.keys()) {
+    if (!present.has(key)) add("missing", key);
+  }
+  reasons.push(...observationReasons(byCase, p.os));
+  return {
+    status: reasons.length === 0 ? "PASS" : "FAIL",
+    reasons,
+    byCase,
+  };
+}
+
+// The manifest's activation section against the adopted policy. An empty,
+// missing, extra, or weakened declaration is inconsistent, so nothing can be
+// qualified vacuously.
+function activationManifestProblems(manifest) {
+  const problems = [];
+  const { profiles, requirements, deferred, ownerDecisions } =
+    manifest.activation;
+  const hostedJobs = new Set(Object.values(manifest.suites).map((s) => s.job));
+  const sameSet = (a, b) => [...a].sort().join() === [...b].sort().join();
+  const ids = Object.keys(ACTIVATION_POLICY);
+  if (!sameSet(Object.keys(requirements ?? {}), ids)) {
+    problems.push("activation requirements");
+  }
+  const used = new Set();
+  for (const id of ids) {
+    const want = ACTIVATION_POLICY[id];
+    const declared = requirements?.[id];
+    const p = profiles?.[declared?.profile];
+    if (!p) {
+      problems.push(`${id} profile`);
+      continue;
+    }
+    used.add(declared.profile);
+    const editions = p.os?.editions;
+    const editionsOk =
+      want.verdict === "met"
+        ? Array.isArray(editions) &&
+          editions.length === WINDOWS_CLIENT_EDITIONS.length &&
+          WINDOWS_CLIENT_EDITIONS.every((e) => editions.includes(e))
+        : editions === undefined;
+    if (!editionsOk) problems.push(`${id} editions`);
+    if (
+      want.sameProfileAs !== undefined &&
+      declared.profile !== requirements?.[want.sameProfileAs]?.profile
+    ) {
+      problems.push(`${id} is not bound to the ${want.sameProfileAs} profile`);
+    }
+    if (
+      typeof p.job !== "string" ||
+      p.job === "" ||
+      hostedJobs.has(p.job) ||
+      declared.profile === manifest.hostedProfile ||
+      !Array.isArray(p.suites) ||
+      !sameSet(p.suites, want.suites) ||
+      p.suites.some(
+        (s) => Object.keys(manifest.suites[s]?.cases ?? {}).length === 0,
+      ) ||
+      p.os?.productType !== 1 ||
+      p.os.major !== WINDOWS_CLIENT_POLICY.major ||
+      p.os.minor !== WINDOWS_CLIENT_POLICY.minor ||
+      p.os.build !== want.build ||
+      p.os.arch !== "x64" ||
+      p.os.verdict !== want.verdict ||
+      Boolean(declared.minimumProbes) !== Boolean(want.minimumProbes)
+    ) {
+      problems.push(`${id} differs from the policy`);
+    }
+  }
+  if (!sameSet(Object.keys(profiles ?? {}), used)) {
+    problems.push("activation profiles");
+  }
+  const jobs = Object.values(profiles ?? {}).map((p) => p.job);
+  if (new Set(jobs).size !== jobs.length) problems.push("activation jobs");
+  if (
+    (deferred ?? []).some(
+      (d) =>
+        !d.id || !d.reason || d.status !== "NOT RUN" || requirements?.[d.id],
+    )
+  ) {
+    problems.push("activation deferred");
+  }
+  // The GitHub-hosted runner is a Windows Server: its observation stays pinned
+  // as a rejected server, so it can never be read as a client.
+  const hosted = manifest.hostedObservation;
+  if (
+    hosted === undefined ||
+    (manifest.hostedProfile === HOSTED_PROFILE &&
+      (hosted.productType !== 3 || hosted.verdict !== "server-product"))
+  ) {
+    problems.push("hosted observation");
+  }
+  for (const id of REQUIRED_OWNER_DECISIONS) {
+    if (!(ownerDecisions ?? []).some((d) => d.id === id)) {
+      problems.push(`owner decision ${id}`);
+    }
+  }
+  return problems;
+}
+
 // The aggregation. Pure: the self-test drives it with synthetic vectors.
 function evaluateAgQ(manifest, input) {
   const {
@@ -1728,7 +2333,11 @@ function evaluateAgQ(manifest, input) {
   for (const name of malformed) reason("malformed", name);
   // F01: a producer output the transport damaged (undecodable) is rejected.
   for (const job of transport) reason("transport-malformed", job);
-  const activationProfiles = manifest.activation.profiles;
+  const activationProfiles = manifest.activation.profiles ?? {};
+  const activationProblems = activationManifestProblems(manifest);
+  for (const problem of activationProblems) {
+    reason("manifest-inconsistent", problem);
+  }
   const producerJobs = [
     ...new Set(Object.values(manifest.suites).map((s) => s.job)),
   ].sort();
@@ -1798,7 +2407,8 @@ function evaluateAgQ(manifest, input) {
       r === null ||
       typeof r !== "object" ||
       AGQ_FIELDS.some((f) => typeof r[f] !== "string" || r[f] === "") ||
-      r.schema !== AGQ_SCHEMA
+      r.schema !== AGQ_SCHEMA ||
+      strictUint(r.osBuild) === null
     ) {
       reason("malformed", "record fields");
       continue;
@@ -1814,13 +2424,26 @@ function evaluateAgQ(manifest, input) {
     if (r.tree !== expected.tree) reason("tree-mismatch", id);
     if (r.runId !== expected.runId) reason("run-mismatch", id);
     if (r.attempt !== expected.attempt) reason("attempt-mismatch", id);
-    const def = manifest.suites[r.suite];
+    const def = Object.hasOwn(manifest.suites, r.suite)
+      ? manifest.suites[r.suite]
+      : undefined;
     if (!def) {
       reason("unexpected", id);
       continue;
     }
+    // An observation belongs only to the cases that declare one.
+    if (
+      r.observation !== undefined &&
+      !(
+        r.suite === OBSERVATION_SUITE &&
+        Object.hasOwn(OBSERVATION_FIELDS, r.case)
+      )
+    ) {
+      reason("observation-unexpected", id);
+    }
     if (r.profile !== manifest.hostedProfile) {
-      if (activationProfiles[r.profile]) activationRecords.push(r);
+      if (Object.hasOwn(activationProfiles, r.profile))
+        activationRecords.push(r);
       else reason("profile-mismatch", id);
       continue;
     }
@@ -1867,6 +2490,31 @@ function evaluateAgQ(manifest, input) {
       }
     }
   }
+  // E6-QW-B1: the hosted observations are consistent with the policy and, for
+  // the GitHub-hosted runner, show a rejected Windows Server.
+  if (manifest.suites[OBSERVATION_SUITE]) {
+    const { job } = manifest.suites[OBSERVATION_SUITE];
+    const byCase = new Map();
+    for (const r of seen.values()) {
+      if (
+        r.profile === manifest.hostedProfile &&
+        r.job === job &&
+        r.suite === OBSERVATION_SUITE
+      ) {
+        byCase.set(r.case, r);
+      }
+    }
+    const rejected = observationReasons(
+      byCase,
+      manifest.hostedObservation ?? {},
+    );
+    for (const r of rejected) reason(r.code, `hosted ${r.detail}`);
+    if (rejected.length > 0) {
+      for (const kase of Object.keys(OBSERVATION_FIELDS)) {
+        passing.delete(`${OBSERVATION_SUITE}/${kase}`);
+      }
+    }
+  }
   const matrix = [...covering.entries()].map(([req, cases]) => {
     const ok = cases.filter((c) => passing.has(`${c.suite}/${c.kase}`)).length;
     return {
@@ -1880,45 +2528,40 @@ function evaluateAgQ(manifest, input) {
 
   // Full activation qualification (never inferred from hosted evidence).
   const activation = [];
-  for (const [profile, p] of Object.entries(activationProfiles)) {
-    const mine = activationRecords.filter((r) => r.profile === profile);
-    if (mine.length === 0) {
-      activation.push({ id: p.requirement, profile, status: "NOT RUN" });
-      continue;
+  if (activationProblems.length === 0) {
+    const evaluated = new Map(
+      Object.keys(activationProfiles).map((profile) => [
+        profile,
+        evaluateProfile(manifest, profile, activationRecords, needs, expected),
+      ]),
+    );
+    for (const [id, declared] of Object.entries(
+      manifest.activation.requirements,
+    )) {
+      const e = evaluated.get(declared.profile);
+      const extra =
+        declared.minimumProbes && e.status !== "NOT RUN"
+          ? minimumProbeReasons(e.byCase)
+          : [];
+      activation.push({
+        id,
+        profile: declared.profile,
+        status: extra.length > 0 ? "FAIL" : e.status,
+        reasons: [...e.reasons, ...extra],
+      });
     }
-    let ok = true;
-    for (const suite of p.suites) {
-      const def = manifest.suites[suite];
-      for (const [kase, c] of Object.entries(def.cases)) {
-        const r = mine.find((x) => x.suite === suite && x.case === kase);
-        if (
-          !r ||
-          r.result !== "pass" ||
-          r.evidence !== c.evidence ||
-          r.job !== def.job
-        ) {
-          ok = false;
-        }
-      }
-    }
-    const builds = mine.map((r) => Number(r.osBuild));
-    if (p.build !== undefined && builds.some((b) => b !== p.build)) ok = false;
-    if (p.minBuild !== undefined && builds.some((b) => b < p.minBuild))
-      ok = false;
-    if (p.maxBuild !== undefined && builds.some((b) => b > p.maxBuild))
-      ok = false;
-    activation.push({
-      id: p.requirement,
-      profile,
-      status: ok ? "PASS" : "FAIL",
-    });
   }
-  const unresolved = manifest.activation.ownerDecisions.filter(
-    (d) => d.status !== "resolved",
+  // A resolution without a reference to the owner's record is not one.
+  const unresolved = (manifest.activation.ownerDecisions ?? []).filter(
+    (d) =>
+      d.status !== "resolved" ||
+      typeof d.reference !== "string" ||
+      d.reference === "",
   );
   const al0 = reasons.length === 0 ? "VALIDATED" : "FAILED";
   const activationStatus =
     al0 === "VALIDATED" &&
+    activation.length > 0 &&
     activation.every((a) => a.status === "PASS") &&
     unresolved.length === 0
       ? "QUALIFIED"
@@ -1937,6 +2580,7 @@ function evaluateAgQ(manifest, input) {
     reasons: finalReasons,
     matrix,
     activation,
+    deferred: manifest.activation.deferred ?? [],
     unresolved: unresolved.map((d) => d.id),
     activationStatus,
   };
@@ -1952,6 +2596,14 @@ function printAgQ(report) {
     console.log(
       `${PREFIX} ag-q activation ${a.id} profile=${a.profile} ${a.status}`,
     );
+    for (const r of a.reasons.slice(0, 10)) {
+      console.log(
+        `${PREFIX} ag-q activation ${a.id} rejected ${r.code} ${r.detail}`,
+      );
+    }
+  }
+  for (const d of report.deferred) {
+    console.log(`${PREFIX} ag-q activation ${d.id} DEFERRED (${d.status})`);
   }
   for (const id of report.unresolved) {
     console.log(`${PREFIX} ag-q owner-decision ${id} UNRESOLVED`);
@@ -1986,7 +2638,11 @@ function runAgQ(args) {
   ) {
     fail("--profile must not name the hosted or an activation profile");
   }
-  const manifest = profile ? { ...loaded, hostedProfile: profile } : loaded;
+  // A local host is not the hosted runner: its observations only have to be
+  // consistent with the policy.
+  const manifest = profile
+    ? { ...loaded, hostedProfile: profile, hostedObservation: {} }
+    : loaded;
   const sha =
     option("--expect-sha") ??
     process.env.GITHUB_SHA ??
@@ -2059,11 +2715,82 @@ function runAgQSelfTest() {
     schema: AGQ_SCHEMA,
     platform: manifest.platform,
     profile: manifest.hostedProfile,
-    osBuild: "20348",
+    osBuild: "26100",
     sha: expected.sha,
     tree: expected.tree,
     runId: expected.runId,
     attempt: expected.attempt,
+  };
+  // E6-QW-B1: synthetic P05-P08 observations of one host, in the shape the
+  // windows-prerequisite result lines carry.
+  const observationsOf = ({ product, build, edition, verdict }) => {
+    const version = `10.0.${build}`;
+    return {
+      "P05-production-entry": {
+        prerequisite: verdict === "met" ? "met" : "not-met",
+        verdict,
+      },
+      "P06-actual-observation": {
+        source: "direct",
+        api: "yes",
+        queried: "yes",
+        status: "0",
+        platform: "2",
+        product,
+        major: "10",
+        minor: "0",
+        build,
+        edition,
+        arch: "x64",
+        "native-arch": "x64",
+        verdict,
+      },
+      "P07-compat-probe": {
+        layer: "WIN7RTM",
+        "plain-version": version,
+        "plain-product": product,
+        "plain-verdict": verdict,
+        "layered-version": "6.1.7600",
+        "layered-product": product,
+        "layered-verdict":
+          product === "3" ? "server-product" : "unsupported-version",
+        "observation-changed": "yes",
+      },
+      "P08-manifest-probe": {
+        embedded: "yes",
+        "supportedos-entries": "0",
+        "legacy-version": "6.2.9200",
+        "rtl-version": version,
+        "legacy-differs": "yes",
+        verdict,
+      },
+    };
+  };
+  const hostedHost = {
+    product: "3",
+    build: "26100",
+    edition: "8",
+    verdict: "server-product",
+  };
+  const clientHost = {
+    product: "1",
+    build: "26200",
+    edition: "48",
+    verdict: "met",
+  };
+  const predecessorHost = {
+    product: "1",
+    build: "26100",
+    edition: "48",
+    verdict: "below-client-minimum",
+  };
+  const withObservations = (list, host) => {
+    const observations = observationsOf(host);
+    return list.map((r) =>
+      r.suite === OBSERVATION_SUITE && Object.hasOwn(observations, r.case)
+        ? { ...r, observation: observations[r.case] }
+        : r,
+    );
   };
   const valid = [];
   for (const [suite, def] of Object.entries(manifest.suites)) {
@@ -2098,39 +2825,78 @@ function runAgQSelfTest() {
       });
     }
   }
+  valid.splice(0, valid.length, ...withObservations(valid, hostedHost));
   const jobs = [...new Set(Object.values(manifest.suites).map((s) => s.job))];
   const allSuccess = Object.fromEntries(jobs.map((j) => [j, "success"]));
-  const clone = (list) => list.map((r) => ({ ...r }));
+  const clone = (list) => structuredClone(list);
   const pick = (list, suite, kase) =>
     list.find((r) => r.suite === suite && r.case === kase);
-  const activationRecords = (profile, build, override = {}) => {
+  // The complete, correct records of one activation profile on `host`.
+  const profileRecords = (profile, host) => {
     const p = manifest.activation.profiles[profile];
-    const out = [];
-    for (const suite of p.suites) {
-      const def = manifest.suites[suite];
-      for (const [kase, c] of Object.entries(def.cases)) {
-        out.push({
-          ...base,
-          profile,
-          osBuild: String(build),
-          job: def.job,
-          suite,
-          case: kase,
-          result: "pass",
-          evidence: c.evidence,
-          ...override,
-        });
-      }
-    }
-    return out;
+    return withObservations(
+      [...expectedProfileRecords(manifest, p.suites).values()].map((e) => ({
+        ...base,
+        profile,
+        osBuild: host.build,
+        job: p.job,
+        ...e,
+      })),
+      host,
+    );
   };
-  const allProfiles = () => [
-    ...activationRecords("win11-client", 22631),
-    ...activationRecords("win10-10240", 10240),
-    ...activationRecords("server-2016", 14393),
-    ...activationRecords("predecessor-os", 9600),
-    ...activationRecords("min-os-probes", 14393),
-  ];
+  const client = (host = clientHost) => profileRecords("win11-client", host);
+  const predecessor = (host = predecessorHost) =>
+    profileRecords("predecessor-os", host);
+  const clientJob = manifest.activation.profiles["win11-client"].job;
+  const predecessorJob = manifest.activation.profiles["predecessor-os"].job;
+  const activationNeeds = {
+    ...allSuccess,
+    [clientJob]: "success",
+    [predecessorJob]: "success",
+  };
+  // Complete hosted and activation evidence (R-D2-1 resolved in the copy)
+  // with one fault applied to the client's or the predecessor's records.
+  const activationCase = (
+    { client: c = client(), predecessor: d = predecessor() },
+    extra = {},
+  ) => ({
+    records: [...clone(valid), ...c, ...d],
+    manifest: resolvedManifest,
+    needs: activationNeeds,
+    ...extra,
+  });
+  const editClient = (suite, kase, edit) => {
+    const list = client();
+    edit(pick(list, suite, kase));
+    return list;
+  };
+  const CLIENT = "ACT-WIN11-CLIENT";
+  const PREDECESSOR = "ACT-PREDECESSOR-REJECTION";
+  const MINIMUM = "ACT-MANIFEST-COMPAT-MIN";
+  const allPass = {
+    [CLIENT]: "PASS",
+    [PREDECESSOR]: "PASS",
+    [MINIMUM]: "PASS",
+  };
+  const clientOnlyFails = {
+    [CLIENT]: "FAIL",
+    [PREDECESSOR]: "PASS",
+    [MINIMUM]: "FAIL",
+  };
+  // A fault of the client profile alone, rejected with `code`.
+  const clientRejected = (code) => ({
+    al0: "VALIDATED",
+    activation: "BLOCKED",
+    rejects: [[CLIENT, code]],
+    statuses: clientOnlyFails,
+  });
+  const predecessorRejected = (code) => ({
+    al0: "VALIDATED",
+    activation: "BLOCKED",
+    rejects: [[PREDECESSOR, code]],
+    statuses: { [CLIENT]: "PASS", [PREDECESSOR]: "FAIL", [MINIMUM]: "PASS" },
+  });
   const resolvedManifest = {
     ...manifest,
     activation: {
@@ -2138,8 +2904,18 @@ function runAgQSelfTest() {
       ownerDecisions: manifest.activation.ownerDecisions.map((d) => ({
         ...d,
         status: "resolved",
+        reference: "self-test",
       })),
     },
+  };
+  const editionsCase = (editions) => () => {
+    const changed = structuredClone(resolvedManifest);
+    changed.activation.profiles["win11-client"].os.editions = editions;
+    return { records: clone(valid), manifest: changed };
+  };
+  const editionsRejected = {
+    code: "manifest-inconsistent",
+    detail: `${CLIENT} editions`,
   };
   const vectors = [
     [
@@ -2360,44 +3136,39 @@ function runAgQSelfTest() {
     ],
     [
       "V24 all-profiles-but-r-d2-1-unresolved",
-      () => ({ records: [...clone(valid), ...allProfiles()] }),
-      { al0: "VALIDATED", activation: "BLOCKED" },
+      () => activationCase({}, { manifest }),
+      { al0: "VALIDATED", activation: "BLOCKED", statuses: allPass },
     ],
     [
-      "V25 synthetic-min-os-evidence",
-      () => ({
-        records: [
-          ...clone(valid),
-          ...allProfiles().map((r) =>
-            r.profile === "win10-10240" && r.case === "P06-actual-observation"
-              ? { ...r, evidence: "synthetic-vector" }
-              : r,
+      "V25 synthetic-client-evidence",
+      () =>
+        activationCase({
+          client: editClient(
+            OBSERVATION_SUITE,
+            "P06-actual-observation",
+            (r) => {
+              r.evidence = "synthetic-vector";
+            },
           ),
-        ],
-        manifest: resolvedManifest,
-      }),
-      { al0: "VALIDATED", activation: "BLOCKED" },
+        }),
+      clientRejected("evidence-mismatch"),
     ],
     [
-      "V26 wrong-min-os-build",
-      () => ({
-        records: [
-          ...clone(valid),
-          ...allProfiles().map((r) =>
-            r.profile === "server-2016" ? { ...r, osBuild: "17763" } : r,
-          ),
-        ],
-        manifest: resolvedManifest,
-      }),
-      { al0: "VALIDATED", activation: "BLOCKED" },
+      "V26 older-client-build",
+      () =>
+        activationCase({
+          client: client({
+            ...clientHost,
+            build: "22631",
+            verdict: "below-client-minimum",
+          }),
+        }),
+      clientRejected("wrong-build"),
     ],
     [
       "V27 complete-activation-control",
-      () => ({
-        records: [...clone(valid), ...allProfiles()],
-        manifest: resolvedManifest,
-      }),
-      { al0: "VALIDATED", activation: "QUALIFIED" },
+      () => activationCase({}),
+      { al0: "VALIDATED", activation: "QUALIFIED", statuses: allPass },
     ],
     // E6-QW-A-R2 (F02): golden evidence is its own obligation.
     [
@@ -2442,6 +3213,439 @@ function runAgQSelfTest() {
       },
       { code: "evidence-mismatch" },
     ],
+    // E6-QW-B1 (N01): client qualification from observed evidence only.
+    [
+      "V31 server-as-client",
+      () =>
+        activationCase({
+          client: client({
+            ...clientHost,
+            product: "3",
+            verdict: "server-product",
+          }),
+        }),
+      clientRejected("wrong-sku"),
+    ],
+    [
+      "V32 wrong-predecessor-build",
+      () =>
+        activationCase({
+          predecessor: predecessor({ ...predecessorHost, build: "22631" }),
+        }),
+      predecessorRejected("wrong-build"),
+    ],
+    [
+      "V33 admitted-predecessor",
+      () =>
+        activationCase({
+          predecessor: predecessor({ ...predecessorHost, verdict: "met" }),
+        }),
+      predecessorRejected("wrong-verdict"),
+    ],
+    [
+      "V34 unknown-activation-producer",
+      () => {
+        const needs = { ...activationNeeds };
+        delete needs[clientJob];
+        return activationCase({}, { needs });
+      },
+      clientRejected("producer-not-success"),
+    ],
+    [
+      "V35 failed-activation-producer",
+      () =>
+        activationCase(
+          {},
+          { needs: { ...activationNeeds, [clientJob]: "failure" } },
+        ),
+      clientRejected("producer-not-success"),
+    ],
+    [
+      "V36 missing-client-exit",
+      () =>
+        activationCase({
+          client: client().filter(
+            (r) => !(r.suite === "windows-e6q" && r.case === "#exit"),
+          ),
+        }),
+      clientRejected("missing"),
+    ],
+    [
+      "V37 unexpected-client-case",
+      () =>
+        activationCase({
+          client: [
+            ...client(),
+            {
+              ...pick(client(), "windows-e6q", "test-53"),
+              case: "t-r2-01-9",
+            },
+          ],
+        }),
+      clientRejected("unexpected"),
+    ],
+    [
+      "V38 failed-client-exit",
+      () =>
+        activationCase({
+          client: editClient("windows-job", "#exit", (r) => {
+            r.result = "fail";
+          }),
+        }),
+      clientRejected("failed"),
+    ],
+    [
+      "V39 hosted-run-as-client",
+      () =>
+        activationCase({
+          client: client(hostedHost).map((r) => ({
+            ...r,
+            job: "windows-qualification",
+          })),
+        }),
+      clientRejected("job-mismatch"),
+    ],
+    [
+      "V40 client-observation-missing",
+      () =>
+        activationCase({
+          client: editClient(
+            OBSERVATION_SUITE,
+            "P06-actual-observation",
+            (r) => {
+              delete r.observation;
+            },
+          ),
+        }),
+      clientRejected("observation-missing"),
+    ],
+    [
+      "V41 non-numeric-os-build",
+      () =>
+        activationCase({
+          client: editClient("windows-job", "host-job", (r) => {
+            r.osBuild = "26200abc";
+          }),
+        }),
+      { code: "malformed" },
+    ],
+    [
+      "V42 non-decimal-observation",
+      () =>
+        activationCase({
+          client: client({ ...clientHost, build: "0x6658" }).map((r) => ({
+            ...r,
+            osBuild: "26200",
+          })),
+        }),
+      clientRejected("observation-malformed"),
+    ],
+    [
+      "V43 os-build-differs-from-observation",
+      () =>
+        activationCase({
+          client: client({ ...clientHost, build: "26201" }).map((r) => ({
+            ...r,
+            osBuild: "26200",
+          })),
+        }),
+      clientRejected("os-build-mismatch"),
+    ],
+    [
+      "V44 later-build-admitted-not-qualified",
+      () =>
+        activationCase({ client: client({ ...clientHost, build: "26201" }) }),
+      clientRejected("wrong-build"),
+    ],
+    [
+      "V45 wrong-client-architecture",
+      () =>
+        activationCase({
+          client: editClient(
+            OBSERVATION_SUITE,
+            "P06-actual-observation",
+            (r) => {
+              r.observation["native-arch"] = "arm64";
+            },
+          ),
+        }),
+      clientRejected("wrong-architecture"),
+    ],
+    [
+      "V46 wrong-client-edition",
+      () => activationCase({ client: client({ ...clientHost, edition: "4" }) }),
+      clientRejected("wrong-sku"),
+    ],
+    [
+      "V47 ineffective-compat-layer",
+      () =>
+        activationCase({
+          client: editClient(OBSERVATION_SUITE, "P07-compat-probe", (r) => {
+            r.observation["layered-version"] = r.observation["plain-version"];
+            r.observation["layered-verdict"] = r.observation["plain-verdict"];
+            r.observation["observation-changed"] = "no";
+          }),
+        }),
+      {
+        al0: "VALIDATED",
+        activation: "BLOCKED",
+        rejects: [[MINIMUM, "compat-not-lowered"]],
+        statuses: { ...allPass, [MINIMUM]: "FAIL" },
+      },
+    ],
+    [
+      "V48 retired-profile",
+      () =>
+        activationCase({
+          client: client().map((r) => ({ ...r, profile: "win10-10240" })),
+        }),
+      { code: "profile-mismatch" },
+    ],
+    [
+      "V49 empty-activation-manifest",
+      () => ({
+        records: clone(valid),
+        manifest: {
+          ...resolvedManifest,
+          activation: {
+            ...resolvedManifest.activation,
+            profiles: {},
+            requirements: {},
+          },
+        },
+      }),
+      { code: "manifest-inconsistent" },
+    ],
+    [
+      "V50 hosted-claims-workstation",
+      () => ({ records: withObservations(clone(valid), predecessorHost) }),
+      { code: "wrong-sku" },
+    ],
+    [
+      "V51 hosted-verdict-inconsistent",
+      () => ({
+        records: withObservations(clone(valid), {
+          ...hostedHost,
+          verdict: "met",
+        }),
+      }),
+      { code: "verdict-inconsistent" },
+    ],
+    [
+      "V52 stale-client-evidence",
+      () =>
+        activationCase({
+          client: editClient("windows-job", "host-job", (r) => {
+            r.sha = "c".repeat(40);
+          }),
+        }),
+      { code: "stale-sha", rejects: [[CLIENT, "identity-mismatch"]] },
+    ],
+    [
+      "V53 duplicate-client-evidence",
+      () =>
+        activationCase({
+          client: [...client(), pick(client(), "windows-e6q", "test-53")],
+        }),
+      { code: "duplicate" },
+    ],
+    [
+      "V54 resolution-without-reference",
+      () =>
+        activationCase(
+          {},
+          {
+            manifest: {
+              ...manifest,
+              activation: {
+                ...manifest.activation,
+                ownerDecisions: manifest.activation.ownerDecisions.map((d) => ({
+                  ...d,
+                  status: "resolved",
+                })),
+              },
+            },
+          },
+        ),
+      { al0: "VALIDATED", activation: "BLOCKED", statuses: allPass },
+    ],
+    [
+      "V55 skipped-client-case",
+      () =>
+        activationCase({
+          client: editClient("windows-e6q", "test-54", (r) => {
+            r.result = "not-run";
+          }),
+        }),
+      clientRejected("skipped"),
+    ],
+    [
+      "V56 observation-on-synthetic-case",
+      () => {
+        const l = clone(valid);
+        pick(l, OBSERVATION_SUITE, "P03-boundaries").observation = {
+          verdict: "met",
+        };
+        return { records: l };
+      },
+      { code: "observation-unexpected" },
+    ],
+    [
+      "V57 failed-observation-query",
+      () =>
+        activationCase({
+          client: editClient(
+            OBSERVATION_SUITE,
+            "P06-actual-observation",
+            (r) => {
+              r.observation.queried = "no";
+            },
+          ),
+        }),
+      clientRejected("observation-source"),
+    ],
+    [
+      "V58 client-without-needs-context",
+      () =>
+        activationCase(
+          {},
+          { needs: null, expected: { ...expected, requireNeeds: false } },
+        ),
+      {
+        al0: "VALIDATED",
+        activation: "BLOCKED",
+        rejects: [
+          [CLIENT, "producer-not-success"],
+          [PREDECESSOR, "producer-not-success"],
+        ],
+      },
+    ],
+    [
+      "V59 predecessor-not-run",
+      () => {
+        const needs = { ...activationNeeds };
+        delete needs[predecessorJob];
+        return activationCase({ predecessor: [] }, { needs });
+      },
+      {
+        al0: "VALIDATED",
+        activation: "BLOCKED",
+        statuses: { ...allPass, [PREDECESSOR]: "NOT RUN" },
+      },
+    ],
+    [
+      "V60 weakened-manifest-build",
+      () => {
+        const weakened = structuredClone(resolvedManifest);
+        weakened.activation.profiles["win11-client"].os.build = 26100;
+        return { records: clone(valid), manifest: weakened };
+      },
+      { code: "manifest-inconsistent" },
+    ],
+    [
+      "V61 malformed-observation-tokens",
+      () =>
+        activationCase({
+          client: editClient(OBSERVATION_SUITE, "P08-manifest-probe", (r) => {
+            r.observation = { "#malformed": "yes" };
+          }),
+        }),
+      clientRejected("observation-malformed"),
+    ],
+    [
+      "V62 hosted-observation-missing",
+      () => {
+        const l = clone(valid);
+        delete pick(l, OBSERVATION_SUITE, "P06-actual-observation").observation;
+        return { records: l };
+      },
+      { code: "observation-missing" },
+    ],
+    [
+      "V63 owner-decision-removed",
+      () => ({
+        records: clone(valid),
+        manifest: {
+          ...manifest,
+          activation: { ...manifest.activation, ownerDecisions: [] },
+        },
+      }),
+      { code: "manifest-inconsistent" },
+    ],
+    [
+      "V64 observation-parser",
+      () => {
+        // The producer's own result lines, through the real parser.
+        const prefix = "[windows-prerequisite] case=";
+        const [good, synthetic, bad] = parseSuiteOutput(
+          "prefixed-evidence",
+          [
+            `${prefix}P05-production-entry evidence=actual-os-observation ok prerequisite=met verdict=met`,
+            `${prefix}P03-boundaries evidence=synthetic-vector ok vectors=29`,
+            `${prefix}P08-manifest-probe evidence=actual-manifest-probe ok embedded=yes embedded=no`,
+          ].join("\r\n"),
+        );
+        return {
+          records: clone(valid),
+          precondition:
+            JSON.stringify(good?.observation) ===
+              '{"prerequisite":"met","verdict":"met"}' &&
+            synthetic !== undefined &&
+            synthetic.observation === undefined &&
+            JSON.stringify(bad?.observation) === '{"#malformed":"yes"}',
+        };
+      },
+      { al0: "VALIDATED", activation: "BLOCKED" },
+    ],
+    [
+      "V65 inherited-profile-name",
+      () =>
+        activationCase({
+          client: client().map((r) => ({ ...r, profile: "constructor" })),
+        }),
+      { code: "profile-mismatch" },
+    ],
+    [
+      "V66 hosted-observation-unpinned",
+      () => ({
+        records: clone(valid),
+        manifest: { ...manifest, hostedObservation: {} },
+      }),
+      { code: "manifest-inconsistent" },
+    ],
+    // E6-QW-B1-R1 (F01): the client editions and the minimum-client profile
+    // are pinned by the evaluator, not taken from the manifest.
+    ["V67 extra-client-edition", editionsCase([48, 101, 4]), editionsRejected],
+    ["V68 missing-client-edition", editionsCase([48]), editionsRejected],
+    [
+      "V69 duplicate-client-edition",
+      editionsCase([48, 101, 48]),
+      editionsRejected,
+    ],
+    ["V70 repeated-single-edition", editionsCase([48, 48]), editionsRejected],
+    [
+      "V71 non-numeric-client-edition",
+      editionsCase(["48", "101"]),
+      editionsRejected,
+    ],
+    [
+      "V72 minimum-probes-on-another-profile",
+      () => {
+        // A second profile identical to the client's except for its job.
+        const split = structuredClone(resolvedManifest);
+        const { profiles, requirements } = split.activation;
+        profiles["other-client"] = {
+          ...structuredClone(profiles["win11-client"]),
+          job: "other-client-job",
+        };
+        requirements[MINIMUM].profile = "other-client";
+        return { records: clone(valid), manifest: split };
+      },
+      {
+        code: "manifest-inconsistent",
+        detail: `${MINIMUM} is not bound to the ${CLIENT} profile`,
+      },
+    ],
   ];
   let failures = 0;
   for (const [name, build, want] of vectors) {
@@ -2449,7 +3653,7 @@ function runAgQSelfTest() {
     const report = evaluateAgQ(v.manifest ?? manifest, {
       records: v.records,
       malformed: [],
-      expected,
+      expected: v.expected ?? expected,
       needs: v.needs === undefined ? allSuccess : v.needs,
       setNonEmpty: v.setNonEmpty ?? false,
     });
@@ -2457,11 +3661,25 @@ function runAgQSelfTest() {
     if (want.code) {
       ok =
         report.al0 === "FAILED" &&
-        report.reasons.some((r) => r.code === want.code);
+        report.reasons.some(
+          (r) =>
+            r.code === want.code &&
+            (want.detail === undefined || r.detail === want.detail),
+        );
     } else {
       ok =
         report.al0 === want.al0 && report.activationStatus === want.activation;
     }
+    const row = (id) => report.activation.find((a) => a.id === id);
+    ok =
+      ok &&
+      v.precondition !== false &&
+      (want.rejects ?? []).every(([id, code]) =>
+        row(id)?.reasons.some((r) => r.code === code),
+      ) &&
+      Object.entries(want.statuses ?? {}).every(
+        ([id, status]) => row(id)?.status === status,
+      );
     if (!ok) failures += 1;
     console.log(
       `${PREFIX} ag-q-self-test ${name} ${ok ? "ok" : "FAILED"} al0=${report.al0} activation=${report.activationStatus}${want.code ? ` expected-code=${want.code}` : ""}`,
