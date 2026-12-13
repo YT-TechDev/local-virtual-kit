@@ -1297,6 +1297,9 @@ function runStatic(root) {
       `${SRC}/helper_posix_launch_smoke.cpp`,
       // E0c-W: the Windows Job Object qualification smoke.
       `${SRC}/helper_windows_job_smoke.cpp`,
+      // E6-QW-B2-R1: the external Job ownership qualification smoke (test
+      // owner; reuses the E0c-W smoke by inclusion).
+      `${SRC}/helper_windows_external_job_smoke.cpp`,
       // E0d: the dormant containment-mode selection component and its
       // qualification smoke (exact files; lvk-tracker-core compiles neither).
       `${SRC}/containment_setup.h`,

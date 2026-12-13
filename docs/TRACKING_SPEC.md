@@ -1450,8 +1450,35 @@ Daily CI runs the prerequisite smoke and `--ag-q-self-test` as regression checks
 
 Negative controls: MN01 (server as client), MN02 (verdict ignored), MN03 (producer status ignored), MN04 (unexpected case ignored), MN05 (non-decimal number accepted), MN06 (ineffective compatibility layer accepted).
 
-### 20.7 Not established here
+### 20.7 E6-QW-B2-R1: external per-session Job ownership (test-only)
+
+Status: AL-0, test-only. `lvk-helper-windows-external-job-smoke` (Windows only; `helper_windows_external_job_smoke.cpp`) qualifies a candidate external owner for R-D2-1 with a test owner process. It reuses the E0c-W smoke harness by inclusion and changes no production target, Native Core inner Job ownership, `P`, LP-INT, EE, the cleanup registry, the shutdown deadlines, the AL-0 rejection, or MotionFrame v1. It does not resolve R-D2-1 and does not supersede OD-D11 Option C.
+
+The candidate mechanism, as exercised by the test owner:
+
+- One private outer Job per session: unnamed, with a non-inheritable handle held only by the owner, and limits read back as exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (no breakaway).
+- The owner is never a member of the outer Job.
+- The tracker is created `CREATE_SUSPENDED` with `PROC_THREAD_ATTRIBUTE_JOB_LIST` {outer} and an exact `HANDLE_LIST`. `IsProcessInJob` must affirm membership before `ResumeThread`. Otherwise the tracker is terminated unresumed through its exact handle.
+- A session end is resolved only by confirmed exact-handle exit of the tracker (and of any helper handle the owner holds) and a confirmed drain (a successful outer accounting query reporting zero active processes).
+- A new session (new outer Job) is admitted only after a resolved end. There is no weaker retry, alternate parent, breakaway, or pid-based termination.
+
+| Case                                                    | Evidence                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| B2: admission, nested membership, normal teardown (s1)  | flags read back exactly; owner outside; resume count 1; outer list exactly {tracker, helper}; helper verified in the inner Job; confirmed exit and drain                                                                                                                                        |
+| B2: refused admission (s2: not-member, query-failure)   | never resumed, no output, exit `0xB2` seen by the driver's exact handle, no helper                                                                                                                                                                                                              |
+| B2: owner termination (s3), next session (s4)           | tracker and helper exits by exact handles and an empty harness Job within 2000 ms; the next outer Job holds only its own two processes                                                                                                                                                          |
+| B2 negative control (s5)                                | without `KILL_ON_JOB_CLOSE` tracker and helper survive the owner beyond 2000 ms                                                                                                                                                                                                                 |
+| Outer-only helper, tracker terminated, owner alive (r1) | test-only legacy (`None`) helper after the inner holder is prepared: outer member, inner accounting query succeeds with zero members; survives the tracker; restart refused (`drain-unconfirmed`); `TerminateJobObject(outer)` ends it with exit `0xB3` within 2000 ms; restart then admitted   |
+| Inner helper, tracker terminated (r2)                   | the inner helper ends with its tracker; the owner confirms exit and drain without terminating anything                                                                                                                                                                                          |
+| Owner termination at checkpoints (r3)                   | after inner Job setup before launch, Face READY wait, after Face READY, upper-body READY wait: tracker and every helper exit within 2000 ms; harness Job empty                                                                                                                                  |
+| Refused restart (r4)                                    | injected unconfirmed termination (wait without `SYNCHRONIZE`) or unconfirmed drain (query without `JOB_OBJECT_QUERY`): end unresolved, outer Job kept, restart refused with no new process; a refused admission whose termination is unconfirmed refuses restart, and a confirmed one admits it |
+| Owner profile                                           | every admission reports the observed profile (`nested`: the owner is in a job; `job-free`: in none). The job-free case runs only when the smoke itself is in no job; otherwise it reports `result=not-run`                                                                                      |
+
+Daily CI runs `--case external-owner --iterations 3` on its Windows Server runner as regression only. It is neither Windows client qualification evidence nor AG-Q(win) evidence. Processes ended by `KILL_ON_JOB_CLOSE` were observed with exit code 0, so an exit code alone never attributes a termination. Attribution comes from exact handles, timing, and the controls.
+
+### 20.8 Not established here
 
 - Actual camera, MediaPipe, OBS, Electron GUI, and hardware: not exercised.
+- E6-QW-B2-R1: a job-free owner profile, a Windows 11 25H2 client (build 26200), a production (Electron or other) owner, and R-D2-1 resolution: not established.
 - A Windows 11 25H2 client (build 26200), the Windows 11 24H2 rejection, and the minimum-client manifest and compat probes: NOT RUN. Activation qualification is BLOCKED.
 - R-D2-1 (OD-D11 Option C) remains an owner decision. OD-E0b-R2-C-01 is unchanged (AL-0 only). AL-1 requires a separate owner decision.
