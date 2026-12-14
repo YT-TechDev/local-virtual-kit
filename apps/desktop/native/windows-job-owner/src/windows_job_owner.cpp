@@ -12,9 +12,10 @@
 //       on directly. A nested owner reads its immediate Job (hJob NULL) with
 //       complete, fixed-size JobObjectExtendedLimitInformation and
 //       JobObjectBasicUIRestrictions queries: a failed or short read is
-//       'owner-profile-unverified', a detected SILENT_BREAKAWAY_OK or a
-//       nonzero UI restriction mask is 'host-policy-unsupported'.
-//       BREAKAWAY_OK alone is admitted (breakaway is never requested). Only
+//       'owner-profile-unverified', a nonzero UI restriction mask is
+//       'host-policy-unsupported'. BREAKAWAY_OK and SILENT_BREAKAWAY_OK are
+//       admitted (E6-QW-B6): breakaway is never requested, and no claim is
+//       made that the tracker stays in every Host Job. Only
 //       the profile and the decision are kept: no host handle, identity,
 //       member list, or raw limits. The same observation is repeated
 //       immediately before creation and at the final barrier, and a changed
@@ -1099,9 +1100,11 @@ const char* observeOwnerPolicy(const std::wstring& fault, Checkpoint checkpoint,
   limitQueryFails = (atAdmission && fault == L"host-limit-query-failure") ||
                     (atFinal && fault == L"host-query-failure-at-resume");
   uiQueryFails = atAdmission && fault == L"host-ui-query-failure";
-  observeSilent = (atAdmission && fault == L"host-silent-observed") ||
-                  (beforeCreate && fault == L"host-policy-change-before-create");
-  observeUi = atFinal && fault == L"host-policy-change-at-resume";
+  // E6-QW-B6: a synthetic silent observation is a positive control (it must
+  // be admitted); the before-create decision change is a UI restriction.
+  observeSilent = atAdmission && fault == L"host-silent-observed";
+  observeUi = (beforeCreate && fault == L"host-policy-change-before-create") ||
+              (atFinal && fault == L"host-policy-change-at-resume");
   flipProfile = atFinal && fault == L"owner-profile-change-at-resume";
 #else
   (void)fault;
@@ -1150,11 +1153,17 @@ const char* observeOwnerPolicy(const std::wstring& fault, Checkpoint checkpoint,
     if (observeUi) {
       ui |= JOB_OBJECT_UILIMIT_EXITWINDOWS;
     }
-    // SILENT_BREAKAWAY_OK (alone or with BREAKAWAY_OK) could leave the
-    // tracker outside the host's Jobs; a UI restriction is outside the
-    // supported subset. BREAKAWAY_OK alone is admitted: LVK never requests
-    // breakaway.
-    if ((flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0 || ui != 0) {
+    // E6-QW-B6 nested-silent compatibility: the limit flags must be read
+    // completely, but none of them decides. BREAKAWAY_OK and
+    // SILENT_BREAKAWAY_OK (for example libuv's own Job after an ordinary
+    // child_process spawn) are OS-defined permissions of the Host: the
+    // tracker may then be outside some Host Jobs, and LVK makes no claim
+    // about Host membership. Containment rests only on the outer Job, whose
+    // limits forbid breakaway and which P4 verifies. Breakaway is never
+    // requested. The flags are no evidence of who configured the Job. A UI
+    // restriction stays outside the supported subset.
+    (void)flags;
+    if (ui != 0) {
       return "host-policy-unsupported";
     }
   }

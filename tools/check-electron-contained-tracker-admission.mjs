@@ -98,12 +98,13 @@ const OWNER_KILL_BUDGET_MS = 2000;
 const HOST_JOB_FIXTURE = join(adapterDir, "lvk_host_job_fixture.exe");
 const HOST_JOB_ENV = "LVK_B5_HOST_JOB";
 const insideHostJob = process.env[HOST_JOB_ENV] === "ordinary";
-// E6-QW-B5: every child is spawned detached. A non-detached Node.js child is
-// placed in the runtime's own child-process Job (SILENT_BREAKAWAY_OK), and
-// once this process has made such a spawn its own immediate-Job observation
-// carries that flag as well, so the host policy (P1) would refuse this
-// process and those children as owners. Detached children inherit this
-// process's Jobs unchanged.
+// E6-QW-B5: every child is spawned detached. A non-detached spawn would add
+// this process to the runtime's own Job (libuv's process-global Job with
+// SILENT_BREAKAWAY_OK, E6-QW-B6) and change the immediate Job that the
+// ambient row and every owner child start from. E6-QW-B6 admits that policy,
+// but the recorded ambient observation must stay the host's own. Detached
+// children inherit this process's Jobs unchanged only while this process has
+// not joined such a Job, which it never does here.
 const ISOLATED = Object.freeze({ windowsHide: true, detached: true });
 // A console tool that writes nothing without a console of its own
 // (powershell.exe) runs through a short-lived detached Node.js relay: the

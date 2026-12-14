@@ -30,6 +30,19 @@
 // pid, handle value, locator, path, command line, or environment value.
 // Nothing here is Windows 11 25H2 (26200) client qualification evidence, an
 // AL-1 activation, or a resolution of R-D2-1.
+//
+// E6-QW-B6 (nested-silent compatibility): SILENT_BREAKAWAY_OK on the owner's
+// immediate Job is admitted. NJ11 checks every admitted hierarchy's Host
+// membership of T, helper, and probe against Microsoft's documented
+// upward-breakaway rule (recorded, never a containment authority; rows the
+// documentation does not decide are labelled "observed"). NJ14 runs a real
+// ordinary child_process spawn in the owner before admission (Node.js and
+// actual Electron main) and records the runtime's own Job transition through
+// lvk_job_self_probe (it does not assume one). NJ15 checks descendant
+// containment (outer-only survivor; the fixture's --escapee adversarial
+// descendant), NJ16 owner loss, cross-session isolation, and synthetic Host
+// termination under silent hosts, and NJ17 the seam negative controls under
+// a silent host after a real spawn.
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -68,13 +81,16 @@ if (process.platform !== "win32") {
 const PRODUCTION_ADAPTER = join(adapterDir, "lvk_windows_job_owner.node");
 const SEAM_ADAPTER = join(adapterDir, "lvk_windows_job_owner_test_seam.node");
 const HOST_JOB_FIXTURE = join(adapterDir, "lvk_host_job_fixture.exe");
+const SELF_PROBE = join(adapterDir, "lvk_job_self_probe.node");
 const SMOKE = join(nativeBin, "lvk-contained-admission-smoke.exe");
 const HELPER = join(nativeBin, "lvk-synthetic-helper.exe");
 const B2_SMOKE = join(nativeBin, "lvk-helper-windows-external-job-smoke.exe");
 const BUDGET_MS = 2000;
 const SETUP_WATCHDOG_MS = 15000;
-// Every child is spawned detached: a non-detached Node.js child is placed in
-// the runtime's own child-process Job (SILENT_BREAKAWAY_OK), which P1 refuses.
+// Every child of this observer is spawned detached. A non-detached spawn
+// would add this process to the runtime's own Job (libuv's self-assignment,
+// SILENT_BREAKAWAY_OK; see NJ14) and change the Jobs that cases start from;
+// owner roles that need that transition make it themselves (spec.flip).
 const ISOLATED = Object.freeze({ windowsHide: true, detached: true });
 // A console tool that needs a console of its own (the B2 smoke counts its
 // harness Job exactly) runs through a short-lived detached Node.js relay: the
@@ -236,7 +252,9 @@ const generation = async (b, g) => {
             cwd: spec.cmdDir,
             env: null,
           }
-        : { file: spec.missing, args: [], cwd: spec.cmdDir, env: null };
+        : spec.kind === "escapee"
+          ? { file: spec.escapee, args: ["--escapee"], cwd: spec.cmdDir, env: null }
+          : { file: spec.missing, args: [], cwd: spec.cmdDir, env: null };
   if (spec.fault) plan.testSeam = { fault: spec.fault };
   const a = b.createSession(plan, (kind, payload) => {
     if (kind === "stdout-readable" || kind === "stderr-readable") pull();
@@ -247,6 +265,8 @@ const generation = async (b, g) => {
     at: "created", g, stage: a.stage, prepared: a.prepared,
     childCreated: a.childCreated, outerRetained: a.outerRetained === true,
     pid: a.pid, facts: session ? b.inspect(session) : null,
+    trackerInOwnerImmediate:
+      globalThis.__probe && a.pid ? globalThis.__probe.inImmediate(a.pid) : null,
   });
   const end = async (tag, trackerMs = 15000, drainMs = 2000) => {
     const e = await b.confirmEnd(session, trackerMs, drainMs);
@@ -310,6 +330,18 @@ const generation = async (b, g) => {
       probePid: Number(lineOf(/\[admission-internal\] probe-pid=(\d+)/) || 0),
       facts: b.inspect(session),
     });
+  } else if (spec.kind === "escapee") {
+    const t0 = Date.now();
+    for (;;) {
+      pull();
+      if (err.includes("[escapee] done") || Date.now() - t0 > 15000) break;
+      await sleep(10);
+    }
+    const kids = [...err.matchAll(/\[escapee-internal\] child=(\d+) how=([a-z-]+)/g)]
+      .map((x) => ({ pid: Number(x[1]), how: x[2] }));
+    const lines = [...err.matchAll(/\[escapee\] ([^\r\n]*)/g)].map((x) => x[1]);
+    report({ at: "ready", g, reached: err.includes("[escapee] done"), kids, lines,
+      facts: b.inspect(session) });
   } else {
     const t0 = Date.now();
     for (;;) {
@@ -346,6 +378,23 @@ const generation = async (b, g) => {
 
 const main = async () => {
   if (spec.children) return pair();
+  // E6-QW-B6: the owner's own immediate Job, before and after an optional
+  // real ordinary child_process spawn (the runtime's transition, if any).
+  let probe = null;
+  if (spec.probe) {
+    const pm = { exports: {} };
+    process.dlopen(pm, spec.probe);
+    probe = pm.exports;
+  }
+  const before = probe ? probe.self() : null;
+  if (spec.flip) {
+    require("node:child_process").spawnSync(process.execPath, ["-e", "0"], {
+      windowsHide: true, stdio: "ignore",
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+  }
+  globalThis.__probe = probe;
+  report({ at: "self", before, after: probe ? probe.self() : null, flipped: !!spec.flip });
   const m = { exports: {} };
   process.dlopen(m, spec.adapter);
   const b = m.exports;
@@ -402,6 +451,8 @@ const startCase = ({
     trackerFixture,
     helperFixture,
     missing: join(cmdDir, "absent", "missing-tracker.exe"),
+    escapee: HOST_JOB_FIXTURE,
+    probe: SELF_PROBE,
     kind: "role",
     ...spec,
   };
@@ -584,10 +635,14 @@ const exactFacts = (facts) =>
 // membership checks. Returns observations for the row.
 // countH=false omits the H-return count inference (an Electron owner starts
 // its own Chromium processes in H at times of its choosing).
+// expected: the per-level Host membership of T, helper, and probe ("yes" or
+// "no" for H1..Hn; default every level), recorded against the documented
+// rule and never used as containment evidence (E6-QW-B6).
 const admittedRun = async (
   c,
-  { levels = 1, generations = 1, countH = true } = {},
+  { levels = 1, generations = 1, countH = true, expected = null } = {},
 ) => {
+  const want = expected ?? Array.from({ length: levels }, () => "yes");
   const boot = await c.owner("boot");
   assert(
     boot.flavor === "production" && boot.seamExports === false,
@@ -607,8 +662,8 @@ const admittedRun = async (
     const tracker = exactOf(created.pid);
     for (let k = 1; k <= levels; k += 1) {
       assert(
-        (await memberOf(c, tracker, created.pid, k)) === "yes",
-        `tracker in H${k}`,
+        (await memberOf(c, tracker, created.pid, k)) === want[k - 1],
+        `tracker H${k} membership is not ${want[k - 1]}`,
       );
     }
     c.send(`${g}-resume`);
@@ -648,12 +703,12 @@ const admittedRun = async (
     const probe = exactOf(ready.probePid);
     for (let k = 1; k <= levels; k += 1) {
       assert(
-        (await memberOf(c, helper, ready.helperPid, k)) === "yes",
-        `helper in H${k}`,
+        (await memberOf(c, helper, ready.helperPid, k)) === want[k - 1],
+        `helper H${k} membership is not ${want[k - 1]}`,
       );
       assert(
-        (await memberOf(c, probe, ready.probePid, k)) === "yes",
-        `probe in H${k}`,
+        (await memberOf(c, probe, ready.probePid, k)) === want[k - 1],
+        `probe H${k} membership is not ${want[k - 1]}`,
       );
     }
     c.send(`${g}-stop`);
@@ -1616,14 +1671,142 @@ const nj09 = async () => {
   );
 };
 
+// ---- E6-QW-B6 helpers ---------------------------------------------------------------
+
+// Documented Host membership of a process the owner creates (Microsoft,
+// JOBOBJECT_BASIC_LIMIT_INFORMATION, SILENT_BREAKAWAY_OK): "If the job is
+// nested and its immediate job object allows breakaway, the child process
+// breaks away from the immediate job object and from each job in the parent
+// job chain, moving up the hierarchy until it reaches a job that does not
+// permit breakaway. If the immediate job object does not allow breakaway,
+// the child process does not break away even if jobs in its parent job chain
+// allow it." extraSilent: the owner's own immediate Job below Hn permits
+// silent breakaway (a runtime transition observed by NJ14). Only silent
+// levels are walked: a BREAKAWAY_OK-only level is not decided by the text
+// for silent breakaway, so rows that contain one are "observed" rows.
+const predictedMembership = (levels, extraSilent = false) => {
+  const chain = [...levels, ...(extraSilent ? ["silent"] : [])];
+  let top = chain.length;
+  if (/silent/.test(chain[top - 1])) {
+    while (top > 0 && /silent/.test(chain[top - 1])) top -= 1;
+  }
+  return levels.map((_, i) => (i < top ? "yes" : "no"));
+};
+const membershipText = (values) =>
+  values.map((v, i) => `H${i + 1}=${v}`).join(",");
+const membershipOf = async (c, exact, pid, n) => {
+  const out = [];
+  for (let k = 1; k <= n; k += 1) out.push(await memberOf(c, exact, pid, k));
+  return out;
+};
+const SILENT_BREAKAWAY_OK = 0x1000;
+const hexFlags = (o) => (o && o.limitsOk ? "0x" + o.flags.toString(16) : "n/a");
+// The owner's observed runtime transition (NJ14): whether its immediate Job
+// changed across the spawn, and whether the new one permits silent breakaway.
+const transitionOf = (self) => {
+  const before = self?.before;
+  const after = self?.after;
+  const changed =
+    !!before &&
+    !!after &&
+    before.limitsOk &&
+    after.limitsOk &&
+    (before.flags !== after.flags || before.listCount !== after.listCount);
+  return {
+    changed: changed && before.flags !== after.flags,
+    silentAfter: !!after?.limitsOk && (after.flags & SILENT_BREAKAWAY_OK) !== 0,
+    text: `${hexFlags(before)} -> ${hexFlags(after)}`,
+  };
+};
+
+// One admitted generation through ready with exact facts and the expected
+// Host membership; returns the exact roles.
+const toReady = async (c, levels, expected) => {
+  await c.owner("loaded", (r) => r.g === 1);
+  c.send("1-create");
+  const created = await c.owner("created", (r) => r.g === 1);
+  assert(created.prepared, `admitted (stage=${created.stage})`);
+  assert(
+    exactFacts(created.facts) && created.facts.outerActive === 1,
+    "prepared: O exact, handle non-inheritable, owner not in O, O = {T}",
+  );
+  assert(created.facts.admission === "unsignaled", "capability unsignaled");
+  assert(
+    created.trackerInOwnerImmediate === 0,
+    "T is not in the owner's immediate Job",
+  );
+  const tracker = exactOf(created.pid);
+  const tMem = await membershipOf(c, tracker, created.pid, levels.length);
+  assert(
+    membershipText(tMem) === membershipText(expected),
+    `T membership ${membershipText(tMem)}, documented ${membershipText(expected)}`,
+  );
+  c.send("1-resume");
+  const resumed = await c.owner("resumed", (r) => r.g === 1);
+  assert(resumed.resumed && resumed.previousSuspendCount === 1, "resumed once");
+  const second = await c.owner("second-resume", (r) => r.g === 1);
+  assert(
+    !second.resumed && second.stage === "not-prepared",
+    "second resume refused",
+  );
+  const ready = await c.owner("ready", (r) => r.g === 1, 30000);
+  assert(
+    ready.reached && ready.verdict === "admitted decision=contained",
+    `gate ${ready.verdict}`,
+  );
+  assert(
+    /started=yes verified=yes inner-active=1/.test(ready.helper ?? ""),
+    "helper verified in its inner Job",
+  );
+  assert(
+    ready.probe === "started=yes capability=absent",
+    "probe lacks the capability",
+  );
+  assert(
+    exactFacts(ready.facts) && ready.facts.outerActive === 4,
+    "O = T, console host, helper, probe",
+  );
+  const helper = exactOf(ready.helperPid);
+  const probe = exactOf(ready.probePid);
+  const hMem = await membershipOf(c, helper, ready.helperPid, levels.length);
+  const pMem = await membershipOf(c, probe, ready.probePid, levels.length);
+  assert(
+    membershipText(hMem) === membershipText(expected) &&
+      membershipText(pMem) === membershipText(expected),
+    "helper and probe membership as documented",
+  );
+  return { tracker, helper, probe, membership: membershipText(tMem) };
+};
+const stopReleased = async (c, roles) => {
+  c.send("1-stop");
+  const end = await c.owner("end", (r) => r.g === 1, 30000);
+  assert(
+    end.released && end.trackerExited && end.drained && end.outerActive === 0,
+    "released after exit and drain",
+  );
+  for (const exact of [roles.tracker, roles.helper, roles.probe]) {
+    assert(await ended(exact, 0), "exact roles ended");
+  }
+};
+const endedBy = (exacts, deadline) =>
+  Promise.all(exacts.map((e) => ended(e, Math.max(0, deadline - Date.now()))));
+
+// ---- NJ11 (E6-QW-B6): Host Job hierarchies ----------------------------------------
+
 const nj11 = async () => {
-  const variants = [
-    ["a", ["breakaway"], true],
-    ["b", ["silent"], false],
-    ["c", ["silent+breakaway"], false],
-    ["d", ["silent", "ordinary"], true],
+  // Admitted hierarchies whose membership the documentation decides.
+  const documented = [
+    ["a", ["breakaway"]],
+    ["b", ["silent"]],
+    ["c", ["silent+breakaway"]],
+    ["d", ["silent", "ordinary"]],
+    ["e", ["ordinary", "silent"]],
+    ["f", ["ordinary", "silent", "silent"]],
+    ["g", ["ordinary", "silent+breakaway"]],
+    ["h", ["silent", "silent"]],
   ];
-  for (const [name, levels, admissible] of variants) {
+  for (const [name, levels] of documented) {
+    const expected = predictedMembership(levels);
     for (let t = 1; t <= TRIALS; t += 1) {
       await runRow(
         "NJ11",
@@ -1637,20 +1820,148 @@ const nj11 = async () => {
               ready.includes(`specs=${levels.join(",")}`),
               "configuration read back",
             );
-            if (!admissible) {
-              await refusedRun(c, "host-policy-unsupported");
-              await finishOwner(c);
-              return "stage=host-policy-unsupported before creation, H total delta 0";
-            }
-            await admittedRun(c, { levels: levels.length });
+            await admittedRun(c, { levels: levels.length, expected });
             await finishOwner(c);
-            return `admitted; T, helper, probe in every intended level (${levels.length}); O flags exact; released`;
+            return `admitted; T, helper, probe ${membershipText(expected)} (documented); O flags exact; released`;
           } finally {
             await c.close();
           }
         },
       );
     }
+  }
+  // Observed rows: the documentation does not decide them.
+  await runRow(
+    "NJ11",
+    "(i) breakaway > silent: observed membership (P)",
+    "P",
+    async () => {
+      const levels = ["breakaway", "silent"];
+      const c = startCase({ levels, peers: [1] });
+      try {
+        await c.ready();
+        await c.owner("loaded");
+        c.send("1-create");
+        const created = await c.owner("created");
+        assert(
+          created.prepared && exactFacts(created.facts),
+          `admitted (${created.stage})`,
+        );
+        const mem = await membershipOf(c, exactOf(created.pid), created.pid, 2);
+        c.send("1-abort");
+        assert((await c.owner("end", () => true, 10000)).released, "released");
+        await finishOwner(c);
+        return `observed T ${membershipText(mem)} (BREAKAWAY_OK alone ${mem[0] === "yes" ? "stopped" : "did not stop"} the silent upward breakaway here)`;
+      } finally {
+        await c.close();
+      }
+    },
+  );
+  await runRow(
+    "NJ11",
+    "(j) ui-exitwindows > silent: ancestor UI restriction, observed (P)",
+    "P",
+    async () => {
+      const levels = ["ui-exitwindows", "silent"];
+      const c = startCase({ levels, peers: [1] });
+      try {
+        await c.ready();
+        await c.owner("loaded");
+        c.send("1-create");
+        const created = await c.owner("created");
+        if (!created.prepared) {
+          await finishOwner(c);
+          return `observed: creation refused (stage=${created.stage})`;
+        }
+        assert(exactFacts(created.facts), "exact facts");
+        const mem = await membershipOf(c, exactOf(created.pid), created.pid, 2);
+        c.send("1-abort");
+        assert((await c.owner("end", () => true, 10000)).released, "released");
+        await finishOwner(c);
+        return `observed: admitted, T ${membershipText(mem)} (the ancestor's UI restriction applies to T where it is a member)`;
+      } finally {
+        await c.close();
+      }
+    },
+  );
+  await runRow(
+    "NJ11",
+    "(k) silent > ui-exitwindows: immediate UI restriction refused (P)",
+    "P",
+    async () => {
+      const c = startCase({ levels: ["silent", "ui-exitwindows"], peers: [1] });
+      try {
+        await c.ready();
+        await refusedRun(c, "host-policy-unsupported");
+        await finishOwner(c);
+        return "stage=host-policy-unsupported before creation";
+      } finally {
+        await c.close();
+      }
+    },
+  );
+  // An admissible policy is no promise that creation succeeds: an active-
+  // process cap where breakaway stops still refuses creation; where the
+  // capped Host permits silent breakaway it does not apply to T.
+  for (const [name, levels, admitted] of [
+    ["(l) ordinary (capped) > silent", ["ordinary", "silent"], false],
+    ["(m) silent (capped)", ["silent"], true],
+  ]) {
+    await runRow(
+      "NJ11",
+      `${name}: H1 active-process cap at the exact count (P)`,
+      "P",
+      async () => {
+        const c = startCase({ levels, peers: [1] });
+        try {
+          await c.ready();
+          await c.owner("loaded");
+          const before = await c.command("status");
+          const active = limitCountOf(before, 1);
+          assert(
+            (await c.command(`limit-active 1 ${active}`)) === "limit-active ok",
+            "cap applied and read back",
+          );
+          c.send("1-create");
+          const created = await c.owner("created");
+          if (!admitted) {
+            // The policy admits this owner; creation itself must fail
+            // (the cap applies where breakaway stops), not P1.
+            assert(
+              created.stage === "create-process-failed" &&
+                !created.prepared &&
+                !created.childCreated,
+              `creation-failure path expected (stage=${created.stage})`,
+            );
+            await finishOwner(c);
+            return `policy admitted; CreateProcessW refused under the ancestor's cap: stage=${created.stage}`;
+          }
+          assert(
+            created.prepared && exactFacts(created.facts),
+            `admitted (${created.stage})`,
+          );
+          const mem = await membershipOf(
+            c,
+            exactOf(created.pid),
+            created.pid,
+            levels.length,
+          );
+          assert(
+            membershipText(mem) === membershipText(predictedMembership(levels)),
+            "documented membership",
+          );
+          c.send("1-abort");
+          assert(
+            (await c.owner("end", () => true, 10000)).released,
+            "released",
+          );
+          await finishOwner(c);
+          return `admitted outside the capped Host (it permits silent breakaway): T ${membershipText(mem)}`;
+        } finally {
+          await c.close();
+        }
+      },
+    );
   }
   for (const [fault, stage] of [
     ["host-limit-query-failure", "owner-profile-unverified"],
@@ -1692,6 +2003,577 @@ const nj11 = async () => {
       },
     );
   }
+};
+
+// ---- NJ14 (E6-QW-B6): a real ordinary child_process spawn before admission ----------
+
+// The owner makes one ordinary (non-detached) spawnSync before it loads the
+// adapter. The runtime's own Job transition is recorded as observed (libuv
+// 1.47+ adds the spawning process to its process-global Job with
+// SILENT_BREAKAWAY_OK; assignment can fail, and a future libuv may not do
+// it). The documented membership follows the observed transition.
+const flippedHosts = [
+  ["ordinary", ["ordinary"]],
+  ["silent", ["silent"]],
+];
+const nj14 = async () => {
+  const owners = [["Node.js", null]];
+  if (electronPath) owners.push(["actual Electron main", electronPath]);
+  else
+    record(
+      "NJ14",
+      "actual Electron main owner (P)",
+      "not-run",
+      "P",
+      "no Electron executable available",
+    );
+  for (const [ownerName, electron] of owners) {
+    for (const [hostName, levels] of flippedHosts) {
+      const trials = electron ? 1 : TRIALS;
+      for (let t = 1; t <= trials; t += 1) {
+        await runRow(
+          "NJ14",
+          `${ownerName} owner after an ordinary spawn, ${hostName} Host, trial ${t} (P)`,
+          "P",
+          async () => {
+            const c = startCase({
+              levels,
+              peers: [1],
+              electron,
+              spec: { flip: true },
+            });
+            try {
+              await c.ready();
+              const sentinel = exactOf(c.peers[0]?.pid);
+              const boot = await c.owner("boot", () => true, 30000);
+              assert(
+                boot.flavor === "production" && boot.seamExports === false,
+                "production adapter alone",
+              );
+              assert(
+                !electron || boot.electronMain === true,
+                "actual Electron main process",
+              );
+              const self = await c.owner("self");
+              const tr = transitionOf(self);
+              const expected = predictedMembership(
+                levels,
+                tr.changed && tr.silentAfter,
+              );
+              const roles = await toReady(c, levels, expected);
+              await stopReleased(c, roles);
+              assert(await alive(sentinel), "sentinel alive");
+              await finishOwner(c);
+              return `runtime transition observed: ${tr.changed ? "yes" : "no"} (owner immediate ${tr.text}); T/helper/probe ${roles.membership} (documented); T not in the owner's immediate Job; O exact; capability private; helper in I; released`;
+            } finally {
+              await c.close();
+            }
+          },
+        );
+      }
+    }
+  }
+};
+
+// ---- NJ15 (E6-QW-B6): descendant containment under silent hosts --------------------
+
+const silentHosts = [
+  ["silent", ["silent"], false],
+  ["ordinary + ordinary spawn", ["ordinary"], true],
+  ["silent + ordinary spawn", ["silent"], true],
+];
+const nj15 = async () => {
+  for (const [hostName, levels, flip] of silentHosts) {
+    for (let t = 1; t <= TRIALS; t += 1) {
+      await runRow(
+        "NJ15",
+        `outer-only survivor: exact force, drain, fresh admission (${hostName}), trial ${t} (P)`,
+        "P",
+        async () => {
+          const c = startCase({
+            levels,
+            peers: [1],
+            spec: { kind: "outer-only", generations: 2, flip },
+          });
+          try {
+            await c.ready();
+            await c.owner("loaded", (r) => r.g === 1);
+            c.send("1-create");
+            const created = await c.owner("created", (r) => r.g === 1);
+            assert(
+              created.prepared && exactFacts(created.facts),
+              `admitted (${created.stage})`,
+            );
+            c.send("1-resume");
+            const ready = await c.owner("ready", (r) => r.g === 1, 30000);
+            assert(
+              ready.reached && ready.helperPid > 0,
+              "outer-only child live",
+            );
+            const child = exactOf(ready.helperPid);
+            const mem = await membershipOf(
+              c,
+              child,
+              ready.helperPid,
+              levels.length,
+            );
+            assert(ready.facts.outerActive >= 2, "child counted in O");
+            c.send("1-terminate-tracker");
+            const partial = await c.owner("tracker-terminated");
+            assert(
+              partial.trackerExited && !partial.drained && !partial.released,
+              "T exit alone is not a release",
+            );
+            assert(await alive(child), "outer-only child survives T");
+            const forced = Date.now();
+            c.send("1-force");
+            assert(
+              await ended(child, BUDGET_MS),
+              `survivor ended by exact outer termination within ${BUDGET_MS} ms`,
+            );
+            const ms = Date.now() - forced;
+            const end = await c.owner("end", (r) => r.g === 1);
+            assert(
+              end.released && end.drained && end.outerActive === 0,
+              "drain confirmed",
+            );
+            await c.owner("loaded", (r) => r.g === 2);
+            c.send("2-create");
+            const g2 = await c.owner("created", (r) => r.g === 2);
+            assert(
+              g2.prepared && exactFacts(g2.facts) && g2.facts.outerActive === 1,
+              "fresh session admitted",
+            );
+            c.send("2-abort");
+            assert(
+              (await c.owner("end", (r) => r.g === 2, 10000)).released,
+              "fresh session released",
+            );
+            await finishOwner(c);
+            return `survivor Host ${membershipText(mem)} (recorded); survived T; force ended it ${ms < 500 ? "<500" : "<2000"} ms; drained; generation 2 admitted and released`;
+          } finally {
+            await c.close();
+          }
+        },
+      );
+    }
+    await runRow(
+      "NJ15",
+      `adversarial descendant cannot leave O (${hostName}) (P)`,
+      "P",
+      async () => {
+        const c = startCase({
+          levels,
+          peers: [1],
+          spec: { kind: "escapee", flip },
+        });
+        try {
+          await c.ready();
+          await c.owner("loaded");
+          c.send("1-create");
+          const created = await c.owner("created");
+          assert(
+            created.prepared && exactFacts(created.facts),
+            `admitted (${created.stage})`,
+          );
+          c.send("1-resume");
+          const ready = await c.owner("ready", () => true, 30000);
+          assert(ready.reached, "escapee finished its attempts");
+          const explicit = ready.lines.find((l) =>
+            l.startsWith("explicit-breakaway"),
+          );
+          assert(
+            /created=no error=5$/.test(explicit ?? ""),
+            "explicit breakaway from O refused (ERROR_ACCESS_DENIED)",
+          );
+          const nested =
+            ready.lines.find((l) => l.startsWith("nested-silent-job")) ??
+            "nested-silent-job unknown";
+          const kids = ready.kids.map((k) => ({ ...k, exact: exactOf(k.pid) }));
+          assert(
+            kids.every((k) => k.exact !== null),
+            "every created descendant identified",
+          );
+          assert(
+            ready.facts.outerActive >= 1 + kids.length,
+            "created descendants counted in O",
+          );
+          const forced = Date.now();
+          c.send("1-force");
+          const ends = await Promise.all(
+            kids.map((k) => ended(k.exact, BUDGET_MS)),
+          );
+          const ms = Date.now() - forced;
+          assert(
+            ends.every(Boolean),
+            "containment: a created descendant survived O termination",
+          );
+          const end = await c.owner("end");
+          assert(end.released && end.drained, "drained");
+          await finishOwner(c);
+          return `explicit breakaway refused; ${nested}; created through its own silent nested Job: ${kids.map((k) => k.how).join("+") || "none"}; all ended by exact O termination ${ms < 500 ? "<500" : "<2000"} ms; drained`;
+        } finally {
+          await c.close();
+        }
+      },
+    );
+  }
+};
+
+// ---- NJ16 (E6-QW-B6): owner loss, isolation, synthetic Host termination ------------
+
+const nj16 = async () => {
+  for (const [hostName, levels, flip] of silentHosts) {
+    for (let t = 1; t <= TRIALS; t += 1) {
+      await runRow(
+        "NJ16",
+        `owner-only termination at ready (${hostName}), trial ${t} (P)`,
+        "P",
+        async () => {
+          const c = startCase({ levels, peers: [1], spec: { flip } });
+          try {
+            await c.ready();
+            const sentinel = exactOf(c.peers[0]?.pid);
+            const tr = transitionOf(await c.owner("self"));
+            const roles = await toReady(
+              c,
+              levels,
+              predictedMembership(levels, flip && tr.changed && tr.silentAfter),
+            );
+            const deadline = Date.now() + BUDGET_MS;
+            const [result, ends] = await Promise.all([
+              c.command(`kill-owner-observe ${BUDGET_MS}`, BUDGET_MS + 5000),
+              endedBy([roles.tracker, roles.helper, roles.probe], deadline),
+            ]);
+            assert(c.field(result, "owner-ended") === "yes", "owner ended");
+            assert(
+              ends.every(Boolean),
+              `containment: T/helper/probe not all ended within the shared ${BUDGET_MS} ms deadline`,
+            );
+            assert(
+              c.field(result, "peers-alive") === "1/1" &&
+                (await alive(sentinel)),
+              "sentinel unaffected",
+            );
+            assert(
+              c.field(result, "live-others") === "0",
+              `unaccounted live member in H (${c.field(result, "live-others")})`,
+            );
+            const viaHost = roles.membership
+              .split(",")
+              .some((m) => m.endsWith("=yes"));
+            return `owner killed; T/helper/probe (Host ${roles.membership}) ended within the shared ${BUDGET_MS} ms deadline ${viaHost ? "(also Host members)" : "by owner loss alone (O handle closed; not Host members)"}; sentinel alive`;
+          } finally {
+            await c.close();
+          }
+        },
+      );
+    }
+  }
+  if (electronPath) {
+    await runRow(
+      "NJ16",
+      "owner-only termination, actual Electron main owner after an ordinary spawn (P)",
+      "P",
+      async () => {
+        const levels = ["ordinary"];
+        const c = startCase({
+          levels,
+          peers: [1],
+          electron: electronPath,
+          spec: { flip: true },
+        });
+        try {
+          await c.ready();
+          const tr = transitionOf(await c.owner("self", () => true, 30000));
+          const roles = await toReady(
+            c,
+            levels,
+            predictedMembership(levels, tr.changed && tr.silentAfter),
+          );
+          const deadline = Date.now() + BUDGET_MS;
+          const [result, ends] = await Promise.all([
+            c.command(`kill-owner-observe ${BUDGET_MS}`, BUDGET_MS + 5000),
+            endedBy([roles.tracker, roles.helper, roles.probe], deadline),
+          ]);
+          assert(
+            c.field(result, "owner-ended") === "yes",
+            "Electron owner ended",
+          );
+          assert(
+            ends.every(Boolean),
+            `containment: T/helper/probe not all ended within ${BUDGET_MS} ms`,
+          );
+          assert(
+            c.field(result, "peers-alive") === "1/1",
+            "sentinel unaffected",
+          );
+          return `Electron main killed (runtime transition ${tr.text}); T/helper/probe ended within the shared ${BUDGET_MS} ms deadline; sentinel alive`;
+        } finally {
+          await c.close();
+        }
+      },
+    );
+  } else {
+    record(
+      "NJ16",
+      "owner-only termination, actual Electron main owner (P)",
+      "not-run",
+      "P",
+      "no Electron executable available",
+    );
+  }
+  for (let t = 1; t <= TRIALS; t += 1) {
+    await runRow(
+      "NJ16",
+      `independent sessions (silent + ordinary spawn): one owner killed, trial ${t} (P)`,
+      "P",
+      async () => {
+        const levels = ["silent"];
+        const a = startCase({ levels, peers: [1], spec: { flip: true } });
+        const b = startCase({ levels, peers: [1], spec: { flip: true } });
+        try {
+          await a.ready();
+          await b.ready();
+          const ta = transitionOf(await a.owner("self"));
+          const tb = transitionOf(await b.owner("self"));
+          const ra = await toReady(
+            a,
+            levels,
+            predictedMembership(levels, ta.changed && ta.silentAfter),
+          );
+          const rb = await toReady(
+            b,
+            levels,
+            predictedMembership(levels, tb.changed && tb.silentAfter),
+          );
+          const deadline = Date.now() + BUDGET_MS;
+          const [result, ends] = await Promise.all([
+            a.command(`kill-owner-observe ${BUDGET_MS}`, BUDGET_MS + 5000),
+            endedBy([ra.tracker, ra.helper, ra.probe], deadline),
+          ]);
+          assert(
+            a.field(result, "owner-ended") === "yes" && ends.every(Boolean),
+            "containment: session A did not end within the deadline",
+          );
+          for (const exact of [rb.tracker, rb.helper, rb.probe]) {
+            assert(
+              await alive(exact),
+              "cross-session: a session B member ended",
+            );
+          }
+          await stopReleased(b, rb);
+          await finishOwner(b);
+          return "A's owner killed: A's T/helper/probe ended within the shared deadline; B's T/helper/probe alive, then B stopped normally and released";
+        } finally {
+          await a.close();
+          await b.close();
+        }
+      },
+    );
+  }
+  for (const [name, levels, k] of [
+    ["silent H1, H1 terminated", ["silent"], 1],
+    ["ordinary H1 > silent H2, H1 terminated", ["ordinary", "silent"], 1],
+    ["ordinary H1 > silent H2, H2 terminated", ["ordinary", "silent"], 2],
+  ]) {
+    await runRow(
+      "NJ16",
+      `synthetic Host Job termination (laboratory Job only): ${name} (P)`,
+      "P",
+      async () => {
+        const c = startCase({ levels, peers: [1] });
+        try {
+          await c.ready();
+          const expected = predictedMembership(levels);
+          const roles = await toReady(c, levels, expected);
+          const deadline = Date.now() + BUDGET_MS;
+          const [result, ends] = await Promise.all([
+            c.command(
+              `terminate-level-observe ${k} ${BUDGET_MS}`,
+              BUDGET_MS + 5000,
+            ),
+            endedBy([roles.tracker, roles.helper, roles.probe], deadline),
+          ]);
+          assert(
+            c.field(result, "requested") === "yes" &&
+              c.field(result, "snapshot") === "complete",
+            "level snapshot and request",
+          );
+          assert(
+            c.field(result, "within") === "yes" &&
+              c.field(result, "owner") === "ended",
+            "level members and owner ended",
+          );
+          assert(
+            ends.every(Boolean),
+            `containment: T/helper/probe not all ended within ${BUDGET_MS} ms`,
+          );
+          const direct = expected[k - 1] === "yes";
+          return `T/helper/probe Host ${roles.membership}; ended within the shared ${BUDGET_MS} ms deadline ${direct ? "as members of the terminated Host Job (direct Host cleanup)" : "through the owner's loss (not members of the terminated Host Job)"}`;
+        } finally {
+          await c.close();
+        }
+      },
+    );
+  }
+};
+
+// ---- NJ17 (E6-QW-B6): seam negative controls under silent + ordinary spawn ----------
+
+const nj17 = async () => {
+  const levels = ["silent"];
+  for (const [fault, stage, phase] of [
+    ["owner-profile-query-failure", "owner-profile-unverified", "create"],
+    ["host-limit-query-failure", "owner-profile-unverified", "create"],
+    ["host-ui-query-failure", "owner-profile-unverified", "create"],
+    ["host-policy-change-before-create", "host-policy-unsupported", "create"],
+    ["not-member", "not-member", "any"],
+    ["query-failure", "membership-query-failed", "any"],
+    ["final-not-member", "not-member", "resume"],
+    ["final-query-failure", "membership-query-failed", "resume"],
+    ["final-limits-changed", "job-limits-failed", "resume"],
+    ["final-tracker-not-live", "tracker-not-live", "resume"],
+    ["host-policy-change-at-resume", "host-policy-unsupported", "resume"],
+    ["host-query-failure-at-resume", "owner-profile-unverified", "resume"],
+    ["owner-profile-change-at-resume", "owner-profile-unverified", "resume"],
+    ["observer-partial", "observer-failed", "resume"],
+  ]) {
+    await runRow("NJ17", `${fault} -> ${stage} (S)`, "S", async () => {
+      const c = startCase({
+        adapter: SEAM_ADAPTER,
+        levels,
+        peers: [1],
+        spec: { fault, flip: true },
+      });
+      try {
+        await c.ready();
+        await c.owner("loaded");
+        c.send("1-create");
+        const created = await c.owner("created");
+        let refusal = created.stage;
+        if (phase === "create") {
+          assert(
+            !created.prepared && !created.childCreated,
+            "refused before any child",
+          );
+        } else if (created.prepared) {
+          assert(phase !== "create", "admitted");
+          assert(
+            created.facts.admission === "unsignaled",
+            "capability unsignaled",
+          );
+          c.send("1-resume");
+          const resumed = await c.owner("resumed");
+          refusal = resumed.stage;
+          assert(!resumed.resumed, "not resumed");
+        }
+        assert(refusal === stage, `stage=${refusal}`);
+        if (phase === "create") {
+          await finishOwner(c);
+          return `stage=${stage} before any child`;
+        }
+        const end = await c.owner("end", () => true, 15000);
+        assert(
+          end.released && end.facts?.admission !== "signaled",
+          "never signaled; end confirmed",
+        );
+        await finishOwner(c);
+        return `stage=${stage}; capability never signaled; end confirmed`;
+      } finally {
+        await c.close();
+      }
+    });
+  }
+  for (const [fault, stage] of [
+    ["resume-count", "resume-count"],
+    ["resume-failure", "resume-failed"],
+  ]) {
+    await runRow("NJ17", `${fault} -> ${stage} (S)`, "S", async () => {
+      const c = startCase({
+        adapter: SEAM_ADAPTER,
+        levels,
+        peers: [1],
+        spec: { fault, flip: true },
+      });
+      try {
+        await c.ready();
+        await c.owner("loaded");
+        c.send("1-create");
+        assert((await c.owner("created")).prepared, "prepared");
+        c.send("1-resume");
+        const resumed = await c.owner("resumed");
+        assert(
+          !resumed.resumed && resumed.stage === stage,
+          `stage=${resumed.stage}`,
+        );
+        const end = await c.owner("end", () => true, 15000);
+        assert(end.released, "end confirmed");
+        await finishOwner(c);
+        return `stage=${stage} (the barrier signals before ResumeThread); end confirmed`;
+      } finally {
+        await c.close();
+      }
+    });
+  }
+  for (const fault of ["termination-unconfirmed", "drain-unconfirmed"]) {
+    await runRow(
+      "NJ17",
+      `${fault}: no release while unconfirmed (S)`,
+      "S",
+      async () => {
+        const c = startCase({
+          adapter: SEAM_ADAPTER,
+          levels,
+          peers: [1],
+          spec: { fault, flip: true },
+        });
+        try {
+          await c.ready();
+          await c.owner("loaded");
+          c.send("1-create");
+          assert((await c.owner("created")).prepared, "prepared");
+          c.send("1-abort");
+          const end = await c.owner("end", () => true, 15000);
+          assert(
+            !end.released && end.facts?.jobHeld === true,
+            `released=${end.released}`,
+          );
+          return "released=false, outer Job retained (manager restart fencing: B3 B06)";
+        } finally {
+          await c.close();
+        }
+      },
+    );
+  }
+  await runRow(
+    "NJ17",
+    "host-silent-observed: synthetic SILENT_BREAKAWAY_OK admitted (positive control) (S)",
+    "S",
+    async () => {
+      const c = startCase({
+        adapter: SEAM_ADAPTER,
+        peers: [1],
+        spec: { fault: "host-silent-observed" },
+      });
+      try {
+        await c.ready();
+        await c.owner("loaded");
+        c.send("1-create");
+        const created = await c.owner("created");
+        assert(
+          created.prepared && exactFacts(created.facts),
+          `stage=${created.stage}`,
+        );
+        c.send("1-abort");
+        assert((await c.owner("end", () => true, 10000)).released, "released");
+        await finishOwner(c);
+        return "admitted with exact facts, released";
+      } finally {
+        await c.close();
+      }
+    },
+  );
 };
 
 const nj12 = async () => {
@@ -1781,6 +2663,7 @@ try {
     PRODUCTION_ADAPTER,
     SEAM_ADAPTER,
     HOST_JOB_FIXTURE,
+    SELF_PROBE,
     SMOKE,
     HELPER,
   ]) {
@@ -1817,6 +2700,10 @@ try {
   );
   await nj11();
   await nj12();
+  await nj14();
+  await nj15();
+  await nj16();
+  await nj17();
   record(
     "NJ13",
     "B2-B4, AL-0 and legacy regressions",

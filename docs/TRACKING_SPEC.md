@@ -1496,7 +1496,7 @@ Components:
 
 Admission (`createSession` then `resume`; each refusal is a fixed stage label):
 
-1. The owner profile must be verified (E6-QW-B5 host policy P1, see "E6-QW-B5: Host Job compatibility" below): a job-free owner, or a nested owner whose immediate Job is readable and has neither `SILENT_BREAKAWAY_OK` nor a UI restriction. Otherwise the stage is `owner-profile-unverified` or `host-policy-unsupported`. Before E6-QW-B5 the owner had to be job-free, and a nested owner was refused with `owner-in-job`, which is no longer emitted.
+1. The owner profile must be verified (E6-QW-B5 host policy P1, see "E6-QW-B5: Host Job compatibility" below): a job-free owner, or a nested owner whose immediate Job is readable and has no UI restriction (`SILENT_BREAKAWAY_OK` is admitted since E6-QW-B6, see "E6-QW-B6: nested-silent compatibility" below). Otherwise the stage is `owner-profile-unverified` or `host-policy-unsupported`. Before E6-QW-B5 the owner had to be job-free, and a nested owner was refused with `owner-in-job`, which is no longer emitted.
 2. One unnamed Job per session, created with a non-inheritable handle. Its limits are set and read back as exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and the owner is verified not to be a member.
 3. `CreateProcessW` with `CREATE_SUSPENDED`, `CREATE_NO_WINDOW` (E6-QW-B4-R2, section 20.10), `STARTUPINFOEXW`, `JOB_LIST {outer}`, and a `HANDLE_LIST` of exactly the three stdio child ends. The pipes are created non-inheritable, and only the child ends are made inheritable. Executable and cwd must be absolute. argv is quoted with the libuv/MSVCRT rule. The environment is either inherited (as `spawn()` does without `env`) or a sorted block with keys validated. stdout and stderr stay separate.
 4. Before the tracker runs: `IsProcessInJob(tracker, outer)` must be true and the outer process list must be exactly `{tracker}` (E6-QW-B5: the common ownership verifier P4, which also checks the outer Job handle, its limits and UI restrictions, the owner's exclusion, and that the tracker is live).
@@ -1587,7 +1587,7 @@ Status: AL-0, dormant. The unconditional job-free owner requirement is replaced 
 
 Host policy (adapter, both builds):
 
-- P1, owner profile. `IsProcessInJob(self, NULL)` must succeed; otherwise `owner-profile-unverified`. A job-free owner uses the existing procedure. For a nested owner, two read-only queries of its immediate Job (`QueryInformationJobObject(NULL, ...)`: `JobObjectExtendedLimitInformation` and `JobObjectBasicUIRestrictions`) must succeed with exactly the structure's length; otherwise `owner-profile-unverified`. `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` or any UI restriction gives `host-policy-unsupported`. `JOB_OBJECT_LIMIT_BREAKAWAY_OK` alone is allowed. Breakaway is never requested, no process is assigned to a Job after creation, and there is no alternate parent. An actual Host Job is only read, never changed, terminated, or escaped.
+- P1, owner profile. `IsProcessInJob(self, NULL)` must succeed; otherwise `owner-profile-unverified`. A job-free owner uses the existing procedure. For a nested owner, two read-only queries of its immediate Job (`QueryInformationJobObject(NULL, ...)`: `JobObjectExtendedLimitInformation` and `JobObjectBasicUIRestrictions`) must succeed with exactly the structure's length; otherwise `owner-profile-unverified`. Any UI restriction gives `host-policy-unsupported`. `JOB_OBJECT_LIMIT_BREAKAWAY_OK` is allowed. (E6-QW-B5 also refused `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`; E6-QW-B6 admits it, see below.) Breakaway is never requested, no process is assigned to a Job after creation, and there is no alternate parent. An actual Host Job is only read, never changed, terminated, or escaped.
 - P2, the same observation again immediately before `CreateProcessW`. A changed profile or decision refuses before any creation.
 - P3, creation-time association only: the tracker is created suspended with `JOB_LIST {outer}`, `CREATE_NO_WINDOW`, the explicit `HANDLE_LIST`, and separate pipes (unchanged).
 - P4, one ownership verifier, used after creation and again at the final barrier. In this order: the outer Job handle is held and non-inheritable (`job-handle-inheritable`); its limits read back exactly `0x2000` and its UI restrictions 0 (`job-limits-failed`); the owner is not a member (`owner-in-outer`); the tracker is live at a zero wait (`tracker-not-live`); `IsProcessInJob(tracker, outer)` succeeds and is true (`membership-query-failed`, `not-member`); the fixed process id list is complete and exactly `{tracker}` (`membership-inexact`).
@@ -1604,7 +1604,7 @@ Retention (allocation-free after creation):
 
 `containedTrackerSession.ts`: the `allowNestedOwner` field is removed from the plan type, and the stages gain `host-policy-unsupported`, `tracker-not-live`, `resume-failed`, and `handoff-failed`. A session-less handle records what it retains: `unpublished-tracker`, `no-returned-process` (never a tracker exit), or `handoff-unretained` (never released by the wrapper). A thrown or malformed `resume()` result force-ends the outer Job. `nativePipeline.ts` (contained route only): `resume()` is called only while the run is still current, still owns its bridge session, and is not stopping. Otherwise the tracker is ended unresumed and kept until its confirmed end. Restart fencing, bounded output, asynchronous waits, and generation callbacks are unchanged.
 
-Test seam additions: `owner-profile-query-failure`, `host-limit-query-failure`, `host-ui-query-failure`, `host-silent-observed`, `host-policy-change-before-create`, `host-policy-change-at-resume`, `host-query-failure-at-resume`, `owner-profile-change-at-resume`, `final-not-member`, `final-query-failure`, `final-limits-changed` (sets `BREAKAWAY_OK` on the session's own outer Job), `final-tracker-not-live` (really ends the tracker), `resume-failure` (a real failed call on a duplicate without resume access), `create-failure-accounting-unconfirmed`, `create-failure-unconfirmed-publication-failure` (E6-QW-B5-R1: that retention followed by a failed publication), and `pause-<point>` (the owner reports one fixed marker on standard error and blocks: `before-create`, `after-create`, `after-proof`, `during-publication`, `before-signal`, `after-signal`, `after-resume`). Real query failures use a weakened handle or a short buffer; policy changes are synthetic observations.
+Test seam additions: `owner-profile-query-failure`, `host-limit-query-failure`, `host-ui-query-failure`, `host-silent-observed` (since E6-QW-B6 a positive control: a synthetic `SILENT_BREAKAWAY_OK` observation that must be admitted), `host-policy-change-before-create` (since E6-QW-B6 a synthetic UI restriction immediately before creation; it was a synthetic silent observation before), `host-policy-change-at-resume`, `host-query-failure-at-resume`, `owner-profile-change-at-resume`, `final-not-member`, `final-query-failure`, `final-limits-changed` (sets `BREAKAWAY_OK` on the session's own outer Job), `final-tracker-not-live` (really ends the tracker), `resume-failure` (a real failed call on a duplicate without resume access), `create-failure-accounting-unconfirmed`, `create-failure-unconfirmed-publication-failure` (E6-QW-B5-R1: that retention followed by a failed publication), and `pause-<point>` (the owner reports one fixed marker on standard error and blocks: `before-create`, `after-create`, `after-proof`, `during-publication`, `before-signal`, `after-signal`, `after-resume`). Real query failures use a weakened handle or a short buffer; policy changes are synthetic observations.
 
 Laboratory Host Job supervisor `lvk_host_job_fixture` (qualification only, built with the adapter, never shipped): private, unnamed, non-inheritable, kill-on-close Jobs H1..Hn; the owner and sentinel peers placed in them at creation with ordered `JOB_LIST`, membership verified positive and negative while suspended, then each level configured (`ordinary`, `breakaway`, `silent`, `silent+breakaway`, `ui-exitwindows`) with read-back. Controls: status (counts and console hosts per level), exact membership by pid plus creation time, owner-only termination and synthetic level termination observed against one shared monotonic deadline (with an identity count of members still running), an active-process cap, and a bounded owner wait. Owners get a private windowless console; peers have no console. It never touches a Job it did not create.
 
@@ -1617,6 +1617,7 @@ Observations on the development host (Windows 11 Pro 10.0.26300; Node.js 24.16.0
 
 - The ambient owner (this host's shell session) is nested, and its immediate Job has `SILENT_BREAKAWAY_OK`. The production adapter refused it with `host-policy-unsupported` before any child, as designed. The admitted rows ran inside laboratory Host Jobs.
 - A Node.js process that has made any non-detached `child_process` spawn (`spawn`, `spawnSync`, `execSync`) afterwards observes an immediate Job with `SILENT_BREAKAWAY_OK`, and its non-detached children run in such a Job. P1 refuses both. Detached children inherit the parent's Jobs unchanged, so the checkers spawn every child detached. A desktop main process that has spawned an ordinary child before a contained admission would be refused (fail-closed). The legacy route's `spawn()` is one such call.
+  - E6-QW-B6 correction (historical observation kept above): the mechanism is libuv's own self-assignment (see "E6-QW-B6: nested-silent compatibility"), and P1 no longer refuses it. "Detached children inherit the parent's Jobs unchanged" holds only while the parent has not joined such a Job: afterwards a detached child leaves the runtime's silent Job, moving up to the first Job that does not permit breakaway.
 - An active-process limit on a Host Job does not count console host processes. A creation into a nested Job (outer or inner) under an ancestor's limit fails with `ERROR_NOT_ENOUGH_QUOTA`.
 - A process whose exit is already signaled can remain counted in a Job's `ActiveProcesses` for about 100 ms. Owner-loss observations therefore decide "nothing left running" by identity, not by count alone.
 - No naturally job-free owner was available. NJ01 is NOT RUN.
@@ -1626,6 +1627,61 @@ Not established here:
 - A job-free owner (NJ01), Windows 11 25H2 client build 26200, and AG-Q(win) evidence. Build 26300 and Windows Server results are not client qualification.
 - The NJ12 interrupted-call supplement (100 attempts per boundary), the NJ09 inner-Job fault injection in Native Core, the NJ05 pre-creation allocation fault, the NJ08 offline generation-tag proof, and the NJ12 native fixture variant: NOT RUN.
 - Packaging, AL-1, R-D2-1, the actual multi-region tracker with camera, MediaPipe, OBS, and an Electron GUI start through the contained route.
+
+#### E6-QW-B6: nested-silent compatibility (2026-12-14, AL-0)
+
+Status: AL-0, dormant. The owner authorized design Option B ("nested-silent" compatibility profile) at AL-0. This is not Windows client (26200) or packaged-app qualification, does not resolve R-D2-1, accepts no residual risk, and activates nothing. There is still no production caller, launcher, IPC, preload, renderer, or settings entry. Native Core, MotionFrame v1, the helper protocol, OD-D11 Option C, the qualified-platform set, the OS floor, and the AG-Q manifest are unchanged.
+
+Policy delta (adapter, both builds; the only production change): in P1, and therefore P2 and the P5 recheck, `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` on the owner's immediate Job, alone or with `BREAKAWAY_OK`, no longer refuses. Everything else stays as it was:
+
+- the mandatory `IsProcessInJob(self, NULL)` query;
+- both complete, exact-length immediate-Job queries;
+- the UI-restriction refusal;
+- the profile consistency across checkpoints;
+- P2 through P5;
+- the outer Job's exact `0x2000` limits;
+- the Native Core inner Job;
+- allocation-free retention;
+- the E6-QW-B5-R1 publication classification.
+
+The existing `nested` profile is reused. There is no new profile, API, switch, or diagnostic. The limit flags are read, but they are never treated as evidence of who configured the Job.
+
+Containment contract:
+
+- LVK guarantees its own verified containment, not membership in every external Host Job. The outer Job permits no breakaway and is verified by P4, and it is the immediate Job of the tracker and of every descendant that is not in a nested Job of its own. A descendant can therefore never break away past it, whatever its ancestors permit.
+- Under a Host whose Jobs permit silent breakaway, the tracker and its descendants can be outside those Host Jobs. This follows the OS-defined meaning of a permission the Host granted. Host membership is never a containment, release, or cleanup input.
+- An admissible policy does not promise that creation succeeds under every external restriction. Limits of Jobs that withhold breakaway still apply to the tracker. For example, an ancestor's active-process cap refuses creation through the existing creation-failure path.
+- LVK cleanup on owner loss closes the outer Job when the owner ends. External Host cleanup is a separate mechanism:
+  - Terminating a Host Job ends the tracker directly only where the tracker is a member.
+  - Elsewhere, the tracker ends only because the owner (a Host member) ends.
+  - Host cleanup that leaves the owner running is outside the guaranteed LVK lifecycle contract.
+
+Observed runtime mechanism (sources and versions as tested on 2026-12-14):
+
+- Node.js 24.16.0 bundles libuv 1.52.1. Electron 39.8.10 (embedded Node.js 22.22.1) bundles libuv 1.51.0.
+- In both, `uv__init_global_job_handle` (`src/win/process.c`; present since libuv v1.47.0, commit `c03569f0df`) runs on the first non-detached `uv_spawn`. It creates a process-global Job with `BREAKAWAY_OK | SILENT_BREAKAWAY_OK | DIE_ON_UNHANDLED_EXCEPTION | KILL_ON_JOB_CLOSE` (`0x3C00`) and assigns the calling process to it.
+- `ERROR_ACCESS_DENIED` from that assignment is ignored, so the transition can be absent in some environments. Not every Windows environment necessarily experiences it.
+- Upstream commit `50aba601f5` (one Job per child, no self-assignment) was verified on 2026-12-14 to come after the latest tag, v1.53.0, so it is in no tagged release. A runtime that includes it would not make the transition. The policy does not depend on either behavior, and NJ14 records what the runtime actually does.
+- On the development host, a Node.js owner, an Electron-as-Node owner, and an actual Electron main owner each read their Host Job before the first ordinary child (for example `0x2000` in an ordinary laboratory Job) and `0x3C00` afterwards. That Job's complete list held only the owner and its live ordinary children. Chromium's own child processes did not cause the transition.
+
+Qualification (Host Job compatibility checker, plus the B3 and B4 checkers):
+
+- NJ11: admitted hierarchies are checked against Microsoft's documented upward-breakaway rule for T, helper, and probe: silent, silent+breakaway, silent > ordinary, ordinary > silent, ordinary > silent > silent, ordinary > silent+breakaway, and silent > silent. Further rows:
+  - "Observed" rows record what the documentation does not decide: a `BREAKAWAY_OK`-only ancestor above a silent immediate Job, and a UI-restricted ancestor.
+  - The immediate UI restriction is refused.
+  - An ancestor's active-process cap refuses creation where breakaway stops, and does not apply where the capped Host permits silent breakaway.
+- NJ14: a real ordinary `spawnSync` in the owner before admission (Node.js and actual Electron main; ordinary and silent laboratory Hosts). The transition is recorded through the qualification-only `lvk_job_self_probe` Node-API probe, which only reads the caller's own immediate Job. Each row verifies: T not in the owner's immediate Job; exact outer facts; the private capability (the probe child lacks it); the helper in its inner Job; and release after exit and drain.
+- NJ15: an outer-only survivor ended by exact outer termination, followed by drain and fresh admission. The fixture's qualification-only `--escapee` role acts as an adversarial tracker. Its explicit `CREATE_BREAKAWAY_FROM_JOB` child is refused, and every child it creates through a nested silent Job of its own must end on outer termination.
+- NJ16: owner-only termination (Node.js; actual Electron main), independent-session survival, and synthetic laboratory Host termination. Exact identities are observed against one shared monotonic 2000 ms deadline. Direct Host cleanup and owner-loss cleanup are recorded separately.
+- NJ17: the seam negative controls under a silent laboratory Host after a real spawn: unreadable queries, the UI restriction, membership, limits, liveness, observer, resume count and failure, and unconfirmed termination and drain. The `host-silent-observed` positive control is included.
+- B3 A25 keeps every refusal (query failures, the before-create UI change) and adds the `host-silent-observed` positive control. The B3 and B4 "ambient unsupported → laboratory Host" fallback is unchanged and still applies to genuinely unsupported ambients.
+- Mutation sensitivity is checked with a disposable copy of the adapter with the B5 condition restored, `(flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0 || ui != 0`. The new positive controls (A25 `host-silent-observed`, NJ11 silent rows, NJ14 to NJ17 admissions) must fail against it.
+
+Still not established here:
+
+- Windows 11 client build 26200, AG-Q(win), and packaged/MSIX application-silo behavior.
+- NJ01 (job-free owner), the NJ12 interrupted-call supplement, and the NJ12 native fixture variant.
+- The development host's ambient `0x1800` Job re-captured a detached grandchild that the documented rule says should have left it. This is unattributed, and it does not affect outer-Job containment.
 
 ### 20.10 E6-QW-B4: contained tracker admission (AL-0)
 

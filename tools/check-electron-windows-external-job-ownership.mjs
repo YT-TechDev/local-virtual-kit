@@ -16,17 +16,17 @@
 // Windows CI runner. Run the full set under `ELECTRON_RUN_AS_NODE=1 electron`
 // to qualify Electron's embedded Node.js for groups A and B.
 //
-// E6-QW-B5: both adapter builds admit a job-free owner, or a nested owner
-// whose immediate Job is readable and has neither SILENT_BREAKAWAY_OK nor a
-// UI restriction ('host-policy-unsupported' otherwise); there is no
-// nested-owner allowance. This process first records the ambient owner's
+// E6-QW-B5/B6: both adapter builds admit a job-free owner, or a nested owner
+// whose immediate Job is readable and has no UI restriction
+// ('host-policy-unsupported' otherwise; SILENT_BREAKAWAY_OK is admitted
+// since E6-QW-B6); there is no nested-owner allowance. This process first records the ambient owner's
 // decision (group O: the production adapter, in this process). When the
 // ambient Job is unsupported, every other group runs again inside one
 // disposable, ordinary laboratory Host Job (lvk_host_job_fixture, built with
 // the adapter): the controlled-fixture evidence stays separate from the
 // ambient row. Owner child processes are spawned detached, so Node.js does
-// not place them in its own (silent-breakaway) Job and they inherit this
-// process's Jobs. No breakaway is ever requested. Nothing here is Windows
+// not add this process to its own (silent-breakaway) Job and they inherit
+// this process's Jobs. No breakaway is ever requested. Nothing here is Windows
 // client (build 26200) qualification evidence.
 //
 // Output is fixed names, results, and fixed observation tokens. No pid,
@@ -73,12 +73,13 @@ const HOST_JOB_FIXTURE = join(adapterDir, "lvk_host_job_fixture.exe");
 const HOST_JOB_ENV = "LVK_B5_HOST_JOB";
 const insideHostJob = process.env[HOST_JOB_ENV] === "ordinary";
 const KILL_ON_JOB_CLOSE = 0x2000;
-// E6-QW-B5: every child is spawned detached. A non-detached Node.js child is
-// placed in the runtime's own child-process Job (SILENT_BREAKAWAY_OK), and
-// once this process has made such a spawn its own immediate-Job observation
-// carries that flag as well, so the host policy (P1) would refuse this
-// process and those children as owners. Detached children inherit this
-// process's Jobs unchanged.
+// E6-QW-B5: every child is spawned detached. A non-detached spawn would add
+// this process to the runtime's own Job (libuv's process-global Job with
+// SILENT_BREAKAWAY_OK, E6-QW-B6) and change the immediate Job that the
+// ambient row and every owner child start from. E6-QW-B6 admits that policy,
+// but the recorded ambient observation must stay the host's own. Detached
+// children inherit this process's Jobs unchanged only while this process has
+// not joined such a Job, which it never does here.
 const ISOLATED = Object.freeze({ windowsHide: true, detached: true });
 
 const OWNER_KILL_BUDGET_MS = 2000;
@@ -908,7 +909,7 @@ const groupA = async () => {
     ["owner-profile-query-failure", "owner-profile-unverified"],
     ["host-limit-query-failure", "owner-profile-unverified"],
     ["host-ui-query-failure", "owner-profile-unverified"],
-    ["host-silent-observed", "host-policy-unsupported"],
+    // E6-QW-B6: a UI restriction observed immediately before creation.
     ["host-policy-change-before-create", "host-policy-unsupported"],
   ]) {
     await runCase(
@@ -936,6 +937,38 @@ const groupA = async () => {
       },
     );
   }
+
+  // E6-QW-B6: a synthetic SILENT_BREAKAWAY_OK observation at admission is a
+  // positive control: admitted with the exact outer Job, resumed, released.
+  await runCase(
+    "A",
+    "A25 silent-breakaway host policy admitted (host-silent-observed)",
+    async () => {
+      const { admission, ev } = openSession(
+        seam,
+        fixturePlan("serve", "none", {
+          seam: { fault: "host-silent-observed" },
+        }),
+      );
+      assert(admission.prepared, `stage=${admission.stage}`);
+      const facts = seam.inspect(admission.session);
+      assert(
+        facts.limitFlagsExact === true &&
+          facts.jobHandleInheritable === false &&
+          facts.ownerInOuter === false &&
+          facts.trackerInOuter === true &&
+          facts.outerActive === 1,
+        "exact outer Job facts",
+      );
+      const resumed = seam.resume(admission.session);
+      assert(resumed.resumed, `resumed (${resumed.stage})`);
+      await waitFor(() => ev.stdout.length > 0, 5000);
+      seam.terminateJob(admission.session, 1);
+      const end = await seam.confirmEnd(admission.session, 2000, 2000);
+      assert(end.released, "released after confirmation");
+      return "admitted, exact outer Job, resumed once, released";
+    },
+  );
 
   // P5, the final barrier inside resume(): refused before the signal and the
   // resume; the tracker never ran and its end is confirmed.
