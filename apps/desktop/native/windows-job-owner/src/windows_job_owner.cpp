@@ -158,6 +158,11 @@ constexpr DWORD kDrainPollMs = 5;
 constexpr DWORD kMaxWaitMs = 60000;
 constexpr DWORD kExpectedLimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 constexpr const char* kPublicationErrorCode = "ERR_LVK_JOB_OWNER_PUBLICATION";
+// E6-QW-B5-R1: publication failed after a creation failure whose outer Job is
+// retained alone (no process was returned). Distinct from the code above so
+// that the wrapper never records it as a retained tracker.
+constexpr const char* kOuterOnlyPublicationErrorCode =
+    "ERR_LVK_JOB_OWNER_OUTER_ONLY_PUBLICATION";
 // Native Core's locator (contained_tracker_admission.h), followed by "0x" and
 // the inherited handle value in lowercase hexadecimal.
 constexpr const wchar_t* kAdmissionLocatorPrefix = L"--lvk-contained-admission=";
@@ -875,9 +880,17 @@ std::atomic<bool> g_seamUnpublishedHold{false};
 // CreateProcessW calls made by this adapter (a paired no-creation counter).
 std::atomic<uint32_t> g_seamCreateAttempts{0};
 
+// 'create-failure-unconfirmed-publication-failure' (E6-QW-B5-R1) combines
+// both: an outer-only retained creation failure whose result publication
+// then fails.
+bool seamUnconfirmedCreateFault(const std::wstring& fault) {
+  return fault == L"create-failure-accounting-unconfirmed" ||
+         fault == L"create-failure-unconfirmed-publication-failure";
+}
+
 bool seamHeldFault(const std::wstring& fault) {
   return fault == L"publication-failure-held" ||
-         fault == L"create-failure-accounting-unconfirmed";
+         seamUnconfirmedCreateFault(fault);
 }
 
 // A pause point for owner-loss qualification: the owner writes one fixed
@@ -1454,7 +1467,7 @@ bool confirmOuterEmpty(HANDLE job, const std::wstring& fault) {
   HANDLE queried = job;
   OwnedHandle weak;
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-  if (fault == L"create-failure-accounting-unconfirmed") {
+  if (seamUnconfirmedCreateFault(fault)) {
     // no JOB_OBJECT_QUERY: the query fails
     DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), weak.out(),
                     JOB_OBJECT_TERMINATE, FALSE, 0);
@@ -1871,6 +1884,10 @@ napi_value jsCreateSession(napi_env env, napi_callback_info info) {
       result.session) {
     published = false;
   }
+  if (plan.fault == L"create-failure-unconfirmed-publication-failure" &&
+      result.outerRetained) {
+    published = false;
+  }
 #endif
   if (published) {
     return out;
@@ -1881,6 +1898,17 @@ napi_value jsCreateSession(napi_env env, napi_callback_info info) {
     napiTable().napi_throw_error(env, kPublicationErrorCode,
                           "contained session could not be published; its "
                           "tracker is terminated and retained until confirmed");
+    return nullptr;
+  }
+  if (result.outerRetained) {
+    // E6-QW-B5-R1: the outer Job is already retained process-wide (linked at
+    // the creation failure) and stays so until an accounting query confirms
+    // it empty. No process was returned, so this is never reported as a
+    // retained tracker.
+    napiTable().napi_throw_error(env, kOuterOnlyPublicationErrorCode,
+                          "contained creation failed and its outer Job is "
+                          "retained until confirmed empty; the result could "
+                          "not be published");
     return nullptr;
   }
   return throwTypeError(env, "createSession could not publish its result");

@@ -290,16 +290,24 @@ type ConfirmationMode = 'request' | 'recheck'
  * - 'no-returned-process': creation returned no process and the adapter
  *   retained the outer Job alone; its release is never a tracker exit;
  * - 'handoff-unretained': the adapter could not confirm that it retained a
- *   session the wrapper could not take over; never released here.
+ *   session the wrapper could not take over; never released here;
+ * - 'unknown-outcome' (E6-QW-B5-R1): the adapter threw or returned
+ *   something unrecognized, so whether anything was created is unknown. It is
+ *   released only when the adapter retains nothing unconfirmed, and never
+ *   reported as a tracker exit.
  */
 export type SessionlessRetention =
   | 'unpublished-tracker'
   | 'no-returned-process'
   | 'handoff-unretained'
+  | 'unknown-outcome'
 
 // The adapter throws this when an admitted session could not be published;
 // its tracker is terminated and retained until the adapter confirms its end.
 const PUBLICATION_ERROR_CODE = 'ERR_LVK_JOB_OWNER_PUBLICATION'
+// E6-QW-B5-R1: publication failed after a creation failure whose outer Job
+// the adapter retains alone (no process was returned).
+const OUTER_ONLY_PUBLICATION_ERROR_CODE = 'ERR_LVK_JOB_OWNER_OUTER_ONLY_PUBLICATION'
 // Readable buffering above the adapter's bounded per-stream buffer.
 export const CONTAINED_OUTPUT_HIGH_WATER_MARK = 64 * 1024
 const OUTPUT_READ_BYTES = 64 * 1024
@@ -343,7 +351,7 @@ export class ContainedTrackerProcess extends EventEmitter {
     pid: number,
     state: 'prepared' | 'refused',
     refusalStage: ContainedAdmissionStage | null,
-    retention: SessionlessRetention = 'unpublished-tracker'
+    retention: SessionlessRetention = 'unknown-outcome'
   ) {
     super()
     this.#binding = binding
@@ -826,15 +834,32 @@ export class WindowsContainedTrackerLauncher implements ContainedTrackerLauncher
       // not be published (the adapter retains it). Either way the adapter
       // confirms the end before any later admission; until then this
       // session-less handle is the owner's record of it.
-      const stage: ContainedAdmissionStage =
-        (error as { code?: unknown } | null)?.code === PUBLICATION_ERROR_CODE
-          ? 'publication-failed'
-          : 'adapter-error'
-      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', stage)
+      // E6-QW-B5-R1: only the adapter's own codes classify the retention;
+      // anything else is an unknown outcome and never a tracker exit.
+      let code: unknown
+      try {
+        code = (error as { code?: unknown } | null)?.code
+      } catch {
+        code = undefined
+      }
+      const [stage, retention]: [ContainedAdmissionStage, SessionlessRetention] =
+        code === PUBLICATION_ERROR_CODE
+          ? ['publication-failed', 'unpublished-tracker']
+          : code === OUTER_ONLY_PUBLICATION_ERROR_CODE
+            ? ['publication-failed', 'no-returned-process']
+            : ['adapter-error', 'unknown-outcome']
+      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', stage, retention)
       return { kind: 'refused', stage, process: session }
     }
     if (typeof admission !== 'object' || admission === null) {
-      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', 'adapter-error')
+      session = new ContainedTrackerProcess(
+        this.#binding,
+        null,
+        0,
+        'refused',
+        'adapter-error',
+        'unknown-outcome'
+      )
       return { kind: 'refused', stage: 'adapter-error', process: session }
     }
     // E6-QW-B5: from here the adapter has returned. Whatever fails while the

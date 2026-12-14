@@ -1114,6 +1114,80 @@ const groupA = async () => {
     },
   );
 
+  // E6-QW-B5-R1: an outer-only retained creation failure whose result
+  // publication then fails is reported with its own code, stays fenced
+  // process-wide, and is released only by successful empty accounting.
+  await runCase(
+    "A",
+    "A31 publication failure after outer-only retention: distinct code, fence kept",
+    async () => {
+      const missing = join(tmpRoot, "absent", "missing-tracker.exe");
+      const base = seam.testSeamUnpublishedFacts();
+      const attempts = seam.testSeamCreateAttempts();
+      let thrown = null;
+      try {
+        seam.createSession(
+          {
+            file: missing,
+            args: [],
+            cwd: fixtureDir,
+            env: null,
+            testSeam: {
+              fault: "create-failure-unconfirmed-publication-failure",
+            },
+          },
+          () => {},
+        );
+      } catch (error) {
+        thrown = error;
+      }
+      assert(
+        thrown?.code === "ERR_LVK_JOB_OWNER_OUTER_ONLY_PUBLICATION",
+        `outer-only publication code (${thrown?.code ?? "no throw"})`,
+      );
+      assert(
+        seam.testSeamCreateAttempts() === attempts + 1,
+        "exactly one creation attempt (failed, no process)",
+      );
+      const facts = seam.testSeamUnpublishedFacts();
+      assert(
+        facts.retained === base.retained + 1 &&
+          facts.outerOnly === base.outerOnly + 1 &&
+          facts.allJobsHeld,
+        "retained process-wide as outer-only, never as a tracker",
+      );
+      const fenced = openSession(
+        seam,
+        fixturePlan("serve", "none", { seam: SEAM }),
+      );
+      assert(
+        fenced.admission.stage === "unpublished-unresolved" &&
+          !fenced.admission.childCreated,
+        `later admission fenced (${fenced.admission.stage})`,
+      );
+      assert(
+        seam.sweepUnpublished() >= 1,
+        "unconfirmed accounting is never a release",
+      );
+      seam.testSeamReleaseUnpublishedHold();
+      assert(
+        await waitFor(() => seam.sweepUnpublished() === 0, 2000),
+        "released once accounting confirms the outer Job empty",
+      );
+      const { admission } = openSession(
+        seam,
+        fixturePlan("serve", "none", { seam: SEAM }),
+      );
+      assert(admission.prepared, "admission resumes after release");
+      seam.terminateTracker(admission.session, 1);
+      assert(
+        (await seam.confirmEnd(admission.session, 2000, 2000)).released,
+        "released",
+      );
+      return "code=ERR_LVK_JOB_OWNER_OUTER_ONLY_PUBLICATION, outer-only retained, later admission unpublished-unresolved, released only after accounting, then admitted";
+    },
+  );
+
   await runCase(
     "A",
     "A14 owner termination closes the outer Job and ends its members",
@@ -2490,6 +2564,101 @@ const groupB = async (profile) => {
       assert(await awaitRelease(env), "released after confirmation");
       assert(env.spawnCalls === 0, "no spawn fallback");
       return "stage=host-policy-unsupported at the final barrier, bridge session stopped, released, spawn=0";
+    },
+  );
+
+  // E6-QW-B5-R1: the combined outer-only retention and publication failure
+  // through the wrapper and the manager.
+  await runCase(
+    "B",
+    "B18 publication failure after outer-only retention: never a tracker exit",
+    async () => {
+      const env = createEnv(
+        seamLauncher("create-failure-unconfirmed-publication-failure"),
+      );
+      const missing = {
+        executablePath: join(tmpRoot, "absent", "missing-tracker.exe"),
+        args: [],
+        cwd: fixtureDir,
+      };
+      const refused = env.manager.startContainedTracker(missing);
+      assert(
+        /stage=publication-failed/.test(refused.lastError) &&
+          env.starts.length === 0 &&
+          env.spawnCalls === 0,
+        `refused (${refused.lastError})`,
+      );
+      const [record] = [...env.manager.unresolvedTrackerProcesses];
+      assert(
+        record?.sessionlessRetention === "no-returned-process",
+        `classified as no-returned-process (${record?.sessionlessRetention})`,
+      );
+      assert(
+        env.manager.startContainedTracker(plan()).lastError ===
+          UNRESOLVED_START_ERROR,
+        "same-manager restart refused",
+      );
+      const other = createEnv(seamLauncher());
+      assert(
+        /stage=unpublished-unresolved/.test(
+          other.manager.startContainedTracker(plan()).lastError,
+        ),
+        "the adapter fences any admission meanwhile",
+      );
+      await sleep(300);
+      assert(!record.released, "unconfirmed accounting is never a release");
+      seamBinding.testSeamReleaseUnpublishedHold();
+      assert(await awaitRelease(env), "released once confirmed empty");
+      assert(
+        record.trackerExited === false,
+        "never reported as a tracker exit",
+      );
+      assert(record.exitCode === -1, "no fabricated tracker exit code");
+      const restart = other.manager.startContainedTracker(plan());
+      assert(restart.nativeTrackerStatus === "running", "admission resumes");
+      await other.manager.stop();
+      assert(await awaitRelease(other), "released");
+      return "stage=publication-failed, no-returned-process, fenced (manager and adapter), released after accounting, trackerExited=false, then admitted";
+    },
+  );
+
+  await runCase(
+    "B",
+    "B19 unknown adapter outcome: never a tracker exit",
+    async () => {
+      const binding = Object.create(seamBinding);
+      binding.createSession = () => {
+        throw new Error("unrecognized");
+      };
+      const env = createEnv(
+        new session.WindowsContainedTrackerLauncher(binding, { testSeam: {} }),
+      );
+      const refused = env.manager.startContainedTracker(plan());
+      assert(
+        /stage=adapter-error/.test(refused.lastError),
+        `refused (${refused.lastError})`,
+      );
+      const [record] = [...env.manager.unresolvedTrackerProcesses];
+      assert(
+        record === undefined ||
+          record.sessionlessRetention === "unknown-outcome",
+        `classified as unknown-outcome (${record?.sessionlessRetention})`,
+      );
+      assert(
+        await awaitRelease(env),
+        "released once the adapter retains nothing",
+      );
+      if (record) {
+        assert(
+          record.trackerExited === false,
+          "never reported as a tracker exit",
+        );
+      }
+      assert(
+        env.spawnCalls === 0 && env.starts.length === 0,
+        "no spawn, no bridge",
+      );
+      return "stage=adapter-error, unknown-outcome, released only when nothing is retained, trackerExited=false";
     },
   );
 
