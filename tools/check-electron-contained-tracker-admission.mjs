@@ -12,7 +12,12 @@
 //   S  static: the locator and capability stay inside the adapter and Native
 //      Core; no renderer, preload, IPC, settings, or production caller.
 //   N  Native Core in-process cases (lvk-contained-admission-smoke --case).
-//   A  the actual adapter (test-seam build, nested allowance) launching the
+//   O  (E6-QW-B5) the ambient owner: the production adapter in this process
+//      follows the observed host policy. When the ambient Job is unsupported
+//      every other group runs again inside one disposable, ordinary
+//      laboratory Host Job (lvk_host_job_fixture), kept separate from it.
+//   A  the actual adapter (test-seam build; no nested-owner allowance exists
+//      since E6-QW-B5) launching the
 //      native qualification target's tracker role: valid admission, missing,
 //      invalid, and unsignaled capability, membership refusal, capability
 //      setup and signal failure, cleanup after a refused launch, owner
@@ -37,9 +42,9 @@
 // Positive admission uses only the qualification target's named
 // qualification evidence (a compile-time test seam): the compiled
 // qualified-platform set stays empty and production lvk-tracker-core always
-// rejects at AL-0. A nested owner with the seam allowance is not production
-// job-free qualification, and this host's build is not Windows 11 25H2
-// (26200) client evidence.
+// rejects at AL-0. A laboratory Host Job is controlled-fixture evidence, not
+// an ambient or qualified profile, and this host's build is not Windows 11
+// 25H2 (26200) client evidence.
 //
 // Output is fixed names, results, and fixed tokens. No pid, handle value,
 // path, environment value, or raw tracker output is printed.
@@ -89,7 +94,30 @@ const TRACKER = join(nativeBin, "lvk-tracker-core.exe");
 const ABORT_LINE = "[multi-region] containment unavailable; startup aborted";
 const LOCATOR_PREFIX = "--lvk-contained-admission=";
 const OWNER_KILL_BUDGET_MS = 2000;
-const NESTED = { allowNestedOwner: true };
+// E6-QW-B5: the disposable laboratory Host Job supervisor.
+const HOST_JOB_FIXTURE = join(adapterDir, "lvk_host_job_fixture.exe");
+const HOST_JOB_ENV = "LVK_B5_HOST_JOB";
+const insideHostJob = process.env[HOST_JOB_ENV] === "ordinary";
+// E6-QW-B5: every child is spawned detached. A non-detached Node.js child is
+// placed in the runtime's own child-process Job (SILENT_BREAKAWAY_OK), and
+// once this process has made such a spawn its own immediate-Job observation
+// carries that flag as well, so the host policy (P1) would refuse this
+// process and those children as owners. Detached children inherit this
+// process's Jobs unchanged.
+const ISOLATED = Object.freeze({ windowsHide: true, detached: true });
+// A console tool that writes nothing without a console of its own
+// (powershell.exe) runs through a short-lived detached Node.js relay: the
+// relay has no console, so its ordinary child gets its own hidden one, and
+// this process never makes a non-detached spawn.
+const RELAY =
+  "const r=require('node:child_process').spawnSync(process.argv[1],JSON.parse(process.argv[2]),{windowsHide:true,encoding:'utf8',timeout:60000});" +
+  "process.stdout.write(r.stdout??'');process.exitCode=r.status??1;";
+const relayedSync = (file, args) =>
+  spawnSync(process.execPath, ["-e", RELAY, file, JSON.stringify(args)], {
+    ...ISOLATED,
+    encoding: "utf8",
+    timeout: 90000,
+  });
 // The outer Job of an admitted tracker-role run at ready, as the seam fact
 // outerMembers (sorted image names): the tracker and the worst-case probe
 // (the same image), the contained helper, and the console host of the
@@ -179,7 +207,7 @@ const rolePlan = (stopFile, options = {}) => ({
   cwd: tmpRoot,
   env: null,
   ...(options.admission === false ? {} : { admission: true }),
-  testSeam: { ...NESTED, ...(options.fault ? { fault: options.fault } : {}) },
+  testSeam: options.fault ? { fault: options.fault } : {},
 });
 
 // A raw-binding session whose output is pulled as it arrives.
@@ -396,7 +424,7 @@ const groupN = async () => {
   for (const name of NATIVE_CASES) {
     await runCase("N", `N ${name}`, () => {
       const result = spawnSync(SMOKE, ["--case", name, HELPER], {
-        windowsHide: true,
+        ...ISOLATED,
         encoding: "utf8",
         timeout: 60000,
       });
@@ -436,7 +464,7 @@ const pull = () => {
 const args = ["--tracker-role", "--qualification", "both", "--helper", helper, "--stop-file", stopFile];
 if (mode === "gate") args.push("--pause-in-gate");
 const a = b.createSession(
-  { file: smoke, args, cwd, env: null, admission: true, testSeam: { allowNestedOwner: true } },
+  { file: smoke, args, cwd, env: null, admission: true, testSeam: {} },
   (kind) => { if (kind === "stdout-readable") pull(); },
 );
 session = a.session;
@@ -475,7 +503,7 @@ const startOwner = (mode, stopFile, electron = null) => {
     [ownerScript, SEAM_ADAPTER, SMOKE, HELPER, stopFile, mode, tmpRoot],
     {
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+      ...ISOLATED,
       ...(electron ? { env } : {}),
     },
   );
@@ -505,16 +533,12 @@ const startOwner = (mode, stopFile, electron = null) => {
 // Console hosts whose parent is the given (live, exactly held) process.
 // Internal to exact-handle observation: never printed.
 const consoleHostsOf = (pid) => {
-  const result = spawnSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `Get-CimInstance Win32_Process -Filter "Name='conhost.exe' and ParentProcessId=${Number(pid)}" | ForEach-Object { $_.ProcessId }`,
-    ],
-    { windowsHide: true, encoding: "utf8", timeout: 60000 },
-  );
+  const result = relayedSync("powershell.exe", [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    `Get-CimInstance Win32_Process -Filter "Name='conhost.exe' and ParentProcessId=${Number(pid)}" | ForEach-Object { $_.ProcessId }`,
+  ]);
   return (result.stdout ?? "")
     .split(/\r?\n/)
     .map((text) => Number(text.trim()))
@@ -528,7 +552,7 @@ const terminalHostCount = () => {
     const result = spawnSync(
       "tasklist.exe",
       ["/FI", `IMAGENAME eq ${image}`, "/FO", "CSV", "/NH"],
-      { windowsHide: true, encoding: "utf8", timeout: 60000 },
+      { ...ISOLATED, encoding: "utf8", timeout: 60000 },
     );
     count += (result.stdout ?? "")
       .split(/\r?\n/)
@@ -622,6 +646,86 @@ const ownerTermination = async (seam, mode, electron = null) => {
   }
 };
 
+// E6-QW-B5: the production adapter (P) alone. An admissible owner launches
+// the qualification target's tracker role with the capability, resumes it
+// once, the role consumes the capability at its gate and reaches ready, and
+// the session is released only after a confirmed exit and drain. Any other
+// decision refuses with exactly that stage, before any child or capability.
+const productionAdmission = async (production, policy, profile) => {
+  assert(policy.profile === profile, "profile observations agree");
+  const stopFile = newStopFile();
+  const { admission, ev } = openSession(production, {
+    file: SMOKE,
+    args: trackerRole(stopFile),
+    cwd: tmpRoot,
+    env: null,
+    admission: true,
+  });
+  if (policy.decision !== "admissible") {
+    assert(
+      admission.stage === policy.decision &&
+        !admission.prepared &&
+        !admission.childCreated &&
+        admission.session === null,
+      `refused with the observed decision (stage=${admission.stage})`,
+    );
+    return `owner-profile=${profile}: refused, stage=${admission.stage}, no child, no capability`;
+  }
+  assert(admission.prepared, `admitted (stage=${admission.stage})`);
+  const before = production.inspect(admission.session);
+  assert(
+    before.limitFlagsExact &&
+      before.jobHandleInheritable === false &&
+      before.ownerInOuter === false &&
+      before.trackerInOuter === true &&
+      before.outerActive === 1,
+    "exact outer facts before resume",
+  );
+  const resumed = production.resume(admission.session);
+  assert(
+    resumed.resumed && resumed.previousSuspendCount === 1,
+    "resumed once (previous count 1)",
+  );
+  assert(
+    await waitFor(() => ev.out().includes("[admission] ready"), 15000),
+    "the tracker role consumed the capability and reached ready",
+  );
+  const verdict = verdictOf(ev.out());
+  assert(verdict?.[1] === "admitted", `gate verdict ${verdict?.[1]}`);
+  writeFileSync(stopFile, "stop");
+  const end = await production.confirmEnd(admission.session, 15000, 2000);
+  assert(
+    end.released && end.trackerExited && end.drained,
+    "released after a confirmed exit and drain",
+  );
+  return `owner-profile=${profile}: admitted, gate=admitted, resumed once, released after exit and drain`;
+};
+
+// ---- group O: the ambient owner (E6-QW-B5) ----------------------------------------
+
+let ambientDecision = null;
+const groupO = async () => {
+  await runCase(
+    "O",
+    "O01 ambient owner: production admission follows the host policy (P)",
+    async () => {
+      for (const path of [PRODUCTION_ADAPTER, SEAM_ADAPTER, SMOKE, HELPER]) {
+        assert(existsSync(path), "a required build output is missing");
+      }
+      const production = loadAdapter(PRODUCTION_ADAPTER);
+      const seam = loadAdapter(SEAM_ADAPTER);
+      const policy = seam.testSeamOwnerPolicy();
+      ambientDecision = policy.decision;
+      const detail = await productionAdmission(
+        production,
+        policy,
+        production.ownerProfile(),
+      );
+      return `ambient decision=${policy.decision}; ${detail}`;
+    },
+  );
+};
+
 const groupA = async () => {
   let seam = null;
   let production = null;
@@ -674,29 +778,8 @@ const groupA = async () => {
 
   await runCase(
     "A",
-    "A02 production adapter: a nested owner is refused before any capability",
-    () => {
-      const a = production.createSession(
-        {
-          file: SMOKE,
-          args: trackerRole(newStopFile()),
-          cwd: tmpRoot,
-          env: null,
-          admission: true,
-        },
-        () => {},
-      );
-      if (profile === "nested") {
-        assert(
-          a.stage === "owner-in-job" && !a.childCreated && a.session === null,
-          `stage=${a.stage}`,
-        );
-        return "owner-in-job, no child (nested profile)";
-      }
-      assert(a.prepared, `job-free owner admitted (${a.stage})`);
-      production.terminateTracker(a.session, 1);
-      return "job-free owner: prepared, then terminated unresumed";
-    },
+    "A02 production adapter follows the host policy through admission (P)",
+    () => productionAdmission(production, seam.testSeamOwnerPolicy(), profile),
   );
 
   await runCase(
@@ -704,9 +787,33 @@ const groupA = async () => {
     "A03 valid admission: signaled only at resume, consumed before helpers",
     async () => {
       let atReadyFacts = null;
+      let exactSet = null;
       const facts = await runRoleSession(seam, rolePlan(newStopFile()), {
-        atReady: async (admission) => {
+        atReady: async (admission, ev) => {
           atReadyFacts = seam.inspect(admission.session);
+          // E6-QW-B5: the outer Job is exactly these live identities (pid
+          // and creation time), not only these image names.
+          const text = ev.out();
+          const pidOf = (key) =>
+            Number(
+              new RegExp(`\\[admission-internal\\] ${key}=(\\d+)`).exec(
+                text,
+              )?.[1] ?? 0,
+            );
+          const hosts = consoleHostsOf(admission.pid);
+          const exact = [
+            admission.pid,
+            pidOf("helper-pid"),
+            pidOf("probe-pid"),
+            ...hosts,
+          ].map((pid) => (pid ? seam.testSeamOpenExact(pid) : null));
+          exactSet =
+            hosts.length === 1 && exact.every((e) => e !== null)
+              ? seam.testSeamOuterSetMatches(
+                  admission.session,
+                  exact.map((e) => e.process),
+                )
+              : { setEqual: false, hosts: hosts.length };
         },
       });
       assert(facts.admission.prepared, `prepared (${facts.admission.stage})`);
@@ -743,6 +850,10 @@ const groupA = async () => {
         `outer members ${atReadyFacts.outerMembers}`,
       );
       assert(
+        exactSet?.setEqual === true && exactSet.outerCount === 4,
+        `exact outer identity set (${JSON.stringify(exactSet)})`,
+      );
+      assert(
         lineValue(facts.out, "console ") === EXPECTED_CONSOLE.slice(8),
         "a private windowless console",
       );
@@ -755,7 +866,7 @@ const groupA = async () => {
         facts.confirm.released && facts.confirm.exitCode === 0,
         "released, exit 0",
       );
-      return "handles 2->1 (owner only) with tracker, helper, and all-inherit probe alive; outer={tracker, console host, helper, probe}; windowless console; exit 0";
+      return "handles 2->1 (owner only) with tracker, helper, and all-inherit probe alive; outer={tracker, console host, helper, probe} by exact identity; windowless console; exit 0";
     },
   );
 
@@ -971,7 +1082,7 @@ const groupW = async (seam) => {
 const groupP = async (seam) => {
   const direct = (args, env) =>
     spawnSync(TRACKER, args, {
-      windowsHide: true,
+      ...ISOLATED,
       timeout: 30000,
       env: env ?? process.env,
       encoding: "buffer",
@@ -999,7 +1110,7 @@ const groupP = async (seam) => {
         cwd: tmpRoot,
         env: null,
         admission: true,
-        testSeam: NESTED,
+        testSeam: {},
       });
       assert(admission.prepared, `prepared (${admission.stage})`);
       const before = seam.inspect(admission.session);
@@ -1058,7 +1169,7 @@ const groupP = async (seam) => {
             `${LOCATOR_PREFIX}0x${value.toString(16)}`,
             ...trackerRole(newStopFile()),
           ],
-          { windowsHide: true, encoding: "utf8", timeout: 30000 },
+          { ...ISOLATED, encoding: "utf8", timeout: 30000 },
         );
         runs += 1;
         const v = verdictOf(forged.stdout);
@@ -1069,7 +1180,7 @@ const groupP = async (seam) => {
         verdicts.add(v[1]);
       }
       const envOnly = spawnSync(SMOKE, trackerRole(newStopFile()), {
-        windowsHide: true,
+        ...ISOLATED,
         encoding: "utf8",
         timeout: 30000,
         env: { ...process.env, LVK_CONTAINED_ADMISSION: "0x4" },
@@ -1137,7 +1248,7 @@ const buildWithElectronVite = (targets) => {
   const result = spawnSync(
     process.execPath,
     ["--input-type=module", "-e", script, electronViteEntry, ...configFiles],
-    { cwd: desktopDir, encoding: "utf8", timeout: 180000 },
+    { cwd: desktopDir, encoding: "utf8", timeout: 180000, ...ISOLATED },
   );
   if (result.status !== 0) {
     throw new Error(`electron-vite build failed (status ${result.status})`);
@@ -1246,7 +1357,7 @@ const groupB = async () => {
     };
     return {
       launcher: new session.WindowsContainedTrackerLauncher(binding, {
-        testSeam: { ...NESTED, ...(fault ? { fault } : {}) },
+        testSeam: fault ? { fault } : {},
       }),
       sessions,
     };
@@ -1422,16 +1533,26 @@ const groupB = async () => {
 
 writeFileSync(ownerScript, OWNER_FIXTURE);
 let exitCode = 0;
+let delegated = null;
 try {
-  await groupS();
-  await groupN();
-  const { seam } = await groupA();
-  await groupW(seam);
-  await groupP(seam);
-  if (bindingOnly) {
-    record("B", "B session and manager", "not-run", "--binding-only");
+  if (!insideHostJob) {
+    await groupO();
+  }
+  if (!insideHostJob && ambientDecision !== "admissible") {
+    // E6-QW-B5: the ambient Job is unsupported (or unreadable). The other
+    // groups run once more inside a disposable ordinary laboratory Host Job.
+    delegated = existsSync(HOST_JOB_FIXTURE) ? "pending" : "missing";
   } else {
-    await groupB();
+    await groupS();
+    await groupN();
+    const { seam } = await groupA();
+    await groupW(seam);
+    await groupP(seam);
+    if (bindingOnly) {
+      record("B", "B session and manager", "not-run", "--binding-only");
+    } else {
+      await groupB();
+    }
   }
 } finally {
   try {
@@ -1446,14 +1567,45 @@ try {
   }
 }
 
+if (delegated === "missing") {
+  record(
+    "O",
+    "O02 controlled ordinary Host Job run",
+    "fail",
+    "lvk_host_job_fixture is missing: build the adapter project",
+  );
+}
 for (const { name, status, detail } of results) {
   console.log(
     `[${status.toUpperCase()}] ${name}${detail ? ` — ${detail}` : ""}`,
   );
 }
 const count = (status) => results.filter((r) => r.status === status).length;
+if (delegated === "pending") {
+  console.log(
+    "Ambient owner recorded above. The remaining groups run inside one disposable ordinary laboratory Host Job (controlled-fixture evidence):",
+  );
+  const inner = spawnSync(
+    HOST_JOB_FIXTURE,
+    [
+      "--level",
+      "ordinary",
+      "--",
+      process.execPath,
+      ...process.execArgv,
+      fileURLToPath(import.meta.url),
+      ...argv,
+    ],
+    {
+      stdio: "inherit",
+      ...ISOLATED,
+      env: { ...process.env, [HOST_JOB_ENV]: "ordinary" },
+    },
+  );
+  if (inner.status !== 0) exitCode = 1;
+}
 console.log(
-  `Electron contained tracker admission: ${count("pass")} passed, ${count("fail")} failed, ${count("not-run")} not run.`,
+  `Electron contained tracker admission${insideHostJob ? " (controlled ordinary Host Job)" : delegated === "pending" ? " (ambient owner)" : ""}: ${count("pass")} passed, ${count("fail")} failed, ${count("not-run")} not run.`,
 );
 if (count("fail") > 0) exitCode = 1;
 process.exit(exitCode);

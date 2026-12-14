@@ -50,6 +50,8 @@ const CONTAINED_ROUTE_UNAVAILABLE_ERROR =
   'The contained native tracker route is not available in this build.'
 const CONTAINED_LAUNCH_REFUSED_ERROR =
   'The contained native tracker launch was refused; nothing was started without containment.'
+const CONTAINED_SETUP_CANCELLED_ERROR =
+  'The contained native tracker launch was cancelled before it ran; nothing was started without containment.'
 const CONTAINED_STARTING_MESSAGE = 'Starting contained native MotionFrame pipeline.'
 const CONTAINED_RUNNING_MESSAGE = `Contained native pipeline started. Open ${PREVIEW_NATIVE_URL} to preview native MotionFrames.`
 const CONTAINED_TRACKER_EXIT_MESSAGE =
@@ -1008,6 +1010,35 @@ export class NativePipelineManager {
           this.handleValidMotionFrameReceived()
         }
       })
+
+      // E6-QW-B5: resume is authorized only for the run that is still current
+      // and still owns its bridge session. A synchronous bridge failure, a
+      // stop, or any retirement during setup ends the tracker unresumed and
+      // keeps it until its confirmed end.
+      if (
+        !this.ownsCurrentTracker(generation, trackerProcess) ||
+        this.bridgeSessionGeneration !== generation ||
+        this.isStopping
+      ) {
+        if (this.trackerProcess === trackerProcess) {
+          this.trackerProcess = null
+        }
+        trackerProcess.retireOutput()
+        trackerProcess.kill('SIGTERM')
+        this.retainContainedUntilReleased(trackerProcess)
+        if (this.currentRunGeneration === generation) {
+          this.retireCurrentRun()
+        }
+        this.stopBridgeSession(generation)
+        this.status = {
+          ...this.status,
+          nativeTrackerStatus: 'error',
+          motionBridgeStatus: this.status.motionBridgeStatus === 'error' ? 'error' : 'exited',
+          startupWarning: 'none',
+          lastError: this.status.lastError ?? CONTAINED_SETUP_CANCELLED_ERROR
+        }
+        return this.getStatus()
+      }
 
       if (!trackerProcess.resume()) {
         // Terminated unresumed by the adapter; owned until its confirmed end.

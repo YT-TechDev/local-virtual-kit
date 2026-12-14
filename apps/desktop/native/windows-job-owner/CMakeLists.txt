@@ -9,6 +9,11 @@
 #   lvk_windows_job_owner_test_seam  the same source with
 #                                    LVK_WINDOWS_JOB_OWNER_TEST_SEAM=1 for
 #                                    synthetic-fixture qualification only
+#   lvk_host_job_fixture             E6-QW-B5 qualification only: a
+#                                    disposable supervisor that creates
+#                                    private laboratory Host Jobs and places a
+#                                    test owner and peers in them at creation;
+#                                    never shipped, never part of the adapter
 #
 # No Node.js headers, import library, download, or third-party dependency:
 # the Node-API C ABI subset is declared in src/node_api_abi.h and resolved
@@ -51,6 +56,16 @@ lvk_add_windows_job_owner(lvk_windows_job_owner)
 lvk_add_windows_job_owner(lvk_windows_job_owner_test_seam)
 target_compile_definitions(lvk_windows_job_owner_test_seam PRIVATE
   LVK_WINDOWS_JOB_OWNER_TEST_SEAM=1)
+
+add_executable(lvk_host_job_fixture fixtures/host_job_fixture.cpp)
+set_target_properties(lvk_host_job_fixture PROPERTIES
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_compile_definitions(lvk_host_job_fixture PRIVATE
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+if(MSVC)
+  target_compile_options(lvk_host_job_fixture PRIVATE
+    /W4 /WX /permissive- /utf-8 /EHsc)
+endif()
 
 set(LVK_NODE_API_HEADERS_DIR "" CACHE PATH
   "Official Node-API headers (include/node) to verify src/node_api_abi.h against; empty skips the check")

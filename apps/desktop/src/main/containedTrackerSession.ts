@@ -22,6 +22,17 @@
 // resume() after re-verifying exact membership. The capability, its handle,
 // and its locator never reach JavaScript.
 //
+// E6-QW-B5: admission no longer requires a job-free owner. The adapter
+// admits a job-free owner, or a nested owner whose immediate Job is readable
+// and has neither SILENT_BREAKAWAY_OK nor a UI restriction
+// ('host-policy-unsupported' otherwise), and re-verifies that policy and
+// exact ownership at the final barrier inside resume(). There is no
+// nested-owner allowance and no new public control. A session the wrapper
+// cannot take over after the adapter returned it is handed back to the
+// adapter's retention (abandonSession), and an outer Job left by a failed
+// creation without a returned process is retained session-less until the
+// adapter confirms it empty; neither is ever reported as a tracker exit.
+//
 // Nothing here is reachable from the renderer, the preload, IPC, persisted
 // settings, or an environment variable. At AL-0 there is no production
 // caller: index.ts never constructs a launcher, so the legacy Face-only route
@@ -48,13 +59,19 @@ export interface NativeSessionPlan {
   env: string[] | null
   /** E6-QW-B4: create the private admission capability for this launch. */
   admission?: boolean
-  testSeam?: { allowNestedOwner?: boolean; fault?: string }
+  /** Test-seam adapter only; the production adapter refuses any plan with it. */
+  testSeam?: { fault?: string }
 }
 
 export interface NativeAdmission {
   prepared: boolean
   stage: string
   childCreated: boolean
+  /**
+   * E6-QW-B5: no process was returned and the outer Job is retained by the
+   * adapter until an accounting query confirms it empty.
+   */
+  outerRetained?: boolean
   pid: number
   session: NativeJobOwnerSession | null
 }
@@ -119,6 +136,11 @@ export interface WindowsJobOwnerBinding {
   retireOutput(session: NativeJobOwnerSession): void
   /** Confirms retained unpublished sessions (non-blocking); returns how many remain. */
   sweepUnpublished(): number
+  /**
+   * E6-QW-B5: abort and retain. Ends the exact tracker and moves the session
+   * into the adapter's process-wide retention; true once retained.
+   */
+  abandonSession(session: NativeJobOwnerSession): boolean
   inspect(session: NativeJobOwnerSession): NativeSessionFacts
 }
 
@@ -132,6 +154,7 @@ const BINDING_FUNCTIONS = [
   'readOutput',
   'retireOutput',
   'sweepUnpublished',
+  'abandonSession',
   'inspect'
 ] as const
 
@@ -199,12 +222,14 @@ export const FORCE_CONFIRM_WAIT_MS = 2_000
 // cadence, so a late confirmed end can still release ownership.
 export const UNRESOLVED_RECHECK_INTERVAL_MS = 1_000
 
+// E6-QW-B5: 'owner-in-job' is no longer emitted (a nested owner is admitted
+// or refused by its host policy).
 export const CONTAINED_ADMISSION_STAGES = [
   'prepared',
   'invalid-plan',
   'seam-unavailable',
   'owner-profile-unverified',
-  'owner-in-job',
+  'host-policy-unsupported',
   'job-create-failed',
   'job-limits-failed',
   'job-handle-inheritable',
@@ -212,6 +237,7 @@ export const CONTAINED_ADMISSION_STAGES = [
   'pipe-failed',
   'attribute-failed',
   'create-process-failed',
+  'tracker-not-live',
   'membership-query-failed',
   'not-member',
   'membership-inexact',
@@ -219,7 +245,9 @@ export const CONTAINED_ADMISSION_STAGES = [
   'admission-setup-failed',
   'admission-signal-failed',
   'resume-count',
+  'resume-failed',
   'publication-failed',
+  'handoff-failed',
   'unpublished-unresolved',
   'adapter-error'
 ] as const
@@ -232,22 +260,54 @@ function toAdmissionStage(stage: string): ContainedAdmissionStage {
     : 'adapter-error'
 }
 
-// The stages resume() can refuse with (E6-QW-B4: the admission signal and
-// the membership re-verification that precedes it).
+// The stages resume() can refuse with: the final barrier (E6-QW-B5: intact
+// observers, the host policy, and exact ownership again), the admission
+// signal (E6-QW-B4), and the single resume.
 const RESUME_REFUSAL_STAGES: readonly string[] = [
-  'resume-count',
-  'admission-signal-failed',
+  'observer-failed',
+  'owner-profile-unverified',
+  'host-policy-unsupported',
+  'job-handle-inheritable',
+  'job-limits-failed',
+  'owner-in-outer',
+  'tracker-not-live',
   'membership-query-failed',
   'not-member',
-  'membership-inexact'
+  'membership-inexact',
+  'admission-signal-failed',
+  'resume-count',
+  'resume-failed'
 ]
 
 type SessionState = 'prepared' | 'running' | 'refused' | 'released'
 type ConfirmationMode = 'request' | 'recheck'
 
+/**
+ * What a session-less handle stands for (E6-QW-B5). Each is confirmed only
+ * by the adapter's own retention sweep, never by a wait here:
+ * - 'unpublished-tracker': the adapter retained a tracker it created (its
+ *   publication failed, or the wrapper handed it back);
+ * - 'no-returned-process': creation returned no process and the adapter
+ *   retained the outer Job alone; its release is never a tracker exit;
+ * - 'handoff-unretained': the adapter could not confirm that it retained a
+ *   session the wrapper could not take over; never released here;
+ * - 'unknown-outcome' (E6-QW-B5-R1): the adapter threw or returned
+ *   something unrecognized, so whether anything was created is unknown. It is
+ *   released only when the adapter retains nothing unconfirmed, and never
+ *   reported as a tracker exit.
+ */
+export type SessionlessRetention =
+  | 'unpublished-tracker'
+  | 'no-returned-process'
+  | 'handoff-unretained'
+  | 'unknown-outcome'
+
 // The adapter throws this when an admitted session could not be published;
 // its tracker is terminated and retained until the adapter confirms its end.
 const PUBLICATION_ERROR_CODE = 'ERR_LVK_JOB_OWNER_PUBLICATION'
+// E6-QW-B5-R1: publication failed after a creation failure whose outer Job
+// the adapter retains alone (no process was returned).
+const OUTER_ONLY_PUBLICATION_ERROR_CODE = 'ERR_LVK_JOB_OWNER_OUTER_ONLY_PUBLICATION'
 // Readable buffering above the adapter's bounded per-stream buffer.
 export const CONTAINED_OUTPUT_HIGH_WATER_MARK = 64 * 1024
 const OUTPUT_READ_BYTES = 64 * 1024
@@ -267,8 +327,10 @@ export class ContainedTrackerProcess extends EventEmitter {
   signalCode: NodeJS.Signals | null = null
 
   readonly #binding: WindowsJobOwnerBinding
-  // null: an unpublished session, retained until the adapter confirms its end.
+  // null: a session-less handle (#retention says for what), retained until
+  // the adapter confirms its end.
   readonly #session: NativeJobOwnerSession | null
+  readonly #retention: SessionlessRetention | null
   #state: SessionState
   #refusalStage: ContainedAdmissionStage | null = null
   #trackerExitCode: number | null = null
@@ -288,11 +350,13 @@ export class ContainedTrackerProcess extends EventEmitter {
     session: NativeJobOwnerSession | null,
     pid: number,
     state: 'prepared' | 'refused',
-    refusalStage: ContainedAdmissionStage | null
+    refusalStage: ContainedAdmissionStage | null,
+    retention: SessionlessRetention = 'unknown-outcome'
   ) {
     super()
     this.#binding = binding
     this.#session = session
+    this.#retention = session === null ? retention : null
     this.pid = pid
     this.#state = state
     this.#refusalStage = refusalStage
@@ -334,6 +398,11 @@ export class ContainedTrackerProcess extends EventEmitter {
 
   get refusalStage(): ContainedAdmissionStage | null {
     return this.#refusalStage
+  }
+
+  /** E6-QW-B5: what a session-less handle stands for; null with a session. */
+  get sessionlessRetention(): SessionlessRetention | null {
+    return this.#retention
   }
 
   /** The exact tracker's exit was observed. Not a release. */
@@ -454,8 +523,16 @@ export class ContainedTrackerProcess extends EventEmitter {
     }
     this.#state = 'refused'
     this.#refusalStage = stage
-    // An adapter error leaves the tracker possibly created: end it exactly.
-    this.#tryTerminateTracker()
+    // Nothing of a refused launch is ever published.
+    this.retireOutput()
+    if (stage === 'adapter-error' || stage === 'resume-failed') {
+      // A thrown, malformed, or ambiguous result may follow real execution:
+      // treat the tracker as possibly running and end its descendants too.
+      this.#forceRequested = true
+      this.#tryTerminateJob()
+    } else {
+      this.#tryTerminateTracker()
+    }
     this.#scheduleConfirmation('request')
     return false
   }
@@ -606,9 +683,15 @@ export class ContainedTrackerProcess extends EventEmitter {
     }
   }
 
-  // An unpublished session is confirmed by the adapter itself (exact exit and
-  // zero active outer processes); never by a wait here.
+  // A session-less handle is confirmed by the adapter itself (its retention
+  // sweep: the exact tracker's exit where there is one, and zero active outer
+  // processes); never by a wait here. A retained outer Job without a returned
+  // process is never reported as a tracker exit, and a handoff the adapter
+  // did not confirm retaining is never released here.
   #confirmUnpublished(): NativeConfirmResult | null {
+    if (this.#retention === 'handoff-unretained') {
+      return null
+    }
     let remaining: number
     try {
       remaining = this.#binding.sweepUnpublished()
@@ -618,7 +701,7 @@ export class ContainedTrackerProcess extends EventEmitter {
     const confirmed = remaining === 0
     return {
       busy: false,
-      trackerExited: confirmed,
+      trackerExited: confirmed && this.#retention === 'unpublished-tracker',
       drained: confirmed,
       released: confirmed,
       outerActive: confirmed ? 0 : -1,
@@ -751,40 +834,129 @@ export class WindowsContainedTrackerLauncher implements ContainedTrackerLauncher
       // not be published (the adapter retains it). Either way the adapter
       // confirms the end before any later admission; until then this
       // session-less handle is the owner's record of it.
-      const stage: ContainedAdmissionStage =
-        (error as { code?: unknown } | null)?.code === PUBLICATION_ERROR_CODE
-          ? 'publication-failed'
-          : 'adapter-error'
-      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', stage)
+      // E6-QW-B5-R1: only the adapter's own codes classify the retention;
+      // anything else is an unknown outcome and never a tracker exit.
+      let code: unknown
+      try {
+        code = (error as { code?: unknown } | null)?.code
+      } catch {
+        code = undefined
+      }
+      const [stage, retention]: [ContainedAdmissionStage, SessionlessRetention] =
+        code === PUBLICATION_ERROR_CODE
+          ? ['publication-failed', 'unpublished-tracker']
+          : code === OUTER_ONLY_PUBLICATION_ERROR_CODE
+            ? ['publication-failed', 'no-returned-process']
+            : ['adapter-error', 'unknown-outcome']
+      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', stage, retention)
       return { kind: 'refused', stage, process: session }
     }
     if (typeof admission !== 'object' || admission === null) {
-      session = new ContainedTrackerProcess(this.#binding, null, 0, 'refused', 'adapter-error')
+      session = new ContainedTrackerProcess(
+        this.#binding,
+        null,
+        0,
+        'refused',
+        'adapter-error',
+        'unknown-outcome'
+      )
       return { kind: 'refused', stage: 'adapter-error', process: session }
     }
+    // E6-QW-B5: from here the adapter has returned. Whatever fails while the
+    // wrapper takes over (reading the result, constructing the session,
+    // replaying early events) hands a returned session back to the adapter's
+    // retention; nothing is ever left owned by a dropped JavaScript object.
+    try {
+      return this.#takeOver(admission, early, (created) => {
+        session = created
+      })
+    } catch {
+      return this.#handBack(admission)
+    }
+  }
+
+  #takeOver(
+    admission: NativeAdmission,
+    early: Array<[string, unknown]>,
+    bind: (session: ContainedTrackerProcess) => void
+  ): ContainedTrackerPreparation {
     const stage = toAdmissionStage(admission.stage)
     if (admission.prepared && admission.session !== null && stage === 'prepared') {
-      session = new ContainedTrackerProcess(
+      const session = new ContainedTrackerProcess(
         this.#binding,
         admission.session,
         admission.pid,
         'prepared',
         null
       )
+      bind(session)
       session.replayEarlyEvents(early)
       return { kind: 'prepared', process: session }
     }
     if (admission.childCreated && admission.session !== null) {
-      session = new ContainedTrackerProcess(
+      const session = new ContainedTrackerProcess(
         this.#binding,
         admission.session,
         admission.pid,
         'refused',
         stage === 'prepared' ? 'adapter-error' : stage
       )
+      bind(session)
       session.replayEarlyEvents(early)
       return { kind: 'refused', stage: session.refusalStage ?? stage, process: session }
     }
+    if (admission.outerRetained === true) {
+      // No process was returned; the adapter retains the outer Job alone
+      // until it confirms it empty. The manager keeps this record meanwhile.
+      const session = new ContainedTrackerProcess(
+        this.#binding,
+        null,
+        0,
+        'refused',
+        stage === 'prepared' ? 'adapter-error' : stage,
+        'no-returned-process'
+      )
+      return { kind: 'refused', stage: session.refusalStage ?? stage, process: session }
+    }
     return { kind: 'refused', stage: stage === 'prepared' ? 'adapter-error' : stage, process: null }
+  }
+
+  // The wrapper could not take ownership of what the adapter returned: the
+  // adapter ends the exact tracker and retains the session process-wide
+  // (abandonSession), and a session-less handle records it until confirmed.
+  #handBack(admission: NativeAdmission): ContainedTrackerPreparation {
+    let retention: SessionlessRetention = 'unpublished-tracker'
+    let nativeSession: unknown = null
+    let outerRetained = false
+    try {
+      nativeSession = admission.session
+      outerRetained = admission.outerRetained === true
+    } catch {
+      retention = 'handoff-unretained'
+    }
+    if (nativeSession !== null && nativeSession !== undefined) {
+      try {
+        if (this.#binding.abandonSession(nativeSession as NativeJobOwnerSession) !== true) {
+          retention = 'handoff-unretained'
+        }
+      } catch {
+        retention = 'handoff-unretained'
+      }
+    } else if (retention !== 'handoff-unretained') {
+      if (!outerRetained) {
+        // The adapter returned nothing that is owned: nothing to retain.
+        return { kind: 'refused', stage: 'handoff-failed', process: null }
+      }
+      retention = 'no-returned-process'
+    }
+    const session = new ContainedTrackerProcess(
+      this.#binding,
+      null,
+      0,
+      'refused',
+      'handoff-failed',
+      retention
+    )
+    return { kind: 'refused', stage: 'handoff-failed', process: session }
   }
 }
