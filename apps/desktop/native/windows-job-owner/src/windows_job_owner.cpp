@@ -6,27 +6,48 @@
 // ownership, camera, tracking, cleanup registry, and MotionFrame output; the
 // adapter never looks inside the tracker.
 //
-// Admission (createSession, then resume):
-//   1. the owner must be verified job-free (IsProcessInJob(self, NULL)
-//      succeeds and reports no job); a nested owner is refused;
-//   2. one unnamed outer Job with a non-inheritable handle, limits set and
-//      read back as exactly JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, and the owner
-//      verified not a member;
-//   3. the tracker is created with CreateProcessW, CREATE_SUSPENDED,
-//      CREATE_NO_WINDOW (its own windowless console, never a visible one),
-//      STARTUPINFOEX, the creation-time JOB_LIST {outer}, and a HANDLE_LIST of
-//      exactly its three stdio pipe ends; executable, argv, cwd, and the
-//      environment come from the plan unchanged, stdout and stderr are
-//      separate pipes;
-//   4. exact membership is verified before the tracker runs: IsProcessInJob
-//      (tracker, outer) and an outer process list of exactly {tracker};
-//   5. observation (stdout, stderr, exit) starts before resume, and the caller
-//      commits generation ownership between createSession and resume;
-//   6. resume happens exactly once and requires a previous suspend count of
-//      one.
-// Any refusal after the tracker exists terminates it unresumed through its
-// exact handle; the session then needs a confirmed end like any other. There
-// is never a retry with weaker containment, no breakaway, and no pid-based
+// Admission (createSession, then resume; E6-QW-B5 Host Job compatibility):
+//   P1. owner profile and host policy: IsProcessInJob(self, NULL) must
+//       succeed ('owner-profile-unverified' otherwise). A job-free owner goes
+//       on directly. A nested owner reads its immediate Job (hJob NULL) with
+//       complete, fixed-size JobObjectExtendedLimitInformation and
+//       JobObjectBasicUIRestrictions queries: a failed or short read is
+//       'owner-profile-unverified', a detected SILENT_BREAKAWAY_OK or a
+//       nonzero UI restriction mask is 'host-policy-unsupported'.
+//       BREAKAWAY_OK alone is admitted (breakaway is never requested). Only
+//       the profile and the decision are kept: no host handle, identity,
+//       member list, or raw limits. The same observation is repeated
+//       immediately before creation and at the final barrier, and a changed
+//       profile, an unreadable result, or a new exclusion refuses;
+//   P2. one unnamed outer Job with a non-inheritable handle, limits set and
+//       read back as exactly JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, no UI
+//       restriction, and the owner verified not a member;
+//   P3. the tracker is created with CreateProcessW, CREATE_SUSPENDED,
+//       CREATE_NO_WINDOW (its own windowless console, never a visible one),
+//       STARTUPINFOEX, the creation-time JOB_LIST {outer}, and a HANDLE_LIST
+//       of exactly its three stdio pipe ends; executable, argv, cwd, and the
+//       environment come from the plan unchanged, stdout and stderr are
+//       separate pipes. The unpublished-retention slot is the session
+//       itself, allocated before creation;
+//   P4. ownership is proven before the tracker runs (verifyOwnership, one
+//       verifier for both flavors and both profiles): the outer Job's handle,
+//       flags, and owner exclusion again, the tracker live (zero-time wait),
+//       IsProcessInJob(tracker, outer), and an outer process list of exactly
+//       {tracker} read into fixed storage. Observation (stdout, stderr, exit)
+//       starts before resume, and the caller commits generation ownership
+//       between createSession and resume;
+//   P5. resume runs once, under the session lock, on a prepared and
+//       uncancelled session with intact observers: P1 and verifyOwnership
+//       again, then (with a capability) the signal, then one ResumeThread
+//       whose previous suspend count must be one. A count of two or more
+//       leaves the tracker suspended ('resume-count'); a failed or zero
+//       count cannot prove the tracker never ran ('resume-failed': the exact
+//       tracker and the outer Job are both ended). Every refusal retires the
+//       session's output, so nothing of a refused launch is published.
+// Any refusal after the tracker exists terminates it through its exact
+// handle, whether or not its membership was verified; the session then needs
+// a confirmed end like any other. There is never a retry with weaker
+// containment, no breakaway, no Host Job handle or change, and no pid-based
 // termination.
 //
 // Private admission capability (E6-QW-B4, opt-in per plan: `admission`):
@@ -38,20 +59,27 @@
 //     its copy of the duplicate once the tracker exists. JavaScript never sees
 //     the event, the duplicate, or the locator, and a plan whose own
 //     arguments carry the prefix is refused;
-//   - resume re-verifies exact outer membership, signals the event, confirms
-//     it signaled, and only then resumes; a failure terminates the exact
-//     tracker unresumed ('admission-signal-failed' or the membership stage).
+//   - resume (P5) re-verifies the host policy and exact ownership, signals
+//     the event, confirms it signaled, and only then resumes; a failure
+//     terminates the exact tracker unresumed ('admission-signal-failed' or
+//     the verifier's stage).
 // Native Core consumes the capability before it prepares its inner Job
 // (native/tracker-core/src/contained_tracker_admission.h). The capability is
 // a launch-ordering token for a trusted local launcher, not authentication.
 //
-// Publication (E6-QW-B3-R1 F03): every fallible JavaScript resource of a
-// session (result object, session external, event function, output buffers)
-// is created before the tracker. If publishing the admitted session still
-// fails, the exact tracker is terminated and the session is retained
-// process-wide; every later admission is refused ('unpublished-unresolved')
-// until its exit and drain are confirmed. Closing its Job is never treated as
-// that confirmation.
+// Publication (E6-QW-B3-R1 F03, E6-QW-B5): every fallible JavaScript
+// resource of a session (result object, session external, event function,
+// output buffers) and the session itself are created before the tracker. If
+// publishing the admitted session still fails, or the wrapper cannot take
+// ownership of a published one (abandonSession), the exact tracker is
+// terminated and the session is retained process-wide by linking the session
+// into an intrusive list: no allocation after creation. Every later admission
+// is refused ('unpublished-unresolved') until its end is confirmed. When
+// CreateProcessW fails, no process was returned: the outer Job is closed only
+// after a successful accounting query reports zero active processes;
+// otherwise it is force-terminated (a request) and retained outer-only until
+// such a query succeeds. Closing a Job, a termination request, EOF, or a
+// failed query is never treated as a confirmation.
 //
 // A session end is released only by confirmEnd: confirmed exit of the exact
 // tracker handle and a successful outer accounting query reporting zero
@@ -85,9 +113,11 @@
 //
 // No Job or process handle value ever reaches JavaScript; sessions are opaque
 // externals. LVK_WINDOWS_JOB_OWNER_TEST_SEAM (the separate *_test_seam target
-// only) adds a nested-owner allowance, fault injection, a thread-safe
-// function lifetime ledger, and exact-handle observation for synthetic
-// fixtures; the production target has none of it.
+// only) adds fault injection, pause points, a thread-safe function lifetime
+// ledger, and exact-handle observation for synthetic fixtures; it shares the
+// production admission policy (there is no nested-owner allowance, and a plan
+// carrying the obsolete allowance input is refused). The production target
+// has none of it and refuses every plan that carries a test seam.
 
 #ifndef _WIN32
 #error "lvk_windows_job_owner is Windows-only"
@@ -99,6 +129,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -736,7 +767,12 @@ const char* phaseLabel(Phase phase) {
   return "unknown";
 }
 
-// Lock order: Session::mutex before Observation::mutex, never the reverse.
+// The owner profile observed at admission (P1); every later observation must
+// match it.
+enum class OwnerProfileKind { JobFree, Nested };
+
+// Lock order: g_unpublishedMutex before Session::mutex before
+// Observation::mutex, never the reverse.
 struct Session {
   std::mutex mutex;
   Phase phase = Phase::Released;
@@ -757,7 +793,17 @@ struct Session {
   bool exitCodeKnown = false;
   DWORD exitCode = 0;
   bool unpublished = false;
-  std::shared_ptr<Observation> observation;
+  OwnerProfileKind ownerProfile = OwnerProfileKind::JobFree;
+  // E6-QW-B5: CreateProcessW returned no process; only the outer Job is
+  // retained, and only an empty accounting query can release it.
+  bool outerOnly = false;
+  // E6-QW-B5: allocation-free process-wide retention. Linking a session sets
+  // these two fields only (a shared_ptr copy and a pointer); the session was
+  // allocated before the tracker existed.
+  bool retainedLinked = false;
+  std::shared_ptr<Session> retainedSelf;
+  Session* nextRetained = nullptr;
+  std::shared_ptr<Observation> observation;  // null for an outer-only session
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   std::wstring fault;
 #endif
@@ -778,8 +824,10 @@ struct Session {
   void releaseLocked() {
     closeHandlesLocked();
     phase = Phase::Released;
-    std::lock_guard<std::mutex> lock(observation->mutex);
-    observation->released = true;
+    if (observation) {
+      std::lock_guard<std::mutex> lock(observation->mutex);
+      observation->released = true;
+    }
   }
 };
 
@@ -793,7 +841,7 @@ struct SessionRef {
 // closes the outer Job: the KILL_ON_JOB_CLOSE backstop.
 void finalizeSessionRef(napi_env, void* data, void*) {
   auto* ref = static_cast<SessionRef*>(data);
-  if (ref->session) {
+  if (ref->session && ref->session->observation) {
     retireOutput(*ref->session->observation);
   }
   delete ref;
@@ -809,53 +857,116 @@ std::shared_ptr<Session> sessionFromValue(napi_env env, napi_value value) {
   return static_cast<SessionRef*>(data)->session;
 }
 
-// ---- unpublished retention (F03) -------------------------------------------------
+// ---- unpublished retention (F03, E6-QW-B5) ---------------------------------------
 
+// Process-wide retention of sessions no JavaScript owner holds: an admitted
+// session whose publication failed, a published session the wrapper could
+// not take over (abandonSession), and an outer-only Job left by a failed
+// CreateProcessW whose emptiness could not be confirmed. An intrusive list:
+// linking never allocates.
 std::mutex g_unpublishedMutex;
-std::vector<std::shared_ptr<Session>> g_unpublished;
+Session* g_retainedHead = nullptr;
+size_t g_retainedCount = 0;
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-// 'publication-failure-held': the retained session stays unconfirmed until
-// testSeamReleaseUnpublishedHold(), so refusal is observable deterministically.
+// 'publication-failure-held' and 'create-failure-accounting-unconfirmed': the
+// retained session stays unconfirmed until testSeamReleaseUnpublishedHold(),
+// so refusal is observable deterministically.
 std::atomic<bool> g_seamUnpublishedHold{false};
+// CreateProcessW calls made by this adapter (a paired no-creation counter).
+std::atomic<uint32_t> g_seamCreateAttempts{0};
+
+bool seamHeldFault(const std::wstring& fault) {
+  return fault == L"publication-failure-held" ||
+         fault == L"create-failure-accounting-unconfirmed";
+}
+
+// A pause point for owner-loss qualification: the owner writes one fixed
+// marker to its standard error and blocks forever, so a supervisor can end
+// it exactly at this point. Test seam only.
+void seamPause(const std::wstring& fault, const wchar_t* point) {
+  if (fault.rfind(L"pause-", 0) != 0 || fault.compare(6, std::wstring::npos,
+                                                      point) != 0) {
+    return;
+  }
+  char marker[96] = {};
+  const int length = sprintf_s(marker, "[seam-pause] %ls\n", point);
+  DWORD written = 0;
+  WriteFile(GetStdHandle(STD_ERROR_HANDLE), marker,
+            static_cast<DWORD>(length > 0 ? length : 0), &written, nullptr);
+  for (;;) {
+    Sleep(INFINITE);
+  }
+}
 #endif
 
-// Non-blocking: a retained session ends only on a confirmed exit of its
-// exact tracker and a successful accounting query with zero active
-// processes. Returns how many remain retained.
+// Links an already allocated session into retention. Allocation-free and
+// idempotent. Caller holds g_unpublishedMutex.
+void linkRetainedLocked(const std::shared_ptr<Session>& session) noexcept {
+  if (session->retainedLinked) {
+    return;
+  }
+  session->retainedLinked = true;
+  session->retainedSelf = session;  // a reference count increment only
+  session->nextRetained = g_retainedHead;
+  g_retainedHead = session.get();
+  ++g_retainedCount;
+}
+
+// A retained session's end, observed without waiting. A session with a
+// returned process needs its exact tracker signaled; an outer-only session
+// has no process and needs nothing of the kind (it is never reported as a
+// tracker exit). Both need a successful accounting query with zero active
+// processes. Caller holds session.mutex.
+bool confirmRetainedLocked(Session& session) {
+  if (session.phase == Phase::Released) {
+    return true;
+  }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (seamHeldFault(session.fault) && g_seamUnpublishedHold.load()) {
+    return false;
+  }
+#endif
+  const bool processEnded =
+      session.process != nullptr
+          ? WaitForSingleObject(session.process, 0) == WAIT_OBJECT_0
+          : session.outerOnly;
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+  return processEnded && session.job != nullptr &&
+         QueryInformationJobObject(session.job,
+                                   JobObjectBasicAccountingInformation,
+                                   &accounting, sizeof(accounting),
+                                   nullptr) != FALSE &&
+         accounting.ActiveProcesses == 0;
+}
+
+// Non-blocking: releases every retained session whose end is confirmed and
+// returns how many remain retained.
 size_t sweepUnpublished() {
   std::lock_guard<std::mutex> lock(g_unpublishedMutex);
-  g_unpublished.erase(
-      std::remove_if(g_unpublished.begin(), g_unpublished.end(),
-                     [](const std::shared_ptr<Session>& session) {
-                       std::lock_guard<std::mutex> sessionLock(session->mutex);
-                       if (session->phase == Phase::Released) {
-                         return true;
-                       }
-#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-                       if (session->fault == L"publication-failure-held" &&
-                           g_seamUnpublishedHold.load()) {
-                         return false;
-                       }
-#endif
-                       JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
-                       const bool confirmed =
-                           session->process != nullptr &&
-                           session->job != nullptr &&
-                           WaitForSingleObject(session->process, 0) ==
-                               WAIT_OBJECT_0 &&
-                           QueryInformationJobObject(
-                               session->job,
-                               JobObjectBasicAccountingInformation,
-                               &accounting, sizeof(accounting),
-                               nullptr) != FALSE &&
-                           accounting.ActiveProcesses == 0;
-                       if (confirmed) {
-                         session->releaseLocked();
-                       }
-                       return confirmed;
-                     }),
-      g_unpublished.end());
-  return g_unpublished.size();
+  Session** link = &g_retainedHead;
+  while (*link != nullptr) {
+    Session* session = *link;
+    bool confirmed = false;
+    {
+      std::lock_guard<std::mutex> sessionLock(session->mutex);
+      confirmed = confirmRetainedLocked(*session);
+      if (confirmed && session->phase != Phase::Released) {
+        session->releaseLocked();
+      }
+    }
+    if (!confirmed) {
+      link = &session->nextRetained;
+      continue;
+    }
+    *link = session->nextRetained;
+    session->nextRetained = nullptr;
+    session->retainedLinked = false;
+    --g_retainedCount;
+    // Dropping the self reference may destroy the session; its own mutex is
+    // no longer held here.
+    std::shared_ptr<Session> drop = std::move(session->retainedSelf);
+  }
+  return g_retainedCount;
 }
 
 // ---- admission ------------------------------------------------------------------
@@ -867,8 +978,7 @@ struct Plan {
   bool inheritEnvironment = true;
   std::vector<std::wstring> env;
   bool admission = false;  // E6-QW-B4: create the private admission capability
-  bool allowNestedOwner = false;  // test seam only
-  std::wstring fault;             // test seam only
+  std::wstring fault;      // test seam only
 };
 
 // Returns nullptr when the plan is well formed, otherwise a fixed reason.
@@ -918,15 +1028,16 @@ const char* parsePlan(napi_env env, napi_value value, Plan& plan) {
     if (!typeOf(env, seam, napi_object)) {
       return "invalid-plan";
     }
-    napi_value allow = nullptr;
-    napi_value fault = nullptr;
-    if (!readProperty(env, seam, "allowNestedOwner", allow) ||
-        !readProperty(env, seam, "fault", fault)) {
+    // E6-QW-B5: the nested-owner allowance no longer exists. A plan that
+    // still carries the obsolete input, with any value, is refused.
+    bool obsolete = true;
+    if (napiTable().napi_has_named_property(env, seam, "allowNestedOwner",
+                                            &obsolete) != napi_ok ||
+        obsolete) {
       return "invalid-plan";
     }
-    if (!isNullish(env, allow) &&
-        napiTable().napi_get_value_bool(env, allow, &plan.allowNestedOwner) !=
-            napi_ok) {
+    napi_value fault = nullptr;
+    if (!readProperty(env, seam, "fault", fault)) {
       return "invalid-plan";
     }
     if (!isNullish(env, fault) && !readString(env, fault, plan.fault)) {
@@ -943,29 +1054,222 @@ struct Admission {
   const char* stage = "prepared";
   bool prepared = false;
   bool childCreated = false;
+  // E6-QW-B5: no process was returned, and the outer Job is retained
+  // process-wide until an accounting query confirms it empty.
+  bool outerRetained = false;
   std::shared_ptr<Session> session;
 };
 
-// Exact membership: the tracker is in the outer Job and the outer Job holds
-// exactly that one process.
-const char* verifyMembership(Session& session, const Plan& plan) {
+// ---- P1: owner profile and host policy -----------------------------------------
+
+enum class Checkpoint { Admission, BeforeCreate, FinalBarrier };
+
+// Observes the owner's profile and, for a nested owner, the immediate Job's
+// policy (hJob NULL: the caller's immediate Job). Read-only; no handle,
+// identity, member list, or raw limit is retained or reported. Returns
+// nullptr with `profile` set, or a fixed refusal stage. No polling, no retry.
+const char* observeOwnerPolicy(const std::wstring& fault, Checkpoint checkpoint,
+                               OwnerProfileKind& profile) {
+  bool anyQueryFails = false;
+  bool limitQueryFails = false;
+  bool uiQueryFails = false;
+  bool observeSilent = false;
+  bool observeUi = false;
+  bool flipProfile = false;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  // Real failures (a handle without query access, a short buffer) and, for
+  // the policy itself, synthetic observations: the seam never relaxes one.
+  const bool atAdmission = checkpoint == Checkpoint::Admission;
+  const bool beforeCreate = checkpoint == Checkpoint::BeforeCreate;
+  const bool atFinal = checkpoint == Checkpoint::FinalBarrier;
+  anyQueryFails = atAdmission && fault == L"owner-profile-query-failure";
+  limitQueryFails = (atAdmission && fault == L"host-limit-query-failure") ||
+                    (atFinal && fault == L"host-query-failure-at-resume");
+  uiQueryFails = atAdmission && fault == L"host-ui-query-failure";
+  observeSilent = (atAdmission && fault == L"host-silent-observed") ||
+                  (beforeCreate && fault == L"host-policy-change-before-create");
+  observeUi = atFinal && fault == L"host-policy-change-at-resume";
+  flipProfile = atFinal && fault == L"owner-profile-change-at-resume";
+#else
+  (void)fault;
+  (void)checkpoint;
+#endif
+  BOOL inAnyJob = TRUE;
+  bool queried = false;
+  if (anyQueryFails) {
+    OwnedHandle weak;  // no PROCESS_QUERY_LIMITED_INFORMATION: the query fails
+    queried = DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(),
+                              GetCurrentProcess(), weak.out(), SYNCHRONIZE,
+                              FALSE, 0) != FALSE &&
+              IsProcessInJob(weak.get(), nullptr, &inAnyJob) != FALSE;
+  } else {
+    queried = IsProcessInJob(GetCurrentProcess(), nullptr, &inAnyJob) != FALSE;
+  }
+  if (!queried) {
+    return "owner-profile-unverified";
+  }
+  profile = inAnyJob != FALSE ? OwnerProfileKind::Nested
+                              : OwnerProfileKind::JobFree;
+  if (inAnyJob != FALSE) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    DWORD length = 0;
+    const DWORD limitBytes = static_cast<DWORD>(
+        sizeof(limits) - (limitQueryFails ? 1 : 0));
+    if (QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation,
+                                  &limits, limitBytes, &length) == FALSE ||
+        length != sizeof(limits)) {
+      return "owner-profile-unverified";
+    }
+    JOBOBJECT_BASIC_UI_RESTRICTIONS restrictions{};
+    length = 0;
+    const DWORD uiBytes = static_cast<DWORD>(sizeof(restrictions) -
+                                             (uiQueryFails ? 1 : 0));
+    if (QueryInformationJobObject(nullptr, JobObjectBasicUIRestrictions,
+                                  &restrictions, uiBytes, &length) == FALSE ||
+        length != sizeof(restrictions)) {
+      return "owner-profile-unverified";
+    }
+    DWORD flags = limits.BasicLimitInformation.LimitFlags;
+    DWORD ui = restrictions.UIRestrictionsClass;
+    if (observeSilent) {
+      flags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    }
+    if (observeUi) {
+      ui |= JOB_OBJECT_UILIMIT_EXITWINDOWS;
+    }
+    // SILENT_BREAKAWAY_OK (alone or with BREAKAWAY_OK) could leave the
+    // tracker outside the host's Jobs; a UI restriction is outside the
+    // supported subset. BREAKAWAY_OK alone is admitted: LVK never requests
+    // breakaway.
+    if ((flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0 || ui != 0) {
+      return "host-policy-unsupported";
+    }
+  }
+  if (flipProfile) {
+    profile = profile == OwnerProfileKind::Nested ? OwnerProfileKind::JobFree
+                                                  : OwnerProfileKind::Nested;
+  }
+  return nullptr;
+}
+
+// A later P1 observation: it must succeed, find no exclusion, and match the
+// profile observed at admission.
+const char* recheckOwnerPolicy(OwnerProfileKind admitted,
+                               const std::wstring& fault,
+                               Checkpoint checkpoint) {
+  OwnerProfileKind now = admitted;
+  if (const char* refusal = observeOwnerPolicy(fault, checkpoint, now)) {
+    return refusal;
+  }
+  return now == admitted ? nullptr : "owner-profile-unverified";
+}
+
+// ---- P2/P4/P5: exact ownership ----------------------------------------------------
+
+// The outer Job's process id list in fixed storage (no allocation after the
+// tracker exists). Large enough to tell an inexact membership from a failed
+// query in every expected case; a longer list fails the query, never passes.
+struct alignas(ULONG_PTR) OuterProcessIdList {
+  DWORD assigned;
+  DWORD listed;
+  ULONG_PTR ids[8];
+};
+static_assert(offsetof(OuterProcessIdList, assigned) ==
+                  offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                           NumberOfAssignedProcesses),
+              "process id list layout");
+static_assert(offsetof(OuterProcessIdList, listed) ==
+                  offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                           NumberOfProcessIdsInList),
+              "process id list layout");
+static_assert(offsetof(OuterProcessIdList, ids) ==
+                  offsetof(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList),
+              "process id list layout");
+
+// The one ownership verifier (both adapter flavors, both owner profiles,
+// launches with and without a capability), used right after creation and
+// again at the final barrier before any signal or resume:
+//   - the outer Job handle is held and non-inheritable;
+//   - its own limits are exactly KILL_ON_JOB_CLOSE with no UI restriction;
+//   - the owner is not a member;
+//   - the exact tracker is live (zero-time wait);
+//   - IsProcessInJob(tracker, outer) is true;
+//   - the outer list holds exactly {tracker}.
+// Returns nullptr or a fixed stage. Caller holds session.mutex.
+const char* verifyOwnership(Session& session, const std::wstring& fault,
+                            Checkpoint checkpoint) {
+  bool decoyMembership = false;
+  bool weakMembership = false;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  const bool atCreation = checkpoint == Checkpoint::Admission;
+  const bool atFinal = checkpoint == Checkpoint::FinalBarrier;
+  decoyMembership = (atCreation && fault == L"not-member") ||
+                    (atFinal && fault == L"final-not-member");
+  weakMembership = (atCreation && fault == L"query-failure") ||
+                   (atFinal && fault == L"final-query-failure");
+  if (atFinal && fault == L"final-limits-changed") {
+    // A real change of LVK's own outer Job (never a Host Job): the verifier
+    // must see it.
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION changed{};
+    changed.BasicLimitInformation.LimitFlags =
+        kExpectedLimitFlags | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    SetInformationJobObject(session.job, JobObjectExtendedLimitInformation,
+                            &changed, sizeof(changed));
+  }
+  if (atFinal && fault == L"final-tracker-not-live") {
+    // A real end of the exact tracker before the final barrier.
+    TerminateProcess(session.process, 1);
+    WaitForSingleObject(session.process, 2000);
+  }
+#else
+  (void)fault;
+  (void)checkpoint;
+#endif
+  DWORD handleFlags = 0;
+  if (session.job == nullptr ||
+      GetHandleInformation(session.job, &handleFlags) == FALSE ||
+      (handleFlags & HANDLE_FLAG_INHERIT) != 0) {
+    return "job-handle-inheritable";
+  }
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  JOBOBJECT_BASIC_UI_RESTRICTIONS restrictions{};
+  DWORD length = 0;
+  if (QueryInformationJobObject(session.job, JobObjectExtendedLimitInformation,
+                                &limits, sizeof(limits), &length) == FALSE ||
+      length != sizeof(limits) ||
+      limits.BasicLimitInformation.LimitFlags != kExpectedLimitFlags) {
+    return "job-limits-failed";
+  }
+  length = 0;
+  if (QueryInformationJobObject(session.job, JobObjectBasicUIRestrictions,
+                                &restrictions, sizeof(restrictions),
+                                &length) == FALSE ||
+      length != sizeof(restrictions) || restrictions.UIRestrictionsClass != 0) {
+    return "job-limits-failed";
+  }
+  BOOL ownerInOuter = TRUE;
+  if (IsProcessInJob(GetCurrentProcess(), session.job, &ownerInOuter) ==
+          FALSE ||
+      ownerInOuter != FALSE) {
+    return "owner-in-outer";
+  }
+  if (session.process == nullptr ||
+      WaitForSingleObject(session.process, 0) != WAIT_TIMEOUT) {
+    return "tracker-not-live";
+  }
   BOOL inOuter = FALSE;
   bool queried = false;
-  (void)plan;
-#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-  if (plan.fault == L"not-member") {
+  if (decoyMembership) {
     OwnedHandle decoy(CreateJobObjectW(nullptr, nullptr));
     queried = decoy && IsProcessInJob(session.process, decoy.get(),
                                       &inOuter) != FALSE;
-  } else if (plan.fault == L"query-failure") {
+  } else if (weakMembership) {
     OwnedHandle weak;
     DuplicateHandle(GetCurrentProcess(), session.process, GetCurrentProcess(),
                     weak.out(), SYNCHRONIZE, FALSE, 0);
     queried = weak && IsProcessInJob(weak.get(), session.job, &inOuter) !=
                           FALSE;
-  } else
-#endif
-  {
+  } else {
     queried = IsProcessInJob(session.process, session.job, &inOuter) != FALSE;
   }
   if (!queried) {
@@ -974,27 +1278,27 @@ const char* verifyMembership(Session& session, const Plan& plan) {
   if (inOuter == FALSE) {
     return "not-member";
   }
-  std::vector<ULONG_PTR> storage(2 + 8, 0);
-  auto* list =
-      reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(storage.data());
-  if (QueryInformationJobObject(
-          session.job, JobObjectBasicProcessIdList, list,
-          static_cast<DWORD>(storage.size() * sizeof(ULONG_PTR)),
-          nullptr) == FALSE) {
+  OuterProcessIdList list{};
+  if (QueryInformationJobObject(session.job, JobObjectBasicProcessIdList,
+                                &list, sizeof(list), nullptr) == FALSE) {
     return "membership-query-failed";
   }
-  if (list->NumberOfAssignedProcesses != 1 ||
-      list->NumberOfProcessIdsInList != 1 ||
-      static_cast<DWORD>(list->ProcessIdList[0]) != session.pid) {
+  if (list.assigned != 1 || list.listed != 1 ||
+      static_cast<DWORD>(list.ids[0]) != session.pid) {
     return "membership-inexact";
   }
   return nullptr;
 }
 
-// Terminates a created, unresumed tracker through its exact handle. The
-// session keeps every handle and needs a confirmed end.
-void refuseCreatedTracker(Session& session) {
+// Terminates a created tracker through its exact handle, whether or not its
+// membership was verified. The session keeps every handle and needs a
+// confirmed end. `mayHaveRun`: the tracker may have executed, so the outer
+// Job (its descendants) is force-terminated too. Both are requests.
+void refuseCreatedTracker(Session& session, bool mayHaveRun = false) {
   TerminateProcess(session.process, 1);
+  if (mayHaveRun && session.job != nullptr) {
+    TerminateJobObject(session.job, 1);
+  }
   session.phase = Phase::Refused;
 }
 
@@ -1143,15 +1447,38 @@ const char* prepareAdmission(const Plan& plan, HANDLE stdinChildEnd,
   return nullptr;
 }
 
+// The outer Job left by a failed CreateProcessW: no process was returned, so
+// there is nothing to wait for individually. It is empty only when a
+// successful accounting query says so.
+bool confirmOuterEmpty(HANDLE job, const std::wstring& fault) {
+  HANDLE queried = job;
+  OwnedHandle weak;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (fault == L"create-failure-accounting-unconfirmed") {
+    // no JOB_OBJECT_QUERY: the query fails
+    DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), weak.out(),
+                    JOB_OBJECT_TERMINATE, FALSE, 0);
+    queried = weak.get();
+  }
+#else
+  (void)fault;
+#endif
+  JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+  return queried != nullptr &&
+         QueryInformationJobObject(queried, JobObjectBasicAccountingInformation,
+                                   &accounting, sizeof(accounting),
+                                   nullptr) != FALSE &&
+         accounting.ActiveProcesses == 0;
+}
+
 Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   Admission result;
-  BOOL ownerInAnyJob = TRUE;
-  if (IsProcessInJob(GetCurrentProcess(), nullptr, &ownerInAnyJob) == FALSE) {
-    result.stage = "owner-profile-unverified";
-    return result;
-  }
-  if (ownerInAnyJob != FALSE && !plan.allowNestedOwner) {
-    result.stage = "owner-in-job";
+  // P1: a successful profile query permits evaluation; a nested owner must
+  // also pass the immediate-Job policy checks.
+  OwnerProfileKind profile = OwnerProfileKind::JobFree;
+  if (const char* refusal =
+          observeOwnerPolicy(plan.fault, Checkpoint::Admission, profile)) {
+    result.stage = refusal;
     return result;
   }
 
@@ -1190,12 +1517,17 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
   limits.BasicLimitInformation.LimitFlags = kExpectedLimitFlags;
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION readBack{};
+  JOBOBJECT_BASIC_UI_RESTRICTIONS uiReadBack{};
   if (SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
                               &limits, sizeof(limits)) == FALSE ||
       QueryInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
                                 &readBack, sizeof(readBack),
                                 nullptr) == FALSE ||
-      readBack.BasicLimitInformation.LimitFlags != kExpectedLimitFlags) {
+      readBack.BasicLimitInformation.LimitFlags != kExpectedLimitFlags ||
+      QueryInformationJobObject(job.get(), JobObjectBasicUIRestrictions,
+                                &uiReadBack, sizeof(uiReadBack),
+                                nullptr) == FALSE ||
+      uiReadBack.UIRestrictionsClass != 0) {
     result.stage = "job-limits-failed";
     return result;
   }
@@ -1280,15 +1612,32 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   }
 
   // Everything the session needs after creation that can fail is allocated
-  // here, before the tracker exists.
+  // here, before the tracker exists. The session is also its own
+  // unpublished-retention slot (linkRetainedLocked never allocates).
   std::shared_ptr<Session> session;
   try {
     session = std::make_shared<Session>();
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+    session->fault = plan.fault;
+#endif
   } catch (const std::bad_alloc&) {
     DeleteProcThreadAttributeList(attributes);
     result.stage = "observer-failed";
     return result;
   }
+
+  // P1 again, immediately before creation: a changed profile, an unreadable
+  // result, or a new exclusion refuses with nothing created.
+  if (const char* refusal = recheckOwnerPolicy(profile, plan.fault,
+                                               Checkpoint::BeforeCreate)) {
+    DeleteProcThreadAttributeList(attributes);
+    result.stage = refusal;
+    return result;
+  }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  seamPause(plan.fault, L"before-create");
+  g_seamCreateAttempts.fetch_add(1);
+#endif
 
   STARTUPINFOEXW startup{};
   startup.StartupInfo.cb = sizeof(startup);
@@ -1319,10 +1668,35 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   stderrWrite.reset();
   admissionChildEnd.reset();
   if (created == FALSE) {
+    // No process was returned: nothing to terminate or wait for
+    // individually. The outer Job is retired only when an accounting query
+    // confirms it empty; otherwise it is force-terminated (a request) and
+    // retained outer-only, process-wide, until a query succeeds with zero
+    // active processes. A generic creation error is never diagnosed further.
     result.stage = "create-process-failed";
+    if (!confirmOuterEmpty(job.get(), plan.fault)) {
+      TerminateJobObject(job.get(), 1);
+      session->job = job.release();
+      session->outerOnly = true;
+      session->phase = Phase::Refused;
+      session->unpublished = true;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+      if (seamHeldFault(plan.fault)) {
+        g_seamUnpublishedHold.store(true);
+      }
+#endif
+      std::lock_guard<std::mutex> retention(g_unpublishedMutex);
+      linkRetainedLocked(session);
+      result.outerRetained = true;
+    }
     return result;
   }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  seamPause(plan.fault, L"after-create");
+#endif
 
+  // Ownership of the returned process and thread is taken at once; nothing
+  // below allocates.
   session->job = job.release();
   session->process = info.hProcess;
   session->thread = info.hThread;
@@ -1330,10 +1704,8 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   session->stdinWrite = stdinWrite.release();
   session->admissionEvent = admissionEvent.release();
   session->admissionRequested = plan.admission;
+  session->ownerProfile = profile;
   session->observation = prepared.handOver();
-#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-  session->fault = plan.fault;
-#endif
   result.childCreated = true;
   result.session = session;
   Observation& observation = *session->observation;
@@ -1344,11 +1716,17 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   } unhandedGuard{observation};
 
   std::lock_guard<std::mutex> lock(session->mutex);
-  if (const char* failure = verifyMembership(*session, plan)) {
+  // P4: the exact tracker is terminated on any failure, whether or not its
+  // membership was established; the session keeps it and the outer Job.
+  if (const char* failure =
+          verifyOwnership(*session, plan.fault, Checkpoint::Admission)) {
     refuseCreatedTracker(*session);
     result.stage = failure;
     return result;
   }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  seamPause(plan.fault, L"after-proof");
+#endif
 
   // Observation runs before the tracker does.
   OwnedHandle exitWatch;
@@ -1406,26 +1784,32 @@ Admission admit(napi_env env, const Plan& plan, napi_value onEvent) {
   return result;
 }
 
-// Publication failed after the tracker existed: end the exact tracker, keep
-// the session (process and Job) retained process-wide until a confirmed end,
-// and leave nothing reachable from JavaScript.
-void retainUnpublished(const std::shared_ptr<Session>& session) {
+// No JavaScript owner holds the session any more (its publication failed, or
+// the wrapper could not take it over): end the exact tracker and, if it may
+// have run, the outer Job; retire its output; and retain the session (process
+// and Job) process-wide until a confirmed end. Allocation-free: the session
+// links itself. A released session needs nothing.
+void retainUnpublished(const std::shared_ptr<Session>& session) noexcept {
   {
     std::lock_guard<std::mutex> lock(session->mutex);
-    if (session->phase != Phase::Released && session->process != nullptr) {
-      TerminateProcess(session->process, 1);
-      session->phase = Phase::Refused;
+    if (session->phase == Phase::Released) {
+      return;
+    }
+    if (session->process != nullptr) {
+      refuseCreatedTracker(*session, /*mayHaveRun=*/session->resumeAttempted);
     }
     session->unpublished = true;
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
-    if (session->fault == L"publication-failure-held") {
+    if (seamHeldFault(session->fault)) {
       g_seamUnpublishedHold.store(true);
     }
 #endif
   }
-  retireOutput(*session->observation);  // readers drain, then release
+  if (session->observation) {
+    retireOutput(*session->observation);  // readers drain, then release
+  }
   std::lock_guard<std::mutex> lock(g_unpublishedMutex);
-  g_unpublished.push_back(session);
+  linkRetainedLocked(session);
 }
 
 napi_value jsCreateSession(napi_env env, napi_callback_info info) {
@@ -1462,11 +1846,18 @@ napi_value jsCreateSession(napi_env env, napi_callback_info info) {
   }
   ref->session = result.session;
 
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (result.session) {
+    seamPause(plan.fault, L"during-publication");
+  }
+#endif
   bool published =
       publishProperty(env, out, "prepared", boolValue(env, result.prepared)) &&
       publishProperty(env, out, "stage", stringValue(env, result.stage)) &&
       publishProperty(env, out, "childCreated",
                       boolValue(env, result.childCreated)) &&
+      publishProperty(env, out, "outerRetained",
+                      boolValue(env, result.outerRetained)) &&
       publishProperty(env, out, "pid",
                       numberValue(env, result.session
                                            ? static_cast<double>(
@@ -1495,14 +1886,10 @@ napi_value jsCreateSession(napi_env env, napi_callback_info info) {
   return throwTypeError(env, "createSession could not publish its result");
 }
 
-// Re-verifies exact outer membership, then signals the admission event and
-// confirms it signaled. Caller holds session.mutex. Returns nullptr or a fixed
-// refusal stage.
+// Signals the admission event and confirms it signaled. The caller has just
+// re-verified the host policy and exact ownership (P5) and holds
+// session.mutex. Returns nullptr or a fixed refusal stage.
 const char* signalAdmission(Session& session) {
-  const Plan noFault;
-  if (const char* failure = verifyMembership(session, noFault)) {
-    return failure;
-  }
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   if (session.fault == L"admission-unsignaled") {
     return nullptr;  // resume without signaling: Native Core must deny
@@ -1538,6 +1925,8 @@ napi_value jsResume(napi_env env, napi_callback_info info) {
   napi_value out = nullptr;
   napiTable().napi_create_object(env, &out);
   std::lock_guard<std::mutex> lock(session->mutex);
+  // Prepared, uncancelled (a termination request on a prepared session
+  // cancels it), and never attempted before.
   if (session->phase != Phase::Prepared || session->resumeAttempted) {
     setProperty(env, out, "resumed", boolValue(env, false));
     setProperty(env, out, "stage", stringValue(env, "not-prepared"));
@@ -1545,32 +1934,88 @@ napi_value jsResume(napi_env env, napi_callback_info info) {
     return out;
   }
   session->resumeAttempted = true;
-  // E6-QW-B4: the admission capability is signaled only now, after exact
-  // membership is verified again and the caller has committed generation
-  // ownership and observers (between createSession and resume), and before
-  // the single resume. Any failure ends the exact tracker unresumed.
-  if (session->admissionEvent != nullptr) {
-    const char* refusal = signalAdmission(*session);
-    if (refusal != nullptr) {
-      refuseCreatedTracker(*session);
-      setProperty(env, out, "resumed", boolValue(env, false));
-      setProperty(env, out, "stage", stringValue(env, refusal));
-      setProperty(env, out, "previousSuspendCount", numberValue(env, -1));
-      return out;
+  std::wstring fault;
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  fault = session->fault;
+#endif
+  // P5, the final barrier: the caller has committed generation ownership and
+  // observers (between createSession and resume). Observation must still be
+  // intact, the host policy unchanged, and exact ownership verified again;
+  // only then is the capability signaled, and only then is the tracker
+  // resumed. Any refusal ends the exact tracker unresumed and retires its
+  // output, so nothing of it is published.
+  const char* refusal = nullptr;
+  {
+    std::lock_guard<std::mutex> observationLock(session->observation->mutex);
+    if (session->observation->retired ||
+        session->observation->activeObservers != kObserverCount) {
+      refusal = "observer-failed";
     }
   }
+  if (refusal == nullptr) {
+    refusal = recheckOwnerPolicy(session->ownerProfile, fault,
+                                 Checkpoint::FinalBarrier);
+  }
+  if (refusal == nullptr) {
+    refusal = verifyOwnership(*session, fault, Checkpoint::FinalBarrier);
+  }
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (refusal == nullptr) {
+    seamPause(fault, L"before-signal");
+  }
+#endif
+  // E6-QW-B4: the admission capability, signaled only after the barrier.
+  if (refusal == nullptr && session->admissionEvent != nullptr) {
+    refusal = signalAdmission(*session);
+  }
+  if (refusal != nullptr) {
+    refuseCreatedTracker(*session);
+    retireOutput(*session->observation);
+    setProperty(env, out, "resumed", boolValue(env, false));
+    setProperty(env, out, "stage", stringValue(env, refusal));
+    setProperty(env, out, "previousSuspendCount", numberValue(env, -1));
+    return out;
+  }
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  if (session->admissionEvent != nullptr) {
+    seamPause(fault, L"after-signal");
+  }
   if (session->fault == L"resume-count") {
     SuspendThread(session->thread);  // a real second suspension
   }
-#endif
+  // 'resume-failure': a real failed call, on a duplicate without
+  // THREAD_SUSPEND_RESUME access. The adapter must treat the tracker as
+  // possibly run, so the whole outer Job is force-ended.
+  HANDLE resumeHandle = session->thread;
+  HANDLE weakThread = nullptr;
+  if (session->fault == L"resume-failure" &&
+      DuplicateHandle(GetCurrentProcess(), session->thread,
+                      GetCurrentProcess(), &weakThread, SYNCHRONIZE, FALSE,
+                      0) != FALSE) {
+    resumeHandle = weakThread;
+  }
+  const DWORD previous = ResumeThread(resumeHandle);
+  closeIfOpen(weakThread);
+#else
   const DWORD previous = ResumeThread(session->thread);
+#endif
+#if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
+  seamPause(fault, L"after-resume");
+#endif
   session->previousSuspendCount =
       previous == static_cast<DWORD>(-1) ? -1 : static_cast<double>(previous);
   if (previous != 1) {
-    refuseCreatedTracker(*session);
+    // Two or more: the tracker is still suspended and never ran. Zero or a
+    // failure: it cannot be shown never to have run, so its descendants are
+    // force-ended with it. Either way the end still needs confirmation.
+    const bool stillSuspended =
+        previous != static_cast<DWORD>(-1) && previous >= 2;
+    refuseCreatedTracker(*session, /*mayHaveRun=*/!stillSuspended);
+    retireOutput(*session->observation);
     setProperty(env, out, "resumed", boolValue(env, false));
-    setProperty(env, out, "stage", stringValue(env, "resume-count"));
+    setProperty(env, out, "stage",
+                stringValue(env, stillSuspended ? "resume-count"
+                                                : "resume-failed"));
   } else {
     session->resumed = true;
     session->phase = Phase::Running;
@@ -1598,6 +2043,9 @@ napi_value jsTerminateTracker(napi_env env, napi_callback_info info) {
   if (session->phase == Phase::Released || session->process == nullptr) {
     return boolValue(env, false);
   }
+  if (session->phase == Phase::Prepared) {
+    session->phase = Phase::Refused;  // cancelled: never resumed afterwards
+  }
   const bool requested =
       TerminateProcess(session->process, code) != FALSE ||
       WaitForSingleObject(session->process, 0) == WAIT_OBJECT_0;
@@ -1619,7 +2067,28 @@ napi_value jsTerminateJob(napi_env env, napi_callback_info info) {
   if (session->phase == Phase::Released || session->job == nullptr) {
     return boolValue(env, false);
   }
+  if (session->phase == Phase::Prepared) {
+    session->phase = Phase::Refused;  // cancelled: never resumed afterwards
+  }
   return boolValue(env, TerminateJobObject(session->job, code) != FALSE);
+}
+
+// E6-QW-B5: abort and retain. The wrapper could not take ownership of a
+// session this adapter returned (a failed handoff): the exact tracker is
+// ended (and, if it may have run, its outer Job), its output retired, and the
+// session retained process-wide until its end is confirmed, exactly like an
+// unpublished one. Allocation-free. Returns true once retained (or already
+// released).
+napi_value jsAbandonSession(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
+  napiTable().napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  const std::shared_ptr<Session> session = sessionFromValue(env, argv[0]);
+  if (!session) {
+    return throwTypeError(env, "abandonSession(session) expected");
+  }
+  retainUnpublished(session);
+  return boolValue(env, true);
 }
 
 // ---- output -------------------------------------------------------------------
@@ -2148,17 +2617,25 @@ napi_value jsTestSeamSimulateEnvironmentClosing(napi_env env,
 // Aggregate facts about retained unpublished sessions (never a handle):
 // how many, whether every exact tracker has exited, whether every outer Job
 // is still held.
+// E6-QW-B5: `outerOnly` counts retained outer Jobs without a returned
+// process; `allTrackersExited` covers only the entries that have a tracker.
 napi_value jsTestSeamUnpublishedFacts(napi_env env, napi_callback_info) {
   size_t retained = 0;
+  size_t outerOnly = 0;
   bool allExited = true;
   bool allJobsHeld = true;
   {
     std::lock_guard<std::mutex> lock(g_unpublishedMutex);
-    for (const std::shared_ptr<Session>& session : g_unpublished) {
+    for (Session* session = g_retainedHead; session != nullptr;
+         session = session->nextRetained) {
       std::lock_guard<std::mutex> sessionLock(session->mutex);
       ++retained;
-      allExited = allExited && session->process != nullptr &&
-                  WaitForSingleObject(session->process, 0) == WAIT_OBJECT_0;
+      if (session->outerOnly) {
+        ++outerOnly;
+      } else {
+        allExited = allExited && session->process != nullptr &&
+                    WaitForSingleObject(session->process, 0) == WAIT_OBJECT_0;
+      }
       allJobsHeld = allJobsHeld && session->job != nullptr;
     }
   }
@@ -2166,8 +2643,104 @@ napi_value jsTestSeamUnpublishedFacts(napi_env env, napi_callback_info) {
   napiTable().napi_create_object(env, &out);
   setProperty(env, out, "retained",
               numberValue(env, static_cast<double>(retained)));
+  setProperty(env, out, "outerOnly",
+              numberValue(env, static_cast<double>(outerOnly)));
   setProperty(env, out, "allTrackersExited", boolValue(env, allExited));
   setProperty(env, out, "allJobsHeld", boolValue(env, allJobsHeld));
+  return out;
+}
+
+// CreateProcessW calls made by this adapter so far (process-wide).
+napi_value jsTestSeamCreateAttempts(napi_env env, napi_callback_info) {
+  return numberValue(env, static_cast<double>(g_seamCreateAttempts.load()));
+}
+
+// This owner's P1 observation as labels only: `profile` ('job-free',
+// 'nested', or 'unknown') and `decision` ('admissible' or the refusal stage).
+napi_value jsTestSeamOwnerPolicy(napi_env env, napi_callback_info) {
+  OwnerProfileKind profile = OwnerProfileKind::JobFree;
+  const char* refusal =
+      observeOwnerPolicy(std::wstring(), Checkpoint::Admission, profile);
+  BOOL inAnyJob = FALSE;
+  const bool known =
+      IsProcessInJob(GetCurrentProcess(), nullptr, &inAnyJob) != FALSE;
+  napi_value out = nullptr;
+  napiTable().napi_create_object(env, &out);
+  setProperty(env, out, "profile",
+              stringValue(env, !known           ? "unknown"
+                               : inAnyJob != FALSE ? "nested"
+                                                   : "job-free"));
+  setProperty(env, out, "decision",
+              stringValue(env, refusal != nullptr ? refusal : "admissible"));
+  return out;
+}
+
+// Compares the outer Job's complete process id set with the given exact,
+// live processes (testSeamOpenExact externals). Booleans and counts only:
+// `outerCount`, `given`, `allLive`, `setEqual` (the outer list was complete
+// and equals exactly the given identities).
+napi_value jsTestSeamOuterSetMatches(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2] = {nullptr, nullptr};
+  napiTable().napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  const std::shared_ptr<Session> session = sessionFromValue(env, argv[0]);
+  bool isArray = false;
+  uint32_t given = 0;
+  if (!session || argc < 2 ||
+      napiTable().napi_is_array(env, argv[1], &isArray) != napi_ok ||
+      !isArray ||
+      napiTable().napi_get_array_length(env, argv[1], &given) != napi_ok ||
+      given > 64) {
+    return throwTypeError(env, "testSeamOuterSetMatches(session, exact[])");
+  }
+  DWORD givenIds[64] = {};
+  bool allLive = true;
+  for (uint32_t i = 0; i < given; ++i) {
+    napi_value element = nullptr;
+    void* data = nullptr;
+    if (napiTable().napi_get_element(env, argv[1], i, &element) != napi_ok ||
+        !typeOf(env, element, napi_external) ||
+        napiTable().napi_get_value_external(env, element, &data) != napi_ok ||
+        data == nullptr) {
+      return throwTypeError(env, "testSeamOuterSetMatches(session, exact[])");
+    }
+    const HANDLE handle = static_cast<ExactProcess*>(data)->handle;
+    givenIds[i] = GetProcessId(handle);
+    allLive = allLive && givenIds[i] != 0 &&
+              WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+  }
+  struct {
+    DWORD assigned;
+    DWORD listed;
+    ULONG_PTR ids[64];
+  } list{};
+  bool complete = false;
+  {
+    std::lock_guard<std::mutex> lock(session->mutex);
+    complete = session->job != nullptr &&
+               QueryInformationJobObject(session->job,
+                                         JobObjectBasicProcessIdList, &list,
+                                         sizeof(list), nullptr) != FALSE &&
+               list.assigned == list.listed;
+  }
+  bool setEqual = complete && list.listed == given;
+  for (uint32_t i = 0; setEqual && i < given; ++i) {
+    bool found = false;
+    for (DWORD j = 0; j < list.listed && !found; ++j) {
+      found = static_cast<DWORD>(list.ids[j]) == givenIds[i];
+    }
+    for (uint32_t k = 0; k < i && found; ++k) {
+      found = givenIds[k] != givenIds[i];  // distinct identities only
+    }
+    setEqual = found;
+  }
+  napi_value out = nullptr;
+  napiTable().napi_create_object(env, &out);
+  setProperty(env, out, "outerCount",
+              numberValue(env, complete ? static_cast<double>(list.listed) : -1));
+  setProperty(env, out, "given", numberValue(env, given));
+  setProperty(env, out, "allLive", boolValue(env, allLive));
+  setProperty(env, out, "setEqual", boolValue(env, setEqual && allLive));
   return out;
 }
 
@@ -2301,6 +2874,7 @@ napi_register_module_v1(napi_env env, napi_value exports) {
   exportFunction(env, exports, "readOutput", jsReadOutput);
   exportFunction(env, exports, "retireOutput", jsRetireOutput);
   exportFunction(env, exports, "sweepUnpublished", jsSweepUnpublished);
+  exportFunction(env, exports, "abandonSession", jsAbandonSession);
   exportFunction(env, exports, "inspect", jsInspect);
 #if LVK_WINDOWS_JOB_OWNER_TEST_SEAM
   exportFunction(env, exports, "testSeamClearFault", jsTestSeamClearFault);
@@ -2316,6 +2890,11 @@ napi_register_module_v1(napi_env env, napi_value exports) {
                  jsTestSeamReleaseUnpublishedHold);
   exportFunction(env, exports, "testSeamOpenExact", jsTestSeamOpenExact);
   exportFunction(env, exports, "testSeamWaitExact", jsTestSeamWaitExact);
+  exportFunction(env, exports, "testSeamCreateAttempts",
+                 jsTestSeamCreateAttempts);
+  exportFunction(env, exports, "testSeamOwnerPolicy", jsTestSeamOwnerPolicy);
+  exportFunction(env, exports, "testSeamOuterSetMatches",
+                 jsTestSeamOuterSetMatches);
 #endif
   return exports;
 }

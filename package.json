@@ -53,6 +53,7 @@
     "build:electron-windows-job-owner": "cmake -S apps/desktop/native/windows-job-owner -B apps/desktop/native/windows-job-owner/build && cmake --build apps/desktop/native/windows-job-owner/build --config Release",
     "test:electron-windows-external-job-ownership": "node tools/check-electron-windows-external-job-ownership.mjs",
     "test:electron-contained-tracker-admission": "node tools/check-electron-contained-tracker-admission.mjs",
+    "test:electron-host-job-compatibility": "node tools/check-electron-host-job-compatibility.mjs",
     "test:electron-mediapipe-development-controls": "node tools/check-electron-mediapipe-development-controls.mjs",
     "test:electron-mediapipe-development-route-status": "node tools/check-electron-mediapipe-development-route-status.mjs",
     "test:web-preview-native-frame-status": "node tools/check-web-preview-native-frame-status.mjs",

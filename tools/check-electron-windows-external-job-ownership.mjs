@@ -16,11 +16,18 @@
 // Windows CI runner. Run the full set under `ELECTRON_RUN_AS_NODE=1 electron`
 // to qualify Electron's embedded Node.js for groups A and B.
 //
-// The production adapter requires a job-free owner. When this process is in
-// a job (nested owner profile) the production adapter must refuse
-// (owner-in-job) and the admitted cases use the test-seam build's nested
-// allowance. No breakaway is ever requested. Nothing here is Windows client
-// (build 26200) qualification evidence.
+// E6-QW-B5: both adapter builds admit a job-free owner, or a nested owner
+// whose immediate Job is readable and has neither SILENT_BREAKAWAY_OK nor a
+// UI restriction ('host-policy-unsupported' otherwise); there is no
+// nested-owner allowance. This process first records the ambient owner's
+// decision (group O: the production adapter, in this process). When the
+// ambient Job is unsupported, every other group runs again inside one
+// disposable, ordinary laboratory Host Job (lvk_host_job_fixture, built with
+// the adapter): the controlled-fixture evidence stays separate from the
+// ambient row. Owner child processes are spawned detached, so Node.js does
+// not place them in its own (silent-breakaway) Job and they inherit this
+// process's Jobs. No breakaway is ever requested. Nothing here is Windows
+// client (build 26200) qualification evidence.
 //
 // Output is fixed names, results, and fixed observation tokens. No pid,
 // handle value, path, environment value, or raw fixture output is printed.
@@ -61,7 +68,19 @@ if (process.platform !== "win32") {
 
 const PRODUCTION_ADAPTER = join(adapterDir, "lvk_windows_job_owner.node");
 const SEAM_ADAPTER = join(adapterDir, "lvk_windows_job_owner_test_seam.node");
+// E6-QW-B5: the disposable laboratory Host Job supervisor.
+const HOST_JOB_FIXTURE = join(adapterDir, "lvk_host_job_fixture.exe");
+const HOST_JOB_ENV = "LVK_B5_HOST_JOB";
+const insideHostJob = process.env[HOST_JOB_ENV] === "ordinary";
 const KILL_ON_JOB_CLOSE = 0x2000;
+// E6-QW-B5: every child is spawned detached. A non-detached Node.js child is
+// placed in the runtime's own child-process Job (SILENT_BREAKAWAY_OK), and
+// once this process has made such a spawn its own immediate-Job observation
+// carries that flag as well, so the host policy (P1) would refuse this
+// process and those children as owners. Detached children inherit this
+// process's Jobs unchanged.
+const ISOLATED = Object.freeze({ windowsHide: true, detached: true });
+
 const OWNER_KILL_BUDGET_MS = 2000;
 
 // ---- harness ------------------------------------------------------------------
@@ -189,7 +208,6 @@ const admission = b.createSession(
     args: [fixture, "serve", "outer-only", helper],
     cwd: dirname(fixture),
     env: null,
-    testSeam: { allowNestedOwner: true },
   },
   (kind) => {
     if (kind !== "stderr-readable" || reported) return;
@@ -232,7 +250,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const plan = (fixture, mode, vectors, fault) => ({
   file: process.execPath, args: [fixture, mode, "none", "unused", ...vectors],
   cwd: dirname(fixture), env: null,
-  testSeam: { allowNestedOwner: true, ...(fault ? { fault } : {}) },
+  ...(fault ? { testSeam: { fault } } : {}),
 });
 const drain = (b, session, stream) => {
   for (;;) { const c = b.readOutput(session, stream, 65536); if (c === false || c === null) return; }
@@ -367,7 +385,8 @@ const fixturePlan = (
   ...(seam === undefined ? {} : { testSeam: seam }),
 });
 
-const NESTED = { allowNestedOwner: true };
+// A test-seam plan without a fault (E6-QW-B5: no allowance exists).
+const SEAM = {};
 
 // Collects a raw-binding session's output by pulling it (stdout only while
 // `pullStdout` and not `paused`) and records its notifications.
@@ -425,6 +444,68 @@ const openSession = (binding, plan, { pullStdout = true } = {}) => {
 const exactAlive = async (seam, exact) =>
   !(await seam.testSeamWaitExact(exact.process, 0));
 
+// E6-QW-B5: the production adapter (P) in this process follows the observed
+// host policy. An admissible owner is admitted with exact facts, resumed
+// once, and released only after a confirmed end; any other decision refuses
+// with exactly that stage and no child.
+const productionFollowsPolicy = async (production, policy) => {
+  const { admission } = openSession(production, fixturePlan("serve", "none"));
+  if (policy.decision !== "admissible") {
+    assert(
+      admission.stage === policy.decision &&
+        !admission.prepared &&
+        !admission.childCreated &&
+        admission.session === null,
+      `refused with the observed decision (stage=${admission.stage})`,
+    );
+    return `refused: stage=${admission.stage}, no child`;
+  }
+  assert(admission.prepared, `admitted (stage=${admission.stage})`);
+  const facts = production.inspect(admission.session);
+  assert(
+    facts.limitFlagsExact &&
+      facts.jobHandleInheritable === false &&
+      facts.ownerInOuter === false &&
+      facts.trackerInOuter === true &&
+      facts.outerActive === 1,
+    "exact outer facts before resume",
+  );
+  const resumed = production.resume(admission.session);
+  assert(
+    resumed.resumed && resumed.previousSuspendCount === 1,
+    "resumed once (previous count 1)",
+  );
+  production.terminateTracker(admission.session, 1);
+  const end = await production.confirmEnd(admission.session, 2000, 2000);
+  assert(
+    end.released && end.trackerExited && end.drained,
+    "released after a confirmed exit and drain",
+  );
+  return "admitted, exact facts, resumed once, released after exit and drain";
+};
+
+// ---- group O: the ambient owner (E6-QW-B5) ----------------------------------------
+
+let ambientDecision = null;
+const groupO = async () => {
+  await runCase(
+    "O",
+    "O01 ambient owner: production admission follows the host policy (P)",
+    async () => {
+      assert(
+        existsSync(PRODUCTION_ADAPTER) && existsSync(SEAM_ADAPTER),
+        "build the adapter first (cmake, see apps/desktop/native/windows-job-owner/CMakeLists.txt)",
+      );
+      const production = loadAdapter(PRODUCTION_ADAPTER);
+      const seam = loadAdapter(SEAM_ADAPTER);
+      const policy = seam.testSeamOwnerPolicy();
+      ambientDecision = policy.decision;
+      const detail = await productionFollowsPolicy(production, policy);
+      return `ambient owner-profile=${policy.profile} decision=${policy.decision}; ${detail}`;
+    },
+  );
+};
+
 // ---- group A: the adapter -------------------------------------------------------
 
 const groupA = async () => {
@@ -451,44 +532,32 @@ const groupA = async () => {
   if (!production || !seam) return { profile: "unknown" };
 
   const profile = production.ownerProfile();
-  record("A", "A02 owner profile observed", "pass", `owner-profile=${profile}`);
+  const policy = seam.testSeamOwnerPolicy();
+  record(
+    "A",
+    "A02 owner profile and host policy observed",
+    policy.profile === profile ? "pass" : "fail",
+    `owner-profile=${profile} decision=${policy.decision} environment=${insideHostJob ? "controlled-ordinary-host-job" : "ambient"}`,
+  );
 
   await runCase(
     "A",
-    "A03 production admission requires a job-free owner",
+    "A03 production admission follows the host policy (P)",
     async () => {
-      const { admission } = openSession(
-        production,
-        fixturePlan("serve", "none"),
-      );
-      if (profile === "nested") {
+      if (insideHostJob) {
         assert(
-          admission.prepared === false &&
-            admission.stage === "owner-in-job" &&
-            admission.childCreated === false &&
-            admission.session === null,
-          `nested owner must be refused (stage=${admission.stage})`,
+          policy.decision === "admissible",
+          `the ordinary fixture Job is admissible (${policy.decision})`,
         );
-        return "nested owner refused: stage=owner-in-job, no child";
       }
-      assert(profile === "job-free", `owner profile ${profile}`);
-      assert(
-        admission.prepared,
-        `job-free admission (stage=${admission.stage})`,
-      );
-      const resumed = production.resume(admission.session);
-      assert(resumed.resumed && resumed.previousSuspendCount === 1, "resume");
-      production.terminateTracker(admission.session, 1);
-      const end = await production.confirmEnd(admission.session, 2000, 2000);
-      assert(end.released, "job-free session released");
-      return "job-free owner admitted, released";
+      return productionFollowsPolicy(production, policy);
     },
   );
 
   await runCase("A", "A04 production adapter refuses test-seam plans", () => {
     const { admission } = openSession(
       production,
-      fixturePlan("serve", "none", { seam: NESTED }),
+      fixturePlan("serve", "none", { seam: SEAM }),
     );
     assert(
       admission.stage === "seam-unavailable" && !admission.childCreated,
@@ -499,29 +568,47 @@ const groupA = async () => {
 
   await runCase(
     "A",
-    "A05 test seam refuses a nested owner without the allowance",
+    "A05 the obsolete nested-owner allowance input is refused",
     () => {
-      if (profile !== "nested") return "not applicable (owner is job-free)";
+      const attempts = seam.testSeamCreateAttempts();
+      for (const value of [true, false]) {
+        const { admission } = openSession(
+          seam,
+          fixturePlan("serve", "none", {
+            seam: { allowNestedOwner: value },
+          }),
+        );
+        assert(
+          admission.stage === "invalid-plan" &&
+            !admission.childCreated &&
+            admission.session === null,
+          `allowNestedOwner=${value}: stage=${admission.stage}`,
+        );
+      }
       const { admission } = openSession(
-        seam,
-        fixturePlan("serve", "none", { seam: {} }),
+        production,
+        fixturePlan("serve", "none", { seam: { allowNestedOwner: true } }),
       );
-      assert(admission.stage === "owner-in-job", `stage=${admission.stage}`);
-      return "stage=owner-in-job";
+      assert(admission.stage === "seam-unavailable", "production refuses");
+      assert(
+        seam.testSeamCreateAttempts() === attempts,
+        "no creation attempted",
+      );
+      return "test seam: invalid-plan (true and false), production: seam-unavailable, creations=0";
     },
   );
 
   await runCase("A", "A06 invalid plans are refused before any child", () => {
     const relative = openSession(seam, {
-      ...fixturePlan("serve", "none", { seam: NESTED }),
+      ...fixturePlan("serve", "none", { seam: SEAM }),
       file: "relative.exe",
     }).admission;
     const badEnv = openSession(seam, {
-      ...fixturePlan("serve", "none", { seam: NESTED }),
+      ...fixturePlan("serve", "none", { seam: SEAM }),
       env: ["=C:=C:\\"],
     }).admission;
     const duplicateEnv = openSession(seam, {
-      ...fixturePlan("serve", "none", { seam: NESTED }),
+      ...fixturePlan("serve", "none", { seam: SEAM }),
       env: ["A=1", "a=2"],
     }).admission;
     for (const admission of [relative, badEnv, duplicateEnv]) {
@@ -542,7 +629,7 @@ const groupA = async () => {
         seam,
         fixturePlan("serve", "none", {
           env,
-          seam: NESTED,
+          seam: SEAM,
           vectors: QUOTING_VECTORS,
         }),
       );
@@ -637,7 +724,7 @@ const groupA = async () => {
     async () => {
       const { admission, ev } = openSession(
         seam,
-        fixturePlan("serve", "none", { seam: NESTED }),
+        fixturePlan("serve", "none", { seam: SEAM }),
       );
       assert(admission.prepared, "prepared");
       seam.resume(admission.session);
@@ -664,7 +751,7 @@ const groupA = async () => {
       async () => {
         const { admission, ev } = openSession(
           seam,
-          fixturePlan("serve", "none", { seam: { ...NESTED, fault } }),
+          fixturePlan("serve", "none", { seam: { fault } }),
         );
         const expected =
           fault === "not-member" ? "not-member" : "membership-query-failed";
@@ -697,7 +784,7 @@ const groupA = async () => {
       const { admission, ev } = openSession(
         seam,
         fixturePlan("serve", "none", {
-          seam: { ...NESTED, fault: "resume-count" },
+          seam: { fault: "resume-count" },
         }),
       );
       assert(admission.prepared, "prepared");
@@ -721,7 +808,7 @@ const groupA = async () => {
     async () => {
       const { admission, ev } = openSession(
         seam,
-        fixturePlan("serve", "none", { seam: NESTED }),
+        fixturePlan("serve", "none", { seam: SEAM }),
       );
       seam.resume(admission.session);
       await waitFor(() => ev.stdout.length > 0, 5000);
@@ -757,7 +844,7 @@ const groupA = async () => {
     async () => {
       const { admission, ev } = openSession(
         seam,
-        fixturePlan("crash", "outer-only", { seam: NESTED }),
+        fixturePlan("crash", "outer-only", { seam: SEAM }),
       );
       seam.resume(admission.session);
       assert(
@@ -798,7 +885,7 @@ const groupA = async () => {
       async () => {
         const { admission, ev } = openSession(
           seam,
-          fixturePlan("serve", "none", { seam: { ...NESTED, fault } }),
+          fixturePlan("serve", "none", { seam: { fault } }),
         );
         seam.resume(admission.session);
         await waitFor(() => ev.stdout.length > 0, 5000);
@@ -814,6 +901,219 @@ const groupA = async () => {
     );
   }
 
+  // ---- E6-QW-B5: host policy, final barrier, retention ---------------------------
+
+  // P1 at admission and P2 before creation: refused before any CreateProcessW.
+  for (const [fault, expected] of [
+    ["owner-profile-query-failure", "owner-profile-unverified"],
+    ["host-limit-query-failure", "owner-profile-unverified"],
+    ["host-ui-query-failure", "owner-profile-unverified"],
+    ["host-silent-observed", "host-policy-unsupported"],
+    ["host-policy-change-before-create", "host-policy-unsupported"],
+  ]) {
+    await runCase(
+      "A",
+      `A25 host policy refused before creation (${fault})`,
+      () => {
+        const attempts = seam.testSeamCreateAttempts();
+        const { admission } = openSession(
+          seam,
+          fixturePlan("serve", "none", { seam: { fault } }),
+        );
+        assert(
+          admission.stage === expected &&
+            !admission.prepared &&
+            !admission.childCreated &&
+            admission.outerRetained !== true &&
+            admission.session === null,
+          `stage=${admission.stage}`,
+        );
+        assert(
+          seam.testSeamCreateAttempts() === attempts,
+          "no creation attempted",
+        );
+        return `stage=${expected}, creations=0, no child`;
+      },
+    );
+  }
+
+  // P5, the final barrier inside resume(): refused before the signal and the
+  // resume; the tracker never ran and its end is confirmed.
+  for (const [fault, expected] of [
+    ["host-policy-change-at-resume", "host-policy-unsupported"],
+    ["host-query-failure-at-resume", "owner-profile-unverified"],
+    ["owner-profile-change-at-resume", "owner-profile-unverified"],
+    ["final-not-member", "not-member"],
+    ["final-query-failure", "membership-query-failed"],
+    ["final-limits-changed", "job-limits-failed"],
+    ["final-tracker-not-live", "tracker-not-live"],
+  ]) {
+    await runCase(
+      "A",
+      `A26 final barrier refuses resume (${fault})`,
+      async () => {
+        const { admission, ev } = openSession(
+          seam,
+          fixturePlan("serve", "none", { seam: { fault } }),
+        );
+        assert(admission.prepared, `prepared (${admission.stage})`);
+        const resumed = seam.resume(admission.session);
+        assert(
+          !resumed.resumed &&
+            resumed.stage === expected &&
+            resumed.previousSuspendCount === -1,
+          `stage=${resumed.stage}`,
+        );
+        const facts = seam.inspect(admission.session);
+        assert(
+          facts.phase === "refused" && facts.outputRetired,
+          "refused, output retired",
+        );
+        const again = seam.resume(admission.session);
+        assert(again.stage === "not-prepared", "never resumed later");
+        const end = await seam.confirmEnd(admission.session, 2000, 2000);
+        assert(end.released, "end confirmed, released");
+        await sleep(100);
+        assert(
+          ev.stdout.length === 0 && ev.stderr.length === 0,
+          "the tracker never ran",
+        );
+        return `stage=${expected}, no signal or resume, no output, released`;
+      },
+    );
+  }
+
+  await runCase(
+    "A",
+    "A27 a failed resume call forces the whole outer Job (resume-failed)",
+    async () => {
+      const { admission, ev } = openSession(
+        seam,
+        fixturePlan("serve", "none", { seam: { fault: "resume-failure" } }),
+      );
+      assert(admission.prepared, "prepared");
+      const resumed = seam.resume(admission.session);
+      assert(
+        !resumed.resumed &&
+          resumed.stage === "resume-failed" &&
+          resumed.previousSuspendCount === -1,
+        `stage=${resumed.stage}`,
+      );
+      const end = await seam.confirmEnd(admission.session, 2000, 2000);
+      assert(end.released && end.drained, "end and drain confirmed");
+      assert(ev.stdout.length === 0, "nothing published");
+      return "stage=resume-failed, outer Job force-ended, released after confirmation";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A28 cancellation before resume: never resumed, released after confirmation",
+    async () => {
+      for (const cancel of ["terminateTracker", "terminateJob"]) {
+        const { admission } = openSession(
+          seam,
+          fixturePlan("serve", "none", { seam: SEAM }),
+        );
+        assert(admission.prepared, "prepared");
+        seam[cancel](admission.session, 1);
+        const resumed = seam.resume(admission.session);
+        assert(
+          !resumed.resumed && resumed.stage === "not-prepared",
+          `${cancel}: resume after cancellation refused (${resumed.stage})`,
+        );
+        const end = await seam.confirmEnd(admission.session, 2000, 2000);
+        assert(end.released, `${cancel}: released`);
+      }
+      return "terminateTracker and terminateJob both cancel; resume=not-prepared; released";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A29 creation failure without a returned process",
+    async () => {
+      const missing = join(tmpRoot, "absent", "missing-tracker.exe");
+      const base = seam.testSeamUnpublishedFacts();
+      const plain = seam.createSession(
+        { file: missing, args: [], cwd: fixtureDir, env: null },
+        () => {},
+      );
+      assert(
+        plain.stage === "create-process-failed" &&
+          !plain.childCreated &&
+          plain.session === null &&
+          plain.outerRetained !== true,
+        `confirmed empty: stage=${plain.stage}`,
+      );
+      assert(
+        seam.testSeamUnpublishedFacts().retained === base.retained,
+        "nothing retained when the outer Job is confirmed empty",
+      );
+      const held = seam.createSession(
+        {
+          file: missing,
+          args: [],
+          cwd: fixtureDir,
+          env: null,
+          testSeam: { fault: "create-failure-accounting-unconfirmed" },
+        },
+        () => {},
+      );
+      assert(
+        held.stage === "create-process-failed" &&
+          !held.childCreated &&
+          held.session === null &&
+          held.outerRetained === true,
+        `outer-only retention (stage=${held.stage})`,
+      );
+      const facts = seam.testSeamUnpublishedFacts();
+      assert(
+        facts.retained === base.retained + 1 &&
+          facts.outerOnly === base.outerOnly + 1 &&
+          facts.allJobsHeld,
+        "retained process-wide as outer-only",
+      );
+      assert(
+        seam.sweepUnpublished() >= 1,
+        "unconfirmed accounting is never a release",
+      );
+      seam.testSeamReleaseUnpublishedHold();
+      assert(
+        await waitFor(() => seam.sweepUnpublished() === 0, 2000),
+        "released once accounting confirms the outer Job empty",
+      );
+      return "confirmed-empty: not retained; unconfirmed: outer-only retained, released only after accounting";
+    },
+  );
+
+  await runCase(
+    "A",
+    "A30 abandoned handoff: exact termination, process-wide retention",
+    async () => {
+      const { admission, ev } = openSession(
+        seam,
+        fixturePlan("serve", "none", { seam: SEAM }),
+      );
+      assert(admission.prepared, "prepared");
+      const base = seam.testSeamUnpublishedFacts();
+      assert(seam.abandonSession(admission.session) === true, "retained");
+      const resumed = seam.resume(admission.session);
+      assert(resumed.stage === "not-prepared", "never resumed");
+      assert(
+        seam.testSeamUnpublishedFacts().retained >= 1 &&
+          seam.testSeamUnpublishedFacts().allJobsHeld,
+        "outer Job held while retained",
+      );
+      assert(
+        await waitFor(() => seam.sweepUnpublished() === 0, 2000),
+        "released after the exact exit and an empty outer Job",
+      );
+      assert(ev.stdout.length === 0, "nothing published");
+      return `retained (${base.retained} before), never resumed, released by the sweep`;
+    },
+  );
+
   await runCase(
     "A",
     "A14 owner termination closes the outer Job and ends its members",
@@ -821,7 +1121,7 @@ const groupA = async () => {
       const child = spawn(
         process.execPath,
         [ownerScript, SEAM_ADAPTER, fixtureScript, helperScript],
-        { stdio: ["ignore", "pipe", "ignore"] },
+        { stdio: ["ignore", "pipe", "ignore"], ...ISOLATED },
       );
       let text = "";
       child.stdout.on("data", (chunk) => {
@@ -884,7 +1184,7 @@ const groupA = async () => {
       const progress = join(fixtureDir, "progress-a15");
       const { admission, ev } = openSession(
         seam,
-        fixturePlan("flood", "none", { seam: NESTED, vectors: [progress] }),
+        fixturePlan("flood", "none", { seam: SEAM, vectors: [progress] }),
         { pullStdout: false },
       );
       assert(admission.prepared, `prepared (stage=${admission.stage})`);
@@ -952,7 +1252,7 @@ const groupA = async () => {
       const progress = join(fixtureDir, "progress-a16");
       const { admission } = openSession(
         seam,
-        fixturePlan("flood", "none", { seam: NESTED, vectors: [progress] }),
+        fixturePlan("flood", "none", { seam: SEAM, vectors: [progress] }),
         { pullStdout: false },
       );
       seam.resume(admission.session);
@@ -1009,7 +1309,7 @@ const groupA = async () => {
       const { admission, ev } = openSession(
         seam,
         fixturePlan("count", "none", {
-          seam: NESTED,
+          seam: SEAM,
           vectors: [String(total)],
         }),
       );
@@ -1050,7 +1350,7 @@ const groupA = async () => {
       const child = spawn(
         process.execPath,
         [lifetimeScript, mode, SEAM_ADAPTER, fixtureScript],
-        { stdio: ["pipe", "pipe", "ignore"] },
+        { stdio: ["pipe", "pipe", "ignore"], ...ISOLATED },
       );
       let text = "";
       let report = null;
@@ -1127,7 +1427,7 @@ const groupA = async () => {
       const { admission } = openSession(
         seam,
         fixturePlan("serve", "none", {
-          seam: { ...NESTED, fault: "environment-closing" },
+          seam: { fault: "environment-closing" },
         }),
       );
       assert(admission.prepared, "prepared");
@@ -1245,7 +1545,7 @@ const groupA = async () => {
       try {
         seam.createSession(
           fixturePlan("serve", "none", {
-            seam: { ...NESTED, fault: "publication-failure-held" },
+            seam: { fault: "publication-failure-held" },
           }),
           () => {},
         );
@@ -1270,7 +1570,7 @@ const groupA = async () => {
       );
       const refused = openSession(
         seam,
-        fixturePlan("serve", "none", { seam: NESTED }),
+        fixturePlan("serve", "none", { seam: SEAM }),
       ).admission;
       assert(
         refused.stage === "unpublished-unresolved" && !refused.childCreated,
@@ -1281,7 +1581,7 @@ const groupA = async () => {
       assert(seam.sweepUnpublished() === 0, "confirmed end releases it");
       const admitted = openSession(
         seam,
-        fixturePlan("serve", "none", { seam: NESTED }),
+        fixturePlan("serve", "none", { seam: SEAM }),
       ).admission;
       assert(admitted.prepared, `admitted again (stage=${admitted.stage})`);
       seam.terminateTracker(admitted.session, 1);
@@ -1293,7 +1593,7 @@ const groupA = async () => {
       try {
         seam.createSession(
           fixturePlan("serve", "none", {
-            seam: { ...NESTED, fault: "publication-failure" },
+            seam: { fault: "publication-failure" },
           }),
           () => {},
         );
@@ -1351,7 +1651,7 @@ const buildWithElectronVite = (targets) => {
   const result = spawnSync(
     process.execPath,
     ["--input-type=module", "-e", script, electronViteEntry, ...configFiles],
-    { cwd: desktopDir, encoding: "utf8", timeout: 180000 },
+    { cwd: desktopDir, encoding: "utf8", timeout: 180000, ...ISOLATED },
   );
   if (result.status !== 0) {
     throw new Error(`electron-vite build failed (status ${result.status})`);
@@ -1436,6 +1736,8 @@ const groupB = async (profile) => {
     const bridge = {
       startMotionBridgeServer: (onError) => {
         env.starts.push(onError);
+        // E6-QW-B5: an optional synchronous misbehaviour of the bridge start.
+        if (env.onStart) env.onStart(onError);
       },
       stopMotionBridgeServer: () => {
         env.stops += 1;
@@ -1468,7 +1770,7 @@ const groupB = async (profile) => {
   });
   const seamLauncher = (fault) =>
     new session.WindowsContainedTrackerLauncher(seamBinding, {
-      testSeam: { ...NESTED, ...(fault ? { fault } : {}) },
+      ...(fault ? { testSeam: { fault } } : {}),
     });
   // Test-side wrapper that records the native session so a seam fault can be
   // cleared; the session object itself never exposes it.
@@ -1482,7 +1784,7 @@ const groupB = async (profile) => {
     };
     return {
       launcher: new session.WindowsContainedTrackerLauncher(binding, {
-        testSeam: { ...NESTED, fault },
+        testSeam: { fault },
       }),
       nativeSession: () => nativeSession,
     };
@@ -1533,15 +1835,16 @@ const groupB = async (profile) => {
 
   await runCase(
     "B",
-    "B03 production launcher: no fallback to ordinary spawning",
+    "B03 production launcher follows the host policy, never a spawn fallback (P)",
     async () => {
+      const policy = seamBinding.testSeamOwnerPolicy();
       const env = createEnv(
         new session.WindowsContainedTrackerLauncher(productionBinding),
       );
       const status = env.manager.startContainedTracker(plan());
-      if (profile === "nested") {
+      if (policy.decision !== "admissible") {
         assert(
-          /stage=owner-in-job/.test(status.lastError),
+          status.lastError?.includes(`stage=${policy.decision}`),
           `refused: ${status.lastError}`,
         );
         assert(
@@ -1550,14 +1853,25 @@ const groupB = async (profile) => {
         );
         const again = env.manager.startContainedTracker(plan());
         assert(again.lastError !== UNRESOLVED_START_ERROR, "nothing retained");
-        return "nested owner refused (stage=owner-in-job), spawn=0";
+        return `refused (stage=${policy.decision}), spawn=0`;
       }
       assert(
-        status.nativeTrackerStatus === "running",
-        "job-free owner admitted",
+        status.nativeTrackerStatus === "running" &&
+          env.spawnCalls === 0 &&
+          env.starts.length === 1,
+        `admitted (${status.lastError ?? "running"})`,
       );
       await env.manager.stop();
-      return "job-free owner admitted and stopped";
+      assert(
+        await waitFor(
+          () =>
+            env.manager.unresolvedTrackerProcesses.size === 0 &&
+            env.manager.trackerProcess === null,
+          4000,
+        ),
+        "released after a confirmed end",
+      );
+      return `admitted (profile=${policy.profile}), stopped, released, spawn=0`;
     },
   );
 
@@ -2014,6 +2328,171 @@ const groupB = async (profile) => {
     },
   );
 
+  // ---- E6-QW-B5: manager boundary -------------------------------------------------
+
+  // A launcher whose native sessions the test can inspect (never exposed by
+  // the session object itself).
+  const observedSeamLauncher = (wrap = (admission) => admission) => {
+    const natives = [];
+    const binding = Object.create(seamBinding);
+    binding.createSession = (planArg, onEvent) => {
+      const admission = seamBinding.createSession(planArg, onEvent);
+      if (admission.session) natives.push(admission.session);
+      return wrap(admission);
+    };
+    return {
+      launcher: new session.WindowsContainedTrackerLauncher(binding, {
+        testSeam: {},
+      }),
+      natives,
+    };
+  };
+  const neverResumed = (native) => {
+    const facts = seamBinding.inspect(native);
+    return facts.resumeAttempted === false && facts.resumed === false;
+  };
+  const awaitRelease = (env) =>
+    waitFor(
+      () =>
+        env.manager.unresolvedTrackerProcesses.size === 0 &&
+        env.manager.trackerProcess === null,
+      4000,
+    );
+
+  for (const [label, misbehave] of [
+    ["synchronous bridge error", (onError) => onError(new Error("bind"))],
+    [
+      "bridge start throws",
+      () => {
+        throw new Error("bind");
+      },
+    ],
+    ["stop during bridge start", (_onError, env) => void env.manager.stop()],
+  ]) {
+    await runCase(
+      "B",
+      `B14 no resume after setup failure or cancellation (${label})`,
+      async () => {
+        const { launcher, natives } = observedSeamLauncher();
+        const env = createEnv(launcher);
+        // The bridge start of this run misbehaves synchronously, once.
+        env.onStart = (onError) => {
+          env.onStart = null;
+          misbehave(onError, env);
+        };
+        const status = env.manager.startContainedTracker(plan());
+        assert(natives.length === 1, "one admitted native session");
+        assert(
+          status.nativeTrackerStatus !== "running",
+          `not running (${status.nativeTrackerStatus})`,
+        );
+        assert(neverResumed(natives[0]), "never resumed");
+        assert(await awaitRelease(env), "released after a confirmed end");
+        assert(neverResumed(natives[0]), "still never resumed");
+        assert(env.published.length === 0, "nothing published");
+        assert(env.spawnCalls === 0, "no spawn fallback");
+        return "never resumed, nothing published, released after confirmation, spawn=0";
+      },
+    );
+  }
+
+  await runCase(
+    "B",
+    "B15 handoff failure: the adapter retains, the manager never releases early",
+    async () => {
+      let poison = true;
+      const { launcher, natives } = observedSeamLauncher((admission) =>
+        poison
+          ? new Proxy(admission, {
+              get(target, key) {
+                if (key === "pid") throw new Error("handoff");
+                return target[key];
+              },
+            })
+          : admission,
+      );
+      const env = createEnv(launcher);
+      const refused = env.manager.startContainedTracker(plan());
+      assert(
+        /stage=handoff-failed/.test(refused.lastError) &&
+          env.starts.length === 0,
+        `refused before the bridge (${refused.lastError})`,
+      );
+      assert(natives.length === 1, "one native session");
+      assert(neverResumed(natives[0]), "never resumed");
+      assert(
+        seamBinding.testSeamUnpublishedFacts().retained >= 1 ||
+          seamBinding.sweepUnpublished() === 0,
+        "retained by the adapter until confirmed",
+      );
+      assert(await awaitRelease(env), "released after the adapter confirms");
+      poison = false;
+      const restart = env.manager.startContainedTracker(plan());
+      assert(restart.nativeTrackerStatus === "running", "next admission runs");
+      await env.manager.stop();
+      assert(await awaitRelease(env), "released");
+      return "stage=handoff-failed, abandoned to adapter retention, never resumed, released by the sweep, restart admitted";
+    },
+  );
+
+  await runCase(
+    "B",
+    "B16 no returned process: outer-only retention is never a tracker exit",
+    async () => {
+      const env = createEnv(
+        seamLauncher("create-failure-accounting-unconfirmed"),
+      );
+      const missing = {
+        executablePath: join(tmpRoot, "absent", "missing-tracker.exe"),
+        args: [],
+        cwd: fixtureDir,
+      };
+      const refused = env.manager.startContainedTracker(missing);
+      assert(
+        /stage=create-process-failed/.test(refused.lastError) &&
+          env.starts.length === 0,
+        `refused (${refused.lastError})`,
+      );
+      const [record] = [...env.manager.unresolvedTrackerProcesses];
+      assert(
+        record?.sessionlessRetention === "no-returned-process",
+        "retained session-less as no-returned-process",
+      );
+      assert(
+        env.manager.startContainedTracker(plan()).lastError ===
+          UNRESOLVED_START_ERROR,
+        "restart refused while the outer Job is unconfirmed",
+      );
+      await sleep(300);
+      assert(!record.released, "unconfirmed accounting is never a release");
+      seamBinding.testSeamReleaseUnpublishedHold();
+      assert(await awaitRelease(env), "released once confirmed empty");
+      assert(
+        record.trackerExited === false,
+        "never reported as a tracker exit",
+      );
+      return "stage=create-process-failed, outer-only retained, restart refused, released after accounting; trackerExited=false";
+    },
+  );
+
+  await runCase(
+    "B",
+    "B17 final-barrier refusal through the manager: no publication, retained until confirmed",
+    async () => {
+      const env = createEnv(seamLauncher("host-policy-change-at-resume"));
+      const refused = env.manager.startContainedTracker(plan());
+      assert(
+        /stage=host-policy-unsupported/.test(refused.lastError) &&
+          refused.nativeTrackerStatus === "error",
+        `refused at resume (${refused.lastError})`,
+      );
+      assert(env.published.length === 0, "nothing published");
+      assert(await awaitRelease(env), "released after confirmation");
+      assert(env.spawnCalls === 0, "no spawn fallback");
+      return "stage=host-policy-unsupported at the final barrier, bridge session stopped, released, spawn=0";
+    },
+  );
+
   return { session };
 };
 
@@ -2031,6 +2510,8 @@ app.whenReady().then(async () => {
     const session = require(sessionBundle);
     const production = session.loadWindowsJobOwnerBinding(productionAdapter, "production");
     out.productionLoaded = production !== null && production.flavor === "production";
+    const policySource = session.loadWindowsJobOwnerBinding(seamAdapter, "test-seam");
+    out.policy = policySource ? policySource.testSeamOwnerPolicy() : null;
     const launcher = new session.WindowsContainedTrackerLauncher(production);
     out.ownerProfile = launcher.ownerProfile();
     const plan = { executablePath: process.execPath, args: [fixture, "serve", "none", helper], cwd, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } };
@@ -2047,7 +2528,7 @@ app.whenReady().then(async () => {
     let nativeSession = null;
     const capturing = Object.create(seam);
     capturing.createSession = (p, onEvent) => { const a = seam.createSession(p, onEvent); nativeSession = a.session; return a; };
-    const seamLauncher = new session.WindowsContainedTrackerLauncher(capturing, { testSeam: { allowNestedOwner: true } });
+    const seamLauncher = new session.WindowsContainedTrackerLauncher(capturing);
     const prep = seamLauncher.prepare(plan);
     out.seamStage = prep.kind === "prepared" ? "prepared" : prep.stage;
     if (prep.kind === "prepared") {
@@ -2134,7 +2615,7 @@ const groupC = async (profile, built) => {
           helperScript,
           fixtureDir,
         ],
-        { env, stdio: "ignore", windowsHide: true },
+        { env, stdio: "ignore", ...ISOLATED },
       );
       const killTimer = setTimeout(() => child.kill("SIGKILL"), 60000);
       // The result is written about 1.5 s before Electron quits with its
@@ -2157,16 +2638,16 @@ const groupC = async (profile, built) => {
       assert(!out.timeout, "timed out");
       assert(out.runAsNode === false, "real Electron main process");
       assert(out.productionLoaded, "production adapter loaded in Electron");
-      if (out.ownerProfile === "nested") {
+      const decision = out.policy?.decision;
+      if (decision === "admissible") {
         assert(
-          out.productionStage === "owner-in-job" &&
-            out.productionProcess === "none",
-          "production refused nested owner",
+          out.productionStage === "prepared" && out.productionReleased,
+          "production admitted and released in the Electron main process",
         );
       } else {
         assert(
-          out.productionStage === "prepared" && out.productionReleased,
-          "production admitted job-free owner",
+          out.productionStage === decision && out.productionProcess === "none",
+          `production refused with the observed decision (${out.productionStage})`,
         );
       }
       assert(
@@ -2202,7 +2683,7 @@ const groupC = async (profile, built) => {
         ),
         "the quit-time tracker ended (Job backstop)",
       );
-      return `electron=${out.electron}, owner-profile=${out.ownerProfile}, production=${out.productionStage}, seam session released, max gap under 200 ms; quit with a congested session: exit 0, tracker ended, violations=0; ${Math.ceil((Date.now() - started) / 1000)} s`;
+      return `electron=${out.electron}, owner-profile=${out.ownerProfile}, decision=${out.policy?.decision}, production=${out.productionStage}${out.productionReleased ? " (released)" : ""}, seam session released, max gap under 200 ms; quit with a congested session: exit 0, tracker ended, violations=0; ${Math.ceil((Date.now() - started) / 1000)} s`;
     },
   );
 };
@@ -2210,24 +2691,43 @@ const groupC = async (profile, built) => {
 // ---- main -------------------------------------------------------------------------
 
 writeFileSync(join(tmpRoot, ".keep"), "");
-spawnSync(process.execPath, [
-  "-e",
-  `require("node:fs").mkdirSync(${JSON.stringify(fixtureDir)}, { recursive: true })`,
-]);
+spawnSync(
+  process.execPath,
+  [
+    "-e",
+    `require("node:fs").mkdirSync(${JSON.stringify(fixtureDir)}, { recursive: true })`,
+  ],
+  ISOLATED,
+);
 writeFileSync(fixtureScript, TRACKER_FIXTURE);
 writeFileSync(helperScript, HELPER_FIXTURE);
 writeFileSync(ownerScript, OWNER_FIXTURE);
 writeFileSync(lifetimeScript, LIFETIME_FIXTURE);
 
 let exitCode = 0;
+let delegated = null;
 try {
-  const { profile } = await groupA();
-  if (bindingOnly) {
-    record("B", "B session and manager", "not-run", "--binding-only");
-    record("C", "C actual Electron main process", "not-run", "--binding-only");
+  if (!insideHostJob) {
+    await groupO();
+  }
+  if (!insideHostJob && ambientDecision !== "admissible") {
+    // E6-QW-B5: the ambient Job is unsupported (or unreadable). The other
+    // groups run once more inside a disposable ordinary laboratory Host Job.
+    delegated = existsSync(HOST_JOB_FIXTURE) ? "pending" : "missing";
   } else {
-    const built = await groupB(profile);
-    await groupC(profile, built);
+    const { profile } = await groupA();
+    if (bindingOnly) {
+      record("B", "B session and manager", "not-run", "--binding-only");
+      record(
+        "C",
+        "C actual Electron main process",
+        "not-run",
+        "--binding-only",
+      );
+    } else {
+      const built = await groupB(profile);
+      await groupC(profile, built);
+    }
   }
 } finally {
   try {
@@ -2242,14 +2742,45 @@ try {
   }
 }
 
+if (delegated === "missing") {
+  record(
+    "O",
+    "O02 controlled ordinary Host Job run",
+    "fail",
+    "lvk_host_job_fixture is missing: build the adapter project",
+  );
+}
 for (const { group, name, status, detail } of results) {
   console.log(
     `[${status.toUpperCase()}] ${name}${detail ? ` — ${detail}` : ""}`,
   );
 }
 const count = (status) => results.filter((r) => r.status === status).length;
+if (delegated === "pending") {
+  console.log(
+    "Ambient owner recorded above. The remaining groups run inside one disposable ordinary laboratory Host Job (controlled-fixture evidence):",
+  );
+  const inner = spawnSync(
+    HOST_JOB_FIXTURE,
+    [
+      "--level",
+      "ordinary",
+      "--",
+      process.execPath,
+      ...process.execArgv,
+      fileURLToPath(import.meta.url),
+      ...argv,
+    ],
+    {
+      stdio: "inherit",
+      ...ISOLATED,
+      env: { ...process.env, [HOST_JOB_ENV]: "ordinary" },
+    },
+  );
+  if (inner.status !== 0) exitCode = 1;
+}
 console.log(
-  `Electron Windows external Job ownership: ${count("pass")} passed, ${count("fail")} failed, ${count("not-run")} not run.`,
+  `Electron Windows external Job ownership${insideHostJob ? " (controlled ordinary Host Job)" : delegated === "pending" ? " (ambient owner)" : ""}: ${count("pass")} passed, ${count("fail")} failed, ${count("not-run")} not run.`,
 );
 if (count("fail") > 0) exitCode = 1;
 process.exit(exitCode);

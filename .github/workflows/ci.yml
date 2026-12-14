@@ -322,8 +322,10 @@ jobs:
 
       # E6-QW-B3 (AL-0): the Electron main-process external Job owner adapter
       # (Node-API, no dependency) with synthetic fixtures, under the runner's
-      # Node.js. The runner is nested, so the production adapter must refuse
-      # (owner-in-job) and admitted cases use the test-seam build. Regression
+      # Node.js. E6-QW-B5: the production adapter follows the host policy for
+      # the runner's ambient Job (recorded first); when that Job is
+      # unsupported the other groups run inside a disposable ordinary
+      # laboratory Host Job (lvk_host_job_fixture, built here). Regression
       # only; the session/manager and Electron groups run locally.
       - name: Electron external Job owner adapter
         run: |
@@ -335,8 +337,9 @@ jobs:
       # (above) and Native Core's startup gate, with the test-only
       # qualification target and the production tracker's unchanged AL-0
       # rejection; then the gate's static negative controls on isolated
-      # copies. Nested owner (test-seam allowance) on a Windows Server
-      # runner: regression only, not job-free or client qualification.
+      # copies. Nested owner (ambient, or the laboratory Host Job) on a
+      # Windows Server runner: regression only, not job-free or client
+      # qualification.
       - name: Contained tracker admission
         run: |
           bin="$(cygpath -m "$PWD/$LVK_NATIVE_BIN")"
