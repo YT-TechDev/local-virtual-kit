@@ -14,6 +14,10 @@
 #                                    private laboratory Host Jobs and places a
 #                                    test owner and peers in them at creation;
 #                                    never shipped, never part of the adapter
+#                                    (E6-QW-B6: also the --escapee
+#                                    adversarial descendant role)
+#   lvk_job_self_probe               E6-QW-B6 qualification only: read-only
+#                                    probe of the caller's own immediate Job
 #
 # No Node.js headers, import library, download, or third-party dependency:
 # the Node-API C ABI subset is declared in src/node_api_abi.h and resolved
@@ -64,6 +68,21 @@ target_compile_definitions(lvk_host_job_fixture PRIVATE
   UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 if(MSVC)
   target_compile_options(lvk_host_job_fixture PRIVATE
+    /W4 /WX /permissive- /utf-8 /EHsc)
+endif()
+
+# E6-QW-B6 qualification only: a read-only Node-API probe of the calling
+# process's own immediate Job, loaded by the Host Job compatibility checker's
+# laboratory owner role; never shipped, never loaded by the application.
+add_library(lvk_job_self_probe SHARED fixtures/job_self_probe.cpp)
+set_target_properties(lvk_job_self_probe PROPERTIES
+  PREFIX ""
+  SUFFIX ".node"
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_compile_definitions(lvk_job_self_probe PRIVATE
+  UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+if(MSVC)
+  target_compile_options(lvk_job_self_probe PRIVATE
     /W4 /WX /permissive- /utf-8 /EHsc)
 endif()
 

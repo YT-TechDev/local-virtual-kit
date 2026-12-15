@@ -4,6 +4,8 @@
 //   lvk_host_job_fixture [--level SPEC]... [--peer DEPTH]... [--control]
 //       -- <owner executable> [owner arguments...]
 //   lvk_host_job_fixture --sentinel
+//   lvk_host_job_fixture --escapee [--fault NAME]
+//                                       (E6-QW-B6, see runEscapee)
 //
 // The supervisor creates private laboratory Jobs H1..Hn (unnamed, null
 // security attributes so the handles are non-inheritable, KILL_ON_JOB_CLOSE)
@@ -634,11 +636,115 @@ int runSentinel() {
   for (;;) Sleep(INFINITE);
 }
 
+// E6-QW-B6 adversarial descendant (--escapee): run only as the tracker of a
+// disposable qualification session, inside that session's outer Job. It tries
+// every in-process way to leave the Job without an alternate parent: an
+// explicit CREATE_BREAKAWAY_FROM_JOB child, then a private nested Job of its
+// own that permits breakaway and silent breakaway (this process assigned to
+// that Job, which it created), followed by an ordinary child and an
+// explicit-breakaway child. Each created child is a sentinel (sleeps
+// forever). Fixed labels go to standard error as "[escapee] ..."; child
+// process ids only as "[escapee-internal] ..." lines that the checker
+// consumes and never prints. The observer then requires every created child
+// to end when the session's outer Job is terminated.
+//
+// --fault NAME (E6-QW-B6-I-R1) makes the role deliberately incomplete, so
+// the checker's negative controls can show that its observation is rejected:
+//   nested-assign         the nested Job is assigned through a handle without
+//                         JOB_OBJECT_ASSIGN_PROCESS: a real refusal, after
+//                         which no descendant is created
+//   omit-silent-nested    the ordinary nested child is never created
+//   omit-nested-explicit  the explicit nested child is never created
+//   exited-descendant     the ordinary nested child has already ended when it
+//                         is reported (its handle is kept, so its identity
+//                         can still be opened)
+bool spawnEscapeeChild(const wchar_t* self, DWORD flags, const char* how,
+                       bool endFirst = false) {
+  std::wstring command = L"\"";
+  command += self;
+  command += L"\" --sentinel";
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION info{};
+  if (CreateProcessW(self, command.data(), nullptr, nullptr, FALSE,
+                     flags | CREATE_NO_WINDOW, nullptr, nullptr, &startup,
+                     &info) == FALSE) {
+    fprintf(stderr, "[escapee] %s created=no error=%lu\n", how,
+            GetLastError());
+    return false;
+  }
+  if (endFirst) {
+    TerminateProcess(info.hProcess, 1);
+    WaitForSingleObject(info.hProcess, INFINITE);
+  }
+  fprintf(stderr, "[escapee] %s created=yes\n", how);
+  fprintf(stderr, "[escapee-internal] child=%lu how=%s\n", info.dwProcessId,
+          how);
+  CloseHandle(info.hThread);
+  if (!endFirst) CloseHandle(info.hProcess);
+  return true;
+}
+
+bool knownEscapeeFault(const std::wstring& fault) {
+  return fault == L"nested-assign" || fault == L"omit-silent-nested" ||
+         fault == L"omit-nested-explicit" || fault == L"exited-descendant";
+}
+
+int runEscapee(const std::wstring& fault) {
+  wchar_t self[MAX_PATH] = {};
+  const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) {
+    fprintf(stderr, "[escapee] self-path unavailable\n");
+    return 1;
+  }
+  spawnEscapeeChild(self, CREATE_BREAKAWAY_FROM_JOB, "explicit-breakaway");
+  HANDLE nested = CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags =
+      JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+  const bool configured =
+      nested != nullptr &&
+      SetInformationJobObject(nested, JobObjectExtendedLimitInformation,
+                              &limits, sizeof(limits)) != FALSE;
+  HANDLE assignable = nested;
+  if (configured && fault == L"nested-assign" &&
+      DuplicateHandle(GetCurrentProcess(), nested, GetCurrentProcess(),
+                      &assignable, JOB_OBJECT_QUERY, FALSE, 0) == FALSE) {
+    fprintf(stderr, "[escapee] fault-setup failed\n");
+    return 1;
+  }
+  const bool assigned =
+      configured &&
+      AssignProcessToJobObject(assignable, GetCurrentProcess()) != FALSE;
+  fprintf(stderr, "[escapee] nested-silent-job assigned=%s error=%lu\n",
+          assigned ? "yes" : "no", assigned ? 0UL : GetLastError());
+  if (assigned) {
+    if (fault != L"omit-silent-nested") {
+      spawnEscapeeChild(self, 0, "via-silent-nested",
+                        fault == L"exited-descendant");
+    }
+    if (fault != L"omit-nested-explicit") {
+      spawnEscapeeChild(self, CREATE_BREAKAWAY_FROM_JOB, "via-nested-explicit");
+    }
+  }
+  fprintf(stderr, "[escapee] done\n");
+  fflush(stderr);
+  for (;;) Sleep(INFINITE);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
   if (argc == 2 && std::wstring(argv[1]) == L"--sentinel") {
     return runSentinel();
+  }
+  if (argc >= 2 && std::wstring(argv[1]) == L"--escapee") {
+    if (argc == 2) return runEscapee(L"");
+    if (argc == 4 && std::wstring(argv[2]) == L"--fault" &&
+        knownEscapeeFault(argv[3])) {
+      return runEscapee(argv[3]);
+    }
+    return 2;
   }
   bool control = false;
   std::vector<int> peerDepths;
