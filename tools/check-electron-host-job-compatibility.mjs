@@ -40,7 +40,8 @@
 // actual Electron main) and records the runtime's own Job transition through
 // lvk_job_self_probe (it does not assume one). NJ15 checks descendant
 // containment (outer-only survivor; the fixture's --escapee adversarial
-// descendant), NJ16 owner loss, cross-session isolation, and synthetic Host
+// descendant, whose complete report is required; its --fault modes are the
+// negative controls), NJ16 owner loss, cross-session isolation, and synthetic Host
 // termination under silent hosts, and NJ17 the seam negative controls under
 // a silent host after a real spawn.
 import { spawn, spawnSync } from "node:child_process";
@@ -126,13 +127,27 @@ const assert = (condition, message) => {
   if (!condition) throw new Error(message);
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Every duration in this checker is monotonic (performance.now()); a wall
+// clock can be stepped while an observation runs.
+const monotonicNow = () => performance.now();
 const waitFor = async (predicate, ms, step = 10) => {
-  const deadline = Date.now() + ms;
+  const deadline = monotonicNow() + ms;
   for (;;) {
     if (predicate()) return true;
-    if (Date.now() >= deadline) return false;
+    if (monotonicNow() >= deadline) return false;
     await sleep(step);
   }
+};
+// One absolute deadline shared by every observation of a destructive step:
+// created immediately before the request, and never restarted.
+const sharedDeadline = (budgetMs = BUDGET_MS, now = monotonicNow) => {
+  const start = now();
+  return Object.freeze({
+    budgetMs,
+    elapsed: () => now() - start,
+    // Whole milliseconds, rounded down: a wait never outlasts the deadline.
+    remaining: () => Math.max(0, Math.floor(start + budgetMs - now())),
+  });
 };
 let stopCampaign = null;
 const runRow = async (row, label, evidence, body) => {
@@ -184,10 +199,10 @@ const report = (o) =>
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const has = (name) => fs.existsSync(path.join(spec.cmdDir, name));
 const waitCmd = async (names, ms = 120000) => {
-  const t0 = Date.now();
+  const t0 = performance.now();
   for (;;) {
     for (const n of names) if (has(n)) return n;
-    if (Date.now() - t0 > ms) return "timeout";
+    if (performance.now() - t0 > ms) return "timeout";
     await sleep(10);
   }
 };
@@ -253,7 +268,8 @@ const generation = async (b, g) => {
             env: null,
           }
         : spec.kind === "escapee"
-          ? { file: spec.escapee, args: ["--escapee"], cwd: spec.cmdDir, env: null }
+          ? { file: spec.escapee, cwd: spec.cmdDir, env: null,
+              args: ["--escapee", ...(spec.escapeeFault ? ["--fault", spec.escapeeFault] : [])] }
           : { file: spec.missing, args: [], cwd: spec.cmdDir, env: null };
   if (spec.fault) plan.testSeam = { fault: spec.fault };
   const a = b.createSession(plan, (kind, payload) => {
@@ -299,9 +315,9 @@ const generation = async (b, g) => {
   if (spec.kind === "role") {
     if (spec.pause) {
       const gate = await (async () => {
-        const t0 = Date.now();
+        const t0 = performance.now();
         for (;;) { pull(); if (out.includes("[admission] paused-in-gate")) return true;
-          if (Date.now() - t0 > 15000) return false; await sleep(10); }
+          if (performance.now() - t0 > 15000) return false; await sleep(10); }
       })();
       report({ at: "gate", g, reached: gate, facts: b.inspect(session) });
       const gateNext = await waitCmd([cmd("release-gate"), cmd("stop"), cmd("force")]);
@@ -313,11 +329,11 @@ const generation = async (b, g) => {
         return true;
       }
     }
-    const t0 = Date.now();
+    const t0 = performance.now();
     for (;;) {
       pull();
       if (out.includes("[admission] ready") || out.includes("[admission] done") ||
-          trackerExit !== null || Date.now() - t0 > 15000) break;
+          trackerExit !== null || performance.now() - t0 > 15000) break;
       await sleep(10);
     }
     report({
@@ -331,10 +347,10 @@ const generation = async (b, g) => {
       facts: b.inspect(session),
     });
   } else if (spec.kind === "escapee") {
-    const t0 = Date.now();
+    const t0 = performance.now();
     for (;;) {
       pull();
-      if (err.includes("[escapee] done") || Date.now() - t0 > 15000) break;
+      if (err.includes("[escapee] done") || performance.now() - t0 > 15000) break;
       await sleep(10);
     }
     const kids = [...err.matchAll(/\[escapee-internal\] child=(\d+) how=([a-z-]+)/g)]
@@ -343,10 +359,10 @@ const generation = async (b, g) => {
     report({ at: "ready", g, reached: err.includes("[escapee] done"), kids, lines,
       facts: b.inspect(session) });
   } else {
-    const t0 = Date.now();
+    const t0 = performance.now();
     for (;;) {
       pull();
-      if (/\[fixture\] helper-pid=\d+/.test(err) || Date.now() - t0 > 15000) break;
+      if (/\[fixture\] helper-pid=\d+/.test(err) || performance.now() - t0 > 15000) break;
       await sleep(10);
     }
     const m = /\[fixture\] helper-pid=(\d+)/.exec(err);
@@ -603,6 +619,28 @@ const exactOf = (pid) => (pid ? observer.testSeamOpenExact(pid) : null);
 const alive = async (exact) =>
   exact !== null && !(await observer.testSeamWaitExact(exact.process, 0));
 const ended = (exact, ms) => observer.testSeamWaitExact(exact.process, ms);
+// Exact ends within one shared deadline. Every wait gets only the remaining
+// budget, and an end counts only when it was also observed by the deadline.
+// No identity, or an unheld one, is an incomplete observation, never an end.
+const endedWithin = async (exacts, deadline, wait = ended) => {
+  assert(
+    exacts.length > 0 && exacts.every((e) => e !== null && e !== undefined),
+    "incomplete observation: an expected exact identity is missing",
+  );
+  const each = await Promise.all(
+    exacts.map(async (exact) => {
+      const done = await wait(exact, deadline.remaining());
+      const at = deadline.elapsed();
+      return { ended: done === true && at <= deadline.budgetMs, at };
+    }),
+  );
+  const last = Math.max(...each.map((e) => e.at));
+  return {
+    all: each.every((e) => e.ended),
+    each: each.map((e) => e.ended),
+    text: last < 500 ? "<500 ms" : `<=${deadline.budgetMs} ms`,
+  };
+};
 const memberOf = async (c, exact, pid, level) => {
   if (!exact) return "unverified";
   const answer = await c.command(
@@ -1629,12 +1667,11 @@ const nj09 = async () => {
           );
           assert(partial.outerActive >= 1, "O nonzero");
           assert(await alive(child), "child survives T");
-          const forced = Date.now();
+          const deadline = sharedDeadline();
           c.send("1-force");
-          const childEnded = await ended(child, BUDGET_MS);
-          const elapsed = Date.now() - forced;
+          const observed = await endedWithin([child], deadline);
           const end = await c.owner("end");
-          assert(childEnded, "child exit from force (exact)");
+          assert(observed.all, "child exit from force (exact)");
           assert(end.released && end.drained, "drain confirmed");
           await c.owner("loaded", (r) => r.g === 2);
           c.send("2-create");
@@ -1648,7 +1685,7 @@ const nj09 = async () => {
             "released",
           );
           await finishOwner(c);
-          return `T alone: O nonzero, child alive; force: child exact exit ${elapsed < 500 ? "<500" : "<2000"} ms after the request (owner polls a command file), drained, restart admitted`;
+          return `T alone: O nonzero, child alive; force: child exact exit ${observed.text} after the request (owner polls a command file), drained, restart admitted`;
         } finally {
           await c.close();
         }
@@ -1788,8 +1825,6 @@ const stopReleased = async (c, roles) => {
     assert(await ended(exact, 0), "exact roles ended");
   }
 };
-const endedBy = (exacts, deadline) =>
-  Promise.all(exacts.map((e) => ended(e, Math.max(0, deadline - Date.now()))));
 
 // ---- NJ11 (E6-QW-B6): Host Job hierarchies ----------------------------------------
 
@@ -2082,6 +2117,282 @@ const silentHosts = [
   ["ordinary + ordinary spawn", ["ordinary"], true],
   ["silent + ordinary spawn", ["silent"], true],
 ];
+// The adversarial tracker's complete report, in order: the explicit breakaway
+// out of O is refused, its own nested silent Job is set up, and both
+// descendant variants are created through that Job.
+const DESCENDANT_VARIANTS = Object.freeze([
+  "via-silent-nested",
+  "via-nested-explicit",
+]);
+class ObservationRejected extends Error {
+  constructor(code, detail) {
+    super(`descendant observation rejected (${code}): ${detail}`);
+    this.code = code;
+  }
+}
+// Returns the two expected descendants { pid, how }, or throws. Nothing that
+// is missing, failed, duplicated, or unexpected is ever skipped.
+const expectedDescendants = (ready, trackerPid) => {
+  const need = (ok, code, detail) => {
+    if (!ok) throw new ObservationRejected(code, detail);
+  };
+  const { lines, kids } = ready;
+  const only = (prefix) => {
+    const found = lines.filter((l) => l.startsWith(`${prefix} `));
+    return found.length === 1 ? found[0].slice(prefix.length + 1) : null;
+  };
+  need(ready.reached === true, "incomplete", "the role did not finish");
+  need(
+    only("explicit-breakaway") === "created=no error=5",
+    "explicit-breakaway",
+    "explicit breakaway from O must be refused (ERROR_ACCESS_DENIED)",
+  );
+  need(
+    only("nested-silent-job") === "assigned=yes error=0",
+    "nested-setup",
+    "the private nested silent Job must be created and self-assigned",
+  );
+  for (const how of DESCENDANT_VARIANTS) {
+    need(
+      only(how) === "created=yes" && kids.some((k) => k.how === how),
+      "missing-descendant",
+      `${how} must be created and identified`,
+    );
+  }
+  need(
+    kids.length === DESCENDANT_VARIANTS.length,
+    "descendant-count",
+    "exactly one descendant per variant",
+  );
+  need(
+    kids.every((k) => Number.isSafeInteger(k.pid) && k.pid > 0) &&
+      new Set([trackerPid, ...kids.map((k) => k.pid)]).size === kids.length + 1,
+    "identity",
+    "descendant identities must be valid and distinct",
+  );
+  need(
+    lines.length === 3 + DESCENDANT_VARIANTS.length && lines.at(-1) === "done",
+    "unexpected-output",
+    "only the expected report lines",
+  );
+  return kids;
+};
+
+// One adversarial session. Every reported process is held by exact identity
+// before its report is judged, so a rejected observation still ends with
+// each of them confirmed gone.
+const adversarialCase = async ({ levels, flip, escapeeFault = null }) => {
+  const c = startCase({
+    levels,
+    peers: [1],
+    spec: { kind: "escapee", flip, escapeeFault },
+  });
+  const held = [];
+  let failure = null;
+  let detail = null;
+  try {
+    await c.ready();
+    held.push(exactOf(c.ownerPid));
+    await c.owner("loaded");
+    c.send("1-create");
+    const created = await c.owner("created");
+    assert(
+      created.prepared && exactFacts(created.facts),
+      `admitted (${created.stage})`,
+    );
+    const tracker = exactOf(created.pid);
+    held.push(tracker);
+    c.send("1-resume");
+    const ready = await c.owner("ready", () => true, 30000);
+    const exacts = new Map(ready.kids.map((k) => [k.pid, exactOf(k.pid)]));
+    held.push(...exacts.values());
+    const kids = expectedDescendants(ready, created.pid);
+    const descendants = kids.map((k) => exacts.get(k.pid));
+    for (const [i, exact] of descendants.entries()) {
+      if (!(await alive(exact))) {
+        throw new ObservationRejected(
+          "not-live",
+          `${kids[i].how} must be live before outer termination`,
+        );
+      }
+      assert(
+        BigInt(exact.creationTime) >= BigInt(tracker.creationTime),
+        "descendant identity is not older than its tracker",
+      );
+    }
+    assert(await alive(tracker), "tracker live before outer termination");
+    assert(
+      exactFacts(ready.facts) &&
+        ready.facts.outerActive >= 1 + descendants.length,
+      "tracker and both descendants counted in O",
+    );
+    const deadline = sharedDeadline();
+    c.send("1-force");
+    const observed = await endedWithin([tracker, ...descendants], deadline);
+    assert(
+      observed.all,
+      `containment: the tracker or a descendant was not observed ended within the shared ${BUDGET_MS} ms deadline`,
+    );
+    const end = await c.owner("end");
+    assert(
+      end.released && end.trackerExited && end.drained && end.outerActive === 0,
+      "outer drain confirmed",
+    );
+    await finishOwner(c);
+    detail = `explicit breakaway refused; own nested silent Job assigned; exactly ${kids.map((k) => k.how).join(" + ")} created, distinct and live; tracker and both ended by exact O termination ${observed.text}; drained`;
+  } catch (error) {
+    failure = error;
+  }
+  await c.close();
+  // Identities that could not be held were already rejected above.
+  const exacts = held.filter((e) => e !== null);
+  if (exacts.length > 0) {
+    const cleaned = await endedWithin(exacts, sharedDeadline());
+    if (!cleaned.all) {
+      throw new Error(
+        `containment: unaccounted fixture process after cleanup${failure ? ` (first failure: ${failure.message})` : ""}`,
+      );
+    }
+  }
+  if (failure) throw failure;
+  return detail;
+};
+
+const descendantReportControls = () => {
+  const trackerPid = 4;
+  const complete = () => ({
+    reached: true,
+    lines: [
+      "explicit-breakaway created=no error=5",
+      "nested-silent-job assigned=yes error=0",
+      "via-silent-nested created=yes",
+      "via-nested-explicit created=yes",
+      "done",
+    ],
+    kids: [
+      { pid: 8, how: "via-silent-nested" },
+      { pid: 12, how: "via-nested-explicit" },
+    ],
+  });
+  assert(
+    expectedDescendants(complete(), trackerPid).length === 2,
+    "the complete report is accepted",
+  );
+  const vectors = [
+    ["empty descendants", "missing-descendant", (r) => (r.kids = [])],
+    ["one identity missing", "missing-descendant", (r) => r.kids.pop()],
+    [
+      "variant creation failed",
+      "missing-descendant",
+      (r) => (r.lines[2] = "via-silent-nested created=no error=5"),
+    ],
+    ["variant line missing", "missing-descendant", (r) => r.lines.splice(3, 1)],
+    [
+      "variant identified twice, other absent",
+      "missing-descendant",
+      (r) => (r.kids[1].how = "via-silent-nested"),
+    ],
+    [
+      "extra descendant",
+      "descendant-count",
+      (r) => r.kids.push({ pid: 16, how: "via-silent-nested" }),
+    ],
+    ["shared identity", "identity", (r) => (r.kids[1].pid = r.kids[0].pid)],
+    ["tracker identity", "identity", (r) => (r.kids[0].pid = trackerPid)],
+    ["invalid identity", "identity", (r) => (r.kids[0].pid = 0)],
+    [
+      "nested Job not assigned",
+      "nested-setup",
+      (r) => (r.lines[1] = "nested-silent-job assigned=no error=5"),
+    ],
+    ["nested Job line missing", "nested-setup", (r) => r.lines.splice(1, 1)],
+    [
+      "nested Job line repeated",
+      "nested-setup",
+      (r) => r.lines.splice(1, 0, r.lines[1]),
+    ],
+    [
+      "explicit breakaway created",
+      "explicit-breakaway",
+      (r) => (r.lines[0] = "explicit-breakaway created=yes"),
+    ],
+    ["role unfinished", "incomplete", (r) => (r.reached = false)],
+    [
+      "unexpected line",
+      "unexpected-output",
+      (r) => r.lines.splice(4, 0, "other"),
+    ],
+  ];
+  for (const [name, code, mutate] of vectors) {
+    const report = complete();
+    mutate(report);
+    let rejected = null;
+    try {
+      expectedDescendants(report, trackerPid);
+    } catch (error) {
+      rejected = error.code ?? "error";
+    }
+    assert(rejected === code, `${name}: ${rejected}, expected ${code}`);
+  }
+  return `complete report accepted; ${vectors.length}/${vectors.length} incomplete reports rejected with the expected reason`;
+};
+
+const deadlineControls = async () => {
+  let now = 5000;
+  const clock = () => now;
+  const deadline = sharedDeadline(BUDGET_MS, clock);
+  const budgets = [];
+  const waitTaking = (ms, result) => (_, budget) => {
+    budgets.push(budget);
+    now += ms;
+    return Promise.resolve(result);
+  };
+  const exact = {};
+  assert(
+    (await endedWithin([exact], deadline, waitTaking(1500.5, true))).all,
+    "an end within the budget counts",
+  );
+  assert(
+    !(await endedWithin([exact], deadline, waitTaking(600, true))).all,
+    "an end observed after the shared deadline does not count",
+  );
+  await endedWithin([exact], deadline, waitTaking(0, false));
+  assert(
+    budgets.join() === "2000,499,0",
+    "each wait gets only the remaining shared budget",
+  );
+  for (const incomplete of [[], [null], [exact, undefined]]) {
+    let refused = false;
+    try {
+      await endedWithin(incomplete, sharedDeadline(), waitTaking(0, true));
+    } catch {
+      refused = true;
+    }
+    assert(refused, "an incomplete identity set is refused");
+  }
+  // A wall-clock step in either direction must not move a running deadline.
+  const wallClock = Date.now;
+  try {
+    for (const step of [-3600000, 3600000]) {
+      const running = sharedDeadline();
+      Date.now = () => wallClock() + step;
+      const left = running.remaining();
+      assert(
+        left > 0 && left <= BUDGET_MS && running.elapsed() < BUDGET_MS,
+        "a wall-clock step moved the deadline",
+      );
+      Date.now = wallClock;
+    }
+  } finally {
+    Date.now = wallClock;
+  }
+  // A live process (this observer) is never reported as ended.
+  const live = sharedDeadline(100);
+  const observed = await endedWithin([exactOf(process.pid)], live);
+  assert(!observed.all, "a live process is not an end");
+  return "remaining budget shared and shrinking; late, empty and unheld observations refused; wall-clock steps ignored; a live process never counts as ended";
+};
+
 const nj15 = async () => {
   for (const [hostName, levels, flip] of silentHosts) {
     for (let t = 1; t <= TRIALS; t += 1) {
@@ -2125,13 +2436,13 @@ const nj15 = async () => {
               "T exit alone is not a release",
             );
             assert(await alive(child), "outer-only child survives T");
-            const forced = Date.now();
+            const deadline = sharedDeadline();
             c.send("1-force");
+            const observed = await endedWithin([child], deadline);
             assert(
-              await ended(child, BUDGET_MS),
+              observed.all,
               `survivor ended by exact outer termination within ${BUDGET_MS} ms`,
             );
-            const ms = Date.now() - forced;
             const end = await c.owner("end", (r) => r.g === 1);
             assert(
               end.released && end.drained && end.outerActive === 0,
@@ -2150,7 +2461,7 @@ const nj15 = async () => {
               "fresh session released",
             );
             await finishOwner(c);
-            return `survivor Host ${membershipText(mem)} (recorded); survived T; force ended it ${ms < 500 ? "<500" : "<2000"} ms; drained; generation 2 admitted and released`;
+            return `survivor Host ${membershipText(mem)} (recorded); survived T; force ended it ${observed.text}; drained; generation 2 admitted and released`;
           } finally {
             await c.close();
           }
@@ -2161,66 +2472,65 @@ const nj15 = async () => {
       "NJ15",
       `adversarial descendant cannot leave O (${hostName}) (P)`,
       "P",
+      () => adversarialCase({ levels, flip }),
+    );
+  }
+  // Negative controls (E6-QW-B6-I-R1): the same case with a deliberately
+  // incomplete descendant must be rejected, for the expected reason.
+  for (const [fault, code, what] of [
+    ["nested-assign", "nested-setup", "nested Job setup fails, no descendant"],
+    ["omit-silent-nested", "missing-descendant", "ordinary variant missing"],
+    ["omit-nested-explicit", "missing-descendant", "explicit variant missing"],
+    ["exited-descendant", "not-live", "a descendant ended beforehand"],
+  ]) {
+    await runRow(
+      "NJ15",
+      `negative control: ${what} -> ${code} (P)`,
+      "P",
       async () => {
-        const c = startCase({
-          levels,
-          peers: [1],
-          spec: { kind: "escapee", flip },
-        });
+        let rejected = null;
         try {
-          await c.ready();
-          await c.owner("loaded");
-          c.send("1-create");
-          const created = await c.owner("created");
-          assert(
-            created.prepared && exactFacts(created.facts),
-            `admitted (${created.stage})`,
-          );
-          c.send("1-resume");
-          const ready = await c.owner("ready", () => true, 30000);
-          assert(ready.reached, "escapee finished its attempts");
-          const explicit = ready.lines.find((l) =>
-            l.startsWith("explicit-breakaway"),
-          );
-          assert(
-            /created=no error=5$/.test(explicit ?? ""),
-            "explicit breakaway from O refused (ERROR_ACCESS_DENIED)",
-          );
-          const nested =
-            ready.lines.find((l) => l.startsWith("nested-silent-job")) ??
-            "nested-silent-job unknown";
-          const kids = ready.kids.map((k) => ({ ...k, exact: exactOf(k.pid) }));
-          assert(
-            kids.every((k) => k.exact !== null),
-            "every created descendant identified",
-          );
-          assert(
-            ready.facts.outerActive >= 1 + kids.length,
-            "created descendants counted in O",
-          );
-          const forced = Date.now();
-          c.send("1-force");
-          const ends = await Promise.all(
-            kids.map((k) => ended(k.exact, BUDGET_MS)),
-          );
-          const ms = Date.now() - forced;
-          assert(
-            ends.every(Boolean),
-            "containment: a created descendant survived O termination",
-          );
-          const end = await c.owner("end");
-          assert(end.released && end.drained, "drained");
-          await finishOwner(c);
-          return `explicit breakaway refused; ${nested}; created through its own silent nested Job: ${kids.map((k) => k.how).join("+") || "none"}; all ended by exact O termination ${ms < 500 ? "<500" : "<2000"} ms; drained`;
-        } finally {
-          await c.close();
+          await adversarialCase({
+            levels: ["silent"],
+            flip: true,
+            escapeeFault: fault,
+          });
+        } catch (error) {
+          if (!(error instanceof ObservationRejected)) throw error;
+          rejected = error.code;
         }
+        assert(rejected !== null, "an incomplete observation was accepted");
+        assert(rejected === code, `rejected as ${rejected}, expected ${code}`);
+        return `rejected (${rejected}); every held fixture process confirmed ended by cleanup`;
       },
     );
   }
+  await runRow(
+    "NJ15",
+    "negative control: synthetic descendant reports (no process)",
+    "control",
+    async () => descendantReportControls(),
+  );
+  await runRow(
+    "NJ15",
+    "negative control: shared monotonic deadline (synthetic clock; one live process)",
+    "control",
+    async () => deadlineControls(),
+  );
 };
 
 // ---- NJ16 (E6-QW-B6): owner loss, isolation, synthetic Host termination ------------
+
+// The supervisor's own report (steady clock from its request). The verdict on
+// the owner, T, helper, and probe is the checker's shared deadline, which
+// starts before the request is sent.
+const assertOwnerKilled = (c, result) =>
+  assert(
+    c.field(result, "requested") === "yes" &&
+      c.field(result, "owner-ended") === "yes" &&
+      Number(c.field(result, "last-end-ms")) <= BUDGET_MS,
+    "owner termination requested and observed",
+  );
 
 const nj16 = async () => {
   for (const [hostName, levels, flip] of silentHosts) {
@@ -2240,15 +2550,19 @@ const nj16 = async () => {
               levels,
               predictedMembership(levels, flip && tr.changed && tr.silentAfter),
             );
-            const deadline = Date.now() + BUDGET_MS;
-            const [result, ends] = await Promise.all([
+            const owner = exactOf(c.ownerPid);
+            const deadline = sharedDeadline();
+            const [result, observed] = await Promise.all([
               c.command(`kill-owner-observe ${BUDGET_MS}`, BUDGET_MS + 5000),
-              endedBy([roles.tracker, roles.helper, roles.probe], deadline),
+              endedWithin(
+                [owner, roles.tracker, roles.helper, roles.probe],
+                deadline,
+              ),
             ]);
-            assert(c.field(result, "owner-ended") === "yes", "owner ended");
+            assertOwnerKilled(c, result);
             assert(
-              ends.every(Boolean),
-              `containment: T/helper/probe not all ended within the shared ${BUDGET_MS} ms deadline`,
+              observed.all,
+              `containment: owner/T/helper/probe not all ended within the shared ${BUDGET_MS} ms deadline`,
             );
             assert(
               c.field(result, "peers-alive") === "1/1" &&
@@ -2291,18 +2605,19 @@ const nj16 = async () => {
             levels,
             predictedMembership(levels, tr.changed && tr.silentAfter),
           );
-          const deadline = Date.now() + BUDGET_MS;
-          const [result, ends] = await Promise.all([
+          const owner = exactOf(c.ownerPid);
+          const deadline = sharedDeadline();
+          const [result, observed] = await Promise.all([
             c.command(`kill-owner-observe ${BUDGET_MS}`, BUDGET_MS + 5000),
-            endedBy([roles.tracker, roles.helper, roles.probe], deadline),
+            endedWithin(
+              [owner, roles.tracker, roles.helper, roles.probe],
+              deadline,
+            ),
           ]);
+          assertOwnerKilled(c, result);
           assert(
-            c.field(result, "owner-ended") === "yes",
-            "Electron owner ended",
-          );
-          assert(
-            ends.every(Boolean),
-            `containment: T/helper/probe not all ended within ${BUDGET_MS} ms`,
+            observed.all,
+            `containment: owner/T/helper/probe not all ended within ${BUDGET_MS} ms`,
           );
           assert(
             c.field(result, "peers-alive") === "1/1",
@@ -2347,13 +2662,15 @@ const nj16 = async () => {
             levels,
             predictedMembership(levels, tb.changed && tb.silentAfter),
           );
-          const deadline = Date.now() + BUDGET_MS;
-          const [result, ends] = await Promise.all([
+          const owner = exactOf(a.ownerPid);
+          const deadline = sharedDeadline();
+          const [result, observed] = await Promise.all([
             a.command(`kill-owner-observe ${BUDGET_MS}`, BUDGET_MS + 5000),
-            endedBy([ra.tracker, ra.helper, ra.probe], deadline),
+            endedWithin([owner, ra.tracker, ra.helper, ra.probe], deadline),
           ]);
+          assertOwnerKilled(a, result);
           assert(
-            a.field(result, "owner-ended") === "yes" && ends.every(Boolean),
+            observed.all,
             "containment: session A did not end within the deadline",
           );
           for (const exact of [rb.tracker, rb.helper, rb.probe]) {
@@ -2387,13 +2704,17 @@ const nj16 = async () => {
           await c.ready();
           const expected = predictedMembership(levels);
           const roles = await toReady(c, levels, expected);
-          const deadline = Date.now() + BUDGET_MS;
-          const [result, ends] = await Promise.all([
+          const owner = exactOf(c.ownerPid);
+          const deadline = sharedDeadline();
+          const [result, observed] = await Promise.all([
             c.command(
               `terminate-level-observe ${k} ${BUDGET_MS}`,
               BUDGET_MS + 5000,
             ),
-            endedBy([roles.tracker, roles.helper, roles.probe], deadline),
+            endedWithin(
+              [owner, roles.tracker, roles.helper, roles.probe],
+              deadline,
+            ),
           ]);
           assert(
             c.field(result, "requested") === "yes" &&
@@ -2402,12 +2723,13 @@ const nj16 = async () => {
           );
           assert(
             c.field(result, "within") === "yes" &&
-              c.field(result, "owner") === "ended",
+              c.field(result, "owner") === "ended" &&
+              Number(c.field(result, "last-end-ms")) <= BUDGET_MS,
             "level members and owner ended",
           );
           assert(
-            ends.every(Boolean),
-            `containment: T/helper/probe not all ended within ${BUDGET_MS} ms`,
+            observed.all,
+            `containment: owner/T/helper/probe not all ended within ${BUDGET_MS} ms`,
           );
           const direct = expected[k - 1] === "yes";
           return `T/helper/probe Host ${roles.membership}; ended within the shared ${BUDGET_MS} ms deadline ${direct ? "as members of the terminated Host Job (direct Host cleanup)" : "through the owner's loss (not members of the terminated Host Job)"}`;
