@@ -866,8 +866,9 @@
     "ownerDecisions": [
       {
         "id": "R-D2-1",
-        "status": "unresolved",
-        "notes": "OD-D11 Option C residual; owner decision, never accepted by the checker"
+        "status": "resolved",
+        "reference": "docs/TRACKING_SPEC.md#2011-e6-qw-b7-od-d11-owner-decision-al-0",
+        "notes": "OD-D11-B1-WIN: owner-approved resolution for the verified Windows external ownership mechanism only; AL-0 and client qualification gates remain unchanged"
       }
     ]
   }
