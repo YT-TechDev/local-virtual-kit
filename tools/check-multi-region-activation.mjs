@@ -3280,7 +3280,23 @@ function runAgQSelfTest() {
     ],
     [
       "V24 all-profiles-but-r-d2-1-unresolved",
-      () => activationCase({}, { manifest }),
+      () =>
+        activationCase(
+          {},
+          {
+            manifest: {
+              ...manifest,
+              activation: {
+                ...manifest.activation,
+                ownerDecisions: manifest.activation.ownerDecisions.map((d) => ({
+                  ...d,
+                  status: "unresolved",
+                  reference: undefined,
+                })),
+              },
+            },
+          },
+        ),
       { al0: "VALIDATED", activation: "BLOCKED", statuses: allPass },
     ],
     [
@@ -3606,6 +3622,7 @@ function runAgQSelfTest() {
                 ownerDecisions: manifest.activation.ownerDecisions.map((d) => ({
                   ...d,
                   status: "resolved",
+                  reference: undefined,
                 })),
               },
             },
