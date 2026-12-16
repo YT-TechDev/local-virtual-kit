@@ -1,5 +1,11 @@
 name: Native CI
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      windows_clients:
+        description: Require both isolated Windows 11 clients (trusted main only)
+        type: boolean
+        default: false
 jobs:
   native:
     runs-on: ubuntu-latest
@@ -971,10 +977,7 @@ jobs:
   # configurations, and the E6-QW-A negative controls on isolated copies.
   # No camera, MediaPipe, OBS, Electron, or hardware is exercised. E6-QW-B1:
   # windows-latest is a Windows Server, which the admission predicate rejects;
-  # it is CI evidence, never client qualification. The activation profiles
-  # (Windows 11 25H2 x64 client, Windows 11 24H2 rejection) are not available
-  # on hosted runners: they are reported NOT RUN and keep activation
-  # qualification BLOCKED.
+  # it is CI evidence, never client qualification.
   windows-qualification:
     runs-on: windows-latest
     timeout-minutes: 240
@@ -1119,14 +1122,86 @@ jobs:
         shell: bash
         run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
 
+  # E6-QW-B8-I: isolated, single-use self-hosted runners without default
+  # labels. Admit the trusted workflow/ref and job independently of routing.
+  windows-11-25h2-client:
+    if: >-
+      inputs.windows_clients && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'YT-TechDev/local-virtual-kit' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: lvk-win11-26200-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: win11-client
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build client probes with the preinstalled qualification toolchain
+        run: |
+          set -euo pipefail
+          root="$(cygpath -m "${LVK_VCPKG_ROOT:?}")"
+          test "$(git -C "$root" rev-parse HEAD)" = 58613d018f126ccaa9dac9a02b11142cb0f4f4ea
+          cmake -S native/tracker-core -B native/tracker-core/build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake" -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows
+          cmake --build native/tracker-core/build --config Release --target lvk-windows-prerequisite-smoke lvk-tracking-backend-result-timeout-recovery-smoke lvk-helper-windows-job-smoke lvk-synthetic-helper --parallel
+      - name: Client prerequisite, integrated cases and Job containment
+        run: |
+          set -euo pipefail
+          bin="$(cygpath -m "$PWD/native/tracker-core/build/Release")"
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-prerequisite -- "$bin/lvk-windows-prerequisite-smoke.exe"
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-e6q -- "$bin/lvk-tracking-backend-result-timeout-recovery-smoke.exe" --windows-e6q
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-job -- node tools/check-native-windows-job.mjs "$bin/lvk-helper-windows-job-smoke.exe" "$bin/lvk-synthetic-helper.exe" --iterations 1000
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
+
+  windows-11-24h2-client:
+    if: >-
+      inputs.windows_clients && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'YT-TechDev/local-virtual-kit' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: lvk-win11-26100-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      LVK_AG_Q_EVIDENCE_DIR: native/tracker-core/build/ag-q-evidence
+      LVK_AG_Q_PROFILE: predecessor-os
+    outputs:
+      ag-q-windows: ${{ steps.ag-q.outputs.windows }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build and observe predecessor rejection
+        run: |
+          set -euo pipefail
+          cmake -S native/tracker-core -B native/tracker-core/build -A x64 -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --target lvk-windows-prerequisite-smoke --parallel
+          bin="$(cygpath -m "$PWD/native/tracker-core/build/Release")"
+          node tools/check-multi-region-activation.mjs --ag-q-exec windows-prerequisite -- "$bin/lvk-windows-prerequisite-smoke.exe"
+      - name: Pack AG-Q evidence (Windows)
+        id: ag-q
+        if: always() && runner.os == 'Windows'
+        run: node tools/check-multi-region-activation.mjs --ag-q-pack "$LVK_AG_Q_EVIDENCE_DIR" >> "$GITHUB_OUTPUT"
+
   # E6-QW-A: AG-Q(win) aggregation. Always runs after every producer job and
   # rejects missing, unexpected, duplicated, skipped, failed, cancelled,
   # stale, mismatched, or falsely classified evidence against the
   # hand-authored manifest. It reports AL-0 infrastructure (VALIDATED or
   # FAILED; this job fails on FAILED) separately from full activation
   # qualification, which stays BLOCKED while actual client evidence is missing
-  # or R-D2-1 is unresolved. It never accepts a residual risk and does not
-  # change branch protection.
+  # or R-D2-1 is unresolved. A client request also fails the job on BLOCKED.
   ag-q-windows-evidence:
     if: always()
     needs:
@@ -1136,6 +1211,8 @@ jobs:
       - pose-lane-worker
       - multi-region-coordinator
       - windows-qualification
+      - windows-11-25h2-client
+      - windows-11-24h2-client
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1145,4 +1222,4 @@ jobs:
         run: |
           set -euo pipefail
           node tools/check-multi-region-activation.mjs --ag-q-unpack-needs "$RUNNER_TEMP/ag-q"
-          node tools/check-multi-region-activation.mjs --ag-q "$RUNNER_TEMP/ag-q"
+          node tools/check-multi-region-activation.mjs --ag-q "$RUNNER_TEMP/ag-q" ${{ inputs.windows_clients && '--require-activation' || '' }}

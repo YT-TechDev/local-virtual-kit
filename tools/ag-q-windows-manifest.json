@@ -805,7 +805,7 @@
     }
   },
   "activation": {
-    "notes": "Full Windows activation qualification (AL-1). Every requirement must be met by its profile's own producer job, on the exact operating system below, with observed and run-bound evidence, and every owner decision must be resolved with a reference. No such producer job exists yet. GitHub-hosted windows-latest (Windows Server) and later client builds are never this evidence. Missing evidence is reported NOT RUN and keeps activation BLOCKED; it is never synthesized. Editions: 48 Pro, 101 Home.",
+    "notes": "Full Windows activation qualification (AL-1). Every requirement must be met by its profile's own producer job, on the exact operating system below, with observed and run-bound evidence, and every owner decision must be resolved with a reference. Native CI requests both producers with windows_clients=true. GitHub-hosted windows-latest (Windows Server) and later client builds are never this evidence. Skipped profiles without evidence are NOT RUN and keep activation BLOCKED. Editions: 48 Pro, 101 Home.",
     "profiles": {
       "win11-client": {
         "job": "windows-11-25h2-client",

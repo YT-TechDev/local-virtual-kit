@@ -1361,7 +1361,7 @@ It reports two states:
 1. AL-0 infrastructure: `VALIDATED` or `FAILED`. The job fails on `FAILED`.
 2. Full activation qualification: `QUALIFIED` or `BLOCKED`. It stays `BLOCKED` while any activation requirement of section 20.6 is not PASS or R-D2-1 is unresolved. GitHub-hosted `windows-latest` is none of its profiles.
 
-Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` drives synthetic vectors (V00–V66) through the same aggregation, each rejected with its intended reason code.
+Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` checks synthetic vectors V00–V72 against their expected outcomes.
 
 ### 20.4 Checks and negative controls
 
@@ -1393,7 +1393,7 @@ F01, the AG-Q evidence transport, fails closed end to end:
   - listed outputs (`transport-malformed`);
   - a missing `transport.json` when a needs context is present;
   - malformed rows (`malformed`).
-- `--ag-q-self-test` runs the real pack, unpack, and aggregate CLI in temporary directories (`ag-q-transport` T01–T09):
+- `--ag-q-self-test` runs the real pack, unpack, and aggregate CLI in temporary directories (`ag-q-transport` T01–T10):
   - a valid round trip;
   - malformed-row and malformed-only producers;
   - damaged packed output;
@@ -1401,6 +1401,7 @@ F01, the AG-Q evidence transport, fails closed end to end:
   - missing output and missing directory;
   - duplicate and stale rows;
   - a failed producer.
+  - skipped clients keep qualification BLOCKED and fail `--require-activation`.
 
 F02, the MotionFrame v1 golden:
 
@@ -1445,7 +1446,14 @@ A requirement is PASS only when:
 
 The evaluator pins these requirements independently of the manifest, so an empty, extra, or weakened declaration fails AL-0 validation. The hosted observation is pinned as a rejected Windows Server. An owner decision counts as resolved only with a reference.
 
-The producer jobs do not exist: no client runner is provisioned. Until then the three requirements are NOT RUN and activation is BLOCKED. The E6-QW-A profiles (Windows 10 10240, Server 2016, a predecessor below 10240, and the former minimum-OS probes) were never run; the manifest keeps them as deferred, NOT RUN, with reasons.
+E6-QW-B8-I adds two optional producers to Native CI. By default both are skipped, all three requirements are NOT RUN and activation is BLOCKED. Dispatch with `windows_clients=true` on the trusted `YT-TechDev/local-virtual-kit` main branch to request both. This also passes `--require-activation` to aggregation so BLOCKED fails the job. An unavailable runner can leave a job queued. Rerun all producers together for a new attempt. Qualification never enables the platform.
+
+- Use isolated, single-use owner-controlled runners with no default labels. Before executing any steps, independently restrict admission to the reviewed `.github/workflows/native-ci.yml` dispatch on `refs/heads/main`, its SHA, run, attempt and matching job. Labels only route work. Never accept PR code or use a development machine. Leave clients offline if these restrictions cannot be enforced.
+- Both images need Git for Windows (Bash and `cygpath`), Node.js, CMake and Visual Studio C++ with a Windows SDK. The only label is `lvk-win11-<build>-<run_id>-<run_attempt>`.
+- `windows-11-25h2-client` (26200) runs `windows-prerequisite`, `windows-e6q` and `windows-job`. Set `LVK_VCPKG_ROOT` to the preinstalled vcpkg checkout at `58613d018f126ccaa9dac9a02b11142cb0f4f4ea` with default-feature `opencv4:x64-windows`. P07 must observe effective WIN7RTM lowering and P08 an embedded manifest.
+- `windows-11-24h2-client` (26100) runs only `windows-prerequisite` with OpenCV disabled.
+
+The E6-QW-A profiles (Windows 10 10240, Server 2016, a predecessor below 10240, and the former minimum-OS probes) were never run; the manifest keeps them as deferred, NOT RUN, with reasons.
 
 Daily CI runs the prerequisite smoke and `--ag-q-self-test` as regression checks only. Evidence is collected only by the manually dispatched Native CI.
 

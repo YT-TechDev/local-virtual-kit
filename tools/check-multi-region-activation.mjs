@@ -1022,9 +1022,12 @@ function runStatic(root) {
   // every manifest producer job; each producer packs its evidence.
   let manifestOk = false;
   let producers = [];
+  let clients = [];
   try {
     const manifest = JSON.parse(read(AGQ_MANIFEST));
     producers = [...new Set(Object.values(manifest.suites).map((s) => s.job))];
+    clients = Object.entries(manifest.activation.profiles);
+    producers.push(...clients.map(([, p]) => p.job));
     manifestOk =
       manifest.schema === "lvk-ag-q-windows-manifest/1" &&
       manifest.activation.ownerDecisions.some((d) => d.id === "R-D2-1");
@@ -1061,6 +1064,18 @@ function runStatic(root) {
       /^ {4}if: always\(\)\n/.test(aggregator) &&
       producers.every((job) => needsJobs.includes(job)) &&
       needsJobs.length === producers.length &&
+      aggregator.includes("LVK_AG_Q_NEEDS: ${{ toJSON(needs) }}") &&
+      aggregator.includes("inputs.windows_clients && '--require-activation'") &&
+      clients.length > 0 &&
+      clients.every(([profile, { job, suites }]) => {
+        const body = jobBlock(job);
+        const commands = [...body.matchAll(/--ag-q-exec (\S+)/g)];
+        return (
+          body.includes(`LVK_AG_Q_PROFILE: ${profile}\n`) &&
+          commands.length === suites.length &&
+          suites.every((suite) => commands.some(([, name]) => name === suite))
+        );
+      }) &&
       aggregator.includes("--ag-q-unpack-needs") &&
       aggregator.includes(
         "node tools/check-multi-region-activation.mjs --ag-q ",
@@ -3869,7 +3884,7 @@ function runAgQSelfTest() {
 // exactly as the producer and aggregation jobs do. Synthetic records: this
 // proves the transport rejects bad evidence; it is never requirement
 // evidence.
-const TRANSPORT_VECTOR_COUNT = 9;
+const TRANSPORT_VECTOR_COUNT = 10;
 
 function runTransportVectors(manifest, valid, allSuccess, expected) {
   const self = fileURLToPath(import.meta.url);
@@ -3945,7 +3960,7 @@ function runTransportVectors(manifest, valid, allSuccess, expected) {
         },
       ]),
     );
-  const aggregate = (needs) => {
+  const aggregate = (needs, ...flags) => {
     const dir = join(root, `aggregate-${(sequence += 1)}`);
     const u = cli(["--ag-q-unpack-needs", dir], {
       LVK_AG_Q_NEEDS: JSON.stringify(needs),
@@ -3962,6 +3977,7 @@ function runTransportVectors(manifest, valid, allSuccess, expected) {
         expected.runId,
         "--expect-attempt",
         expected.attempt,
+        ...flags,
       ],
       { GITHUB_ACTIONS: "true" },
     );
@@ -3972,6 +3988,7 @@ function runTransportVectors(manifest, valid, allSuccess, expected) {
       unpack: u.status,
       status: a.status,
       al0: m ? m[1] : "none",
+      blocked: /ag-q state-2 activation-qualification=BLOCKED\b/.test(a.stdout),
       codes: m && m[2] ? m[2] : "",
     };
   };
@@ -4142,6 +4159,27 @@ function runTransportVectors(manifest, valid, allSuccess, expected) {
           p.status === 1 &&
           p.packed === null &&
           /the evidence directory is missing/.test(p.stderr)
+        );
+      },
+    ],
+    [
+      "T10",
+      "client-dispatch-requires-evidence",
+      () => {
+        const packed = packAll(clone(valid));
+        const needs = needsOf(packed.outputs);
+        for (const { job } of Object.values(manifest.activation.profiles)) {
+          needs[job] = { result: "skipped", outputs: {} };
+        }
+        const hosted = aggregate(needs);
+        const required = aggregate(needs, "--require-activation");
+        return (
+          packed.ok &&
+          [hosted, required].every(
+            (r) => r.unpack === 0 && r.al0 === "VALIDATED" && r.blocked,
+          ) &&
+          hosted.status === 0 &&
+          required.status === 1
         );
       },
     ],
