@@ -14,7 +14,8 @@
 // signal handlers and consults no environment, file, or remote input; the
 // test seam is never defined for lvk-tracker-core; no Electron, Web Preview,
 // package, or packaging file passes the dev flag; the coordinator emits
-// MotionFrame v1 only; --help does not document the flag. E6-D-R1 (F03):
+// MotionFrame v1 only (the dormant v2 output of E7a is never selected by
+// production code); --help does not document the flag. E6-D-R1 (F03):
 // the dev flag is recognized only as an option token; the scanner's table of
 // value-taking options equals the parser's value-consuming branches (MA-S07).
 //
@@ -561,15 +562,41 @@ function runStatic(root) {
     `offending-files=${offenders.length}`,
   );
 
-  // MA-S06: MotionFrame v1 only; the dev flag is not documented in --help.
+  // MA-S06: production output is MotionFrame v1; the dev flag is not
+  // documented in --help. E7a: the v2 output exists but is dormant. The
+  // option defaults to V1, the coordinator fixes it once per run, and no
+  // production source other than the coordinator names the version type or
+  // the v2 writer, so nothing can select V2 outside the qualification smoke.
+  const versionUsers = existsSync(join(root, SRC))
+    ? readdirSync(join(root, SRC)).filter(
+        (name) =>
+          /\.(cpp|h)$/.test(name) &&
+          /MotionFrameOutputVersion|outputVersion|writeMotionFrameV2Json/.test(
+            stripComments(readFileSync(join(root, SRC, name), "utf8")),
+          ),
+      )
+    : [];
+  const allowedVersionUsers = new Set([
+    "motion_frame_writer.h",
+    "motion_frame_writer.cpp",
+    "multi_region_coordinator.h",
+    "multi_region_coordinator.cpp",
+    "multi_region_coordinator_smoke.cpp",
+  ]);
   const usage =
     functionBody(main, "void printUsage(std::ostream &output)") ?? "";
   check(
     "MA-S06",
-    "v1-only-undocumented",
-    !/upperBody|MotionFrameV2|writeMotionFrameV2|schemaVersion/.test(
-      coordinator,
-    ) &&
+    "v1-default-v2-dormant-undocumented",
+    !/"upperBody|schemaVersion/.test(coordinator) &&
+      header.split("outputVersion").length - 1 === 1 &&
+      header.includes(
+        "MotionFrameOutputVersion outputVersion = MotionFrameOutputVersion::V1;",
+      ) &&
+      coordinator.split("options.outputVersion").length - 1 === 1 &&
+      coordinator.includes("outputVersion_(options.outputVersion)") &&
+      coordinator.includes("const MotionFrameOutputVersion outputVersion_;") &&
+      versionUsers.every((name) => allowedVersionUsers.has(name)) &&
       usage.length > 0 &&
       !usage.includes("dev-multi-region") &&
       !usage.includes("dev-pose"),
@@ -1473,9 +1500,9 @@ const GOLDEN_MUTATIONS = {
     edits: [
       {
         file: FILES.coordinator,
-        find: "  std::ostringstream serialized;\n  writeMotionFrameJson(serialized, sample);\n",
+        find: "    writeMotionFrameJson(serialized, sample);\n",
         replace:
-          "  std::ostringstream serialized;\n  TrackingSample lvkChanged = sample;\n  lvkChanged.mouthSmile = lvkChanged.mouthSmile * 0.5 + 0.125;\n  writeMotionFrameJson(serialized, lvkChanged);\n",
+          "    TrackingSample lvkChanged = sample;\n    lvkChanged.mouthSmile = lvkChanged.mouthSmile * 0.5 + 0.125;\n    writeMotionFrameJson(serialized, lvkChanged);\n",
       },
     ],
   },

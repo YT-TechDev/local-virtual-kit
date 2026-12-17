@@ -205,7 +205,7 @@ MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exce
 
 ## 10. MotionFrame v2 (dormant)
 
-**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Electron in-process bridge can relay canonical v1 and v2 (§10.11, §10.13). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core still emits v1. Multi-region tracking and v2 producer activation remain gated.
+**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Electron in-process bridge can relay canonical v1 and v2 (§10.11, §10.13). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core emits v1. It also contains a dormant v2 output that no production path selects (§10.15). Multi-region tracking and v2 producer activation remain gated.
 
 ### 10.1 v1 compatibility
 
@@ -308,7 +308,7 @@ Invalid input is rejected whole. Directions are never renormalized, values are n
 - `ageMs` is the producer-measured time, in whole milliseconds, from completion of the camera read of the observed frame to the snapshot taken for serialization. It is a lower bound on the true observation age. It excludes sensor exposure and driver buffering, serialization, pipes, bridges, sockets, browser delivery, and renderer scheduling.
 - The 400 ms bound is a publication and expiry contract. It is **not** a measured or guaranteed physical end-to-end latency. Consumer freshness rules (per-observation deadlines, high-water marks) belong to the consuming units, not to this package.
 - `failed` means that the Pose lane of this producer session failed terminally for an ordinary reason, and no further upper-body values will be published in that session. It says nothing about helper-process cleanup and never implies that cleanup succeeded.
-- A containment-integrity failure is never represented as `failed`, `unavailable`, or `unobserved`. Its public handling is stream suppression (owner decision OD-D11), owned by Native Core in a later unit.
+- A containment-integrity failure is never represented as `failed`, `unavailable`, or `unobserved`. Its public handling is stream suppression (owner decision OD-D11), implemented by Native Core (§10.15).
 
 ### 10.6 Hardened parser and projection API
 
@@ -374,7 +374,7 @@ Consumer-first sequence (OD-D2): this shared protocol unit first, then the stand
 
 ### 10.10 Activation restrictions
 
-The v2 contract is dormant. It does not by itself enable multi-region tracking, Pose inference, camera use, v2 emission, or body rendering. The Web Preview primitive avatar can map accepted v2 observations (F1, `MOTION_MAPPING.md` §8), but no producer emits v2, so no body moves outside tests. Each activation level (native multi-region execution, public v2 emission, renderer-visible body, release) has separate gates owned by the project owner. All of them remain blocked. Nothing in this package selects or enables v2 at runtime.
+The v2 contract is dormant. It does not by itself enable multi-region tracking, Pose inference, camera use, v2 emission, or body rendering. The Web Preview primitive avatar can map accepted v2 observations (F1, `MOTION_MAPPING.md` §8), but no production path emits v2, so no body moves outside tests. Each activation level (native multi-region execution, public v2 emission, renderer-visible body, release) has separate gates owned by the project owner. All of them remain blocked. Nothing in this package selects or enables v2 at runtime.
 
 ### 10.11 Standalone bridge transport (P2)
 
@@ -609,3 +609,25 @@ The Face path receives the existing Face fields with their actual schema version
 **Deterministic evidence.** On Node.js 24.22.3, `tools/check-web-preview-motionframe-v2-acceptance.mjs` passed 34 cases against the production acceptance, freshness, connection, and hook code with an injected clock and fake WebSockets. Phase D-R1 S1–S14 passed, including the inclusive deadline, S9's deadline of 1314.2 ms and S10's deadline of 380 ms. N18 rejected both ASCII and multibyte input at 2049 bytes before `JSON.parse` and the checker accepted schema-valid 2048-byte input. The checker also covered both version-mix directions, the accepted-frame metrics, sticky failure, and retired socket and timer isolation.
 
 **Gates.** P4 and F1 are dormant consumer support (AL-0). AG-P requires integration and verification of P1 through P4 on `main`. AG-Priv is satisfied by P2-O and P3-O. AG-Priv-M remains unqualified and AL-1 through AL-4 remain blocked. AG-F (F1 green, GLB unchanged) needs the project owner's acceptance of the F1 evidence. Renderer-visible body (AL-3) also needs AL-1 and AL-2. The 400 ms observation freshness contract is unchanged, and no physical end-to-end latency guarantee or #626 (AG-G) qualification is claimed.
+
+### 10.15 Native Core v2 output (E7a, dormant)
+
+`writeMotionFrameV2Json` (`motion_frame_writer.{h,cpp}`) writes the v1 fields with the same code as `writeMotionFrameJson`, then `upperBody`. The v1 output bytes are unchanged. The multi-region coordinator selects the version from `MultiRegionCoordinatorOptions::outputVersion`, which defaults to v1 and is read once per run. Only the test-only coordinator smoke selects v2. The production tracker has no option for it, and multi-region execution itself stays blocked (AL-0).
+
+Each frame maps the existing non-blocking Pose snapshot. The first matching row applies:
+
+| Private condition                                                             | Public result                         |
+| ----------------------------------------------------------------------------- | ------------------------------------- |
+| Containment compromise, at either integrity check or in the Pose lane outcome | no frame                              |
+| Ordinary terminal Pose failure, also when the snapshot is contended           | `failed`                              |
+| Snapshot contended                                                            | `unobserved`                          |
+| No Pose worker; or lane not started, starting, stopping, or stopped           | `unavailable`                         |
+| No record, or a record that is malformed or from another lane generation      | `unobserved`                          |
+| Age above the lane's expiry or above 400 ms                                   | `unobserved`                          |
+| Current record                                                                | `observed`, `partial`, `no_detection` |
+
+- `observationId` is a per-session counter starting at 1. It advances when a newer record is first mapped to a public observation. Records that are never published take no id, and the capture sequence is never exposed.
+- The age limit is compared in nanoseconds, inclusive. `ageMs` is then rounded down to whole milliseconds.
+- Directions are written with 17 significant digits, so rounding cannot move a valid direction outside V-DIR or V-HEMI. The near-worst-case frame in the qualification smoke is 966 bytes, within the 2048-byte limit.
+
+`tools/check-native-motion-frame-v2.mjs` parses the native lines with `parsePublicMotionFrameText` and checks the session rules of §10.5. It uses synthetic capture and helpers only. No camera, real Pose model, bridge, or Web Preview was used with native v2 output.
