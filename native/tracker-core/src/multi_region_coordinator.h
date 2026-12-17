@@ -19,9 +19,11 @@
 //   capture     one camera owner; one synchronous Face exchange per captured
 //               frame (OD-6); the same immutable FrameRef offered to Pose
 //               through the E3 grid gate and E5 mailbox (never waits).
-//   output      MotionFrame v1 only, through the LP-INT write cycle (Phase
-//               D-R2 section 4.4): P(acquire), LP-PUB snapshot, serialize,
-//               P(acquire) again, then one write + flush.
+//   output      MotionFrame v1 by default, through the LP-INT write cycle
+//               (Phase D-R2 section 4.4): P(acquire), LP-PUB snapshot,
+//               serialize, P(acquire) again, then one write + flush. E7a adds
+//               a dormant v2 output, fixed per run by outputVersion; no
+//               production caller selects it (public v2 emission is AL-2).
 //   shutdown    one absolute steady-clock budget from T0, checkpoints C0-C4
 //               (C-R2 section 6.3); fast-exit edges and every self-initiated
 //               exit gated by EE (containment_integrity.h); ownership hold
@@ -34,6 +36,8 @@
 #include "containment_setup.h"
 #include "frame_preprocessor.h"
 #include "helper_process_session.h"
+#include "motion_frame_writer.h"
+#include "region_fusion.h"
 #include "region_schedule_policy.h"
 #include "tracking_backend.h"
 
@@ -42,6 +46,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace lvk::tracker {
@@ -98,12 +103,44 @@ std::unique_ptr<CoordinatorCaptureSource> createPreparedCoordinatorCapture(
     CameraSource& camera);
 #endif
 
+// ---------------------------------------------------------------------------
+// E7a: private Pose snapshot -> public upper-body region (Phase D-R2 section
+// 6.2, rows R-1 to R-13).
+
+// Public age bound: inclusive, compared in nanoseconds before rounding down
+// to whole milliseconds.
+inline constexpr std::uint64_t kPublicMaxObservationAgeNs = 400000000ull;
+
+// One producer session's mapping. It assigns the public observationId: a
+// session counter from 1 that advances when a newer record is first mapped to
+// a public observation, and never exposes the capture sequence.
+class PublicUpperBodyMapper {
+ public:
+  // `snapshot` is empty when the slot was contended; `terminal` is then the
+  // latch mirror, and otherwise the snapshot's own terminal outcome. Returns
+  // std::nullopt for a containment-integrity failure, which has no public
+  // state: the caller must suppress the frame.
+  std::optional<PublicUpperBody> map(
+      const std::optional<UpperBodyConsumption>& snapshot,
+      LaneTerminalOutcome terminal,
+      std::uint32_t currentLaneGeneration) noexcept;
+
+ private:
+  std::uint64_t lastObservationId_ = 0;
+  std::uint64_t lastCaptureSequence_ = 0;  // valid once lastObservationId_ > 0
+};
+
+enum class MotionFrameOutputVersion : std::uint8_t { V1, V2 };
+
 struct MultiRegionCoordinatorOptions {
   int frameCount = 0;
   bool continuous = false;
   bool realtime = false;
   // The process stop flag (SIGINT/SIGTERM); may be null.
   volatile std::sig_atomic_t* stopFlag = nullptr;
+  // Read once when the run starts and fixed for the producer session. V2 is
+  // dormant: only qualification targets select it.
+  MotionFrameOutputVersion outputVersion = MotionFrameOutputVersion::V1;
 };
 
 struct MultiRegionCoordinatorInputs {
@@ -118,7 +155,7 @@ struct MultiRegionCoordinatorInputs {
   // The Pose route (E4c); authorized by PoseLaneWorker::create.
   HelperSessionConfig poseRouteConfig;
   UpperBodySchedulePolicy posePolicy = UpperBodySchedulePolicy::nominal();
-  std::ostream* out = nullptr;  // MotionFrame v1 lines
+  std::ostream* out = nullptr;  // MotionFrame lines (outputVersion)
   std::ostream* err = nullptr;  // existing fixed diagnostics
 };
 

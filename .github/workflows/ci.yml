@@ -209,6 +209,11 @@ jobs:
       # target compiles or includes the E3 sources. The smoke is built by the
       # baseline (OpenCV-free) build above.
       - run: node tools/check-native-region-model.mjs native/tracker-core/build/lvk-region-model-smoke
+      # v0.16.0 Phase E / E7a (dormant, AL-0): native MotionFrame v2 lines
+      # from the test-only coordinator smoke through the shared public parser,
+      # and the static guard that production still selects v1 only.
+      - run: node tools/check-native-motion-frame-v2.mjs native/tracker-core/build/lvk-multi-region-coordinator-smoke native/tracker-core/build/lvk-synthetic-helper
+      - run: node tools/check-multi-region-activation.mjs --static
       # v0.16.0 Phase E / E4b (AL-0, dormant): strict private Pose envelope
       # parser (PP1-PP3, PN0-PN19, PV tables, pinned Face corpus), Pose session
       # identity S01-S19, Python-to-C++ composer parity, and S20 (the real E4a
