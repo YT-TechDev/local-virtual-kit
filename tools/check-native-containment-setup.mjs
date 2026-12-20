@@ -443,7 +443,7 @@ const MUTATIONS = {
     edits: [
       {
         file: SOURCE,
-        find: "  if (!qualification.platformQualified) {\n    return ContainmentDecisionFactory::rejected(\n        ContainmentRejectionReason::PlatformNotQualified);\n  }\n",
+        find: "  if (!qualification.platformEligible()) {\n    return ContainmentDecisionFactory::rejected(\n        ContainmentRejectionReason::PlatformNotQualified);\n  }\n",
         replace: "",
       },
     ],
@@ -829,7 +829,7 @@ function runStatic(root) {
       "return ContainmentDecisionFactory::legacyFaceOnly();",
       "if (platform != ContainmentPlatform::Windows &&\n      platform != ContainmentPlatform::Linux) {",
       "ContainmentRejectionReason::PlatformUnsupported",
-      "if (!qualification.platformQualified) {",
+      "if (!qualification.platformEligible()) {",
       "ContainmentRejectionReason::PlatformNotQualified",
       "if (!qualification.platformPrerequisiteMet) {",
       "ContainmentRejectionReason::PrerequisiteNotMet",

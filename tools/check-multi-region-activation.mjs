@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// v0.16.0 Phase E / E6-D: AL-0 activation guard for the multi-region
-// coordinator.
+// v0.16.0 Phase E / E6-D: activation guard for the multi-region coordinator.
+// The formally qualified platform set stays empty. Windows alone is enabled
+// for explicitly selected experimental development (TRACKING_SPEC section
+// 20.12), which is never reported as qualification.
 //
 // Usage:
 //   node tools/check-multi-region-activation.mjs [<lvk-tracker-core>]
@@ -9,18 +11,19 @@
 //   node tools/check-multi-region-activation.mjs --list-mutations
 //
 // Static (always): the compiled qualified-platform set is empty and pinned
-// by a static_assert; the only production qualification evidence denies the
-// platform prerequisite; the gate is main()'s first statement after the
-// signal handlers and consults no environment, file, or remote input; the
-// test seam is never defined for lvk-tracker-core; no Electron, Web Preview,
-// package, or packaging file passes the dev flag; the coordinator emits
-// MotionFrame v1 only (the dormant v2 output of E7a is never selected by
-// production code); --help does not document the flag. E6-D-R1 (F03):
+// by a static_assert; the experimental set holds exactly Windows; the only
+// production eligibility evidence keeps both apart and evaluates the platform
+// prerequisite; the gate is main()'s first statement after the signal
+// handlers and consults no environment, file, or remote input; the test seam
+// is never defined for lvk-tracker-core; only the opted-in Electron
+// development route passes the dev flag; that native route selects
+// MotionFrame v2 once, and nothing else does; --help does not document the
+// flag. E6-D-R1 (F03):
 // the dev flag is recognized only as an option token; the scanner's table of
 // value-taking options equals the parser's value-consuming branches (MA-S07).
 //
-// Runtime (with the production binary): every --dev-multi-region request,
-// on every host, writes exactly the fixed OD-17(b) line to stderr, nothing
+// Runtime (with the production binary): every directly launched
+// --dev-multi-region request (no admission capability), on every host, writes exactly the fixed OD-17(b) line to stderr, nothing
 // to stdout, and exits 1, even when the rest of the request names a helper
 // and camera that would otherwise fail visibly; without the flag, --help is
 // unchanged by the gate. E6-D-R1 (F03): the flag literal in a value position
@@ -40,7 +43,7 @@
 //   node tools/check-multi-region-activation.mjs --ag-q <evidence-dir> [--profile <local-id>] [--require-activation]
 //   node tools/check-multi-region-activation.mjs --ag-q-self-test
 // MA-S02 now also pins that the host runtime prerequisite is evaluated only
-// for a host in the (empty) compiled set; MA-S08 pins the Windows
+// for a host in a compiled eligibility set; MA-S08 pins the Windows
 // RtlGetVersion predicate; MA-S09 pins the integrated Windows qualification
 // cases (T-R2-01-5, T-R2-01-7, D-R2 tests 53/54); MA-S10 pins the AG-Q CI
 // wiring. --ag-q validates run-bound evidence against
@@ -130,7 +133,7 @@ const MUTATIONS = {
     edits: [
       {
         file: FILES.coordinator,
-        find: "  qualification.platformPrerequisiteMet =\n      qualification.platformQualified && hostRuntimePrerequisiteMet(host);\n",
+        find: "  qualification.platformPrerequisiteMet =\n      qualification.platformEligible() && hostRuntimePrerequisiteMet(host);\n",
         replace: "  qualification.platformPrerequisiteMet = true;\n",
       },
     ],
@@ -328,12 +331,12 @@ const MUTATIONS = {
   // E6-QW-B4 negative controls (static intended assertions, MA-S12).
   MA19: {
     property:
-      "admission evidence is examined only after both qualification conditions (AL-0 first)",
+      "admission evidence is examined only after eligibility and the prerequisite",
     static: "MA-S12",
     edits: [
       {
         file: FILES.admission,
-        find: "  if (!qualification.platformQualified ||\n      !qualification.platformPrerequisiteMet) {\n",
+        find: "  if (!qualification.platformEligible() ||\n      !qualification.platformPrerequisiteMet) {\n",
         replace: "  if (false) {\n",
       },
     ],
@@ -445,8 +448,9 @@ function runStatic(root) {
   const check = (id, name, ok, detail = "") =>
     results.push({ id, name, ok: Boolean(ok), detail });
 
-  // MA-S01: the set is empty, pinned by a static_assert, and is the only
-  // membership source.
+  // MA-S01: the qualified set is empty, pinned by a static_assert, and is the
+  // only qualification source; the separate experimental set is exactly
+  // Windows.
   check(
     "MA-S01",
     "qualified-set-empty",
@@ -457,13 +461,17 @@ function runStatic(root) {
         header,
       ) &&
       header.split("kMultiRegionQualifiedPlatforms").length - 1 === 2 &&
-      coordinator.split("kMultiRegionQualifiedPlatforms").length - 1 === 1,
+      coordinator.split("kMultiRegionQualifiedPlatforms").length - 1 === 1 &&
+      /inline constexpr std::array<ContainmentPlatform, 1>\s+kMultiRegionExperimentalPlatforms\{ContainmentPlatform::Windows\};/.test(
+        header,
+      ) &&
+      header.split("kMultiRegionExperimentalPlatforms").length - 1 === 1 &&
+      coordinator.split("kMultiRegionExperimentalPlatforms").length - 1 === 1,
   );
 
-  // MA-S02: the production qualification evidence evaluates the runtime
-  // prerequisite only for a host in the compiled set (E6-QW-A), so with the
-  // empty set it denies; no environment, file, registry, or remote input
-  // feeds it.
+  // MA-S02: the production eligibility evidence reports set memberships
+  // separately and evaluates the runtime prerequisite only for an eligible
+  // host; no environment, file, registry, or remote input feeds it.
   const host = functionBody(
     coordinator,
     "ContainmentQualification multiRegionQualificationForHost() noexcept",
@@ -474,11 +482,11 @@ function runStatic(root) {
   );
   check(
     "MA-S02",
-    "host-qualification-denies",
+    "host-eligibility-evidence",
     host !== null &&
       hostPrerequisite !== null &&
       host.replace(/\s+/g, " ").trim() ===
-        "ContainmentQualification qualification; const ContainmentPlatform host = hostContainmentPlatform(); qualification.platformQualified = isMultiRegionQualifiedPlatform(host); qualification.platformPrerequisiteMet = qualification.platformQualified && hostRuntimePrerequisiteMet(host); return qualification;" &&
+        "ContainmentQualification qualification; const ContainmentPlatform host = hostContainmentPlatform(); qualification.platformQualified = isMultiRegionQualifiedPlatform(host); qualification.platformExperimental = isMultiRegionExperimentalPlatform(host); qualification.platformPrerequisiteMet = qualification.platformEligible() && hostRuntimePrerequisiteMet(host); return qualification;" &&
       hostPrerequisite.replace(/\s+/g, " ").trim() ===
         "switch (platform) { case ContainmentPlatform::Windows: return windowsMultiRegionPrerequisiteMet(); case ContainmentPlatform::Linux: case ContainmentPlatform::MacOS: case ContainmentPlatform::Unsupported: return false; } return false;" &&
       coordinator.split("platformPrerequisiteMet =").length - 1 === 1 &&
@@ -495,7 +503,7 @@ function runStatic(root) {
   // runDevMultiRegion; nothing in main consults the environment for it.
   const mainBody = functionBody(main, "int main(int argc, char *argv[])") ?? "";
   // E6-QW-B4: the gate goes through establishAdmittedMultiRegionDecision,
-  // which decides AL-0 first and is pinned by MA-S12.
+  // which decides eligibility first and is pinned by MA-S12.
   const gate =
     'if (requestsDevMultiRegion(argc, argv)) { std::vector<char *> arguments(argv, argv + argc); const lvk::tracker::MultiRegionStartupGate gate = lvk::tracker::establishAdmittedMultiRegionDecision( lvk::tracker::multiRegionQualificationForHost(), arguments); if (!gate.decision.has_value()) { std::cerr << lvk::tracker::kContainmentStartupAbortDiagnostic << "\\n"; return lvk::tracker::kContainmentStartupAbortExitCode; } return runDevMultiRegion(static_cast<int>(arguments.size()), arguments.data(), *gate.decision); }';
   const flat = mainBody.replace(/\s+/g, " ").trim();
@@ -532,13 +540,18 @@ function runStatic(root) {
       ),
   );
 
-  // MA-S05: no Electron, Web Preview, package, packaging, or workflow file
-  // other than the qualification CI jobs passes the dev flag.
+  // MA-S05: only the opted-in Electron development route passes the dev flag;
+  // no other Electron, Web Preview, package, or packaging file does.
+  const devRouteFile = "apps/desktop/src/main/upperBodyDevelopmentRoute.ts";
   const offenders = [];
   for (const dir of ["apps", "packages", "scripts"]) {
     for (const file of listFiles(join(root, dir))) {
-      if (readFileSync(file, "utf8").includes("dev-multi-region")) {
-        offenders.push(relative(root, file).replaceAll("\\", "/"));
+      const rel = relative(root, file).replaceAll("\\", "/");
+      if (
+        rel !== devRouteFile &&
+        readFileSync(file, "utf8").includes("dev-multi-region")
+      ) {
+        offenders.push(rel);
       }
     }
   }
@@ -557,16 +570,15 @@ function runStatic(root) {
   }
   check(
     "MA-S05",
-    "no-shell-wiring",
+    "dev-route-only-wiring",
     offenders.length === 0,
     `offending-files=${offenders.length}`,
   );
 
-  // MA-S06: production output is MotionFrame v1; the dev flag is not
-  // documented in --help. E7a: the v2 output exists but is dormant. The
-  // option defaults to V1, the coordinator fixes it once per run, and no
-  // production source other than the coordinator names the version type or
-  // the v2 writer, so nothing can select V2 outside the qualification smoke.
+  // MA-S06: the output version defaults to V1 and the coordinator fixes it
+  // once per run. The only production selection is main.cpp's contained
+  // development route, once, as a constant V2; the legacy loop never names a
+  // version. The dev flag is not documented in --help.
   const versionUsers = existsSync(join(root, SRC))
     ? readdirSync(join(root, SRC)).filter(
         (name) =>
@@ -582,12 +594,17 @@ function runStatic(root) {
     "multi_region_coordinator.h",
     "multi_region_coordinator.cpp",
     "multi_region_coordinator_smoke.cpp",
+    "main.cpp",
   ]);
+  const devRunner =
+    functionBody(main, "int runDevMultiRegion(int argc, char *argv[],") ?? "";
+  const v2Selection =
+    "run.outputVersion = lvk::tracker::MotionFrameOutputVersion::V2;";
   const usage =
     functionBody(main, "void printUsage(std::ostream &output)") ?? "";
   check(
     "MA-S06",
-    "v1-default-v2-dormant-undocumented",
+    "v1-default-v2-dev-route-undocumented",
     !/"upperBody|schemaVersion/.test(coordinator) &&
       header.split("outputVersion").length - 1 === 1 &&
       header.includes(
@@ -597,6 +614,10 @@ function runStatic(root) {
       coordinator.includes("outputVersion_(options.outputVersion)") &&
       coordinator.includes("const MotionFrameOutputVersion outputVersion_;") &&
       versionUsers.every((name) => allowedVersionUsers.has(name)) &&
+      devRunner.split(v2Selection).length - 1 === 1 &&
+      main.split("outputVersion").length - 1 === 1 &&
+      main.split("MotionFrameOutputVersion").length - 1 === 1 &&
+      !main.includes("writeMotionFrameV2Json") &&
       usage.length > 0 &&
       !usage.includes("dev-multi-region") &&
       !usage.includes("dev-pose"),
@@ -959,8 +980,8 @@ function runStatic(root) {
   );
 
   // MA-S12 (E6-QW-B4): the multi-region startup gate and the private
-  // admission capability check. The gate decides AL-0 first (both
-  // qualification conditions, through E0d) before any admission evidence is
+  // admission capability check. The gate decides eligibility and the
+  // prerequisite first (through E0d) before any admission evidence is
   // examined, and consumes the capability before E0d prepares the inner Job;
   // a denial establishes no decision. The capability must be an event handle
   // with exactly SYNCHRONIZE, signaled at a zero-timeout check, and closed;
@@ -1017,7 +1038,7 @@ function runStatic(root) {
       "MA-S12",
       "contained-admission-gate",
       gateBody ===
-        "MultiRegionStartupGate gate; if (!qualification.platformQualified || !qualification.platformPrerequisiteMet) { const ContainmentDecision rejected = establishContainmentDecision( ContainmentStartupRequest::MultiRegion, qualification); static_cast<void>(rejected); return gate; } gate.admission = consumeContainedTrackerAdmission(arguments); if (gate.admission != ContainedAdmissionVerdict::Admitted) { return gate; } #if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32) if (const auto hook = g_afterAdmissionHook.load()) { hook(); } #endif const ContainmentDecision decision = establishContainmentDecision( ContainmentStartupRequest::MultiRegion, qualification); if (decision.kind() == ContainmentDecisionKind::Contained) { gate.decision.emplace(decision); } return gate;" &&
+        "MultiRegionStartupGate gate; if (!qualification.platformEligible() || !qualification.platformPrerequisiteMet) { const ContainmentDecision rejected = establishContainmentDecision( ContainmentStartupRequest::MultiRegion, qualification); static_cast<void>(rejected); return gate; } gate.admission = consumeContainedTrackerAdmission(arguments); if (gate.admission != ContainedAdmissionVerdict::Admitted) { return gate; } #if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32) if (const auto hook = g_afterAdmissionHook.load()) { hook(); } #endif const ContainmentDecision decision = establishContainmentDecision( ContainmentStartupRequest::MultiRegion, qualification); if (decision.kind() == ContainmentDecisionKind::Contained) { gate.decision.emplace(decision); } return gate;" &&
         capabilityBody.includes(
           "} else if (basic.grantedAccess != SYNCHRONIZE) { verdict = ContainedAdmissionVerdict::AccessMismatch; } else { const DWORD wait = WaitForSingleObject(handle, 0); if (wait == WAIT_TIMEOUT) { verdict = ContainedAdmissionVerdict::Unsignaled; } else if (wait != WAIT_OBJECT_0) { verdict = ContainedAdmissionVerdict::WaitFailed; } } if (CloseHandle(handle) == FALSE &&",
         ) &&

@@ -9,11 +9,13 @@
 // Phase C-R2 section 6 and 8 coordinator, amended by Phase D-R2 section 4:
 //
 //   activation  kMultiRegionQualifiedPlatforms is compiled EMPTY (Phase D-R2
-//               section 3.2, OD-D14). The production startup gate therefore
-//               always yields the adopted OD-17(b) abort before any helper,
-//               camera, or MotionFrame. There is no environment, file, or
-//               remote bypass; the platform prerequisite predicate is denied
-//               until E6-Q(p) implements it.
+//               section 3.2, OD-D14): no platform is formally qualified.
+//               kMultiRegionExperimentalPlatforms separately enables Windows
+//               for explicitly selected local development (section 20.12).
+//               Every other platform, a host below the prerequisite, and a
+//               launch without the private admission capability get the
+//               adopted OD-17(b) abort before any helper, camera, or
+//               MotionFrame. There is no environment, file, or remote bypass.
 //   startup     decision (caller) -> authorized contained Face start and
 //               verification -> one Pose worker -> camera start.
 //   capture     one camera owner; one synchronous Face exchange per captured
@@ -21,9 +23,9 @@
 //               through the E3 grid gate and E5 mailbox (never waits).
 //   output      MotionFrame v1 by default, through the LP-INT write cycle
 //               (Phase D-R2 section 4.4): P(acquire), LP-PUB snapshot,
-//               serialize, P(acquire) again, then one write + flush. E7a adds
-//               a dormant v2 output, fixed per run by outputVersion; no
-//               production caller selects it (public v2 emission is AL-2).
+//               serialize, P(acquire) again, then one write + flush. The
+//               version is fixed per run by outputVersion; the production
+//               development route (main.cpp) selects v2.
 //   shutdown    one absolute steady-clock budget from T0, checkpoints C0-C4
 //               (C-R2 section 6.3); fast-exit edges and every self-initiated
 //               exit gated by EE (containment_integrity.h); ownership hold
@@ -66,10 +68,19 @@ static_assert(kMultiRegionQualifiedPlatforms.size() == 0,
 
 bool isMultiRegionQualifiedPlatform(ContainmentPlatform platform) noexcept;
 
-// The only qualification evidence production code may pass to E0d:
-// membership of the build target in the compiled set, and the platform
-// prerequisite, which stays denied until E6-Q(p) implements the Windows
-// version / G-L1 libc predicate.
+// The compiled experimental-development set (TRACKING_SPEC section 20.12):
+// platforms whose multi-region route may run for explicitly selected local
+// development before formal qualification. Membership is not qualification
+// and is never reported as such; every containment, prerequisite, and
+// admission requirement applies unchanged.
+inline constexpr std::array<ContainmentPlatform, 1>
+    kMultiRegionExperimentalPlatforms{ContainmentPlatform::Windows};
+
+bool isMultiRegionExperimentalPlatform(ContainmentPlatform platform) noexcept;
+
+// The only eligibility evidence production code may pass to E0d: membership
+// of the build target in each compiled set, kept apart, and the platform
+// prerequisite (the Windows version predicate; denied elsewhere).
 ContainmentQualification multiRegionQualificationForHost() noexcept;
 
 // ---------------------------------------------------------------------------
@@ -138,8 +149,8 @@ struct MultiRegionCoordinatorOptions {
   bool realtime = false;
   // The process stop flag (SIGINT/SIGTERM); may be null.
   volatile std::sig_atomic_t* stopFlag = nullptr;
-  // Read once when the run starts and fixed for the producer session. V2 is
-  // dormant: only qualification targets select it.
+  // Read once when the run starts and fixed for the producer session. The
+  // production development route selects V2.
   MotionFrameOutputVersion outputVersion = MotionFrameOutputVersion::V1;
 };
 
