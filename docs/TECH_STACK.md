@@ -11,6 +11,7 @@ This document defines technology choices, package boundaries, and dependency pol
 | Workspace             | pnpm monorepo                                            |
 | Native Core           | C++ / CMake                                              |
 | Desktop App           | Electron / React / TypeScript                            |
+| Desktop App (Tauri)   | Tauri v2 / Rust / React / TypeScript / Vite (foundation) |
 | Web Preview           | React / TypeScript / Vite / Three.js / React Three Fiber |
 | Protocol              | MotionFrame over local WebSocket JSON                    |
 | Initial renderer data | Dummy MotionFrame from `@lvk/motion-protocol`            |
@@ -22,6 +23,7 @@ This document defines technology choices, package boundaries, and dependency pol
 ```txt
 apps/
   desktop/
+  desktop-tauri/
   web-preview/
 native/
   tracker-core/
@@ -81,6 +83,10 @@ Use Electron for:
 - preview URL/status display
 
 Do not implement tracking logic inside Electron.
+
+### Tauri Desktop Foundation
+
+`apps/desktop-tauri` (`@lvk/desktop-tauri`) is the v0.17.0 foundation for a later Electron replacement: Tauri v2 with a Rust backend (`src-tauri`, crate `lvk-studio`, `Cargo.lock` committed) and a React / TypeScript / Vite / Tailwind CSS / shadcn/ui / Lucide / i18next / Three.js / React Three Fiber frontend. All assets and translations are bundled locally. It uses the repository-local `@tauri-apps/cli`; builds run with `--no-bundle` (no installers). Linux builds need `libwebkit2gtk-4.1-dev`.
 
 ---
 
@@ -145,6 +151,16 @@ pnpm --filter @lvk/motion-protocol build
 pnpm --filter @lvk/motion-protocol typecheck
 pnpm --filter @lvk/web-preview build
 pnpm --filter @lvk/web-preview typecheck
+pnpm --filter @lvk/desktop-tauri test
+pnpm --filter @lvk/desktop-tauri tauri:build
+```
+
+Tauri Rust checks (run from `apps/desktop-tauri/src-tauri` after building the frontend):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
 Native and local transport examples:

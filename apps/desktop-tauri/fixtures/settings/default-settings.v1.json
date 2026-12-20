@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "settings": {
+    "language": "system",
+    "theme": "dark",
+    "tracking": {
+      "mode": "face",
+      "smoothing": 65,
+      "amplitude": 75
+    },
+    "avatar": {
+      "color": "#7774e8",
+      "grid": true,
+      "stage": "slate"
+    },
+    "output": {
+      "resolution": "1920x1080",
+      "background": "transparent"
+    },
+    "performance": {
+      "previewFps": 60
+    }
+  }
+}
