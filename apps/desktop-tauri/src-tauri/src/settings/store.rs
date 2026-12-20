@@ -7,6 +7,11 @@
 //! A settings file that cannot be used (malformed, unsupported version,
 //! invalid values) is never overwritten in place: it is renamed aside first,
 //! defaults are used, and the issue is reported to the caller.
+//!
+//! `save` and `reset` refuse to replace a file at the settings path that is not
+//! a valid settings document, or that cannot be read. Such a file is only
+//! there if moving it aside failed (or it changed outside the app), so it is
+//! left byte-for-byte unchanged until it is preserved or removed.
 
 use super::model::{Settings, SettingsDocument, SCHEMA_VERSION};
 use serde::Serialize;
@@ -21,6 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Candidate names tried when preserving an unusable settings file.
+const PRESERVE_ATTEMPTS: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,18 +67,43 @@ pub struct LoadOutcome {
     pub settings: Settings,
     pub source: LoadSource,
     pub issue: Option<LoadIssue>,
+    /// False when an unusable or unreadable file is still at the settings path
+    /// because it could not be preserved; `save` and `reset` are refused then.
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteErrorKind {
+    /// The file at the settings path is not a valid settings document (or
+    /// cannot be read) and has not been preserved, so it was not replaced.
+    Protected,
+    /// Validation, serialization, or file system failure.
+    Failed,
 }
 
 #[derive(Debug)]
 pub struct WriteError {
+    kind: WriteErrorKind,
     detail: String,
 }
 
 impl WriteError {
     fn new(context: &str, error: impl fmt::Display) -> Self {
         Self {
+            kind: WriteErrorKind::Failed,
             detail: format!("{context}: {error}"),
         }
+    }
+
+    fn protected(detail: impl Into<String>) -> Self {
+        Self {
+            kind: WriteErrorKind::Protected,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn kind(&self) -> WriteErrorKind {
+        self.kind
     }
 
     pub fn detail(&self) -> &str {
@@ -89,6 +122,15 @@ impl std::error::Error for WriteError {}
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     dir: PathBuf,
+    /// Milliseconds used to name preserved files; injectable for tests.
+    clock: fn() -> u128,
+}
+
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 enum ParseFailure {
@@ -125,7 +167,18 @@ fn parse_document(bytes: &[u8]) -> Result<Settings, ParseFailure> {
 
 impl SettingsStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            clock: unix_millis,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(dir: impl Into<PathBuf>, clock: fn() -> u128) -> Self {
+        Self {
+            dir: dir.into(),
+            clock,
+        }
     }
 
     pub fn path(&self) -> PathBuf {
@@ -143,9 +196,12 @@ impl SettingsStore {
                     settings: Settings::default(),
                     source: LoadSource::Defaults,
                     issue: None,
+                    writable: true,
                 };
             }
             Err(error) => {
+                // Left in place: it may be a valid file that is temporarily
+                // locked, so it must not be replaced by defaults.
                 return LoadOutcome {
                     settings: Settings::default(),
                     source: LoadSource::Defaults,
@@ -154,6 +210,7 @@ impl SettingsStore {
                         preserved_as: None,
                         detail: error.to_string(),
                     }),
+                    writable: false,
                 };
             }
         };
@@ -164,6 +221,7 @@ impl SettingsStore {
                     settings,
                     source: LoadSource::File,
                     issue: None,
+                    writable: true,
                 };
             }
             Err(ParseFailure::Malformed(d)) => (LoadIssueCode::Malformed, d),
@@ -178,6 +236,7 @@ impl SettingsStore {
         LoadOutcome {
             settings: Settings::default(),
             source: LoadSource::Defaults,
+            writable: preserved_as.is_some(),
             issue: Some(LoadIssue {
                 code,
                 preserved_as,
@@ -187,10 +246,14 @@ impl SettingsStore {
     }
 
     /// Validates and atomically writes settings. Returns the stored value.
+    ///
+    /// Refused with [`WriteErrorKind::Protected`] while the settings path holds
+    /// a file that is not a valid settings document or cannot be read.
     pub fn save(&self, settings: Settings) -> Result<Settings, WriteError> {
         let settings = settings
             .validated()
             .map_err(|e| WriteError::new("invalid settings", e))?;
+        self.ensure_replaceable()?;
         let document = SettingsDocument::new(settings);
         let mut bytes = serde_json::to_vec_pretty(&document)
             .map_err(|e| WriteError::new("could not serialize settings", e))?;
@@ -204,6 +267,22 @@ impl SettingsStore {
     /// Restores and stores the default settings.
     pub fn reset(&self) -> Result<Settings, WriteError> {
         self.save(Settings::default())
+    }
+
+    /// Only a missing file or a valid settings document may be replaced.
+    fn ensure_replaceable(&self) -> Result<(), WriteError> {
+        match fs::read(self.path()) {
+            Ok(bytes) => match parse_document(&bytes) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(WriteError::protected(
+                    "the existing settings file is not usable and has not been preserved",
+                )),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(WriteError::protected(format!(
+                "the existing settings file could not be read: {error}"
+            ))),
+        }
     }
 
     fn write_atomically(&self, bytes: &[u8]) -> Result<(), WriteError> {
@@ -243,11 +322,8 @@ impl SettingsStore {
     /// Moves an unusable settings file aside without overwriting an earlier
     /// preserved file.
     fn preserve_rejected(&self, path: &Path) -> io::Result<String> {
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        for attempt in 0..100u32 {
+        let millis = (self.clock)();
+        for attempt in 0..PRESERVE_ATTEMPTS {
             let name = if attempt == 0 {
                 format!("settings.rejected-{millis}.json")
             } else {
@@ -344,6 +420,7 @@ mod tests {
         let outcome = store.load();
         assert_eq!(outcome.settings, Settings::default());
         assert_eq!(outcome.source, LoadSource::Defaults);
+        assert!(outcome.writable, "a preserved file no longer blocks writes");
         let issue = outcome.issue.expect("issue reported");
         assert_eq!(issue.code, expected, "detail: {}", issue.detail);
 
@@ -371,7 +448,116 @@ mod tests {
         assert_eq!(outcome.settings, Settings::default());
         assert_eq!(outcome.source, LoadSource::Defaults);
         assert_eq!(outcome.issue, None);
+        assert!(outcome.writable);
         assert!(!dir.0.exists(), "loading must not create files");
+    }
+
+    #[test]
+    fn missing_file_then_save_creates_settings() {
+        let dir = TestDir::new("first-run");
+        let store = SettingsStore::new(&dir.0);
+        assert!(store.load().writable);
+        assert_eq!(store.save(customized()).unwrap(), customized());
+        let outcome = store.load();
+        assert_eq!(outcome.source, LoadSource::File);
+        assert_eq!(outcome.settings, customized());
+        assert!(outcome.writable);
+    }
+
+    const FIXED_MILLIS: u128 = 1_700_000_000_000;
+
+    /// A store whose preservation always fails: its clock is fixed and every
+    /// candidate name is already taken by a directory. Deterministic and
+    /// independent of file permissions.
+    fn store_that_cannot_preserve(dir: &TestDir) -> SettingsStore {
+        for attempt in 0..PRESERVE_ATTEMPTS {
+            let name = if attempt == 0 {
+                format!("settings.rejected-{FIXED_MILLIS}.json")
+            } else {
+                format!("settings.rejected-{FIXED_MILLIS}-{attempt}.json")
+            };
+            fs::create_dir(dir.0.join(name)).unwrap();
+        }
+        SettingsStore::with_clock(&dir.0, || FIXED_MILLIS)
+    }
+
+    fn assert_unpreserved_file_is_protected(original: &[u8], expected: LoadIssueCode) {
+        let dir = TestDir::create("unpreserved");
+        let store = store_that_cannot_preserve(&dir);
+        fs::write(store.path(), original).unwrap();
+        let entries_before = dir.entries();
+
+        let outcome = store.load();
+        assert_eq!(outcome.settings, Settings::default());
+        assert_eq!(outcome.source, LoadSource::Defaults);
+        assert!(!outcome.writable);
+        let issue = outcome.issue.expect("issue reported");
+        assert_eq!(issue.code, expected, "detail: {}", issue.detail);
+        assert_eq!(issue.preserved_as, None);
+        assert!(issue.detail.contains("could not preserve"));
+
+        let error = store.save(customized()).unwrap_err();
+        assert_eq!(error.kind(), WriteErrorKind::Protected);
+        let error = store.reset().unwrap_err();
+        assert_eq!(error.kind(), WriteErrorKind::Protected);
+
+        // Byte-for-byte unchanged, and no temporary or extra files.
+        assert_eq!(fs::read(store.path()).unwrap(), original);
+        assert_eq!(dir.entries(), entries_before);
+
+        // Still protected on the next launch while preservation keeps failing.
+        assert!(
+            !SettingsStore::with_clock(&dir.0, || FIXED_MILLIS)
+                .load()
+                .writable
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn preservation_failure_blocks_save_and_reset_and_keeps_the_file() {
+        assert_unpreserved_file_is_protected(b"{ not json \xff", LoadIssueCode::Malformed);
+        assert_unpreserved_file_is_protected(
+            br#"{"schemaVersion":2,"settings":{}}"#,
+            LoadIssueCode::UnsupportedVersion,
+        );
+        let mut value = serde_json::to_value(SettingsDocument::new(Settings::default())).unwrap();
+        value["settings"]["tracking"]["smoothing"] = serde_json::json!(500);
+        assert_unpreserved_file_is_protected(value.to_string().as_bytes(), LoadIssueCode::Invalid);
+    }
+
+    #[test]
+    fn successful_preservation_then_save_writes_normally() {
+        let dir = TestDir::create("preserved-then-save");
+        let store = SettingsStore::with_clock(&dir.0, || FIXED_MILLIS);
+        fs::write(store.path(), b"{ broken").unwrap();
+        let outcome = store.load();
+        assert!(outcome.writable);
+        let preserved = format!("settings.rejected-{FIXED_MILLIS}.json");
+        assert_eq!(outcome.issue.unwrap().preserved_as, Some(preserved.clone()));
+
+        assert_eq!(store.save(customized()).unwrap(), customized());
+        assert_eq!(store.load().settings, customized());
+        assert_eq!(fs::read(dir.0.join(&preserved)).unwrap(), b"{ broken");
+        assert_eq!(
+            dir.entries(),
+            vec![SETTINGS_FILE_NAME.to_owned(), preserved]
+        );
+    }
+
+    #[test]
+    fn save_never_replaces_an_unusable_file_even_without_a_prior_load() {
+        let dir = TestDir::new("changed-outside");
+        let store = SettingsStore::new(&dir.0);
+        store.save(customized()).unwrap();
+        // The file is damaged outside the app after it was loaded.
+        fs::write(store.path(), b"garbage").unwrap();
+        assert_eq!(
+            store.save(Settings::default()).unwrap_err().kind(),
+            WriteErrorKind::Protected
+        );
+        assert_eq!(store.reset().unwrap_err().kind(), WriteErrorKind::Protected);
+        assert_eq!(fs::read(store.path()).unwrap(), b"garbage");
     }
 
     #[test]
@@ -509,9 +695,16 @@ mod tests {
         let outcome = store.load();
         assert_eq!(outcome.settings, Settings::default());
         assert_eq!(outcome.source, LoadSource::Defaults);
+        assert!(!outcome.writable);
         let issue = outcome.issue.unwrap();
         assert_eq!(issue.code, LoadIssueCode::ReadFailed);
         assert_eq!(issue.preserved_as, None);
+        assert_eq!(
+            store.save(customized()).unwrap_err().kind(),
+            WriteErrorKind::Protected
+        );
+        assert_eq!(store.reset().unwrap_err().kind(), WriteErrorKind::Protected);
         assert!(store.path().is_dir());
+        assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
     }
 }

@@ -156,8 +156,9 @@ apps/desktop-tauri/
 A Tauri v2 desktop app intended to replace the Electron shell later. It is not yet connected to Native Core, the MotionFrame bridge, or OBS; Electron remains the working desktop app until that migration happens.
 
 - React owns layout, UI, theme, translations, the built-in dummy avatar, and simulated tracking. It has no filesystem, process, camera, or network access.
-- Rust owns the window lifecycle and typed, versioned settings persistence in the platform config directory, exposed only through the `settings_load`, `settings_save`, and `settings_reset` commands. The settings logic does not depend on Tauri.
-- The window loads only bundled assets under a restrictive CSP, denies remote navigation and new windows, and grants no Tauri core or plugin permissions beyond the three settings commands.
+- Rust owns the window lifecycle and typed, versioned settings persistence in the platform config directory, exposed only through the `settings_load`, `settings_save`, and `settings_reset` commands. The settings logic does not depend on Tauri. Rust refuses to save or reset over a settings file it could not use or move aside.
+- A normal window close is held until React has written the latest settings (`app_close_response`); a failed write is reported to the user instead of being dropped.
+- The window loads only bundled assets under a restrictive CSP, denies remote navigation and new windows, and grants no Tauri core or plugin permissions beyond the three settings commands and `app_close_response`.
 
 It does not own tracking, camera access, MotionFrame production, or OBS output, and it must not introduce a second MotionFrame implementation.
 

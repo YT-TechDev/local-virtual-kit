@@ -12,6 +12,7 @@ const ERROR_KEYS = {
   configDirUnavailable: "errorConfigDirUnavailable",
   invalidSettings: "errorInvalidSettings",
   writeFailed: "errorWriteFailed",
+  recoveryFailed: "errorRecoveryFailed",
   ipcFailed: "errorIpcFailed",
   invalidResponse: "errorInvalidResponse",
 } as const satisfies Record<SettingsErrorCode, TranslationKey>;

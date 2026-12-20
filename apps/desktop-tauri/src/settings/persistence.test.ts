@@ -43,6 +43,7 @@ function controllableAdapter() {
       settings: DEFAULT_SETTINGS,
       source: "defaults",
       issue: null,
+      writable: true,
     }),
     save(settings) {
       log.push(`save:${settings.theme}`);
@@ -161,6 +162,69 @@ describe("persistence controller", () => {
     expect(h.last()).toEqual({ kind: "saved" });
   });
 
+  it("flush reports when the latest settings are stored", async () => {
+    const h = harness();
+    await expect(h.controller.flush()).resolves.toEqual({ ok: true });
+    expect(h.log).toEqual([]);
+
+    h.controller.schedule(withTheme("light"));
+    const done = h.controller.flush();
+    await Promise.resolve();
+    h.pending[0].resolve(withTheme("light"));
+    await expect(done).resolves.toEqual({ ok: true });
+  });
+
+  it("flush retries a failed save and reports a persistent failure", async () => {
+    const h = harness();
+    h.controller.schedule(withTheme("light"));
+    await vi.advanceTimersByTimeAsync(SAVE_DEBOUNCE_MS);
+    h.pending[0].reject(new SettingsError("writeFailed", "disk full"));
+    await vi.runAllTimersAsync();
+    expect(h.last()).toEqual({ kind: "error", code: "writeFailed" });
+
+    const first = h.controller.flush();
+    await Promise.resolve();
+    expect(h.log).toEqual(["save:light", "save:light"]);
+    h.pending[1].reject(new SettingsError("writeFailed", "still full"));
+    await expect(first).resolves.toEqual({ ok: false, code: "writeFailed" });
+    expect(h.last()).toEqual({ kind: "error", code: "writeFailed" });
+
+    const second = h.controller.flush();
+    await Promise.resolve();
+    h.pending[2].resolve(withTheme("light"));
+    await expect(second).resolves.toEqual({ ok: true });
+    expect(h.last()).toEqual({ kind: "saved" });
+  });
+
+  it("flush also writes changes made while it waits", async () => {
+    const h = harness();
+    h.controller.schedule(withTheme("light"));
+    const done = h.controller.flush();
+    await Promise.resolve();
+    h.controller.schedule(withTheme("dark"));
+    h.pending[0].resolve(withTheme("light"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.log).toEqual(["save:light", "save:dark"]);
+    h.pending[1].resolve(withTheme("dark"));
+    await expect(done).resolves.toEqual({ ok: true });
+  });
+
+  it("a failed reset keeps an unsaved change for the next flush", async () => {
+    const h = harness();
+    h.controller.schedule(withTheme("light"));
+    const reset = h.controller.reset();
+    await Promise.resolve();
+    expect(h.log).toEqual(["reset"]);
+    h.pending[0].reject(new SettingsError("writeFailed", "disk full"));
+    await expect(reset).rejects.toBeInstanceOf(SettingsError);
+
+    const done = h.controller.flush();
+    await Promise.resolve();
+    expect(h.log).toEqual(["reset", "save:light"]);
+    h.pending[1].resolve(withTheme("light"));
+    await expect(done).resolves.toEqual({ ok: true });
+  });
+
   it("reports nothing after dispose", async () => {
     const h = harness();
     h.controller.schedule(withTheme("light"));
@@ -186,7 +250,12 @@ describe("loadInitialSettings", () => {
   it("reports stored settings as saved", async () => {
     const stored = withTheme("light");
     const initial = await loadInitialSettings(
-      adapterReturning({ settings: stored, source: "file", issue: null }),
+      adapterReturning({
+        settings: stored,
+        source: "file",
+        issue: null,
+        writable: true,
+      }),
     );
     expect(initial).toEqual({
       settings: stored,
@@ -207,6 +276,7 @@ describe("loadInitialSettings", () => {
         settings: DEFAULT_SETTINGS,
         source: "defaults",
         issue,
+        writable: true,
       }),
     );
     expect(initial.persistence).toEqual({ kind: "defaults" });
@@ -214,22 +284,26 @@ describe("loadInitialSettings", () => {
     expect(initial.writable).toBe(true);
   });
 
-  it("never overwrites a settings file that could not be opened", async () => {
-    const issue = {
-      code: "readFailed" as const,
-      preservedAs: null,
-      detail: "locked",
-    };
-    const initial = await loadInitialSettings(
-      adapterReturning({
+  it("disables writing while the backend protects an unpreserved file", async () => {
+    for (const issue of [
+      { code: "readFailed" as const, preservedAs: null, detail: "locked" },
+      { code: "malformed" as const, preservedAs: null, detail: "no rename" },
+    ]) {
+      const initial = await loadInitialSettings(
+        adapterReturning({
+          settings: DEFAULT_SETTINGS,
+          source: "defaults",
+          issue,
+          writable: false,
+        }),
+      );
+      expect(initial).toEqual({
         settings: DEFAULT_SETTINGS,
-        source: "defaults",
-        issue,
-      }),
-    );
-    expect(initial.persistence).toEqual({ kind: "defaults" });
-    expect(initial.loadIssue).toEqual(issue);
-    expect(initial.writable).toBe(false);
+        persistence: { kind: "disabled", code: "recoveryFailed" },
+        loadIssue: issue,
+        writable: false,
+      });
+    }
   });
 
   it("disables writing when settings cannot be loaded at all", async () => {

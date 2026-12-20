@@ -18,7 +18,7 @@ import { useTranslation } from "react-i18next";
 import { DEFAULT_ZOOM } from "../avatar/types";
 import { Button } from "../components/ui/button";
 import { useLanguagePreference } from "../i18n/useLanguagePreference";
-import type { SettingsAdapter } from "../settings/adapter";
+import type { SettingsAdapter, SettingsErrorCode } from "../settings/adapter";
 import type { InitialSettings } from "../settings/persistence";
 import { useSettings } from "../settings/useSettings";
 import { createFpsStore } from "../simulation/fpsStore";
@@ -35,6 +35,7 @@ import {
 } from "./navigation";
 import { SettingsPage } from "./SettingsPage";
 import {
+  errorMessageKey,
   loadIssueMessageKey,
   persistenceStatus,
   TONE_DOT_CLASS,
@@ -44,6 +45,7 @@ import {
   type StudioContextValue,
   type ViewState,
 } from "./studioContext";
+import { useCloseCoordinator } from "./useCloseCoordinator";
 import { Workspace } from "./Workspace";
 
 function ResetDialog({
@@ -93,6 +95,58 @@ function ResetDialog({
   );
 }
 
+/** Shown when the latest settings could not be saved while closing. */
+function CloseFailedDialog({
+  code,
+  busy,
+  onKeepOpen,
+  onCloseAnyway,
+}: {
+  code: SettingsErrorCode;
+  busy: boolean;
+  onKeepOpen: () => void;
+  onCloseAnyway: () => void;
+}) {
+  const { t } = useTranslation();
+  const keepRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    keepRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onKeepOpen();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onKeepOpen]);
+  return (
+    <div className="modal-overlay">
+      <section
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={t("closeFailedTitle")}
+        className="modal"
+      >
+        <h2>{t("closeFailedTitle")}</h2>
+        <p>
+          {t("closeFailedBody")} {t(errorMessageKey(code))}
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button
+            ref={keepRef}
+            variant="outline"
+            disabled={busy}
+            onClick={onKeepOpen}
+          >
+            {t("keepOpen")}
+          </Button>
+          <Button variant="destructive" disabled={busy} onClick={onCloseAnyway}>
+            {t("closeWithoutSaving")}
+          </Button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function App({
   adapter,
   initial,
@@ -101,10 +155,11 @@ export function App({
   initial: InitialSettings;
 }) {
   const { t } = useTranslation();
-  const { settings, persistence, update, reset } = useSettings(
+  const { settings, persistence, update, reset, flush } = useSettings(
     adapter,
     initial,
   );
+  const closeGuard = useCloseCoordinator(adapter.kind === "tauri", flush);
   const [page, setPage] = useState<Page>("studio");
   const [category, setCategory] = useState<Category>("general");
   const [simulation, dispatchSimulation] = useReducer(
@@ -327,6 +382,14 @@ export function App({
             busy={resetting}
             onCancel={closeReset}
             onConfirm={() => void confirmReset()}
+          />
+        )}
+        {closeGuard.failure && (
+          <CloseFailedDialog
+            code={closeGuard.failure}
+            busy={closeGuard.busy}
+            onKeepOpen={closeGuard.keepOpen}
+            onCloseAnyway={closeGuard.closeWithoutSaving}
           />
         )}
       </div>

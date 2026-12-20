@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { SettingsAdapter } from "./adapter";
 import {
   createPersistenceController,
+  type FlushOutcome,
   type InitialSettings,
   type PersistenceState,
 } from "./persistence";
@@ -14,7 +15,15 @@ export interface SettingsHandle {
   readonly update: (recipe: (current: Settings) => Settings) => void;
   /** Restores defaults through the adapter. Resolves to false on failure. */
   readonly reset: () => Promise<boolean>;
+  /**
+   * Completes pending and in-flight writes. When saving is disabled there is
+   * nothing that could be written (the UI already says changes are not
+   * saved), so it resolves at once.
+   */
+  readonly flush: () => Promise<FlushOutcome>;
 }
+
+const NOTHING_TO_WRITE: FlushOutcome = { ok: true };
 
 export function useSettings(
   adapter: SettingsAdapter,
@@ -31,7 +40,8 @@ export function useSettings(
 
   useEffect(() => {
     if (!controller) return;
-    // Best effort: write a pending change when the page is being unloaded.
+    // Best effort for page unloads (browser preview, reloads). Closing the
+    // desktop window is coordinated separately and waits for the write.
     const flush = () => void controller.flush();
     window.addEventListener("pagehide", flush);
     return () => {
@@ -63,5 +73,10 @@ export function useSettings(
     }
   }, [controller]);
 
-  return { settings, persistence, update, reset };
+  const flush = useCallback(
+    () => (controller ? controller.flush() : Promise.resolve(NOTHING_TO_WRITE)),
+    [controller],
+  );
+
+  return { settings, persistence, update, reset, flush };
 }

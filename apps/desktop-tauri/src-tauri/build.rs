@@ -7,6 +7,7 @@ fn main() {
             "settings_load",
             "settings_save",
             "settings_reset",
+            "app_close_response",
         ]),
     ))
     .expect("failed to run tauri-build");

@@ -120,6 +120,11 @@ export const en = {
   resetConfirm: "Reset all preferences to their defaults?",
   cancel: "Cancel",
   confirm: "Reset",
+  closeFailedTitle: "Settings not saved",
+  closeFailedBody:
+    "Your latest settings could not be saved. Keep LVK Studio open to try again, or close without saving.",
+  keepOpen: "Keep open",
+  closeWithoutSaving: "Close without saving",
 
   // Appearance
   theme: "Theme",
@@ -167,6 +172,8 @@ export const en = {
   errorWriteFailed: "The settings file could not be written.",
   errorIpcFailed: "The desktop backend could not be reached.",
   errorInvalidResponse: "The desktop backend returned an unexpected response.",
+  errorRecoveryFailed:
+    "The existing settings file could not be opened or moved aside, so it is left unchanged and nothing is saved over it.",
 
   // Settings file load issues (by machine-readable code)
   loadIssueMalformed:
@@ -178,6 +185,8 @@ export const en = {
   loadIssueReadFailed:
     "The settings file could not be opened. Defaults are in use and changes are not saved.",
   loadIssuePreserved: "The previous file was kept as {{file}}.",
+  loadIssueNotPreserved:
+    "It could not be moved aside, so it was left unchanged and changes are not saved.",
 } as const;
 
 export type TranslationKey = keyof typeof en;

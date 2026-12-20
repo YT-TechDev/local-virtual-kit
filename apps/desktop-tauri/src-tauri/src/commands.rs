@@ -1,11 +1,10 @@
 //! Tauri command adapters for the settings domain.
 //!
-//! Only these three commands are exposed to the frontend, and each one is
-//! callable only through an explicit capability permission (see `build.rs`
-//! and `capabilities/default.json`). Errors carry machine-readable codes; the
-//! frontend translates them for display.
+//! Each command is callable only through an explicit capability permission
+//! (see `build.rs` and `capabilities/main-window.json`). Errors carry
+//! machine-readable codes; the frontend translates them for display.
 
-use crate::settings::{LoadOutcome, Settings, SettingsStore};
+use crate::settings::{LoadOutcome, Settings, SettingsStore, WriteError, WriteErrorKind};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -20,6 +19,9 @@ pub enum ErrorCode {
     InvalidSettings,
     /// The settings file could not be written.
     WriteFailed,
+    /// An unusable or unreadable settings file could not be preserved, so it
+    /// is protected: saving and resetting are refused until it is resolved.
+    RecoveryFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,6 +37,14 @@ impl CommandError {
             code,
             detail: detail.into(),
         }
+    }
+
+    fn from_write(error: WriteError) -> Self {
+        let code = match error.kind() {
+            WriteErrorKind::Protected => ErrorCode::RecoveryFailed,
+            WriteErrorKind::Failed => ErrorCode::WriteFailed,
+        };
+        Self::new(code, error.detail())
     }
 }
 
@@ -74,19 +84,11 @@ pub fn load(state: &SettingsState) -> Result<LoadOutcome, CommandError> {
 pub fn save(state: &SettingsState, value: Value) -> Result<Settings, CommandError> {
     let settings = Settings::from_value(value)
         .map_err(|e| CommandError::new(ErrorCode::InvalidSettings, e.message()))?;
-    state.with_store(|store| {
-        store
-            .save(settings)
-            .map_err(|e| CommandError::new(ErrorCode::WriteFailed, e.detail()))
-    })
+    state.with_store(|store| store.save(settings).map_err(CommandError::from_write))
 }
 
 pub fn reset(state: &SettingsState) -> Result<Settings, CommandError> {
-    state.with_store(|store| {
-        store
-            .reset()
-            .map_err(|e| CommandError::new(ErrorCode::WriteFailed, e.detail()))
-    })
+    state.with_store(|store| store.reset().map_err(CommandError::from_write))
 }
 
 #[tauri::command]
@@ -153,6 +155,36 @@ mod tests {
     }
 
     #[test]
+    fn unpreserved_settings_file_blocks_save_and_reset_with_a_typed_code() {
+        let dir = temp_dir("protected");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SettingsStore::new(&dir);
+        // A directory at the settings path cannot be read or moved aside.
+        std::fs::create_dir(store.path()).unwrap();
+        let state = SettingsState::new(Ok(store));
+
+        let outcome = load(&state).unwrap();
+        assert!(!outcome.writable);
+        let payload = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(
+            save(&state, payload).unwrap_err().code,
+            ErrorCode::RecoveryFailed
+        );
+        assert_eq!(reset(&state).unwrap_err().code, ErrorCode::RecoveryFailed);
+        assert!(dir.join("settings.json").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_outcome_reports_writability() {
+        let dir = temp_dir("writable");
+        let state = SettingsState::new(Ok(SettingsStore::new(&dir)));
+        let value = serde_json::to_value(load(&state).unwrap()).unwrap();
+        assert_eq!(value["writable"], json!(true));
+        assert_eq!(value["issue"], json!(null));
+    }
+
+    #[test]
     fn missing_config_dir_is_reported_with_a_code() {
         let state = SettingsState::new(Err("no home directory".into()));
         assert_eq!(
@@ -180,5 +212,7 @@ mod tests {
         );
         let value = serde_json::to_value(ErrorCode::ConfigDirUnavailable).unwrap();
         assert_eq!(value, json!("configDirUnavailable"));
+        let value = serde_json::to_value(ErrorCode::RecoveryFailed).unwrap();
+        assert_eq!(value, json!("recoveryFailed"));
     }
 }

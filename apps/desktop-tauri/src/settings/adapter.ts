@@ -6,6 +6,7 @@ export type SettingsErrorCode =
   | "configDirUnavailable"
   | "invalidSettings"
   | "writeFailed"
+  | "recoveryFailed"
   // Detected in the frontend.
   | "ipcFailed"
   | "invalidResponse";
@@ -14,6 +15,7 @@ export const BACKEND_ERROR_CODES: readonly SettingsErrorCode[] = [
   "configDirUnavailable",
   "invalidSettings",
   "writeFailed",
+  "recoveryFailed",
 ];
 
 export class SettingsError extends Error {
@@ -51,6 +53,12 @@ export interface LoadResult {
   /** "file" when read from the settings file, "defaults" otherwise. */
   readonly source: "file" | "defaults";
   readonly issue: LoadIssue | null;
+  /**
+   * False when the backend keeps an unusable or unreadable settings file in
+   * place because it could not be preserved; saving and resetting are then
+   * refused with `recoveryFailed` until the file is resolved.
+   */
+  readonly writable: boolean;
 }
 
 export type SettingsAdapterKind = "tauri" | "browserMock";

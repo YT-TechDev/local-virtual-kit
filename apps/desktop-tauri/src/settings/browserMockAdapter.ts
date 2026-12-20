@@ -14,8 +14,13 @@ export function createBrowserMockSettingsAdapter(): SettingsAdapter {
     kind: "browserMock",
     async load() {
       return stored
-        ? { settings: stored, source: "file", issue: null }
-        : { settings: DEFAULT_SETTINGS, source: "defaults", issue: null };
+        ? { settings: stored, source: "file", issue: null, writable: true }
+        : {
+            settings: DEFAULT_SETTINGS,
+            source: "defaults",
+            issue: null,
+            writable: true,
+          };
     },
     async save(settings) {
       const valid = parseSettings(settings);

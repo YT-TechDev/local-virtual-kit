@@ -1,10 +1,12 @@
 //! LVK Studio desktop foundation (Tauri v2).
 //!
-//! This build owns the window lifecycle and typed local settings only. It
+//! This build owns the window lifecycle (including a coordinated close that
+//! lets pending settings writes finish) and typed local settings only. It
 //! does not access cameras, start Native Core, open network endpoints, or
 //! produce MotionFrames; the frontend's tracking is a labeled simulation.
 
 mod commands;
+mod lifecycle;
 mod navigation;
 pub mod settings;
 
@@ -19,7 +21,11 @@ pub fn run() {
             commands::settings_load,
             commands::settings_save,
             commands::settings_reset,
+            lifecycle::app_close_response,
         ])
+        .on_window_event(|window, event| {
+            lifecycle::handle_window_event(window, event, MAIN_WINDOW_LABEL)
+        })
         .setup(|app| {
             // A missing config directory is reported to the frontend through
             // the settings commands instead of aborting startup.
@@ -29,6 +35,7 @@ pub fn run() {
                 .map(settings::SettingsStore::new)
                 .map_err(|error| error.to_string());
             app.manage(commands::SettingsState::new(store));
+            app.manage(lifecycle::LifecycleState::default());
             create_main_window(app)?;
             Ok(())
         })

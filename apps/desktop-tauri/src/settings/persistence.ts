@@ -15,8 +15,9 @@ export type PersistenceState =
   | { readonly kind: "saving" }
   /** The latest write failed. */
   | { readonly kind: "error"; readonly code: SettingsErrorCode }
-  /** Settings could not be loaded; writing is disabled for this session so a
-   * possibly valid settings file is never overwritten with defaults. */
+  /** Settings could not be loaded, or the backend protects an unpreserved
+   * settings file; writing is disabled for this session so that file is never
+   * overwritten with defaults. */
   | { readonly kind: "disabled"; readonly code: SettingsErrorCode };
 
 export interface InitialSettings {
@@ -34,12 +35,13 @@ export async function loadInitialSettings(
     const result = await adapter.load();
     return {
       settings: result.settings,
-      persistence: { kind: result.source === "file" ? "saved" : "defaults" },
+      // The backend decides writability: it refuses to replace a settings
+      // file that could not be opened or preserved.
+      persistence: !result.writable
+        ? { kind: "disabled", code: "recoveryFailed" }
+        : { kind: result.source === "file" ? "saved" : "defaults" },
       loadIssue: result.issue,
-      // A file that exists but could not be opened (for example while another
-      // program holds it) is left in place by the backend. Saving stays off for
-      // this run so that file is never replaced by defaults.
-      writable: result.issue?.code !== "readFailed",
+      writable: result.writable,
     };
   } catch (error) {
     return {
@@ -54,11 +56,20 @@ export async function loadInitialSettings(
   }
 }
 
+/** Whether the latest settings are stored once all queued work is done. */
+export type FlushOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: SettingsErrorCode };
+
 export interface PersistenceController {
   /** Debounced save of the latest settings. */
   schedule(settings: Settings): void;
-  /** Writes any pending change now; resolves when all queued work is done. */
-  flush(): Promise<void>;
+  /**
+   * Writes any pending change now (and retries the latest save if it failed),
+   * waits for all queued work including changes made meanwhile, and reports
+   * whether the latest settings are stored. Never rejects.
+   */
+  flush(): Promise<FlushOutcome>;
   /** Drops pending changes and restores defaults through the adapter. */
   reset(): Promise<Settings>;
   dispose(): void;
@@ -83,6 +94,8 @@ export function createPersistenceController(
 ): PersistenceController {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: Settings | null = null;
+  /** The latest save, if it failed and nothing newer replaced it. */
+  let failed: { settings: Settings; code: SettingsErrorCode } | null = null;
   let queue: Promise<void> = Promise.resolve();
   let latest = 0;
   let disposed = false;
@@ -91,21 +104,26 @@ export function createPersistenceController(
     if (!disposed) onState(state);
   };
 
-  function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+  function enqueue<T>(
+    operation: () => Promise<T>,
+    saving: Settings | null,
+  ): Promise<T> {
     const id = ++latest;
     report({ kind: "saving" });
     const run = queue.then(operation);
     queue = run.then(
       () => {
-        if (id === latest && pending === null) report({ kind: "saved" });
+        if (id !== latest) return;
+        failed = null;
+        if (pending === null) report({ kind: "saved" });
       },
       (error: unknown) => {
-        if (id === latest && pending === null) {
-          report({
-            kind: "error",
-            code: toSettingsError(error, "ipcFailed").code,
-          });
-        }
+        if (id !== latest || pending !== null) return;
+        const code = toSettingsError(error, "ipcFailed").code;
+        // A failed reset leaves the stored settings as they were; only a
+        // failed save leaves the latest settings unsaved.
+        if (saving !== null) failed = { settings: saving, code };
+        report({ kind: "error", code });
       },
     );
     return run;
@@ -118,14 +136,26 @@ export function createPersistenceController(
     }
   }
 
-  function flush(): Promise<void> {
+  function writeLatest() {
     clearTimer();
-    if (pending !== null) {
-      const settings = pending;
-      pending = null;
-      void enqueue(() => adapter.save(settings)).catch(() => undefined);
+    const settings = pending ?? failed?.settings ?? null;
+    if (settings === null) return;
+    pending = null;
+    failed = null;
+    void enqueue(() => adapter.save(settings), settings).catch(() => undefined);
+  }
+
+  async function flush(): Promise<FlushOutcome> {
+    writeLatest();
+    for (;;) {
+      const current = queue;
+      await current;
+      if (current !== queue) continue;
+      // A change made while waiting is written before reporting.
+      if (pending === null) break;
+      writeLatest();
     }
-    return queue;
+    return failed === null ? { ok: true } : { ok: false, code: failed.code };
   }
 
   return {
@@ -133,13 +163,23 @@ export function createPersistenceController(
       pending = settings;
       report({ kind: "saving" });
       clearTimer();
-      timer = setTimeout(() => void flush(), delayMs);
+      timer = setTimeout(writeLatest, delayMs);
     },
     flush,
     reset() {
       clearTimer();
+      // Defaults replace any unsaved change, but only once the reset succeeds.
+      const unsaved = pending ?? failed?.settings ?? null;
       pending = null;
-      return enqueue(() => adapter.reset());
+      return enqueue(() => adapter.reset(), null).catch((error: unknown) => {
+        if (unsaved !== null && pending === null && failed === null) {
+          failed = {
+            settings: unsaved,
+            code: toSettingsError(error, "ipcFailed").code,
+          };
+        }
+        throw error;
+      });
     },
     dispose() {
       clearTimer();

@@ -58,7 +58,8 @@ function expectSettings(value: unknown): Settings {
 function expectLoadResult(value: unknown): LoadResult {
   if (
     !isRecord(value) ||
-    (value.source !== "file" && value.source !== "defaults")
+    (value.source !== "file" && value.source !== "defaults") ||
+    typeof value.writable !== "boolean"
   ) {
     throw new SettingsError(
       "invalidResponse",
@@ -67,8 +68,9 @@ function expectLoadResult(value: unknown): LoadResult {
   }
   const settings = expectSettings(value.settings);
   const issue = value.issue;
+  const writable = value.writable;
   if (issue === null || issue === undefined) {
-    return { settings, source: value.source, issue: null };
+    return { settings, source: value.source, issue: null, writable };
   }
   if (
     !isRecord(issue) ||
@@ -86,6 +88,7 @@ function expectLoadResult(value: unknown): LoadResult {
       preservedAs: issue.preservedAs as string | null,
       detail: issue.detail,
     },
+    writable,
   };
 }
 

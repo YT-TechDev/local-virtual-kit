@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import capability from "../../src-tauri/capabilities/main-window.json";
+import { LIFECYCLE_COMMANDS } from "../app/closeCoordinator";
 import { SettingsError } from "./adapter";
 import { createBrowserMockSettingsAdapter } from "./browserMockAdapter";
 import { selectSettingsAdapter } from "./selectAdapter";
@@ -37,12 +38,17 @@ async function codeOf(promise: Promise<unknown>) {
 
 describe("IPC contract", () => {
   it("command names match the Rust handlers and capability permissions exactly", () => {
-    const names = Object.values(SETTINGS_COMMANDS);
+    const settingsNames = Object.values(SETTINGS_COMMANDS);
+    const lifecycleNames = Object.values(LIFECYCLE_COMMANDS);
+    const names = [...settingsNames, ...lifecycleNames];
     const buildRs = rustSources["../../src-tauri/build.rs"];
     const libRs = rustSources["../../src-tauri/src/lib.rs"];
-    for (const name of names) {
-      expect(buildRs).toContain(`"${name}"`);
+    for (const name of names) expect(buildRs).toContain(`"${name}"`);
+    for (const name of settingsNames) {
       expect(libRs).toContain(`commands::${name}`);
+    }
+    for (const name of lifecycleNames) {
+      expect(libRs).toContain(`lifecycle::${name}`);
     }
     expect([...capability.permissions].sort()).toEqual(
       names.map((name) => `allow-${name.replace(/_/g, "-")}`).sort(),
@@ -57,6 +63,7 @@ describe("Tauri settings adapter", () => {
       settings: DEFAULT_SETTINGS,
       source: "file",
       issue: null,
+      writable: true,
     });
     const result = await createTauriSettingsAdapter(invoke).load();
     expect(calls).toEqual([{ command: "settings_load", args: undefined }]);
@@ -64,6 +71,7 @@ describe("Tauri settings adapter", () => {
       settings: DEFAULT_SETTINGS,
       source: "file",
       issue: null,
+      writable: true,
     });
   });
 
@@ -77,10 +85,24 @@ describe("Tauri settings adapter", () => {
       settings: DEFAULT_SETTINGS,
       source: "defaults",
       issue,
+      writable: true,
     });
     expect((await createTauriSettingsAdapter(invoke).load()).issue).toEqual(
       issue,
     );
+  });
+
+  it("passes the backend's write protection through", async () => {
+    const issue = { code: "malformed", preservedAs: null, detail: "x" };
+    const { invoke } = recordingInvoke({
+      settings: DEFAULT_SETTINGS,
+      source: "defaults",
+      issue,
+      writable: false,
+    });
+    const result = await createTauriSettingsAdapter(invoke).load();
+    expect(result.writable).toBe(false);
+    expect(result.issue).toEqual(issue);
   });
 
   it("saves only the settings object through settings_save", async () => {
@@ -116,6 +138,16 @@ describe("Tauri settings adapter", () => {
           settings: DEFAULT_SETTINGS,
           source: "file",
           issue: { code: "nope" },
+          writable: true,
+        }).load(),
+      ),
+    ).toBe("invalidResponse");
+    expect(
+      await codeOf(
+        adapter({
+          settings: DEFAULT_SETTINGS,
+          source: "file",
+          issue: null,
         }).load(),
       ),
     ).toBe("invalidResponse");
@@ -138,6 +170,11 @@ describe("Tauri settings adapter", () => {
         failing({ code: "configDirUnavailable", detail: "" }).load(),
       ),
     ).toBe("configDirUnavailable");
+    expect(
+      await codeOf(
+        failing({ code: "recoveryFailed", detail: "protected" }).reset(),
+      ),
+    ).toBe("recoveryFailed");
     expect(
       await codeOf(
         failing("settings_save not allowed by ACL").save(DEFAULT_SETTINGS),
@@ -166,6 +203,7 @@ describe("browser mock adapter", () => {
       settings: DEFAULT_SETTINGS,
       source: "defaults",
       issue: null,
+      writable: true,
     });
     const changed = { ...DEFAULT_SETTINGS, theme: "light" as const };
     await mock.save(changed);

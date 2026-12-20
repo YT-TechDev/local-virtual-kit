@@ -122,6 +122,11 @@ export const ja: Record<TranslationKey, string> = {
   resetConfirm: "すべての設定を既定値に戻しますか？",
   cancel: "キャンセル",
   confirm: "リセット",
+  closeFailedTitle: "設定を保存できませんでした",
+  closeFailedBody:
+    "最新の設定を保存できませんでした。LVK Studio を開いたままにして再試行するか、保存せずに閉じてください。",
+  keepOpen: "開いたままにする",
+  closeWithoutSaving: "保存せずに閉じる",
 
   // Appearance
   theme: "テーマ",
@@ -170,6 +175,8 @@ export const ja: Record<TranslationKey, string> = {
   errorIpcFailed: "デスクトップバックエンドに接続できませんでした。",
   errorInvalidResponse:
     "デスクトップバックエンドから予期しない応答がありました。",
+  errorRecoveryFailed:
+    "既存の設定ファイルを開けないか退避できなかったため、そのまま残しており、上書き保存はしません。",
 
   // Settings file load issues (by machine-readable code)
   loadIssueMalformed:
@@ -181,4 +188,6 @@ export const ja: Record<TranslationKey, string> = {
   loadIssueReadFailed:
     "設定ファイルを開けませんでした。既定の設定を使用しており、変更は保存されません。",
   loadIssuePreserved: "以前のファイルは {{file}} として保存されています。",
+  loadIssueNotPreserved:
+    "ファイルを退避できなかったため、そのまま残しており、変更は保存されません。",
 };

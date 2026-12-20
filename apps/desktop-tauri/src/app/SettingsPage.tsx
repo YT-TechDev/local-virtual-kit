@@ -36,8 +36,10 @@ function LoadIssueNotice() {
       <TriangleAlert size={16} />
       <span>
         {t(loadIssueMessageKey(loadIssue.code))}
-        {loadIssue.preservedAs && (
+        {loadIssue.preservedAs ? (
           <> {t("loadIssuePreserved", { file: loadIssue.preservedAs })}</>
+        ) : (
+          loadIssue.code !== "readFailed" && <> {t("loadIssueNotPreserved")}</>
         )}
       </span>
     </p>
