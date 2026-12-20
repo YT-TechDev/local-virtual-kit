@@ -225,6 +225,92 @@ describe("persistence controller", () => {
     await expect(done).resolves.toEqual({ ok: true });
   });
 
+  describe("an in-flight save followed by a reset (F02-R1)", () => {
+    const writeFailed = (detail: string) =>
+      new SettingsError("writeFailed", detail);
+
+    /** light is being saved when a reset is requested. */
+    async function saveThenReset() {
+      const h = harness();
+      h.controller.schedule(withTheme("light"));
+      await vi.advanceTimersByTimeAsync(SAVE_DEBOUNCE_MS);
+      const reset = h.controller.reset();
+      reset.catch(() => undefined);
+      expect(h.log).toEqual(["save:light"]);
+      return { ...h, reset };
+    }
+
+    it("both fail: flush retries the unsaved settings and succeeds", async () => {
+      const h = await saveThenReset();
+      h.pending[0].reject(writeFailed("save"));
+      await vi.advanceTimersByTimeAsync(0);
+      h.pending[1].reject(writeFailed("reset"));
+      await expect(h.reset).rejects.toMatchObject({ code: "writeFailed" });
+      expect(h.last()).toEqual({ kind: "error", code: "writeFailed" });
+
+      const done = h.controller.flush();
+      await Promise.resolve();
+      expect(h.log).toEqual(["save:light", "reset", "save:light"]);
+      h.pending[2].resolve(withTheme("light"));
+      await expect(done).resolves.toEqual({ ok: true });
+      expect(h.last()).toEqual({ kind: "saved" });
+    });
+
+    it("both fail and the retry fails: flush reports the failure", async () => {
+      const h = await saveThenReset();
+      h.pending[0].reject(writeFailed("save"));
+      await vi.advanceTimersByTimeAsync(0);
+      h.pending[1].reject(writeFailed("reset"));
+      await expect(h.reset).rejects.toMatchObject({ code: "writeFailed" });
+
+      const done = h.controller.flush();
+      await Promise.resolve();
+      h.pending[2].reject(writeFailed("retry"));
+      await expect(done).resolves.toEqual({ ok: false, code: "writeFailed" });
+      expect(h.log).toEqual(["save:light", "reset", "save:light"]);
+      expect(h.last()).toEqual({ kind: "error", code: "writeFailed" });
+    });
+
+    it("save succeeds, reset fails: the stored settings stand", async () => {
+      const h = await saveThenReset();
+      h.pending[0].resolve(withTheme("light"));
+      await vi.advanceTimersByTimeAsync(0);
+      h.pending[1].reject(writeFailed("reset"));
+      await expect(h.reset).rejects.toMatchObject({ code: "writeFailed" });
+
+      await expect(h.controller.flush()).resolves.toEqual({ ok: true });
+      // Nothing is rewritten: light is already stored.
+      expect(h.log).toEqual(["save:light", "reset"]);
+    });
+
+    it("save fails, reset succeeds: defaults supersede the failed save", async () => {
+      const h = await saveThenReset();
+      h.pending[0].reject(writeFailed("save"));
+      await vi.advanceTimersByTimeAsync(0);
+      h.pending[1].resolve(DEFAULT_SETTINGS);
+      await expect(h.reset).resolves.toEqual(DEFAULT_SETTINGS);
+      expect(h.last()).toEqual({ kind: "saved" });
+
+      await expect(h.controller.flush()).resolves.toEqual({ ok: true });
+      expect(h.log).toEqual(["save:light", "reset"]);
+    });
+
+    it("a change made during the reset is kept even if the reset succeeds", async () => {
+      const h = await saveThenReset();
+      h.controller.schedule(withTheme("dark"));
+      h.pending[0].reject(writeFailed("save"));
+      await vi.advanceTimersByTimeAsync(0);
+      h.pending[1].resolve(DEFAULT_SETTINGS);
+      await h.reset;
+
+      const done = h.controller.flush();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.log).toEqual(["save:light", "reset", "save:dark"]);
+      h.pending[2].resolve(withTheme("dark"));
+      await expect(done).resolves.toEqual({ ok: true });
+    });
+  });
+
   it("reports nothing after dispose", async () => {
     const h = harness();
     h.controller.schedule(withTheme("light"));

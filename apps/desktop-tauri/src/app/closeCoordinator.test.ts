@@ -47,6 +47,7 @@ function deferred<T>(): Deferred<T> {
 function shutdownHarness(respondFails = false) {
   const log: string[] = [];
   const writes: Deferred<Settings>[] = [];
+  const resets: Deferred<Settings>[] = [];
   const states: PersistenceState[] = [];
   const failures: SettingsErrorCode[] = [];
   const adapter: SettingsAdapter = {
@@ -63,7 +64,12 @@ function shutdownHarness(respondFails = false) {
       writes.push(d);
       return d.promise;
     },
-    reset: async () => DEFAULT_SETTINGS,
+    reset() {
+      log.push("reset");
+      const d = deferred<Settings>();
+      resets.push(d);
+      return d.promise;
+    },
   };
   const controller = createPersistenceController(adapter, {
     onState: (s) => states.push(s),
@@ -77,7 +83,15 @@ function shutdownHarness(respondFails = false) {
     onSaveFailed: (code) => failures.push(code),
   });
   const lastState = () => states[states.length - 1];
-  return { log, writes, failures, controller, coordinator, lastState };
+  return {
+    log,
+    writes,
+    resets,
+    failures,
+    controller,
+    coordinator,
+    lastState,
+  };
 }
 
 /** Lets queued promise callbacks run without advancing the debounce timer. */
@@ -187,6 +201,55 @@ describe("close coordination", () => {
     h.writes[1].resolve(withTheme("light"));
     await second;
     expect(h.log.slice(5)).toEqual(["respond:close"]);
+    expect(h.lastState()).toEqual({ kind: "saved" });
+  });
+
+  it("does not close while settings left by a failed save and a failed reset stay unsaved", async () => {
+    const h = shutdownHarness();
+    h.controller.schedule(withTheme("light"));
+    await vi.advanceTimersByTimeAsync(SAVE_DEBOUNCE_MS);
+    const reset = h.controller.reset().catch(() => "failed");
+    h.writes[0].reject(new SettingsError("writeFailed", "disk full"));
+    await settle();
+    h.resets[0].reject(new SettingsError("writeFailed", "disk full"));
+    expect(await reset).toBe("failed");
+
+    const closing = h.coordinator.request();
+    await settle();
+    // The unsaved settings are written again before closing.
+    expect(h.log).toEqual([
+      "save:light",
+      "reset",
+      "respond:acknowledge",
+      "save:light",
+    ]);
+    h.writes[1].reject(new SettingsError("writeFailed", "still full"));
+    await closing;
+    expect(h.failures).toEqual(["writeFailed"]);
+    expect(h.log).not.toContain("respond:close");
+    expect(h.lastState()).toEqual({ kind: "error", code: "writeFailed" });
+
+    // The user's explicit decision still closes without saving.
+    await h.coordinator.closeWithoutSaving();
+    expect(h.log.at(-1)).toBe("respond:close");
+  });
+
+  it("closes once the retried settings are stored after a failed save and reset", async () => {
+    const h = shutdownHarness();
+    h.controller.schedule(withTheme("light"));
+    await vi.advanceTimersByTimeAsync(SAVE_DEBOUNCE_MS);
+    const reset = h.controller.reset().catch(() => "failed");
+    h.writes[0].reject(new SettingsError("writeFailed", "disk full"));
+    await settle();
+    h.resets[0].reject(new SettingsError("writeFailed", "disk full"));
+    await reset;
+
+    const closing = h.coordinator.request();
+    await settle();
+    h.writes[1].resolve(withTheme("light"));
+    await closing;
+    expect(h.failures).toEqual([]);
+    expect(h.log.slice(-2)).toEqual(["save:light", "respond:close"]);
     expect(h.lastState()).toEqual({ kind: "saved" });
   });
 

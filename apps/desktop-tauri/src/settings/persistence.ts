@@ -65,12 +65,16 @@ export interface PersistenceController {
   /** Debounced save of the latest settings. */
   schedule(settings: Settings): void;
   /**
-   * Writes any pending change now (and retries the latest save if it failed),
-   * waits for all queued work including changes made meanwhile, and reports
-   * whether the latest settings are stored. Never rejects.
+   * Writes any pending change now (and retries unsaved settings left by a
+   * failed save or reset), waits for all queued work including changes made
+   * meanwhile, and reports whether the latest settings are stored. Never
+   * rejects.
    */
   flush(): Promise<FlushOutcome>;
-  /** Drops pending changes and restores defaults through the adapter. */
+  /**
+   * Drops pending changes and restores defaults through the adapter. If the
+   * reset fails, unsaved settings stay unsaved for the next flush.
+   */
   reset(): Promise<Settings>;
   dispose(): void;
 }
@@ -94,10 +98,17 @@ export function createPersistenceController(
 ): PersistenceController {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: Settings | null = null;
-  /** The latest save, if it failed and nothing newer replaced it. */
-  let failed: { settings: Settings; code: SettingsErrorCode } | null = null;
+  /**
+   * The latest settings that are not known to be stored. Cleared only when a
+   * save of exactly these settings succeeds, or a reset that started after
+   * them succeeds; a failed save or a failed reset keeps them for a retry.
+   */
+  let unsaved: Settings | null = null;
+  let lastFailure: SettingsErrorCode = "writeFailed";
   let queue: Promise<void> = Promise.resolve();
   let latest = 0;
+  /** Id of the last settled operation; equal to `latest` when idle. */
+  let settled = 0;
   let disposed = false;
 
   const report = (state: PersistenceState) => {
@@ -106,27 +117,35 @@ export function createPersistenceController(
 
   function enqueue<T>(
     operation: () => Promise<T>,
-    saving: Settings | null,
+    onSuccess: () => void,
   ): Promise<T> {
     const id = ++latest;
     report({ kind: "saving" });
     const run = queue.then(operation);
     queue = run.then(
       () => {
-        if (id !== latest) return;
-        failed = null;
-        if (pending === null) report({ kind: "saved" });
+        settled = id;
+        onSuccess();
+        if (id === latest && pending === null) report({ kind: "saved" });
       },
       (error: unknown) => {
-        if (id !== latest || pending !== null) return;
-        const code = toSettingsError(error, "ipcFailed").code;
-        // A failed reset leaves the stored settings as they were; only a
-        // failed save leaves the latest settings unsaved.
-        if (saving !== null) failed = { settings: saving, code };
-        report({ kind: "error", code });
+        settled = id;
+        lastFailure = toSettingsError(error, "ipcFailed").code;
+        if (id === latest && pending === null) {
+          report({ kind: "error", code: lastFailure });
+        }
       },
     );
     return run;
+  }
+
+  function save(settings: Settings) {
+    void enqueue(
+      () => adapter.save(settings),
+      () => {
+        if (unsaved === settings) unsaved = null;
+      },
+    ).catch(() => undefined);
   }
 
   function clearTimer() {
@@ -136,50 +155,65 @@ export function createPersistenceController(
     }
   }
 
-  function writeLatest() {
+  function writePending() {
     clearTimer();
-    const settings = pending ?? failed?.settings ?? null;
-    if (settings === null) return;
+    if (pending === null) return;
+    const settings = pending;
     pending = null;
-    failed = null;
-    void enqueue(() => adapter.save(settings), settings).catch(() => undefined);
+    save(settings);
   }
 
   async function flush(): Promise<FlushOutcome> {
-    writeLatest();
+    // Settings this flush wrote itself; a failure of those is reported, not
+    // retried again, so a persistent failure cannot loop.
+    const written = new Set<Settings>();
+    const writeNext = () => {
+      let settings: Settings | null = null;
+      if (pending !== null) {
+        clearTimer();
+        settings = pending;
+        pending = null;
+      } else if (unsaved !== null && !written.has(unsaved)) {
+        settings = unsaved;
+      }
+      if (settings === null) return false;
+      written.add(settings);
+      save(settings);
+      return true;
+    };
+    // Retry at once unless a queued write may still store the settings.
+    if (pending !== null || settled === latest) writeNext();
     for (;;) {
       const current = queue;
       await current;
       if (current !== queue) continue;
-      // A change made while waiting is written before reporting.
-      if (pending === null) break;
-      writeLatest();
+      // Changes made meanwhile, or unsaved settings left by a failed save or
+      // reset, are written before reporting.
+      if (!writeNext()) break;
     }
-    return failed === null ? { ok: true } : { ok: false, code: failed.code };
+    return unsaved === null ? { ok: true } : { ok: false, code: lastFailure };
   }
 
   return {
     schedule(settings) {
       pending = settings;
+      unsaved = settings;
       report({ kind: "saving" });
       clearTimer();
-      timer = setTimeout(writeLatest, delayMs);
+      timer = setTimeout(writePending, delayMs);
     },
     flush,
     reset() {
       clearTimer();
-      // Defaults replace any unsaved change, but only once the reset succeeds.
-      const unsaved = pending ?? failed?.settings ?? null;
       pending = null;
-      return enqueue(() => adapter.reset(), null).catch((error: unknown) => {
-        if (unsaved !== null && pending === null && failed === null) {
-          failed = {
-            settings: unsaved,
-            code: toSettingsError(error, "ipcFailed").code,
-          };
-        }
-        throw error;
-      });
+      // Defaults supersede the unsaved settings only once the reset succeeds.
+      const superseded = unsaved;
+      return enqueue(
+        () => adapter.reset(),
+        () => {
+          if (unsaved === superseded) unsaved = null;
+        },
+      );
     },
     dispose() {
       clearTimer();
