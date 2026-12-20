@@ -1,12 +1,54 @@
 # Roadmap
 
-This document describes the intended implementation sequence. It is not a fixed instruction to repeat completed work.
+v0.16.0 is the latest published release. The next priorities are to implement the Tauri desktop app, stabilize the Windows workflow, and ship v1.0.0. Avoid speculative architecture work and new qualification frameworks.
 
-Before choosing the next task, inspect the current repository state and open PRs.
+## v0.16.0 — Local Upper-Body Tracking (Released)
 
-v0.14.0 is the latest published release. v0.15.0 is the current development release candidate. Keep changes small, preserve local-first camera/privacy boundaries, and do not change the `MotionFrame` schema unless explicitly planned. The MediaPipe Face Landmarker route remains opt-in, development-only, locally configured, and non-packaged; Native Core retains camera, helper, tracking, and MotionFrame ownership. Issues #586 and #589 remain open and v0.14.0 does not prove the long-running reliability defect fixed.
+v0.16.0 introduced experimental Face + Pose tracking on Windows.
+
+- Native Core runs Face and Pose tracking regions concurrently on shared camera frames. The experimental route emits MotionFrame v2. Face-only tracking still defaults to v1.
+- Windows Job Objects contain the native process tree. Startup fails closed if containment cannot be established.
+- Web Preview maps torso, upper-arm, and forearm motion to the built-in primitive avatar alongside facial animation.
+
+In a Windows development smoke test with a real camera, the owner observed facial and arm movement in Web Preview and successful cleanup on stop, restart, and application quit. This evidence covers the tested setup only.
+
+Both the MediaPipe Face Landmarker and Face + Pose routes require explicit opt-in, an unpackaged development build, and locally configured Python, MediaPipe, and model assets. Pose inference runs on a nominal 5 Hz schedule. Tracking accuracy, responsiveness, startup latency, and long-running stability still need work. Formal Windows qualification, broader hardware coverage, packaged application validation, and comprehensive OBS compatibility remain unverified.
+
+## v0.17.0 — Rust / Tauri Desktop
+
+- Introduce a Rust desktop application using Tauri v2. Reuse the existing React/TypeScript UI where practical.
+- Migrate desktop controls, runtime configuration, settings, calibration, diagnostics, native process management, and localhost MotionFrame transport.
+- Preserve Windows process containment, confirmed cleanup, restart fencing, and privacy boundaries. Retain Electron as the default until Tauri demonstrates functional parity.
+- Validate the Windows desktop workflow, including tracking start, preview, stop, restart, and application quit, before making Tauri the default.
+
+## v0.18.0 — Product Stabilization
+
+- Refine tracking accuracy, responsiveness, and runtime performance. Improve the desktop UI and simplify setup.
+- Resolve release-blocking reliability defects. Exercise long-running sessions on real Windows hardware, including tracking loss and recovery.
+- Complete Windows packaging and installation. Verify runtime dependency availability and distribution licenses. Obtain owner approval before expanding runtime or model distribution.
+- Validate Web Preview in a real OBS Browser Source. Maintain automated compatibility coverage and run targeted OBS checks earlier when changes materially affect compatibility.
+
+Long-session tracking loss and timeout recovery remain unresolved (#586, #589). Keep the related diagnostics and performance investigations open (#616, #622, #623, #624).
+
+## v1.0.0 — Stable Release
+
+Ship the first stable Windows release once the required functional, privacy, packaging and installation, OBS, and runtime checks pass. Do not expand the stable release scope with additional tracking features.
+
+## Post-v1.0.0
+
+Future candidates include cross-platform desktop support, hand and finger tracking, full-body tracking, and additional avatar formats and rendering capabilities. These are uncommitted options.
+
+## Constraints across releases
+
+- Keep camera frames and sensitive tracking data local. Do not introduce telemetry, analytics, cloud inference, hidden network behavior, or runtime downloads.
+- Keep camera access, tracking, helper lifecycle, and MotionFrame production in C++ Native Core.
+- Preserve the MotionFrame v1 and v2 contracts and keep Web Preview rendering independent of the tracking backend.
 
 ---
+
+**Implementation history**
+
+The phases and release records below document earlier plans and outcomes. Before choosing a task, check the current implementation and open PRs to avoid repeating completed work.
 
 ## Phase 0 - Documentation and Foundation
 
@@ -265,6 +307,7 @@ v0.9.0 followed up with OBS Browser Source workflow polish: Electron OBS dummy U
 
 ## Release Entry Points
 
+- [v0.16.0 published release](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.16.0).
 - [v0.15.0 development release-readiness notes](releases/v0.15.0.md).
 - v0.14.0 release-readiness notes: `docs/releases/v0.14.0.md`.
 - v0.10.0 release-readiness notes: `docs/releases/v0.10.0.md`.
@@ -287,15 +330,3 @@ Use these focused documents instead of expanding `docs/AGENTS.md` with issue det
 - Web Preview native status fixes: `docs/LOCAL_RUNTIME_CHECKLIST.md`, then current Web Preview source.
 
 OBS, webcam/OpenCV, Electron GUI, OS camera permission, and native hardware validation are local/manual checks. Do not claim them from Codex Cloud or headless CI alone.
-
----
-
-## v0.x Development Direction
-
-- Prioritize tracking capabilities and pipeline performance during v0.x.
-- Evaluate upper-body, hand, and full-body tracking through separately approved designs.
-- Maintain the OBS workflow documentation and automated compatibility coverage. Real OBS integration remains unqualified.
-- Defer comprehensive real OBS qualification to v1.0.0 stable-release acceptance. Require earlier targeted OBS runtime validation when a change materially affects OBS compatibility.
-- Keep reliability and performance investigations open, including #586, #589, #616, #622, #623, and #624.
-
-When selecting the next task, inspect the current implementation and open PRs, then choose a focused change that advances these priorities or gathers evidence for an unresolved investigation.
