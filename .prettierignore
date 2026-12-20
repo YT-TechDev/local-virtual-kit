@@ -5,3 +5,5 @@ coverage
 native/tracker-core/build
 native/tracker-core/build-*
 pnpm-lock.yaml
+apps/desktop-tauri/src-tauri/target
+apps/desktop-tauri/src-tauri/gen

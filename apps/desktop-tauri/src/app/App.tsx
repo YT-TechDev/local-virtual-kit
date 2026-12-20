@@ -1,0 +1,335 @@
+import {
+  CircleHelp,
+  PanelLeft,
+  Play,
+  Settings2,
+  Shield,
+  Square,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import { useTranslation } from "react-i18next";
+import { DEFAULT_ZOOM } from "../avatar/types";
+import { Button } from "../components/ui/button";
+import { useLanguagePreference } from "../i18n/useLanguagePreference";
+import type { SettingsAdapter } from "../settings/adapter";
+import type { InitialSettings } from "../settings/persistence";
+import { useSettings } from "../settings/useSettings";
+import { createFpsStore } from "../simulation/fpsStore";
+import {
+  INITIAL_SIMULATION,
+  simulationReducer,
+} from "../simulation/simulation";
+import { useThemePreference } from "../theme/useThemePreference";
+import {
+  PAGE_DESCRIPTIONS,
+  WORKSPACE_PAGES,
+  type Category,
+  type Page,
+} from "./navigation";
+import { SettingsPage } from "./SettingsPage";
+import {
+  loadIssueMessageKey,
+  persistenceStatus,
+  TONE_DOT_CLASS,
+} from "./status";
+import {
+  StudioContext,
+  type StudioContextValue,
+  type ViewState,
+} from "./studioContext";
+import { Workspace } from "./Workspace";
+
+function ResetDialog({
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    cancelRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onCancel]);
+  return (
+    <div className="modal-overlay">
+      <section
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("reset")}
+        className="modal"
+      >
+        <h2>{t("reset")}</h2>
+        <p>{t("resetConfirm")}</p>
+        <div className="flex justify-end gap-2">
+          <Button
+            ref={cancelRef}
+            variant="outline"
+            disabled={busy}
+            onClick={onCancel}
+          >
+            {t("cancel")}
+          </Button>
+          <Button disabled={busy} onClick={onConfirm}>
+            {t("confirm")}
+          </Button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export function App({
+  adapter,
+  initial,
+}: {
+  adapter: SettingsAdapter;
+  initial: InitialSettings;
+}) {
+  const { t } = useTranslation();
+  const { settings, persistence, update, reset } = useSettings(
+    adapter,
+    initial,
+  );
+  const [page, setPage] = useState<Page>("studio");
+  const [category, setCategory] = useState<Category>("general");
+  const [simulation, dispatchSimulation] = useReducer(
+    simulationReducer,
+    INITIAL_SIMULATION,
+  );
+  const [view, setView] = useState<ViewState>({ angle: 0, zoom: DEFAULT_ZOOM });
+  const [fpsStore] = useState(createFpsStore);
+  const [mobileNav, setMobileNav] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+
+  useThemePreference(settings.theme);
+  useLanguagePreference(settings.language);
+
+  const navigate = useCallback(
+    (next: Page, nextCategory?: Category) => {
+      if (nextCategory) setCategory(nextCategory);
+      setPage(next);
+      setMobileNav(false);
+      fpsStore.set(0);
+    },
+    [fpsStore],
+  );
+  const requestReset = useCallback(() => setResetOpen(true), []);
+  const closeReset = useCallback(() => setResetOpen(false), []);
+  const confirmReset = useCallback(async () => {
+    setResetting(true);
+    await reset();
+    setResetting(false);
+    setResetOpen(false);
+  }, [reset]);
+
+  const context = useMemo<StudioContextValue>(
+    () => ({
+      settings,
+      updateSettings: update,
+      persistence,
+      loadIssue: initial.loadIssue,
+      adapterKind: adapter.kind,
+      settingsWritable: initial.writable,
+      simulation,
+      dispatchSimulation,
+      fpsStore,
+      view,
+      setView,
+      navigate,
+      requestReset,
+    }),
+    [
+      settings,
+      update,
+      persistence,
+      initial,
+      adapter.kind,
+      simulation,
+      fpsStore,
+      view,
+      navigate,
+      requestReset,
+    ],
+  );
+
+  const running = simulation.running;
+  const status = persistenceStatus(persistence, adapter.kind);
+  // Until something is saved, an unusable settings file stays visible here.
+  const statusKey =
+    initial.loadIssue && persistence.kind === "defaults"
+      ? loadIssueMessageKey(initial.loadIssue.code)
+      : status.key;
+  const statusDot =
+    initial.loadIssue && persistence.kind === "defaults"
+      ? "dot warning"
+      : TONE_DOT_CLASS[status.tone];
+  const description =
+    page === "settings" && adapter.kind === "browserMock"
+      ? "settingsDescBrowser"
+      : PAGE_DESCRIPTIONS[page];
+
+  return (
+    <StudioContext.Provider value={context}>
+      <div className="shell">
+        <aside className={"sidebar " + (mobileNav ? "mobile-open" : "")}>
+          <div className="brand">
+            <div className="logo" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </div>
+            <div>
+              <strong>LVK Studio</strong>
+              <small>Local Virtual Kit</small>
+            </div>
+          </div>
+          <nav className="nav-group" aria-label={t("workspace")}>
+            <span className="nav-label">{t("workspace")}</span>
+            {WORKSPACE_PAGES.map(([id, Icon]) => (
+              <button
+                type="button"
+                key={id}
+                className={"nav-item " + (page === id ? "selected" : "")}
+                onClick={() => navigate(id)}
+                aria-current={page === id ? "page" : undefined}
+              >
+                <Icon size={18} />
+                <span>{t(id)}</span>
+              </button>
+            ))}
+          </nav>
+          <div className="nav-group">
+            <span className="nav-label">{t("preferences")}</span>
+            <button
+              type="button"
+              className={"nav-item " + (page === "settings" ? "selected" : "")}
+              onClick={() => navigate("settings")}
+              aria-current={page === "settings" ? "page" : undefined}
+            >
+              <Settings2 size={18} />
+              {t("settings")}
+            </button>
+          </div>
+          <div className="sidebar-bottom">
+            <div className="local-status">
+              <Shield size={17} />
+              <div>
+                <strong>{t("simulation")}</strong>
+                <small>{t("offline")}</small>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="nav-item"
+              onClick={() => navigate("settings", "about")}
+            >
+              <CircleHelp size={17} />
+              {t("about")}
+            </button>
+            <div className="version">
+              <span>LVK</span>
+              <span>{t("versionTag", { version: __APP_VERSION__ })}</span>
+            </div>
+          </div>
+        </aside>
+        <main className="main">
+          <header className="topbar">
+            <div className="breadcrumbs">
+              <button
+                type="button"
+                className="mobile-menu"
+                aria-label={t("menu")}
+                aria-expanded={mobileNav}
+                onClick={() => setMobileNav((open) => !open)}
+              >
+                <PanelLeft size={20} />
+              </button>
+              <span className="crumb-root">LVK Studio</span>
+              <span className="slash">/</span>
+              <strong>{t(page)}</strong>
+              <span className="prototype-tag">{t("previewBuild")}</span>
+            </div>
+            <div className="top-actions">
+              <span className="status-inline">
+                <span className={"dot " + (running ? "green" : "")} />
+                {t(running ? "running" : "idle")}
+              </span>
+              <Button
+                variant={running ? "destructive" : "default"}
+                onClick={() =>
+                  dispatchSimulation({ type: running ? "stop" : "start" })
+                }
+              >
+                {running ? (
+                  <Square size={14} fill="currentColor" />
+                ) : (
+                  <Play size={15} fill="currentColor" />
+                )}
+                {t(running ? "stop" : "start")}
+              </Button>
+            </div>
+          </header>
+          <div className="main-scroll">
+            <div className="page-heading">
+              <div>
+                <h1>{t(page === "settings" ? "settingsTitle" : page)}</h1>
+                <p>{t(description)}</p>
+              </div>
+              {page === "studio" && (
+                <span className="local-chip">
+                  <Shield size={15} />
+                  {t("simulation")}
+                </span>
+              )}
+            </div>
+            {page === "settings" ? (
+              <SettingsPage category={category} onCategory={setCategory} />
+            ) : (
+              <Workspace page={page} />
+            )}
+          </div>
+          <footer className="statusbar">
+            <div title={status.detailKey ? t(status.detailKey) : undefined}>
+              <span className={statusDot} />
+              {t(statusKey)}
+              <span className="footer-divider" />
+              Native Core: {t("notConnected")}
+            </div>
+            <div>
+              <span>{t("simulation")}</span>
+              <span className="footer-divider" />
+              <span>
+                {t(
+                  adapter.kind === "tauri" ? "runtimeTauri" : "runtimeBrowser",
+                )}
+              </span>
+            </div>
+          </footer>
+        </main>
+        {resetOpen && (
+          <ResetDialog
+            busy={resetting}
+            onCancel={closeReset}
+            onConfirm={() => void confirmReset()}
+          />
+        )}
+      </div>
+    </StudioContext.Provider>
+  );
+}

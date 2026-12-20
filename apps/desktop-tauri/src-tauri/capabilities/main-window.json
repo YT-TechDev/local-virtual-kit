@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "The main LVK Studio window may only load, save and reset its own settings. No core plugin, filesystem, shell, network or process permission is granted.",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-settings-load",
+    "allow-settings-save",
+    "allow-settings-reset"
+  ]
+}
