@@ -19,12 +19,13 @@
 // access is exactly SYNCHRONIZE and which is already signaled.
 //
 // Startup gate (establishAdmittedMultiRegionDecision), in this order:
-//   1. The compiled platform qualification and the OS prerequisite, the
+//   1. The compiled platform eligibility (formally qualified, or enabled for
+//      experimental development; never conflated) and the OS prerequisite, the
 //      caller's evidence (multiRegionQualificationForHost() in production),
 //      are independent mandatory conditions. If either is false, E0d decides
 //      Rejected from that evidence and the admission evidence is never
-//      examined. At AL-0 the qualified-platform set is empty, so production
-//      always stops here, exactly as before E6-QW-B4.
+//      examined. Production passes this step only on Windows, through the
+//      experimental set, on a host that meets the prerequisite.
 //   2. The admission capability is consumed: located, checked without
 //      blocking, and closed, then the process's affirmative membership in a
 //      job is verified as a sanity check. Missing, malformed, ambiguous,
@@ -65,7 +66,7 @@ inline constexpr char kContainedAdmissionLocatorPrefix[] =
 
 enum class ContainedAdmissionVerdict : std::uint8_t {
   Admitted,
-  NotExamined,            // qualification or prerequisite denied first
+  NotExamined,            // eligibility or prerequisite denied first
   PlatformUnsupported,    // no admission mechanism on this build target
   LocatorMissing,         // no locator token
   LocatorAmbiguous,       // more than one locator token

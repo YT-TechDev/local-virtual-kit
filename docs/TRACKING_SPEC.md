@@ -1162,6 +1162,8 @@ Status: AL-0, dormant. E6-D integrates the E0–E5 components into one coordinat
 
 ### 19.1 Activation boundary
 
+Section 20.12 supersedes the activation statements of sections 19–20.11 for experimental Windows development only. The formally qualified set is still empty.
+
 - `kMultiRegionQualifiedPlatforms` is compiled empty and pinned by a `static_assert`. Only E6-Q(p) may add a platform, together with its AG-C(p) test list.
 - `multiRegionQualificationForHost()` is the only qualification evidence production code passes to E0d. It reports set membership and keeps the platform prerequisite denied until E6-Q(p) implements the Windows version / G-L1 libc predicate. No environment variable, file, registry value, or remote input feeds it.
 - `lvk-tracker-core --dev-multi-region` (undocumented, not in `--help`) is decided first in `main()`, directly after the signal handlers: `establishContainmentDecision(MultiRegion, multiRegionQualificationForHost())`. At AL-0 the decision is `Rejected` on every platform, so the process writes exactly `[multi-region] containment unavailable; startup aborted` to stderr, nothing to stdout, and exits 1 (OD-17(b)). No other option is interpreted, and no helper, camera, or MotionFrame exists. Without the flag the gate is skipped and startup is unchanged. E6-D-R1 (F03): the flag is recognized only as an option token. `requestsDevMultiRegion()` walks argv with the parser's value-consumption rule: each option in `kTrackerValueOptions` (the 21 value-taking options of `parseTrackerOptions`, including the two dev options) skips its next element, so the literal as an option value (for example `--helper-arg --dev-multi-region` or a path-valued option) keeps its legacy value meaning. A genuine, repeated, or malformed request (unknown or missing values around the flag) still takes the gate and fails closed. MA-S07 keeps the table equal to the parser's value-consuming branches.
@@ -1278,6 +1280,8 @@ The S11, WS07, CS05, PW01/PW04, region-model, Pose-envelope, and frame-bridge gu
 - OD-E0b-R2-C-01 reassessment: E6-D adds ownership transitions (witness attachment, registry-confirmed witness release, and READY-failure resolution inside `start()`), so the §15.3 trigger "E5/E6 integration introduces new ownership transitions" applies. E6-D-R2 records evidence only. The reassessment and any change to the acceptance remain owner decisions; the decision text in §15.3 is unchanged.
 
 ## 20. Windows activation qualification evidence (v0.16.0 E6-QW-A / E6-QW-B1, AL-0)
+
+Section 20.12 enables an experimental Windows development route separately from this qualification evidence. Where sections 20–20.11 say that production rejects every multi-region request or never evaluates the prerequisite, section 20.12 applies instead.
 
 Status: AL-0. `kMultiRegionQualifiedPlatforms` stays empty, so `--dev-multi-region` still writes the fixed OD-17(b) line and exits 1 on every host. E6-QW-A adds the Windows runtime prerequisite predicate, the missing integrated lifecycle cases, and the AG-Q(win) evidence pipeline. It does not activate Windows (AL-1), does not change MotionFrame, the helper protocol, the Job mechanism, or ownership, and accepts no residual risk. E6-QW-B1 revises the prerequisite to the Windows 11 25H2 x64 client policy and validates the activation profiles from observed evidence (N01, section 20.6).
 
@@ -1786,3 +1790,40 @@ The tracker was an isolated qualification build with test-only platform qualific
 - `reproduce.sh` SHA-256: `c619102e8a9a39f8556b76875dc6b9b2bf087ec333a69ab536179f275c3ea00b` (commands recorded; not executed as a single script).
 
 **Limits and subsequent gates.** This disposition applies to the verified external ownership mechanism for admitted Windows sessions, not arbitrary launchers, malicious same-privilege actors, unestablished outer membership, arbitrary API interruption, owner hangs, or durable restart fencing across whole-owner crashes. Preserve R2-R1, G-L1, OD-E0b-R2-C-01's AL-0-only scope and all existing non-Windows decisions. Job-free, remaining NJ cases, ambient Job recapture attribution, exact Windows client builds, packaged/MSIX, actual camera/MediaPipe/GUI/OBS and full product qualification remain unverified as applicable. No general residual risk is accepted. AG-Q's three client requirements remain NOT RUN until their actual producer evidence exists. The compiled qualified-platform set stays empty; AL-0, Face-only, MotionFrame v1 and local privacy remain unchanged. No release or activation is authorized by this record. Windows activation requires separately satisfied AG-Q evidence and explicit owner approval; the actual contained desktop launch and functional/release checks remain subsequent gates.
+
+### 20.12 Experimental Windows development route
+
+Owner direction (2026-12-20): enable Windows upper-body tracking as an explicitly selected experimental development route, separately from formal platform qualification.
+
+**Status.** Formal Windows qualification is UNVERIFIED. `kMultiRegionQualifiedPlatforms` stays empty, and the AG-Q client requirements stay NOT RUN. This route is not release, packaged-app, or platform-support evidence. Exact-build qualification, client runners, and full AG-Q evidence are deferred to stable release preparation.
+
+**Native Core eligibility.** `kMultiRegionExperimentalPlatforms` holds exactly Windows. `multiRegionQualificationForHost()` reports `platformQualified` and `platformExperimental` separately. A multi-region start needs all of these, in order:
+
+1. An eligible platform: qualified or experimental.
+2. The unchanged Windows prerequisite of section 20.1: x64 workstation, version 10.0, build 26200 or later.
+3. The unchanged private admission capability of section 20.10.
+4. The unchanged inner Job preparation of section 17.
+
+Any failure writes the fixed OD-17(b) line and exits 1 before any helper, camera, or MotionFrame. Launching `--dev-multi-region` directly is therefore still refused. No CLI flag, environment variable, or file changes a predicate. Linux and macOS stay refused.
+
+**Ownership.** OD-D11-B1-WIN applies unchanged: suspended creation, outer Job membership, the final barrier, confirmed release, and restart fencing. The Electron route never falls back to `spawn()`. The remaining limits of section 20.11 still apply.
+
+**Output.** The route emits MotionFrame v2 for its whole producer session (`MOTION_PROTOCOL.md` section 10.15). Every other route emits v1.
+
+**Development opt-in.** It applies only to an unpackaged desktop app on Windows. Nothing is downloaded.
+
+1. Build `native/tracker-core/build` with OpenCV, then run `pnpm build:electron-windows-job-owner`. The desktop app uses a `Debug` tracker before a `Release` one, so rebuild the configuration that is present.
+2. Set these variables in the shell that starts `pnpm dev:desktop`:
+
+   | Variable                              | Value                                            |
+   | ------------------------------------- | ------------------------------------------------ |
+   | `LVK_DEV_UPPER_BODY_TRACKING`         | exactly `1`                                      |
+   | `LVK_MEDIAPIPE_SMOKE_PYTHON`          | local Python with MediaPipe (existing variable)  |
+   | `LVK_MEDIAPIPE_MODEL_ASSET_PATH`      | local Face Landmarker model (existing variable)  |
+   | `LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH` | absolute path of the local Pose Landmarker model |
+
+3. In the desktop app, select the OpenCV camera and the MediaPipe Face Landmarker development backend, then start the pipeline.
+
+Without the opt-in, or with the default `face-pipeline` backend, every start keeps its Face-only route. A missing adapter, Python, model, helper script, or native checksum library gives a fixed error that names the requirement and no configured value. If the tracker exits before its first frame, the status lists the host and runtime requirements.
+
+**Checks.** `tools/check-multi-region-activation.mjs` (MA-S01, S02, S05, S06, S12 and the unadmitted runtime requests), the `gate-experimental-*` cases and P02 of `tools/check-electron-contained-tracker-admission.mjs`, and `tools/check-electron-upper-body-development-route.mjs`.

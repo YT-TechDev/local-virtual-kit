@@ -203,9 +203,9 @@ MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exce
 
 ---
 
-## 10. MotionFrame v2 (dormant)
+## 10. MotionFrame v2 (experimental)
 
-**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Electron in-process bridge can relay canonical v1 and v2 (§10.11, §10.13). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core emits v1. It also contains a dormant v2 output that no production path selects (§10.15). Multi-region tracking and v2 producer activation remain gated.
+**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Electron in-process bridge can relay canonical v1 and v2 (§10.11, §10.13). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core emits v1 by default. Only the explicitly selected experimental Windows development route emits v2 (§10.15, `TRACKING_SPEC.md` §20.12).
 
 ### 10.1 v1 compatibility
 
@@ -374,7 +374,7 @@ Consumer-first sequence (OD-D2): this shared protocol unit first, then the stand
 
 ### 10.10 Activation restrictions
 
-The v2 contract is dormant. It does not by itself enable multi-region tracking, Pose inference, camera use, v2 emission, or body rendering. The Web Preview primitive avatar can map accepted v2 observations (F1, `MOTION_MAPPING.md` §8), but no production path emits v2, so no body moves outside tests. Each activation level (native multi-region execution, public v2 emission, renderer-visible body, release) has separate gates owned by the project owner. All of them remain blocked. Nothing in this package selects or enables v2 at runtime.
+The v2 contract does not by itself enable multi-region tracking, Pose inference, camera use, v2 emission, or body rendering, and nothing in this package selects v2 at runtime. The experimental Windows development route (`TRACKING_SPEC.md` §20.12) is the only producer that emits v2, and the Web Preview primitive avatar maps its accepted observations (F1, `MOTION_MAPPING.md` §8). Stable release activation, other platforms, and formal platform qualification remain gated by the project owner.
 
 ### 10.11 Standalone bridge transport (P2)
 
@@ -608,11 +608,11 @@ The Face path receives the existing Face fields with their actual schema version
 
 **Deterministic evidence.** On Node.js 24.22.3, `tools/check-web-preview-motionframe-v2-acceptance.mjs` passed 34 cases against the production acceptance, freshness, connection, and hook code with an injected clock and fake WebSockets. Phase D-R1 S1–S14 passed, including the inclusive deadline, S9's deadline of 1314.2 ms and S10's deadline of 380 ms. N18 rejected both ASCII and multibyte input at 2049 bytes before `JSON.parse` and the checker accepted schema-valid 2048-byte input. The checker also covered both version-mix directions, the accepted-frame metrics, sticky failure, and retired socket and timer isolation.
 
-**Gates.** P4 and F1 are dormant consumer support (AL-0). AG-P requires integration and verification of P1 through P4 on `main`. AG-Priv is satisfied by P2-O and P3-O. AG-Priv-M remains unqualified and AL-1 through AL-4 remain blocked. AG-F (F1 green, GLB unchanged) needs the project owner's acceptance of the F1 evidence. Renderer-visible body (AL-3) also needs AL-1 and AL-2. The 400 ms observation freshness contract is unchanged, and no physical end-to-end latency guarantee or #626 (AG-G) qualification is claimed.
+**Gates.** P4 and F1 are dormant consumer support (AL-0). AG-P requires integration and verification of P1 through P4 on `main`. AG-Priv is satisfied by P2-O and P3-O. AG-Priv-M remains unqualified, and AL-1 through AL-4 remain blocked for stable release. The experimental Windows development route (`TRACKING_SPEC.md` §20.12) is separate from these levels. AG-F (F1 green, GLB unchanged) needs the project owner's acceptance of the F1 evidence. Renderer-visible body (AL-3) also needs AL-1 and AL-2. The 400 ms observation freshness contract is unchanged, and no physical end-to-end latency guarantee or #626 (AG-G) qualification is claimed.
 
-### 10.15 Native Core v2 output (E7a, dormant)
+### 10.15 Native Core v2 output (E7a)
 
-`writeMotionFrameV2Json` (`motion_frame_writer.{h,cpp}`) writes the v1 fields with the same code as `writeMotionFrameJson`, then `upperBody`. The v1 output bytes are unchanged. The multi-region coordinator selects the version from `MultiRegionCoordinatorOptions::outputVersion`, which defaults to v1 and is read once per run. Only the test-only coordinator smoke selects v2. The production tracker has no option for it, and multi-region execution itself stays blocked (AL-0).
+`writeMotionFrameV2Json` (`motion_frame_writer.{h,cpp}`) writes the v1 fields with the same code as `writeMotionFrameJson`, then `upperBody`. The v1 output bytes are unchanged. The multi-region coordinator selects the version from `MultiRegionCoordinatorOptions::outputVersion`, which defaults to v1 and is read once per run. The production tracker's contained multi-region route selects v2 as a constant, so a session never switches versions. There is no option for it, and the Face-only routes always emit v1.
 
 Each frame maps the existing non-blocking Pose snapshot. The first matching row applies:
 

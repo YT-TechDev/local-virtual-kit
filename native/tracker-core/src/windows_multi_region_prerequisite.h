@@ -24,9 +24,9 @@
 // configuration with recorded evidence: initially Windows 11 25H2 (build
 // 26200) x64 Home / Pro (docs/TRACKING_SPEC.md section 20).
 //
-// The prerequisite is evaluated only for a host that belongs to the compiled
-// qualified-platform set (multiRegionQualificationForHost()); at AL-0 that set
-// is empty, so production never evaluates it and the route stays denied.
+// The prerequisite is evaluated only for a host in a compiled eligibility set
+// (multiRegionQualificationForHost()): Windows is in the experimental set, and
+// the qualified set is empty.
 // A met prerequisite is not containment evidence: Job Object preparation and
 // the exact per-child IsProcessInJob verification are still required.
 
@@ -93,7 +93,7 @@ WindowsPrerequisiteVerdict evaluateWindowsMultiRegionPrerequisite(
 WindowsVersionObservation observeWindowsVersion() noexcept;
 
 // The production prerequisite: evaluate(observe(), build capabilities) == Met.
-// Called only for a host in the compiled qualified-platform set.
+// Called only for a host in a compiled eligibility set.
 bool windowsMultiRegionPrerequisiteMet() noexcept;
 
 #if defined(LVK_HELPER_LIFECYCLE_TEST_SEAM) && defined(_WIN32)

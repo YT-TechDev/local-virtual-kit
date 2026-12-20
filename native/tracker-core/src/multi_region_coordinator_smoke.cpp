@@ -515,14 +515,29 @@ int caseActivation() {
         ContainmentPlatform::MacOS, ContainmentPlatform::Unsupported}) {
     expect(!isMultiRegionQualifiedPlatform(platform),
            "activation: no platform is qualified");
+    expect(isMultiRegionExperimentalPlatform(platform) ==
+               (platform == ContainmentPlatform::Windows),
+           "activation: only Windows is enabled for experimental development");
   }
   const ContainmentQualification host = multiRegionQualificationForHost();
-  expect(!host.platformQualified && !host.platformPrerequisiteMet,
-         "activation: host qualification evidence denies");
+  expect(!host.platformQualified,
+         "activation: host evidence never reports qualification");
+#ifdef _WIN32
+  // Experimental eligibility is separate and keeps the observed prerequisite.
+  const bool prerequisiteMet = windowsMultiRegionPrerequisiteMet();
+  expect(host.platformExperimental &&
+             host.platformPrerequisiteMet == prerequisiteMet,
+         "activation: Windows is experimental and bound to its prerequisite");
+#else
+  const bool prerequisiteMet = false;
+  expect(!host.platformEligible() && !host.platformPrerequisiteMet,
+         "activation: a non-Windows host is not eligible");
+#endif
+  // Default evidence denies on every host.
   const ContainmentDecision decision = establishContainmentDecision(
-      ContainmentStartupRequest::MultiRegion, host);
+      ContainmentStartupRequest::MultiRegion, ContainmentQualification{});
   expect(decision.kind() == ContainmentDecisionKind::Rejected,
-         "activation: the production decision is Rejected");
+         "activation: a request without eligibility is Rejected");
   const auto abort = decision.startupAbort();
   expect(abort && std::string(abort->diagnostic) ==
                       kContainmentStartupAbortDiagnostic &&
@@ -554,19 +569,10 @@ int caseActivation() {
              17000,
 #endif
          "activation: J_lane derives to the adopted platform value");
-  // E6-QW-A: the runtime prerequisite is never evaluated outside the
-  // qualified set. Even where this host meets it (an actual observation),
-  // the AL-0 route evidence above still denies.
-  bool prerequisiteMet = false;
-#ifdef _WIN32
-  prerequisiteMet = windowsMultiRegionPrerequisiteMet();
-#endif
-  expect(!host.platformPrerequisiteMet,
-         "activation: a met host prerequisite never qualifies a host outside "
-         "the compiled set");
   return report(name, std::string("qualified=0 host-prerequisite=") +
                           (prerequisiteMet ? "met" : "not-met") +
-                          " route=denied");
+                          " experimental=" +
+                          (host.platformExperimental ? "1" : "0"));
 }
 
 int caseEeAdmission() {

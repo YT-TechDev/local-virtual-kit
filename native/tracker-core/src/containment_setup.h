@@ -63,18 +63,28 @@ ContainmentPlatform hostContainmentPlatform() noexcept;
 //   platformQualified        the platform is a member of the compiled
 //                            qualified-platform set (Phase D-R2 §3.2; E6-D
 //                            introduces it empty, E6-Q(p) adds p).
+//   platformExperimental     the platform is a member of the compiled
+//                            experimental-development set (section 20.12):
+//                            it may run for local development while it is
+//                            not qualified. It is never qualification.
 //   platformPrerequisiteMet  the platform's runtime prerequisite: Windows 10 /
 //                            Server 2016 or newer (JOB_LIST, Phase C-R2 §3.2);
 //                            on Linux, a libc identity recorded by G-L1
 //                            (C-N02).
 //
-// Both default to false, so a default-constructed value denies. E0d evaluates
-// neither predicate; it never derives qualification from the build target
-// (in particular, __linux__ alone is never qualification). No CLI flag,
+// All default to false, so a default-constructed value denies. A request needs
+// an eligible platform (qualified or experimental) and the prerequisite. E0d
+// evaluates neither predicate; it never derives qualification from the build
+// target (in particular, __linux__ alone is never qualification). No CLI flag,
 // environment variable, file, or download may supply these values.
 struct ContainmentQualification {
   bool platformQualified = false;
   bool platformPrerequisiteMet = false;
+  bool platformExperimental = false;
+
+  bool platformEligible() const noexcept {
+    return platformQualified || platformExperimental;
+  }
 };
 
 enum class ContainmentDecisionKind {
@@ -88,7 +98,7 @@ enum class ContainmentDecisionKind {
 enum class ContainmentRejectionReason {
   None,                    // not rejected
   PlatformUnsupported,     // macOS (OD-15) or an unsupported platform
-  PlatformNotQualified,    // not in the qualified-platform set
+  PlatformNotQualified,    // neither qualified nor experimental
   PrerequisiteNotMet,      // the platform prerequisite is not established
   ContainmentUnavailable,  // no capability, or the Job holder is unavailable
 };

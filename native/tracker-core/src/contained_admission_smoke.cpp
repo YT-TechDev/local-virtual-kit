@@ -325,13 +325,23 @@ int caseGate(const std::string& name) {
     signaled = false;
   } else if (name == "gate-qualified-missing") {
     qualification = {true, true};
+  } else if (name == "gate-experimental-prerequisite-unmet") {
+    qualification = {false, false, true};
+  } else if (name == "gate-experimental-missing" ||
+             name == "gate-experimental-admitted") {
+    qualification = {false, true, true};  // never qualified
   } else {
     qualification = {true, true};  // gate-admitted
   }
   HANDLE event = makeEvent(signaled, SYNCHRONIZE);
   gGateCapability = event;
   std::vector<std::string> values = {"self"};
-  if (name != "gate-qualified-missing") {
+  const bool missing = name == "gate-qualified-missing" ||
+                       name == "gate-experimental-missing";
+  const bool ineligible = name == "gate-unqualified" ||
+                          name == "gate-prerequisite-unmet" ||
+                          name == "gate-experimental-prerequisite-unmet";
+  if (!missing) {
     values.push_back(locatorFor(event));
   }
   values.push_back("--after");
@@ -359,16 +369,15 @@ int caseGate(const std::string& name) {
        " capability-open=" +
        yesNo(gGateHookCalls.load() > 0 ? gGateCapabilityOpenAtHook.load()
                                        : handleOpen(event)));
-  if (name == "gate-unqualified" || name == "gate-prerequisite-unmet") {
+  if (ineligible) {
     expect(!gate.decision && gate.admission == ContainedAdmissionVerdict::NotExamined,
-           "AL-0 first: rejected before admission is examined");
+           "eligibility first: rejected before admission is examined");
     expect(established && established->kind() == ContainmentDecisionKind::Rejected,
            "E0d decided Rejected");
     expect(!holder.ready, "no inner Job");
     expect(locatorKept && handleOpen(event) && gGateHookCalls.load() == 0,
            "the capability is never touched");
-  } else if (name == "gate-qualified-unsignaled" ||
-             name == "gate-qualified-missing") {
+  } else if (name == "gate-qualified-unsignaled" || missing) {
     expect(!gate.decision, "denied");
     expect(gate.admission == (signaled ? ContainedAdmissionVerdict::LocatorMissing
                                        : ContainedAdmissionVerdict::Unsignaled),
@@ -388,8 +397,7 @@ int caseGate(const std::string& name) {
                !gGateCapabilityOpenAtHook.load(),
            "the locator is removed and the capability closed before E0d");
   }
-  if (name == "gate-unqualified" || name == "gate-prerequisite-unmet" ||
-      name == "gate-qualified-missing") {
+  if (ineligible || missing) {
     CloseHandle(event);  // never consumed: still this case's own handle
   }
   return gFailures == 0 ? 0 : 1;

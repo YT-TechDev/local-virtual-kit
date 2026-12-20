@@ -4,8 +4,8 @@ import { dirname, join, resolve } from 'node:path'
 import nodeProcess from 'node:process'
 import { createInterface, type Interface as RlInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
-// E6-QW-B3: type-only. The contained route's module is never bundled into the
-// production main process at AL-0; a launcher is injected only by its tests.
+// E6-QW-B3: type-only. The launcher is injected: by index.ts for the opted-in
+// upper-body development route, or by the tests of the contained route.
 import type {
   ContainedAdmissionStage,
   ContainedTrackerLauncher,
@@ -28,6 +28,11 @@ import {
   publishMotionFrameLine
 } from './motionBridgeServer'
 import { createTrackerStdoutReader, type TrackerStdoutReader } from './trackerStdoutFramer'
+import {
+  resolveUpperBodyDevelopmentRoute,
+  UPPER_BODY_ADAPTER_ERROR,
+  UPPER_BODY_STARTUP_EXIT_HINT
+} from './upperBodyDevelopmentRoute'
 
 const PREVIEW_DUMMY_URL = 'http://localhost:5173/?source=dummy'
 const PREVIEW_NATIVE_URL = 'http://localhost:5173/?source=native'
@@ -44,7 +49,7 @@ const PREVIOUS_TRACKER_UNRESOLVED_ERROR =
   'The previous native tracker has not confirmed its exit yet. Stop the pipeline if it is still active, wait for the tracker to exit, then start again.'
 const TRACKER_EXIT_UNCONFIRMED_MESSAGE =
   'Native MotionFrame pipeline stopped, but the native tracker has not confirmed its exit yet. A new start waits for that exit.'
-// E6-QW-B3 (AL-0): fixed texts of the dormant contained tracker route. The
+// E6-QW-B3: fixed texts of the contained tracker route. The
 // only interpolated value is a fixed admission stage label.
 const CONTAINED_ROUTE_UNAVAILABLE_ERROR =
   'The contained native tracker route is not available in this build.'
@@ -359,7 +364,7 @@ function isLvkRepoRoot(candidatePath: string): boolean {
   }
 }
 
-function findRepoRoot(): string {
+export function findRepoRoot(): string {
   let current = resolve(__dirname)
 
   for (let depth = 0; depth < 8; depth += 1) {
@@ -570,16 +575,26 @@ export class NativePipelineManager {
   // current pipeline lifetime. Reset on every new pipeline start; never
   // persisted, never containing raw stderr outside the fixed matched forms.
   private helperSessionDiagnostics: string[] = []
-  // E6-QW-B3 (AL-0): the launcher of the dormant contained tracker route.
-  // index.ts passes none, so production has no contained route.
+  // E6-QW-B3: the launcher of the contained tracker route. index.ts passes
+  // one only for the opted-in upper-body development route.
   private readonly containedTrackerLauncher: ContainedTrackerLauncher | null
+  // Explicit local development opt-in (upperBodyDevelopmentRoute.ts): the
+  // mediapipe-face-landmarker backend then runs Face + Pose through the
+  // contained route only, never through spawn().
+  private readonly upperBodyDevelopmentRoute: boolean
   // E6-QW-B3-R1: retires the current contained run's output with the run, so
   // its bounded adapter buffers drain and discard instead of holding the
   // tracker's writes.
   private retireContainedOutput: (() => void) | null = null
 
-  constructor(options: { containedTrackerLauncher?: ContainedTrackerLauncher } = {}) {
+  constructor(
+    options: {
+      containedTrackerLauncher?: ContainedTrackerLauncher | null
+      upperBodyDevelopmentRoute?: boolean
+    } = {}
+  ) {
     this.containedTrackerLauncher = options.containedTrackerLauncher ?? null
+    this.upperBodyDevelopmentRoute = options.upperBodyDevelopmentRoute === true
   }
 
   getStatus(): LvkRuntimeStatus {
@@ -779,6 +794,46 @@ export class NativePipelineManager {
       return this.getStatus()
     }
 
+    if (this.upperBodyDevelopmentRoute && trackingBackend === 'mediapipe-face-landmarker') {
+      const route = resolveUpperBodyDevelopmentRoute(
+        nodeProcess.env,
+        repoRoot,
+        trackerExecutablePath
+      )
+      const routeStatus: Partial<LvkRuntimeStatus> = {
+        pipelineTrackingBackend: trackingBackend,
+        pipelineRouteReadiness: 'ready',
+        pipelineCameraSource: cameraSource,
+        pipelineFaceDetector: faceDetector,
+        pipelineCameraIndex: cameraIndex,
+        pipelineCameraFps: cameraFps,
+        pipelineCameraWidth: cameraWidth,
+        pipelineCameraHeight: cameraHeight
+      }
+      if (!route.ok || this.containedTrackerLauncher === null) {
+        this.status = {
+          ...this.status,
+          ...routeStatus,
+          nativeTrackerStatus: 'error',
+          motionBridgeStatus: 'not_started',
+          startupWarning: 'none',
+          ...(route.ok ? { lastError: UPPER_BODY_ADAPTER_ERROR } : route.refusal)
+        }
+        return this.getStatus()
+      }
+      return this.startContainedTracker(
+        {
+          executablePath: trackerExecutablePath,
+          args: [...trackerArgs, ...route.args],
+          cwd: packagedTrackerPath ? dirname(packagedTrackerPath) : repoRoot,
+          ...(trackerEnv ? { env: trackerEnv } : {}),
+          privateAdmission: true
+        },
+        routeStatus,
+        UPPER_BODY_STARTUP_EXIT_HINT
+      )
+    }
+
     const generation = this.beginRun()
     this.isStopping = false
     this.helperSessionDiagnostics = []
@@ -913,12 +968,19 @@ export class NativePipelineManager {
     this.stopBridgeSession(bridgeGeneration)
   }
 
-  // E6-QW-B3 (AL-0): the dormant contained tracker route. It has no IPC,
-  // renderer, preload, settings, or environment entry, and without an
-  // injected launcher (production) it always refuses. A refused contained
-  // launch never falls back to spawn(). Stop, quit, bounded stdout framing,
-  // stderr diagnostics, and bridge retirement are the legacy ones.
-  startContainedTracker(plan: ContainedTrackerLaunchPlan): LvkRuntimeStatus {
+  // E6-QW-B3: the contained tracker route. Its only production caller is
+  // start() for the opted-in upper-body development route; it has no IPC,
+  // renderer, preload, or settings entry of its own, and without an injected
+  // launcher it always refuses. A refused contained launch never falls back
+  // to spawn(). Stop, quit, bounded stdout framing, stderr diagnostics, and
+  // bridge retirement are the legacy ones. `routeStatus` describes the
+  // selected route; `startupExitHint` is the fixed explanation of an exit
+  // before the first MotionFrame.
+  startContainedTracker(
+    plan: ContainedTrackerLaunchPlan,
+    routeStatus: Partial<LvkRuntimeStatus> = {},
+    startupExitHint: string | null = null
+  ): LvkRuntimeStatus {
     if (
       isActiveStatus(this.status.nativeTrackerStatus) ||
       isActiveStatus(this.status.motionBridgeStatus)
@@ -951,6 +1013,7 @@ export class NativePipelineManager {
       }
       this.status = {
         ...this.status,
+        ...routeStatus,
         nativeTrackerStatus: 'error',
         motionBridgeStatus: 'not_started',
         startupWarning: 'none',
@@ -965,6 +1028,7 @@ export class NativePipelineManager {
     this.helperSessionDiagnostics = []
     this.status = {
       ...createInitialStatus(),
+      ...routeStatus,
       nativeTrackerStatus: 'starting',
       motionBridgeStatus: 'starting',
       lastMessage: CONTAINED_STARTING_MESSAGE
@@ -992,7 +1056,7 @@ export class NativePipelineManager {
       this.trackerProcess = trackerProcess
       this.retireContainedOutput = () => trackerProcess.retireOutput()
       this.attachProcessHandlers('tracker', trackerProcess, generation)
-      this.attachContainedTrackerHandlers(trackerProcess)
+      this.attachContainedTrackerHandlers(trackerProcess, startupExitHint)
 
       this.trackerStderrReader = createInterface({
         input: trackerProcess.stderr,
@@ -1105,7 +1169,10 @@ export class NativePipelineManager {
   // The exact tracker's exit is reported before release. It retires the run
   // and its bridge like an unexpected legacy exit, but ownership moves to the
   // unresolved set until the session's confirmed release.
-  private attachContainedTrackerHandlers(trackerProcess: ContainedTrackerProcess): void {
+  private attachContainedTrackerHandlers(
+    trackerProcess: ContainedTrackerProcess,
+    startupExitHint: string | null
+  ): void {
     trackerProcess.on('tracker-exit', (code: number) => {
       if (this.trackerProcess !== trackerProcess) {
         return
@@ -1114,11 +1181,15 @@ export class NativePipelineManager {
       this.unresolvedTrackerProcesses.add(trackerProcess)
       this.clearNoFrameStartupTimer()
       if (!this.isStopping) {
+        const hint =
+          startupExitHint !== null && !this.hasReceivedMotionFrameSinceStart
+            ? startupExitHint
+            : 'check stderr output or rebuild and retry.'
         this.status = {
           ...this.status,
           nativeTrackerStatus: code === 0 ? 'exited' : 'error',
           startupWarning: 'none',
-          lastError: `Native tracker stopped unexpectedly (code ${code}): check stderr output or rebuild and retry.`
+          lastError: `Native tracker stopped unexpectedly (code ${code}): ${hint}`
         }
         this.terminateBridgeAfterTrackerExit()
         this.status = { ...this.status, lastMessage: CONTAINED_TRACKER_EXIT_MESSAGE }

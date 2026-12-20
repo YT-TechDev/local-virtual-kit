@@ -91,7 +91,7 @@ struct TrackerOptions {
       lvk::tracker::HelperRuntimeSmokeCase::Normal;
   bool helperRuntimeSmokeCaseSet = false;
   std::string faceCascadePath;
-  // v0.16.0 Phase E / E6-D (dormant, AL-0): the development-only multi-region
+  // v0.16.0 Phase E / E6-D: the development-only multi-region
   // request and its private Pose route values. Recognized only when
   // --dev-multi-region is present on the command line; every other parse is
   // unchanged. Undocumented in --help (flag-off output stays identical).
@@ -1023,9 +1023,9 @@ void paceNextFrame(std::chrono::steady_clock::time_point &nextFrameTime,
 }
 
 // v0.16.0 Phase E / E6-D: contained multi-region execution. Reached only
-// with a Contained decision, which AL-0 never produces (the compiled
-// qualified-platform set is empty). Every requirement is checked before any
-// helper or camera starts.
+// with a Contained decision: an eligible host (Windows, experimental
+// development) that meets the prerequisite and was admitted by its external
+// Job owner. Every requirement is checked before any helper or camera starts.
 int runDevMultiRegion(int argc, char *argv[],
                       const lvk::tracker::ContainmentDecision &decision) {
   TrackerOptions options;
@@ -1092,6 +1092,8 @@ int runDevMultiRegion(int argc, char *argv[],
   run.continuous = options.continuous;
   run.realtime = options.realtime;
   run.stopFlag = &gShouldStop;
+  // This route emits MotionFrame v2 for its whole producer session.
+  run.outputVersion = lvk::tracker::MotionFrameOutputVersion::V2;
   return lvk::tracker::runMultiRegionCoordinator(inputs, run);
 #else
   static_cast<void>(argc);
@@ -1110,13 +1112,13 @@ int main(int argc, char *argv[]) {
   std::signal(SIGTERM, handleStopSignal);
 
   // v0.16.0 Phase E / E6-D activation gate (Phase D-R2 section 3.2, OD-17(b)):
-  // a multi-region request is decided before anything else, from the
-  // compiled qualified-platform set only (no environment, file, or remote
-  // input). At AL-0 the set is empty, so every platform writes the single
-  // fixed diagnostic and exits 1 here: no option is interpreted further, and
-  // no helper, camera, or MotionFrame exists. Without the flag this block is
-  // skipped and the existing startup below is unchanged.
-  // E6-QW-B4: for a qualified host only, the private admission capability of
+  // a multi-region request is decided before anything else, from the compiled
+  // eligibility sets and the OS prerequisite only (no environment, file, or
+  // remote input). A refused request writes the single fixed diagnostic and
+  // exits 1 here: no option is interpreted further, and no helper, camera, or
+  // MotionFrame exists. Without the flag this block is skipped and the
+  // existing startup below is unchanged.
+  // E6-QW-B4: for an eligible host only, the private admission capability of
   // the external owner is a third mandatory condition, consumed (and its
   // locator removed) before E0d prepares the inner Job
   // (contained_tracker_admission.h).

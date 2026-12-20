@@ -588,14 +588,14 @@ const CASES = [
 // ---------------------------------------------------------------------------
 const MUTATIONS = {
   MR01: {
-    property: "the activation boundary denies (no qualification bypass)",
-    intended: /^activation: host qualification evidence denies/,
+    property: "host evidence never claims qualification (no bypass)",
+    intended: /^activation: host evidence never reports qualification/,
     runtime: ["activation"],
     edits: [
       {
         file: C,
         // E6-QW-A: the prerequisite is the qualified-set-gated predicate.
-        find: "  qualification.platformPrerequisiteMet =\n      qualification.platformQualified && hostRuntimePrerequisiteMet(host);\n",
+        find: "  qualification.platformPrerequisiteMet =\n      qualification.platformEligible() && hostRuntimePrerequisiteMet(host);\n",
         replace:
           "  qualification.platformPrerequisiteMet = true;\n  qualification.platformQualified = true;\n",
       },

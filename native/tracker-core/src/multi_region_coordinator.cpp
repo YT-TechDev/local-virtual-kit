@@ -39,10 +39,19 @@ bool isMultiRegionQualifiedPlatform(ContainmentPlatform platform) noexcept {
   return false;
 }
 
+bool isMultiRegionExperimentalPlatform(ContainmentPlatform platform) noexcept {
+  for (const ContainmentPlatform enabled : kMultiRegionExperimentalPlatforms) {
+    if (enabled == platform) {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace {
 
-// E6-QW-A: the runtime prerequisite of a host already in the compiled
-// qualified-platform set. Windows: the RtlGetVersion predicate
+// E6-QW-A: the runtime prerequisite of a host already in a compiled
+// eligibility set. Windows: the RtlGetVersion predicate
 // (windows_multi_region_prerequisite.h). Linux (G-L1 libc identity) and every
 // other platform: not implemented, so denied.
 bool hostRuntimePrerequisiteMet(ContainmentPlatform platform) noexcept {
@@ -63,11 +72,11 @@ ContainmentQualification multiRegionQualificationForHost() noexcept {
   ContainmentQualification qualification;
   const ContainmentPlatform host = hostContainmentPlatform();
   qualification.platformQualified = isMultiRegionQualifiedPlatform(host);
-  // The runtime prerequisite is evaluated only for a host in the compiled
-  // qualified-platform set. At AL-0 the set is empty, so it is never
-  // evaluated and the route stays denied.
+  qualification.platformExperimental = isMultiRegionExperimentalPlatform(host);
+  // The runtime prerequisite is evaluated only for a host in a compiled
+  // eligibility set; every other host stays denied.
   qualification.platformPrerequisiteMet =
-      qualification.platformQualified && hostRuntimePrerequisiteMet(host);
+      qualification.platformEligible() && hostRuntimePrerequisiteMet(host);
   return qualification;
 }
 

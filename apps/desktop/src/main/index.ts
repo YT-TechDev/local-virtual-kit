@@ -1,7 +1,17 @@
 import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
-import { NativePipelineManager, queryNativeRuntimeCapabilities } from './nativePipeline'
+import {
+  loadWindowsJobOwnerBinding,
+  resolveDevelopmentWindowsJobOwnerPath,
+  WindowsContainedTrackerLauncher
+} from './containedTrackerSession'
+import {
+  findRepoRoot,
+  NativePipelineManager,
+  queryNativeRuntimeCapabilities
+} from './nativePipeline'
 import { loadRuntimeSettings, saveRuntimeSettings } from './runtimeSettingsConfig'
+import { isUpperBodyDevelopmentOptIn } from './upperBodyDevelopmentRoute'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 import {
@@ -12,7 +22,21 @@ import {
   type NativePipelineTrackingBackend
 } from '../preload/api'
 
-const nativePipeline = new NativePipelineManager()
+// Without the explicit local opt-in of an unpackaged build, no adapter is
+// loaded and every start keeps its existing Face-only route. With it and no
+// usable adapter, the upper-body route refuses; it never falls back.
+function createNativePipeline(): NativePipelineManager {
+  if (!isUpperBodyDevelopmentOptIn(process.env, app.isPackaged)) {
+    return new NativePipelineManager()
+  }
+  const binding = loadWindowsJobOwnerBinding(resolveDevelopmentWindowsJobOwnerPath(findRepoRoot()))
+  return new NativePipelineManager({
+    containedTrackerLauncher: binding ? new WindowsContainedTrackerLauncher(binding) : null,
+    upperBodyDevelopmentRoute: true
+  })
+}
+
+const nativePipeline = createNativePipeline()
 
 const allowedPreviewUrls = new Set([
   'http://localhost:5173/?source=dummy',

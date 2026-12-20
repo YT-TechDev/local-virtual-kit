@@ -10,7 +10,8 @@
 //
 // Groups:
 //   S  static: the locator and capability stay inside the adapter and Native
-//      Core; no renderer, preload, IPC, settings, or production caller.
+//      Core; no renderer, preload, IPC, or settings caller, and one opt-in
+//      production caller (the upper-body development route).
 //   N  Native Core in-process cases (lvk-contained-admission-smoke --case).
 //   O  (E6-QW-B5) the ambient owner: the production adapter in this process
 //      follows the observed host policy. When the ambient Job is unsupported
@@ -29,9 +30,10 @@
 //      exactly {tracker, its console host, helper, probe}, no default
 //      terminal (OpenConsole.exe / WindowsTerminal.exe) is started, and an
 //      owner terminated during admission leaves none of them behind.
-//   P  production lvk-tracker-core: AL-0 rejection is byte-for-byte the
-//      same with and without the capability; CLI text and environment values
-//      alone never admit.
+//   P  production lvk-tracker-core: with the capability, an ineligible
+//      host keeps the fixed rejection and an eligible one (Windows client
+//      build 26200 or later, experimental development) passes the gate; CLI
+//      text and environment values alone never admit.
 //   B  NativePipelineManager and ContainedTrackerProcess as built by
 //      electron-vite: admitted run, refused admission retained until
 //      confirmed, restart fencing, stale generations.
@@ -39,10 +41,9 @@
 // The Electron main-process owner cases (W) run when an Electron executable
 // is available (--electron, or the desktop workspace's electron package).
 //
-// Positive admission uses only the qualification target's named
-// qualification evidence (a compile-time test seam): the compiled
-// qualified-platform set stays empty and production lvk-tracker-core always
-// rejects at AL-0. A laboratory Host Job is controlled-fixture evidence, not
+// Groups A, W, and B use only the qualification target's named qualification
+// evidence (a compile-time test seam). The compiled qualified-platform set
+// stays empty: experimental eligibility is not qualification. A laboratory Host Job is controlled-fixture evidence, not
 // an ambient or qualified profile, and this host's build is not Windows 11
 // 25H2 (26200) client evidence.
 //
@@ -352,7 +353,7 @@ const groupS = async () => {
 
   await runCase(
     "S",
-    "S02 no renderer, preload, IPC, or production caller requests admission",
+    "S02 only the opted-in development route requests admission",
     () => {
       const offenders = [];
       for (const file of listFiles(join(desktopDir, "src"))) {
@@ -361,17 +362,29 @@ const groupS = async () => {
         if (rel === "apps/desktop/src/main/containedTrackerSession.ts")
           continue;
         const text = readFileSync(file, "utf8");
-        if (/privateAdmission|admission\s*:\s*true/.test(text)) {
+        const uses =
+          text.match(/privateAdmission|admission\s*:\s*true/g)?.length ?? 0;
+        // One plan, built only under the route's opt-in.
+        const allowed =
+          rel === "apps/desktop/src/main/nativePipeline.ts" &&
+          /if \(this\.upperBodyDevelopmentRoute && trackingBackend === 'mediapipe-face-landmarker'\) \{/.test(
+            text,
+          )
+            ? 1
+            : 0;
+        if (uses !== allowed) {
           offenders.push(rel);
         }
       }
       const index = readFileSync(join(mainSourceDir, "index.ts"), "utf8");
       assert(
-        !/WindowsContainedTrackerLauncher|containedTrackerSession/.test(index),
-        "index.ts constructs no launcher",
+        /if \(!isUpperBodyDevelopmentOptIn\(process\.env, app\.isPackaged\)\) \{\s*return new NativePipelineManager\(\)\s*\}/.test(
+          index,
+        ) && index.split("new WindowsContainedTrackerLauncher(").length === 2,
+        "index.ts constructs the launcher only after the opt-in",
       );
       assert(offenders.length === 0, `offending-files=${offenders.length}`);
-      return "containedTrackerSession.ts only";
+      return "one opt-in caller in nativePipeline.ts";
     },
   );
 
@@ -419,6 +432,9 @@ const NATIVE_CASES = [
   "gate-qualified-missing",
   "gate-qualified-unsignaled",
   "gate-admitted",
+  "gate-experimental-prerequisite-unmet",
+  "gate-experimental-missing",
+  "gate-experimental-admitted",
 ];
 
 const groupN = async () => {
@@ -1080,6 +1096,18 @@ const groupW = async (seam) => {
 
 // ---- group P: production tracker -----------------------------------------------
 
+// Hand-written from the Windows client policy, independently of Native Core.
+const EXPERIMENTAL_HOST = (() => {
+  const [major, minor, build] = os.release().split(".").map(Number);
+  return (
+    process.arch === "x64" &&
+    major === 10 &&
+    minor === 0 &&
+    build >= 26200 &&
+    !/server/i.test(os.version())
+  );
+})();
+
 const groupP = async (seam) => {
   const direct = (args, env) =>
     spawnSync(TRACKER, args, {
@@ -1089,7 +1117,7 @@ const groupP = async (seam) => {
       encoding: "buffer",
     });
   let baseline = null;
-  await runCase("P", "P01 production AL-0 baseline (direct)", () => {
+  await runCase("P", "P01 production rejection baseline (direct)", () => {
     baseline = direct(["--dev-multi-region"]);
     assert(baseline.status === 1, `exit ${baseline.status}`);
     assert(baseline.stdout.length === 0, "no stdout");
@@ -1103,7 +1131,7 @@ const groupP = async (seam) => {
 
   await runCase(
     "P",
-    "P02 AL-0 is byte-for-byte unchanged with an admitted capability",
+    "P02 an admitted capability passes the gate only on an eligible host",
     async () => {
       const { admission, ev } = openSession(seam, {
         file: TRACKER,
@@ -1122,13 +1150,23 @@ const groupP = async (seam) => {
         confirm.released && confirm.exitCode === 1,
         `exit ${confirm.exitCode}`,
       );
-      assert(
-        Buffer.compare(ev.errBytes(), baseline.stderr) === 0,
-        "stderr bytes equal the baseline",
-      );
       assert(ev.out() === "", "no stdout");
       assert(before.admissionHandleCount === 2, "the capability was inherited");
-      return "stderr identical to the direct baseline; exit 1; capability never examined";
+      const after = ev.errBytes();
+      if (EXPERIMENTAL_HOST) {
+        // Past the gate: the incomplete request is refused by the route's own
+        // option check, before any helper or camera.
+        assert(
+          /^--dev-multi-region requires /.test(after.toString("utf8")),
+          "the route's own refusal, not the gate's",
+        );
+        return "eligible host: gate passed; incomplete route refused; exit 1";
+      }
+      assert(
+        Buffer.compare(after, baseline.stderr) === 0,
+        "stderr bytes equal the baseline",
+      );
+      return "ineligible host: stderr identical to the direct baseline; exit 1";
     },
   );
 
@@ -1146,7 +1184,7 @@ const groupP = async (seam) => {
         assert(
           forged.status === 1 &&
             Buffer.compare(forged.stderr, baseline.stderr) === 0,
-          "AL-0 production: unchanged",
+          "production: the fixed rejection",
         );
       }
       for (const env of [

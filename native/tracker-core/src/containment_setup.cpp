@@ -78,7 +78,7 @@ ContainmentDecision selectContainment(
     return ContainmentDecisionFactory::rejected(
         ContainmentRejectionReason::PlatformUnsupported);
   }
-  if (!qualification.platformQualified) {
+  if (!qualification.platformEligible()) {
     return ContainmentDecisionFactory::rejected(
         ContainmentRejectionReason::PlatformNotQualified);
   }
@@ -118,6 +118,8 @@ bool sameRequest(const ContainmentDecisionLatch& latch,
   return latch.request == request && latch.platform == platform &&
          latch.qualification.platformQualified ==
              qualification.platformQualified &&
+         latch.qualification.platformExperimental ==
+             qualification.platformExperimental &&
          latch.qualification.platformPrerequisiteMet ==
              qualification.platformPrerequisiteMet;
 }

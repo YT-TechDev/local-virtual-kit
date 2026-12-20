@@ -271,9 +271,10 @@ MultiRegionStartupGate establishAdmittedMultiRegionDecision(
     const ContainmentQualification& qualification,
     std::vector<char*>& arguments) {
   MultiRegionStartupGate gate;
-  // 1. AL-0 first: both qualification conditions are mandatory and decided by
-  //    E0d before any admission evidence is examined.
-  if (!qualification.platformQualified ||
+  // 1. Eligibility first: an eligible platform (qualified or experimental) and
+  //    its prerequisite are mandatory and decided by E0d before any admission
+  //    evidence is examined.
+  if (!qualification.platformEligible() ||
       !qualification.platformPrerequisiteMet) {
     const ContainmentDecision rejected = establishContainmentDecision(
         ContainmentStartupRequest::MultiRegion, qualification);
