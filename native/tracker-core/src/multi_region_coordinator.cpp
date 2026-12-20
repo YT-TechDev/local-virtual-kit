@@ -3,7 +3,6 @@
 #include "containment_integrity.h"
 #include "helper_process_cleanup_registry.h"
 #include "mediapipe_helper_route_config.h"
-#include "motion_frame_writer.h"
 #include "pose_lane_worker.h"
 #include "windows_multi_region_prerequisite.h"
 
@@ -123,6 +122,75 @@ std::int64_t multiRegionShutdownBudgetMs() noexcept {
 #else
   return jointBudgetMs(kPosixBudget);
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// E7a public upper-body mapping (Phase D-R2 section 6.2).
+
+std::optional<PublicUpperBody> PublicUpperBodyMapper::map(
+    const std::optional<UpperBodyConsumption>& snapshot,
+    LaneTerminalOutcome terminal,
+    std::uint32_t currentLaneGeneration) noexcept {
+  const auto stateOnly = [](PublicUpperBodyState state) {
+    PublicUpperBody region;
+    region.state = state;
+    return region;
+  };
+  if (terminal == LaneTerminalOutcome::ContainmentIntegrityFailure) {
+    return std::nullopt;  // R-1, R-4
+  }
+  if (terminal == LaneTerminalOutcome::OrdinaryFailure) {
+    return stateOnly(PublicUpperBodyState::Failed);  // R-2, R-5: sticky latch
+  }
+  if (!snapshot) {
+    return stateOnly(PublicUpperBodyState::Unobserved);  // R-3
+  }
+  switch (snapshot->availability) {
+    case RegionAvailability::Failed:
+      return stateOnly(PublicUpperBodyState::Failed);  // R-6
+    case RegionAvailability::Unavailable:
+    case RegionAvailability::Stopped:
+      return stateOnly(PublicUpperBodyState::Unavailable);  // R-7, R-8
+    case RegionAvailability::Available:
+      break;
+  }
+  // R-9 to R-12: no current, well-formed observation of this lane generation
+  // within min(E, 400 ms). E is already part of the freshness axis.
+  const std::optional<UpperBodyObservation>& record = snapshot->record;
+  if (!record || record->laneGeneration != currentLaneGeneration ||
+      (snapshot->freshness != RegionFreshness::Fresh &&
+       snapshot->freshness != RegionFreshness::Retained) ||
+      snapshot->ageNs > kPublicMaxObservationAgeNs ||
+      !isWellFormedUpperBodyContent(*record)) {
+    return stateOnly(PublicUpperBodyState::Unobserved);
+  }
+  // The slot accepts strictly increasing capture sequences only, so an older
+  // record cannot follow a newer one; if one did, it must not take a new id.
+  if (lastObservationId_ != 0 &&
+      record->captureSequence < lastCaptureSequence_) {
+    return stateOnly(PublicUpperBodyState::Unobserved);
+  }
+  if (lastObservationId_ == 0 ||
+      record->captureSequence != lastCaptureSequence_) {
+    ++lastObservationId_;
+    lastCaptureSequence_ = record->captureSequence;
+  }
+  // R-13.
+  PublicUpperBody region;
+  region.state = record->detection == RegionDetection::Observed
+                     ? PublicUpperBodyState::Observed
+                 : record->detection == RegionDetection::PartialObserved
+                     ? PublicUpperBodyState::Partial
+                     : PublicUpperBodyState::NoDetection;
+  region.observationId = lastObservationId_;
+  region.ageMs = static_cast<int>(snapshot->ageNs / 1000000u);
+  static_assert(kPublicUpperBodyPartCount == kUpperBodyPartCount);
+  for (std::size_t i = 0; i < kUpperBodyPartCount; ++i) {
+    if (const std::optional<UnitDirection3>& part = record->parts[i]) {
+      region.parts[i] = Vector3{part->x, part->y, part->z};
+    }
+  }
+  return region;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +367,7 @@ class Coordinator {
  public:
   Coordinator(const MultiRegionCoordinatorInputs& in,
               const MultiRegionCoordinatorOptions& options)
-      : in_(in), options_(options) {}
+      : in_(in), options_(options), outputVersion_(options.outputVersion) {}
 
   int run();
 
@@ -313,6 +381,9 @@ class Coordinator {
 
   const MultiRegionCoordinatorInputs& in_;
   const MultiRegionCoordinatorOptions& options_;
+  // One schema version per producer session.
+  const MotionFrameOutputVersion outputVersion_;
+  PublicUpperBodyMapper publicUpperBody_;
   // Exactly one Pose worker (E5-R1). Destroyed only after a confirmed join.
   std::unique_ptr<PoseLaneWorker> pose_;
   bool poseThreadStarted_ = false;
@@ -329,6 +400,7 @@ bool Coordinator::admitFrame(const TrackingSample& sample,
     return false;
   }
   LVK_MR_HIT(Point::WriteAfterP1, frameIndex);
+  PublicUpperBody upperBody;  // Unavailable while no Pose lane exists.
   if (pose_) {
     // LP-PUB: a non-blocking private snapshot (v1 does not serialize it).
     const std::optional<UpperBodyConsumption> snapshot = pose_->trySnapshot();
@@ -341,10 +413,22 @@ bool Coordinator::admitFrame(const TrackingSample& sample,
       LVK_MR_COUNT(framesSuppressedSnapshot);  // R-1 / R-4
       return false;
     }
+    if (outputVersion_ == MotionFrameOutputVersion::V2) {
+      const std::optional<PublicUpperBody> mapped = publicUpperBody_.map(
+          snapshot, terminal, PoseLaneWorker::kLaneGeneration);
+      if (!mapped) {
+        return false;  // integrity only, already suppressed above
+      }
+      upperBody = *mapped;
+    }
   }
   LVK_MR_HIT(Point::WriteAfterSnapshot, frameIndex);
   std::ostringstream serialized;
-  writeMotionFrameJson(serialized, sample);
+  if (outputVersion_ == MotionFrameOutputVersion::V2) {
+    writeMotionFrameV2Json(serialized, sample, upperBody);
+  } else {
+    writeMotionFrameJson(serialized, sample);
+  }
   const std::string line = serialized.str();
   LVK_MR_HIT(Point::WriteAfterSerialize, frameIndex);
   if (loadProcessIntegrity() == ProcessIntegrity::Compromised) {  // LP-INT

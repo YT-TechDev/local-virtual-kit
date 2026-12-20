@@ -1216,7 +1216,9 @@ function runStatic(root) {
       count(run, "PoseLaneWorker::create(") === 1,
   );
 
-  // MS02: the LP-INT write cycle (Phase D-R2 section 4.4).
+  // MS02: the LP-INT write cycle (Phase D-R2 section 4.4). E7a: either
+  // schema version is serialized from the one non-blocking snapshot, between
+  // the two integrity checks; the coordinator never builds JSON itself.
   const admit = functionBody(
     coordinator,
     "bool Coordinator::admitFrame(const TrackingSample& sample,",
@@ -1228,16 +1230,18 @@ function runStatic(root) {
       ordered(admit, [
         "loadProcessIntegrity() == ProcessIntegrity::Compromised",
         "trySnapshot()",
+        "publicUpperBody_.map(",
+        "writeMotionFrameV2Json(serialized, sample, upperBody)",
         "writeMotionFrameJson(serialized, sample)",
         "loadProcessIntegrity() == ProcessIntegrity::Compromised",
         "in_.out->write(",
         "in_.out->flush()",
       ]) &&
       count(admit, "loadProcessIntegrity()") === 2 &&
+      count(coordinator, "trySnapshot()") === 1 &&
       count(coordinator, "writeMotionFrameJson(") === 1 &&
-      !/upperBody|schemaVersion|MotionFrameV2|writeMotionFrameV2/.test(
-        coordinator,
-      ),
+      count(coordinator, "writeMotionFrameV2Json(") === 1 &&
+      !/"upperBody|schemaVersion/.test(coordinator),
   );
 
   // MS03: shutdown C0-C4 with one absolute deadline (never reset); the join

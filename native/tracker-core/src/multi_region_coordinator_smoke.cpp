@@ -20,6 +20,8 @@
 //
 // Output (stdout, unbuffered, written before any fast exit):
 //   [mr-event] <point> <frameIndex>
+//   [mr-v2] <label> <frame>   (E7a v2 cases only: one MotionFrame v2 line,
+//                             parsed by tools/check-native-motion-frame-v2.mjs)
 //   [mr-coordinator] case=<name> ok checks=<n> <key>=<value> ...
 // Failed assertions: "[mr-coordinator-smoke] FAILED: <label>" on stderr.
 // Exit 0 (pass), 1 (failed assertion, or the coordinator's own exit 1 where
@@ -34,6 +36,7 @@
 #include "helper_process_cleanup_registry.h"
 #include "helper_process_session.h"
 #include "mediapipe_helper_route_config.h"
+#include "motion_frame_writer.h"
 #include "multi_region_coordinator.h"
 #include "pose_lane_worker.h"
 #include "region_fusion.h"
@@ -47,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1017,6 +1021,12 @@ struct CaseControl {
 };
 CaseControl gControl;
 
+// E7a: the schema version of this case's producer session, and the live
+// options object (a case changes it mid-run to prove the version is fixed).
+MotionFrameOutputVersion gOutputVersion = MotionFrameOutputVersion::V1;
+MultiRegionCoordinatorOptions* gRunOptions = nullptr;
+long long gFlipVersionAtFrame = -1;
+
 std::int64_t controlledClock(void*) noexcept {
   return steadyClockNanoseconds(Clock::now()) +
          gControl.clockOffsetNs.load(std::memory_order_acquire);
@@ -1050,6 +1060,10 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
   if (gControl.exhaustBudgetAt && point == *gControl.exhaustBudgetAt) {
     gControl.exhaustBudgetAt.reset();
     exhaustBudget();
+  }
+  if (point == seam::Point::IterationBoundary && gFlipVersionAtFrame >= 0 &&
+      context.frameIndex == gFlipVersionAtFrame) {
+    gRunOptions->outputVersion = MotionFrameOutputVersion::V1;
   }
   if (point == seam::Point::IterationBoundary && gControl.stopAtFrame >= 0 &&
       context.frameIndex >= gControl.stopAtFrame &&
@@ -1172,8 +1186,10 @@ class SessionFace final : public TrackingBackend {
       if (took > maxTrack) maxTrack = took;
       if (out.ok) {
         ++faceOk;
-        sample.status = TrackingStatus::Tracking;
-        sample.confidence = 1.0;
+        if (loseFromFrame < 0 || index < loseFromFrame) {
+          sample.status = TrackingStatus::Tracking;
+          sample.confidence = 1.0;
+        }
       }
     }
     return sample;
@@ -1186,6 +1202,7 @@ class SessionFace final : public TrackingBackend {
   int stops = 0;
   long long faceOk = 0;
   Clock::duration maxTrack{};
+  long long loseFromFrame = -1;  // E7a: report Face Lost from this frame on
   long long replaceAtFrame = -1;
   bool replacementUnverified = false;
   // E6-D-R1: the replacement uses this config (e.g. a child without READY)
@@ -1311,6 +1328,8 @@ RunResult runCoordinator(const RunSetup& setup, SessionFace& face,
   MultiRegionCoordinatorOptions options;
   options.frameCount = setup.frames;
   options.stopFlag = &gControl.stop;
+  options.outputVersion = gOutputVersion;
+  gRunOptions = &options;
   seam::install(&onPoint, nullptr, &controlledClock, nullptr,
                 &onWorkerCreated);
   if (setup.poseUnverified) {
@@ -1319,7 +1338,13 @@ RunResult runCoordinator(const RunSetup& setup, SessionFace& face,
   }
   RunResult result;
   result.status = runMultiRegionCoordinator(inputs, options);
+  gRunOptions = nullptr;
   result.lines = splitLines(out.str());
+  if (gOutputVersion == MotionFrameOutputVersion::V2) {
+    for (const std::string& line : result.lines) {
+      rawOut("[mr-v2] frame " + line + "\n");
+    }
+  }
   result.err = err.str();
   return result;
 }
@@ -1475,8 +1500,7 @@ int casePoseOrdinaryFailure() {
 
 // Test 52 (Pose path): unverified membership + unresolved release on the Pose
 // launch.
-int casePoseCompromise() {
-  const char* name = "pose-compromise";
+int casePoseCompromise(const char* name) {
   if (!setupIntegrated(name)) return notApplicable(name);
   SessionFace face(containedFaceConfig());
   SyntheticCapture capture;
@@ -2280,6 +2304,324 @@ int caseT0(const char* name, EndKind kind) {
   return report(name, "returned");
 }
 
+// ---------------------------------------------------------------------------
+// E7a: MotionFrame v2 output (dormant; selected here only).
+
+std::string motionFrameText(const TrackingSample& sample,
+                            const PublicUpperBody* upperBody) {
+  std::ostringstream out;
+  if (upperBody != nullptr) {
+    writeMotionFrameV2Json(out, sample, *upperBody);
+  } else {
+    writeMotionFrameJson(out, sample);
+  }
+  return out.str();
+}
+
+TrackingSample sampleFace(TrackingStatus status) {
+  return TrackingSample{1234, status,          0.5, {0.25, -0.5, 1.0},
+                        {0.1, -0.2, 0.3},      1.0, 0.75,
+                        {-0.125, 0.0625},      0.4, 0.6};
+}
+
+// The public mapping over real E3 slot snapshots at explicit times, and the
+// v2 writer. The checker parses every emitted line with the shared public
+// parser and compares its state with the label.
+int caseV2Mapping() {
+  const char* name = "v2-mapping";
+  using State = PublicUpperBodyState;
+  constexpr std::uint32_t kLane = PoseLaneWorker::kLaneGeneration;
+  constexpr std::int64_t kMs = 1000000;
+  constexpr std::int64_t kRead = 5000 * kMs;
+  UpperBodyRegionCounters counters;
+
+  const auto emit = [](const char* label, const PublicUpperBody& region,
+                       TrackingStatus face) {
+    rawOut(std::string("[mr-v2] ") + label + " " +
+           motionFrameText(sampleFace(face), &region));
+  };
+  const auto check = [&](const std::string& what,
+                         const std::optional<PublicUpperBody>& got,
+                         State state, const char* label, std::uint64_t id = 0,
+                         int ageMs = 0) {
+    expect(got.has_value() && got->state == state &&
+               got->observationId == id && got->ageMs == ageMs,
+           "v2-mapping: " + what);
+    if (got) emit(label, *got, TrackingStatus::Tracking);
+    return got;
+  };
+  const auto observation = [&](std::uint64_t sequence, std::int64_t readNs,
+                               RegionDetection detection) {
+    UpperBodyObservation o;
+    o.laneGeneration = kLane;
+    o.captureSequence = sequence;
+    o.captureReadDoneNs = readNs;
+    o.completedNs = readNs;
+    o.detection = detection;
+    if (detection != RegionDetection::NoDetection) {
+      o.parts[0] = UnitDirection3{0.6, 0.0, 0.8};
+      o.parts[1] = UnitDirection3{0.0, -1.0, 0.0};
+      o.parts[2] = UnitDirection3{0.0, 0.0, 1.0};
+    }
+    if (detection == RegionDetection::Observed) {
+      o.parts[3] = UnitDirection3{-0.6, -0.8, 0.0};
+      o.parts[4] = UnitDirection3{-1.0, 0.0, 0.0};
+    }
+    return o;
+  };
+
+  UpperBodyObservationSlot slot =
+      *UpperBodyObservationSlot::create(UpperBodySchedulePolicy::nominal(),
+                                        kLane);
+  PublicUpperBodyMapper mapper;
+  const auto at = [&](std::int64_t nowNs) {
+    const UpperBodyConsumption snapshot = slot.consume(nowNs, counters);
+    return mapper.map(snapshot, snapshot.terminalOutcome, kLane);
+  };
+  const auto publish = [&](const UpperBodyObservation& o) {
+    expect(slot.publish(o, o.completedNs, counters) == PublishResult::Replaced,
+           "v2-mapping: fixture record published");
+  };
+
+  // Lane lifecycle before any record.
+  check("NotStarted is unavailable", at(kRead), State::Unavailable,
+        "unavailable");
+  slot.markStarting();
+  check("Starting is unavailable", at(kRead), State::Unavailable,
+        "unavailable");
+  slot.markAvailable();
+  check("Available without a record is unobserved", at(kRead),
+        State::Unobserved, "unobserved");
+
+  // Identity and age of one retained observation. The id is a session counter,
+  // not the capture sequence.
+  publish(observation(41, kRead, RegionDetection::Observed));
+  const auto first = check("age 0, first id is 1", at(kRead), State::Observed,
+                           "observed", 1, 0);
+  check("ages are floored to whole milliseconds", at(kRead + 2 * kMs - 1),
+        State::Observed, "observed", 1, 1);
+  check("a contended snapshot is unobserved",
+        mapper.map(std::nullopt, LaneTerminalOutcome::None, kLane),
+        State::Unobserved, "unobserved");
+  const auto last = check("400 ms exactly is published with the same id",
+                          at(kRead + 400 * kMs), State::Observed, "observed", 1,
+                          400);
+  check("400 ms + 1 ns is unobserved", at(kRead + 400 * kMs + 1),
+        State::Unobserved, "unobserved");
+  if (first && last) {
+    bool same = true;
+    for (std::size_t i = 0; i < kPublicUpperBodyPartCount; ++i) {
+      same = same && first->parts[i] && last->parts[i] &&
+             first->parts[i]->x == last->parts[i]->x &&
+             first->parts[i]->y == last->parts[i]->y &&
+             first->parts[i]->z == last->parts[i]->z;
+    }
+    expect(same, "v2-mapping: a repeated observation keeps its parts");
+    // Face Lost never invalidates the body.
+    emit("observed", *first, TrackingStatus::Lost);
+  }
+
+  // Missing parts and no detection.
+  const std::int64_t second = kRead + 500 * kMs;
+  publish(observation(50, second, RegionDetection::PartialObserved));
+  const auto partial = check("a partial observation takes the next id",
+                             at(second + 7 * kMs), State::Partial, "partial", 2,
+                             7);
+  expect(partial && partial->parts[0] && partial->parts[1] &&
+             partial->parts[2] && !partial->parts[3] && !partial->parts[4],
+         "v2-mapping: missing parts stay missing");
+  publish(observation(51, second + 200 * kMs, RegionDetection::NoDetection));
+  check("no detection is a current observation", at(second + 201 * kMs),
+        State::NoDetection, "no_detection", 3, 1);
+
+  // Defensive rows: values never escape an invalid record, and it consumes no
+  // id.
+  publish(observation(52, second + 400 * kMs, RegionDetection::Observed));
+  const UpperBodyConsumption good =
+      slot.consume(second + 400 * kMs, counters);
+  UpperBodyConsumption altered = good;
+  altered.record->laneGeneration = kLane + 1;
+  check("another lane generation is unobserved",
+        mapper.map(altered, LaneTerminalOutcome::None, kLane),
+        State::Unobserved, "unobserved");
+  altered = good;
+  altered.record->parts[1] = UnitDirection3{0.0, -0.5, 0.0};
+  check("a malformed record is unobserved, never renormalized",
+        mapper.map(altered, LaneTerminalOutcome::None, kLane),
+        State::Unobserved, "unobserved");
+  altered = good;
+  altered.freshness = RegionFreshness::InconsistentTime;
+  check("inconsistent time is unobserved",
+        mapper.map(altered, LaneTerminalOutcome::None, kLane),
+        State::Unobserved, "unobserved");
+  check("rejected snapshots consume no id",
+        mapper.map(good, LaneTerminalOutcome::None, kLane), State::Observed,
+        "observed", 4, 0);
+  altered = good;
+  altered.record->captureSequence = 51;
+  check("an older record is unobserved",
+        mapper.map(altered, LaneTerminalOutcome::None, kLane),
+        State::Unobserved, "unobserved");
+  altered = good;
+  altered.laneStatus = LaneStatus::Failed;
+  altered.availability = RegionAvailability::Failed;
+  check("a failed status without a latch is failed",
+        mapper.map(altered, LaneTerminalOutcome::None, kLane), State::Failed,
+        "failed");
+  expect(!mapper.map(good, LaneTerminalOutcome::ContainmentIntegrityFailure,
+                     kLane) &&
+             !mapper.map(std::nullopt,
+                         LaneTerminalOutcome::ContainmentIntegrityFailure,
+                         kLane),
+         "v2-mapping: an integrity failure has no public state");
+
+  // The public bound is min(E, 400 ms), not the policy expiry alone.
+  for (const std::uint32_t rateHz : {1u, 10u}) {
+    const std::int64_t boundMs = rateHz == 1 ? 400 : 200;
+    UpperBodyObservationSlot other = *UpperBodyObservationSlot::create(
+        *UpperBodySchedulePolicy::fromRateHz(rateHz), kLane);
+    other.markStarting();
+    other.markAvailable();
+    const UpperBodyObservation o =
+        observation(1, kRead, RegionDetection::Observed);
+    expect(other.publish(o, kRead, counters) == PublishResult::Replaced,
+           "v2-mapping: fixture record published");
+    PublicUpperBodyMapper fresh;
+    const auto mapAt = [&](std::int64_t nowNs) {
+      return fresh.map(other.consume(nowNs, counters),
+                       LaneTerminalOutcome::None, kLane);
+    };
+    const std::string rate = std::to_string(rateHz) + " Hz";
+    check(rate + ": published at the bound", mapAt(kRead + boundMs * kMs),
+          State::Observed, "observed", 1, static_cast<int>(boundMs));
+    check(rate + ": unobserved 1 ns after the bound",
+          mapAt(kRead + boundMs * kMs + 1), State::Unobserved, "unobserved");
+    other.beginStopping();
+    check(rate + ": a stopped lane without a failure is unavailable",
+          mapAt(kRead), State::Unavailable, "unavailable");
+  }
+
+  // Ordinary failure is sticky through contention and cleanup.
+  slot.fail(LaneFailureKind::OrdinaryFailure, counters);
+  check("an ordinary failure is failed", at(second + 401 * kMs), State::Failed,
+        "failed");
+  check("contention after a failure stays failed",
+        mapper.map(std::nullopt, LaneTerminalOutcome::OrdinaryFailure, kLane),
+        State::Failed, "failed");
+  slot.beginStopping();
+  check("stopping after a failure stays failed", at(second + 402 * kMs),
+        State::Failed, "failed");
+  slot.finishStopping(LaneStopDisposition::ConfirmedRelease);
+  check("a stopped failed lane stays failed", at(second + 403 * kMs),
+        State::Failed, "failed");
+
+  // Writer: v1 bytes are pinned; v2 repeats them and appends upperBody.
+  const std::string v1 =
+      motionFrameText(sampleFace(TrackingStatus::Tracking), nullptr);
+  const std::string v1Golden =
+      "{\"schemaVersion\":1,\"timestampMs\":1234,\"source\":\"native\","
+      "\"tracking\":{\"status\":\"tracking\",\"confidence\":0.500000},"
+      "\"face\":{\"position\":{\"x\":0.250000,\"y\":-0.500000,"
+      "\"z\":1.000000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,"
+      "\"roll\":0.300000}},\"eyes\":{\"leftOpen\":1.000000,"
+      "\"rightOpen\":0.750000,\"gaze\":{\"x\":-0.125000,\"y\":0.062500}},"
+      "\"mouth\":{\"open\":0.400000,\"smile\":0.600000}}\n";
+  expect(v1 == v1Golden, "v2-mapping: v1 output bytes are unchanged");
+  std::string expected = v1Golden.substr(0, v1Golden.size() - 2) +
+                         ",\"upperBody\":{\"state\":\"unobserved\"}}\n";
+  expected.replace(expected.find(":1,"), 3, ":2,");
+  PublicUpperBody region;
+  region.state = State::Unobserved;
+  expect(motionFrameText(sampleFace(TrackingStatus::Tracking), &region) ==
+             expected,
+         "v2-mapping: v2 keeps every v1 field byte for byte");
+
+  // Directions at the edge of the protocol's numeric rules survive the text
+  // round trip (six decimals would round them out of V-HEMI or V-DIR).
+  region = PublicUpperBody{};
+  region.state = State::Partial;
+  region.observationId = 1;
+  region.parts[0] = Vector3{1e-7, 1.0, 0.0};
+  region.parts[1] = Vector3{0.0, -0.99900000001, 0.0};
+  emit("partial", region, TrackingStatus::Tracking);
+
+  // A near-worst-case line: extreme timestamp and id, every Face value at its
+  // widest clamped text, and long exponent-form direction components.
+  TrackingSample widest{std::numeric_limits<long long>::min(),
+                        TrackingStatus::NotStarted,
+                        1.0,
+                        {-1.0, -1.0, -1.0},
+                        {-1.0, -1.0, -1.0},
+                        1.0,
+                        1.0,
+                        {-1.0, -1.0},
+                        1.0,
+                        1.0};
+  region = PublicUpperBody{};
+  region.state = State::Observed;
+  region.observationId = 9007199254740991ull;
+  region.ageMs = 400;
+  region.parts.fill(Vector3{-1.2345678901234567e-10, -0.99999999999999989,
+                            -1.2345678901234567e-10});
+  region.parts[0]->x = 1.2345678901234567e-10;
+  const std::string wide = motionFrameText(widest, &region);
+  expect(wide.size() <= 2048,
+         "v2-mapping: the widest frame fits the 2048-byte transport limit");
+  rawOut("[mr-v2] observed " + wide);
+  return report(name, "widest=" + std::to_string(wide.size()));
+}
+
+// The real coordinator, Pose worker, and contained helpers with v2 selected.
+// The checker verifies the parsed sequence (identity, age, repeated parts).
+int caseV2Output() {
+  const char* name = "v2-output";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  face.loseFromFrame = 40;
+  SyntheticCapture capture;
+  capture.periodMs = 10;
+  capture.awaitPoseAvailable = true;
+  RunSetup setup;
+  setup.frames = 100;
+  gFlipVersionAtFrame = 5;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames &&
+             allLinesComplete(r.lines),
+         "v2-output: one complete line per captured frame");
+  expect(seam::counters().faceExchanges == setup.frames &&
+             seam::counters().poseOffers == setup.frames,
+         "v2-output: no additional Face exchange or Pose offer");
+  for (const std::string& line : r.lines) {
+    expect(line.rfind("{\"schemaVersion\":2,", 0) == 0,
+           "v2-output: the version is fixed for the session");
+  }
+  expect(reached(seam::Point::C3Joined) && !reached(seam::Point::HoldEnter),
+         "v2-output: normal shutdown");
+  return report(name, countsText(r));
+}
+
+int caseV2PoseFailure() {
+  const char* name = "v2-pose-failure";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  RunSetup setup;
+  setup.frames = 50;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptExitBeforeReady));
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames &&
+             face.faceOk == setup.frames,
+         "v2-pose-failure: Face output continues for every frame");
+  expect(!r.lines.empty() &&
+             r.lines.back().find("\"upperBody\":{\"state\":\"failed\"}") !=
+                 std::string::npos,
+         "v2-pose-failure: an ordinary Pose failure is published as failed");
+  expect(integrityIntact(), "v2-pose-failure: never a compromise");
+  return report(name, countsText(r));
+}
+
 int usage() {
   std::cerr << "usage: lvk-multi-region-coordinator-smoke <synthetic-helper> "
                "--case <name>\n";
@@ -2300,6 +2642,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   const std::string name = argv[3];
+  if (name.rfind("v2-", 0) == 0) gOutputVersion = MotionFrameOutputVersion::V2;
   using P = seam::Point;
   using I = HelperLaunchIntegrity;
   int status = 2;
@@ -2376,7 +2719,7 @@ int main(int argc, char** argv) {
   else if (name == "camera-start-failure") status = caseCameraStartFailure();
   else if (name == "capture-failure") status = caseCaptureFailure();
   else if (name == "pose-ordinary-failure") status = casePoseOrdinaryFailure();
-  else if (name == "pose-compromise") status = casePoseCompromise();
+  else if (name == "pose-compromise") status = casePoseCompromise(name.c_str());
   else if (name == "pose-not-in-job") status = casePoseNotInJob();
   else if (name == "ordinary-then-face-compromise")
     status = caseOrdinaryThenFaceCompromise();
@@ -2416,6 +2759,15 @@ int main(int argc, char** argv) {
     status = caseJoinFault("completion-not-termination", false, true);
   else if (name == "late-classification") status = caseLateClassification();
   else if (name == "pose-stall") status = casePoseStall();
+  else if (name == "v2-mapping") status = caseV2Mapping();
+  else if (name == "v2-output") status = caseV2Output();
+  else if (name == "v2-pose-failure") status = caseV2PoseFailure();
+  else if (name == "v2-pose-compromise")
+    status = casePoseCompromise(name.c_str());
+  else if (name == "v2-lp-int-before-p1")
+    status = caseLpInt(P::WriteBeforeP1, name.c_str(), false);
+  else if (name == "v2-lp-int-after-serialize")
+    status = caseLpInt(P::WriteAfterSerialize, name.c_str(), false);
   else return usage();
   std::cout.flush();
   return status;
