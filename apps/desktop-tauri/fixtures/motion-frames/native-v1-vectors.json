@@ -1,0 +1,401 @@
+{
+  "description": "Shared native MotionFrame v1 route vectors. Expected outcomes are parsePublicMotionFrameText from @lvk/motion-protocol followed by the route rules: version 1 only, source \"native\" only. Checked by src-tauri/src/native_runtime/frame.rs and src/runtime/nativeFrame.test.ts.",
+  "vectors": [
+    {
+      "name": "Native Core dummy output line",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"position\":{\"x\":0.000680,\"y\":0.000408,\"z\":0.000000},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.000680}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.263590,\"smile\":0.352040}}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "tracking",
+          "confidence": 1
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "unknown properties at every level are dropped",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1,\"extra\":\"x\"},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0,\"w\":9},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068,\"extra\":[]}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785,\"z\":1},\"blink\":1},\"mouth\":{\"open\":0.26359,\"smile\":0.35204,\"extra\":null},\"extra\":1}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "tracking",
+          "confidence": 1
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "schemaVersion written as 1.0 and exponent numbers",
+      "line": "{\"schemaVersion\":1.0,\"timestampMs\":1.7e1,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"position\":{\"x\":0.000680,\"y\":0.000408,\"z\":0.000000},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.000680}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.263590,\"smile\":0.352040}}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "tracking",
+          "confidence": 1
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "duplicate keys keep the last value",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"dummy\",\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"position\":{\"x\":0.000680,\"y\":0.000408,\"z\":0.000000},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.000680}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.263590,\"smile\":0.352040}}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "tracking",
+          "confidence": 1
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "out-of-range values are accepted unchanged (the renderer clamps)",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"lost\",\"confidence\":7},\"face\":{\"position\":{\"x\":-40,\"y\":1e+308,\"z\":-0.5},\"rotation\":{\"pitch\":9,\"yaw\":-9,\"roll\":0}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "lost",
+          "confidence": 7
+        },
+        "face": {
+          "position": {
+            "x": -40,
+            "y": 1e308,
+            "z": -0.5
+          },
+          "rotation": {
+            "pitch": 9,
+            "yaw": -9,
+            "roll": 0
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "not_started status",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"not_started\",\"confidence\":0},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "not_started",
+          "confidence": 0
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "surrounding whitespace",
+      "line": "  {\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"position\":{\"x\":0.000680,\"y\":0.000408,\"z\":0.000000},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.000680}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.263590,\"smile\":0.352040}}\t ",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "tracking",
+          "confidence": 1
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "exactly 2048 bytes",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204},\"pad\":\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\"}",
+      "accept": {
+        "schemaVersion": 1,
+        "timestampMs": 17,
+        "source": "native",
+        "tracking": {
+          "status": "tracking",
+          "confidence": 1
+        },
+        "face": {
+          "position": {
+            "x": 0.00068,
+            "y": 0.000408,
+            "z": 0
+          },
+          "rotation": {
+            "pitch": 0.001428,
+            "yaw": 0.002754,
+            "roll": 0.00068
+          }
+        },
+        "eyes": {
+          "leftOpen": 0.857647,
+          "rightOpen": 0.887256,
+          "gaze": {
+            "x": 0.003825,
+            "y": 0.001785
+          }
+        },
+        "mouth": {
+          "open": 0.26359,
+          "smile": 0.35204
+        }
+      }
+    },
+    {
+      "name": "2049 bytes",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204},\"pad\":\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\"}",
+      "reject": "tooLarge"
+    },
+    {
+      "name": "dummy source",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"dummy\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "nonNativeSource"
+    },
+    {
+      "name": "unknown source",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"camera\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "valid MotionFrame v2 is not activated",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204},\"upperBody\":{\"state\":\"unavailable\"}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "schemaVersion 3",
+      "line": "{\"schemaVersion\":3,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "schemaVersion as string",
+      "line": "{\"schemaVersion\":\"1\",\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "missing schemaVersion",
+      "line": "{\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "object with only a timestampMs",
+      "line": "{\"timestampMs\":1}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "missing mouth",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "confidence as string",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":\"1\"},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown tracking status",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"detected\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "gaze as array",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":[0,0]},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "null position component",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":null,\"y\":0,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "top-level array",
+      "line": "[{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.00068,\"y\":0.000408,\"z\":0},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.00068}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.26359,\"smile\":0.35204}}]",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "top-level null",
+      "line": "null",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "top-level number",
+      "line": "1",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "truncated JSON",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"po",
+      "reject": "invalidJson"
+    },
+    {
+      "name": "trailing garbage",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"position\":{\"x\":0.000680,\"y\":0.000408,\"z\":0.000000},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.000680}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.263590,\"smile\":0.352040}} x",
+      "reject": "invalidJson"
+    },
+    {
+      "name": "BOM-prefixed frame",
+      "line": "﻿{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1.000000},\"face\":{\"position\":{\"x\":0.000680,\"y\":0.000408,\"z\":0.000000},\"rotation\":{\"pitch\":0.001428,\"yaw\":0.002754,\"roll\":0.000680}},\"eyes\":{\"leftOpen\":0.857647,\"rightOpen\":0.887256,\"gaze\":{\"x\":0.003825,\"y\":0.001785}},\"mouth\":{\"open\":0.263590,\"smile\":0.352040}}",
+      "reject": "invalidJson"
+    },
+    {
+      "name": "single-quoted JSON",
+      "line": "{'schemaVersion':1,'timestampMs':17,'source':'native','tracking':{'status':'tracking','confidence':1.000000},'face':{'position':{'x':0.000680,'y':0.000408,'z':0.000000},'rotation':{'pitch':0.001428,'yaw':0.002754,'roll':0.000680}},'eyes':{'leftOpen':0.857647,'rightOpen':0.887256,'gaze':{'x':0.003825,'y':0.001785}},'mouth':{'open':0.263590,'smile':0.352040}}",
+      "reject": "invalidJson"
+    }
+  ]
+}

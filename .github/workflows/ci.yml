@@ -129,10 +129,11 @@ jobs:
         run: python -B native/tracker-core/helpers/mediapipe_face_landmarker/test_pose_landmarker_helper_session.py
 
   # v0.17.0: Tauri desktop foundation (apps/desktop-tauri). The frontend is
-  # covered by the pnpm steps of the ci job; this job checks the Rust crate
-  # and a real `tauri build --no-bundle` (no installer). On windows-latest it
-  # compiles and runs the unit tests on a Windows Server runner; that is build
-  # evidence only, not Windows client runtime qualification.
+  # covered by the pnpm steps of the ci job; this job checks the Rust crate,
+  # runs the Native Core dummy route through the Rust supervisor, and makes a
+  # real `tauri build --no-bundle` (no installer). On windows-latest it runs
+  # on a Windows Server runner; that is build and headless process evidence
+  # only, not Windows client runtime qualification.
   desktop-tauri:
     name: Desktop Tauri (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -164,6 +165,14 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      # The real Native Core dummy route through the Rust supervisor (Job
+      # Object containment on Windows). Synthetic dummy camera only.
+      - name: Native Core dummy route through the Rust supervisor
+        run: |
+          cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
+          cmake --build native/tracker-core/build --config Release --parallel 4 --target lvk-tracker-core
+          cd apps/desktop-tauri/src-tauri
+          cargo test --locked -- --ignored real_native_core
       - run: pnpm --filter @lvk/desktop-tauri tauri:build
 
   linux-native:

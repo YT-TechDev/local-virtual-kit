@@ -86,7 +86,7 @@ Do not implement tracking logic inside Electron.
 
 ### Tauri Desktop Foundation
 
-`apps/desktop-tauri` (`@lvk/desktop-tauri`) is the v0.17.0 foundation for a later Electron replacement: Tauri v2 with a Rust backend (`src-tauri`, crate `lvk-studio`, `Cargo.lock` committed) and a React / TypeScript / Vite / Tailwind CSS / shadcn/ui / Lucide / i18next / Three.js / React Three Fiber frontend. All assets and translations are bundled locally. It uses the repository-local `@tauri-apps/cli`; builds run with `--no-bundle` (no installers). Linux builds need `libwebkit2gtk-4.1-dev`.
+`apps/desktop-tauri` (`@lvk/desktop-tauri`) is the v0.17.0 foundation for a later Electron replacement: Tauri v2 with a Rust backend (`src-tauri`, crate `lvk-studio`, `Cargo.lock` committed) and a React / TypeScript / Vite / Tailwind CSS / shadcn/ui / Lucide / i18next / Three.js / React Three Fiber frontend. All assets and translations are bundled locally. It uses the repository-local `@tauri-apps/cli`; builds run with `--no-bundle` (no installers). Linux builds need `libwebkit2gtk-4.1-dev`. The frontend depends on the workspace `@lvk/motion-protocol` (built by its `pre*` scripts); the Rust crate uses `windows-sys` on Windows for Job Object containment. The Native Core (Dummy) source needs a local `native/tracker-core` build.
 
 ---
 
@@ -161,6 +161,8 @@ Tauri Rust checks (run from `apps/desktop-tauri/src-tauri` after building the fr
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+# Real Native Core dummy route through the Rust supervisor (needs a native/tracker-core build)
+cargo test --locked -- --ignored real_native_core
 ```
 
 Native and local transport examples:

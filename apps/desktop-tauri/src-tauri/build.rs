@@ -8,6 +8,9 @@ fn main() {
             "settings_save",
             "settings_reset",
             "app_close_response",
+            "native_runtime_start",
+            "native_runtime_stop",
+            "native_runtime_snapshot",
         ]),
     ))
     .expect("failed to run tauri-build");

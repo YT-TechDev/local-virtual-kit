@@ -1,12 +1,15 @@
 //! LVK Studio desktop foundation (Tauri v2).
 //!
 //! This build owns the window lifecycle (including a coordinated close that
-//! lets pending settings writes finish) and typed local settings only. It
-//! does not access cameras, start Native Core, open network endpoints, or
-//! produce MotionFrames; the frontend's tracking is a labeled simulation.
+//! lets pending settings writes finish), typed local settings, and the
+//! development-only native dummy pipeline: Native Core's fixed dummy route
+//! under Rust process supervision, started only by an explicit user action.
+//! It does not access cameras, launch tracking helpers or open network
+//! endpoints. Simulation remains the default and is independent of it.
 
 mod commands;
 mod lifecycle;
+mod native_runtime;
 mod navigation;
 pub mod settings;
 
@@ -16,12 +19,15 @@ use tauri::{Manager, WebviewWindowBuilder};
 const MAIN_WINDOW_LABEL: &str = "main";
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::settings_load,
             commands::settings_save,
             commands::settings_reset,
             lifecycle::app_close_response,
+            native_runtime::commands::native_runtime_start,
+            native_runtime::commands::native_runtime_stop,
+            native_runtime::commands::native_runtime_snapshot,
         ])
         .on_window_event(|window, event| {
             lifecycle::handle_window_event(window, event, MAIN_WINDOW_LABEL)
@@ -36,11 +42,22 @@ pub fn run() {
                 .map_err(|error| error.to_string());
             app.manage(commands::SettingsState::new(store));
             app.manage(lifecycle::LifecycleState::default());
+            app.manage(native_runtime::NativeRuntime::production());
             create_main_window(app)?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running LVK Studio");
+        .build(tauri::generate_context!())
+        .expect("error while building LVK Studio");
+    app.run(|handle, event| {
+        // Every exit path (including a close that bypassed the frontend)
+        // ends with a bounded, confirmed stop of Native Core. On Windows the
+        // Job's kill-on-close remains the kernel backstop.
+        if let tauri::RunEvent::Exit = event {
+            if let Some(runtime) = handle.try_state::<native_runtime::NativeRuntime>() {
+                runtime.shutdown();
+            }
+        }
+    });
 }
 
 /// Builds the main window from `tauri.conf.json` (where it is declared with

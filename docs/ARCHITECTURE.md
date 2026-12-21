@@ -153,14 +153,15 @@ Location:
 apps/desktop-tauri/
 ```
 
-A Tauri v2 desktop app intended to replace the Electron shell later. It is not yet connected to Native Core, the MotionFrame bridge, or OBS; Electron remains the working desktop app until that migration happens.
+A Tauri v2 desktop app intended to replace the Electron shell later. It can run Native Core's dummy route as one vertical slice (Native Core → Rust supervision → validated MotionFrame v1 → Tauri IPC → React/R3F preview). It is not connected to a real camera, the MotionFrame WebSocket bridge, or OBS; Electron remains the working desktop app until that migration happens.
 
-- React owns layout, UI, theme, translations, the built-in dummy avatar, and simulated tracking. It has no filesystem, process, camera, or network access.
+- React owns layout, UI, theme, translations, the built-in dummy avatar, simulated tracking, and the runtime source choice (Simulation by default, or Native Core (Dummy) after an explicit Start; never persisted or restarted automatically). It validates received frames with `@lvk/motion-protocol` and maps v1 face data to the avatar with the Web Preview conventions, holding the neutral pose when no fresh tracking frame exists. It has no filesystem, process, camera, or network access.
 - Rust owns the window lifecycle and typed, versioned settings persistence in the platform config directory, exposed only through the `settings_load`, `settings_save`, and `settings_reset` commands. The settings logic does not depend on Tauri. Rust refuses to save or reset over a settings file it could not use or move aside.
+- Rust also supervises Native Core (`src-tauri/src/native_runtime/`): it resolves the repo-owned `lvk-tracker-core` build with the Electron discovery conventions, launches it directly with the fixed route `--camera-source dummy --face-detector noop --tracking-backend face-pipeline --continuous --realtime` (no shell, no renderer-provided path, argument, or environment), and exposes only `native_runtime_start`, `native_runtime_stop`, and `native_runtime_snapshot`, none of which take arguments. On Windows the process is created suspended inside a Rust-owned Job Object with kill-on-close, membership is verified before it runs, and there is no uncontained fallback. stdout is framed by newline with a 2048-byte bound before JSON parsing; only canonical v1 frames with `source: "native"` are accepted and projected field by field, checked against the shared vectors in `fixtures/motion-frames/`. Only the latest frame and bounded counters are kept; raw stdout/stderr, paths, and diagnostics are never exposed. Sessions are fenced by id, an unconfirmed end blocks restart, and a confirmed close or app exit stops the session first; on Windows, closing the Job Object also ends the process if the app itself goes away.
 - A normal window close is held until React has written the latest settings (`app_close_response`); a failed write is reported to the user instead of being dropped.
-- The window loads only bundled assets under a restrictive CSP, denies remote navigation and new windows, and grants no Tauri core or plugin permissions beyond the three settings commands and `app_close_response`.
+- The window loads only bundled assets under a restrictive CSP, denies remote navigation and new windows, and grants no Tauri core or plugin permissions beyond the three settings commands, `app_close_response`, and the three native runtime commands.
 
-It does not own tracking, camera access, MotionFrame production, or OBS output, and it must not introduce a second MotionFrame implementation.
+It does not own tracking algorithms, camera access, MotionFrame production, or OBS output, and it must not introduce a second MotionFrame contract.
 
 ---
 

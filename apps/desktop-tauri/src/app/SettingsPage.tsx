@@ -10,8 +10,34 @@ import {
   MotionSliders,
   OutputControls,
 } from "./panels";
-import { loadIssueMessageKey, persistenceStatus } from "./status";
+import {
+  containmentKey,
+  loadIssueMessageKey,
+  nativeIssueKey,
+  nativeStatusKey,
+  persistenceStatus,
+} from "./status";
 import { useStudio } from "./studioContext";
+
+function NativeCoreSummary() {
+  const { t } = useTranslation();
+  const { nativeStatus } = useStudio();
+  if (!nativeStatus.available) {
+    return <span className="muted">{t("sourceDesktopOnly")}</span>;
+  }
+  const issue = nativeIssueKey(nativeStatus);
+  return (
+    <span>
+      {t(nativeStatusKey(nativeStatus))}
+      {nativeStatus.containment && (
+        <span className="muted small block">
+          {t(containmentKey(nativeStatus.containment))}
+        </span>
+      )}
+      {issue && <span className="muted small block">{t(issue)}</span>}
+    </span>
+  );
+}
 
 function PersistenceSummary() {
   const { t } = useTranslation();
@@ -165,7 +191,7 @@ function CategoryContent({ category }: { category: Category }) {
             {t("diagnosticDesc")}
           </p>
           <Field label="Native Core">
-            <span className="muted">{t("notConnected")}</span>
+            <NativeCoreSummary />
           </Field>
           <Field label="OBS">
             <span className="muted">{t("notConnected")}</span>

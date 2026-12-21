@@ -1,4 +1,9 @@
 import { createContext, useContext, type Dispatch } from "react";
+import type {
+  NativeSession,
+  NativeSessionStatus,
+} from "../runtime/nativeSession";
+import type { RuntimeSource } from "../runtime/runtimeSource";
 import type { LoadIssue, SettingsAdapterKind } from "../settings/adapter";
 import type { PersistenceState } from "../settings/persistence";
 import type { Settings } from "../settings/types";
@@ -23,6 +28,11 @@ export interface StudioContextValue {
   readonly settingsWritable: boolean;
   readonly simulation: SimulationState;
   readonly dispatchSimulation: Dispatch<SimulationAction>;
+  /** Selected runtime source; in memory only, never persisted. */
+  readonly source: RuntimeSource;
+  readonly selectSource: (next: RuntimeSource) => void;
+  readonly native: NativeSession;
+  readonly nativeStatus: NativeSessionStatus;
   readonly fpsStore: FpsStore;
   readonly view: ViewState;
   readonly setView: (recipe: (current: ViewState) => ViewState) => void;

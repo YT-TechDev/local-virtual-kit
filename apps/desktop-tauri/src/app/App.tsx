@@ -18,6 +18,18 @@ import { useTranslation } from "react-i18next";
 import { DEFAULT_ZOOM } from "../avatar/types";
 import { Button } from "../components/ui/button";
 import { useLanguagePreference } from "../i18n/useLanguagePreference";
+import { createNativeRuntimeClient } from "../runtime/nativeRuntime";
+import {
+  canStartNative,
+  canStopNative,
+  createNativeSession,
+} from "../runtime/nativeSession";
+import {
+  DEFAULT_RUNTIME_SOURCE,
+  selectRuntimeSource,
+  type RuntimeSource,
+} from "../runtime/runtimeSource";
+import { useNativeStatus } from "../runtime/useNativeSession";
 import type { SettingsAdapter, SettingsErrorCode } from "../settings/adapter";
 import type { InitialSettings } from "../settings/persistence";
 import { useSettings } from "../settings/useSettings";
@@ -37,7 +49,10 @@ import { SettingsPage } from "./SettingsPage";
 import {
   errorMessageKey,
   loadIssueMessageKey,
+  nativeStatusKey,
+  nativeTone,
   persistenceStatus,
+  sourceLabelKey,
   TONE_DOT_CLASS,
 } from "./status";
 import {
@@ -166,6 +181,16 @@ export function App({
     simulationReducer,
     INITIAL_SIMULATION,
   );
+  // Native Core can be started only from the desktop app; the browser
+  // preview never pretends to launch it.
+  const [native] = useState(() =>
+    createNativeSession(
+      adapter.kind === "tauri" ? createNativeRuntimeClient() : null,
+    ),
+  );
+  useEffect(() => native.attach(), [native]);
+  const nativeStatus = useNativeStatus(native);
+  const [source, setSource] = useState<RuntimeSource>(DEFAULT_RUNTIME_SOURCE);
   const [view, setView] = useState<ViewState>({ angle: 0, zoom: DEFAULT_ZOOM });
   const [fpsStore] = useState(createFpsStore);
   const [mobileNav, setMobileNav] = useState(false);
@@ -183,6 +208,13 @@ export function App({
       fpsStore.set(0);
     },
     [fpsStore],
+  );
+  const selectSource = useCallback(
+    (next: RuntimeSource) =>
+      setSource((current) =>
+        selectRuntimeSource(current, next, simulation, nativeStatus),
+      ),
+    [simulation, nativeStatus],
   );
   const requestReset = useCallback(() => setResetOpen(true), []);
   const closeReset = useCallback(() => setResetOpen(false), []);
@@ -203,6 +235,10 @@ export function App({
       settingsWritable: initial.writable,
       simulation,
       dispatchSimulation,
+      source,
+      selectSource,
+      native,
+      nativeStatus,
       fpsStore,
       view,
       setView,
@@ -216,6 +252,10 @@ export function App({
       initial,
       adapter.kind,
       simulation,
+      source,
+      selectSource,
+      native,
+      nativeStatus,
       fpsStore,
       view,
       navigate,
@@ -224,6 +264,12 @@ export function App({
   );
 
   const running = simulation.running;
+  const nativeSelected = source === "nativeDummy";
+  // In native mode the button stops a live session or retries an
+  // unconfirmed end; otherwise it starts a new session.
+  const nativeStopAction =
+    canStopNative(nativeStatus) || nativeStatus.busy === "stop";
+  const sourceKey = sourceLabelKey(source);
   const status = persistenceStatus(persistence, adapter.kind);
   // Until something is saved, an unusable settings file stays visible here.
   const statusKey =
@@ -285,7 +331,7 @@ export function App({
             <div className="local-status">
               <Shield size={17} />
               <div>
-                <strong>{t("simulation")}</strong>
+                <strong>{t(sourceKey)}</strong>
                 <small>{t("offline")}</small>
               </div>
             </div>
@@ -321,23 +367,53 @@ export function App({
               <span className="prototype-tag">{t("previewBuild")}</span>
             </div>
             <div className="top-actions">
-              <span className="status-inline">
-                <span className={"dot " + (running ? "green" : "")} />
-                {t(running ? "running" : "idle")}
-              </span>
-              <Button
-                variant={running ? "destructive" : "default"}
-                onClick={() =>
-                  dispatchSimulation({ type: running ? "stop" : "start" })
-                }
-              >
-                {running ? (
-                  <Square size={14} fill="currentColor" />
-                ) : (
-                  <Play size={15} fill="currentColor" />
-                )}
-                {t(running ? "stop" : "start")}
-              </Button>
+              {nativeSelected ? (
+                <>
+                  <span className="status-inline">
+                    <span
+                      className={TONE_DOT_CLASS[nativeTone(nativeStatus)]}
+                    />
+                    {t(nativeStatusKey(nativeStatus))}
+                  </span>
+                  <Button
+                    variant={nativeStopAction ? "destructive" : "default"}
+                    disabled={
+                      nativeStatus.busy !== null ||
+                      (!nativeStopAction && !canStartNative(nativeStatus))
+                    }
+                    onClick={() =>
+                      void (nativeStopAction ? native.stop() : native.start())
+                    }
+                  >
+                    {nativeStopAction ? (
+                      <Square size={14} fill="currentColor" />
+                    ) : (
+                      <Play size={15} fill="currentColor" />
+                    )}
+                    {t(nativeStopAction ? "nativeStop" : "nativeStart")}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <span className="status-inline">
+                    <span className={"dot " + (running ? "green" : "")} />
+                    {t(running ? "running" : "idle")}
+                  </span>
+                  <Button
+                    variant={running ? "destructive" : "default"}
+                    onClick={() =>
+                      dispatchSimulation({ type: running ? "stop" : "start" })
+                    }
+                  >
+                    {running ? (
+                      <Square size={14} fill="currentColor" />
+                    ) : (
+                      <Play size={15} fill="currentColor" />
+                    )}
+                    {t(running ? "stop" : "start")}
+                  </Button>
+                </>
+              )}
             </div>
           </header>
           <div className="main-scroll">
@@ -349,7 +425,7 @@ export function App({
               {page === "studio" && (
                 <span className="local-chip">
                   <Shield size={15} />
-                  {t("simulation")}
+                  {t(sourceKey)}
                 </span>
               )}
             </div>
@@ -364,10 +440,15 @@ export function App({
               <span className={statusDot} />
               {t(statusKey)}
               <span className="footer-divider" />
-              Native Core: {t("notConnected")}
+              Native Core:{" "}
+              {t(
+                nativeStatus.available
+                  ? nativeStatusKey(nativeStatus)
+                  : "notConnected",
+              )}
             </div>
             <div>
-              <span>{t("simulation")}</span>
+              <span>{t(sourceKey)}</span>
               <span className="footer-divider" />
               <span>
                 {t(

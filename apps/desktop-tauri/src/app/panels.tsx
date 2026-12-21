@@ -1,13 +1,22 @@
 import {
   Activity,
   Box,
+  Cpu,
   Info,
   PersonStanding,
   Radio,
   ScanFace,
+  Sparkles,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
+import { isNativeEngaged } from "../runtime/nativeSession";
+import {
+  canChangeSource,
+  RUNTIME_SOURCES,
+  sourceSignals,
+} from "../runtime/runtimeSource";
+import { useNativeCounters } from "../runtime/useNativeSession";
 import {
   OUTPUT_BACKGROUNDS,
   OUTPUT_RESOLUTIONS,
@@ -16,13 +25,61 @@ import {
   formatResolution,
 } from "../settings/types";
 import { useFps } from "../simulation/fpsStore";
-import { activeSignals, withTrackingMode } from "../simulation/simulation";
+import { withTrackingMode } from "../simulation/simulation";
 import { Field, Panel, Select, Toggle } from "./controls";
+import {
+  containmentKey,
+  nativeFramesKey,
+  nativeIssueKey,
+  nativeStatusKey,
+  sourceLabelKey,
+} from "./status";
 import { useStudio } from "./studioContext";
+
+export function SourceCards() {
+  const { t } = useTranslation();
+  const { source, selectSource, simulation, nativeStatus } = useStudio();
+  const locked = !canChangeSource(simulation, nativeStatus);
+  return (
+    <div className="mode-list">
+      {RUNTIME_SOURCES.map((option) => {
+        const chosen = source === option;
+        const native = option === "nativeDummy";
+        return (
+          <button
+            type="button"
+            key={option}
+            className={"mode-card " + (chosen ? "chosen" : "")}
+            disabled={locked || (native && !nativeStatus.available)}
+            onClick={() => selectSource(option)}
+            aria-pressed={chosen}
+          >
+            <span className="mode-icon">
+              {native ? <Cpu size={21} /> : <Sparkles size={21} />}
+            </span>
+            <span className="mode-text">
+              <strong>{t(sourceLabelKey(option))}</strong>
+              <small>
+                {t(native ? "sourceNativeDummyDesc" : "sourceSimulationDesc")}
+              </small>
+            </span>
+            <span className="radio-ring">{chosen && <span />}</span>
+          </button>
+        );
+      })}
+      {locked && <p className="muted small">{t("sourceLocked")}</p>}
+      {!nativeStatus.available && (
+        <p className="muted small">{t("sourceDesktopOnly")}</p>
+      )}
+    </div>
+  );
+}
 
 export function ModeCards() {
   const { t } = useTranslation();
-  const { settings, updateSettings, simulation } = useStudio();
+  const { settings, updateSettings, simulation, nativeStatus } = useStudio();
+  // The mode is fixed while either source has an active session.
+  const locked = simulation.running || isNativeEngaged(nativeStatus);
   return (
     <div className="mode-list">
       {TRACKING_MODES.map((mode) => {
@@ -32,9 +89,11 @@ export function ModeCards() {
             type="button"
             key={mode}
             className={"mode-card " + (chosen ? "chosen" : "")}
-            disabled={simulation.running}
+            disabled={locked}
             onClick={() =>
-              updateSettings((s) => withTrackingMode(s, mode, simulation))
+              updateSettings((s) =>
+                withTrackingMode(s, mode, { running: locked }),
+              )
             }
             aria-pressed={chosen}
           >
@@ -56,14 +115,14 @@ export function ModeCards() {
           </button>
         );
       })}
-      {simulation.running && <p className="muted small">{t("stopFirst")}</p>}
+      {locked && <p className="muted small">{t("stopFirst")}</p>}
     </div>
   );
 }
 
 export function MotionSliders() {
   const { t } = useTranslation();
-  const { settings, updateSettings } = useStudio();
+  const { settings, updateSettings, source } = useStudio();
   return (
     <>
       {(["smoothing", "amplitude"] as const).map((key) => (
@@ -89,6 +148,9 @@ export function MotionSliders() {
           />
         </div>
       ))}
+      {source === "nativeDummy" && (
+        <p className="muted small">{t("amplitudeSimulationOnly")}</p>
+      )}
     </>
   );
 }
@@ -163,6 +225,15 @@ export function OutputControls() {
 }
 
 export function SessionPanel() {
+  const { source } = useStudio();
+  return source === "nativeDummy" ? (
+    <NativeSessionPanel />
+  ) : (
+    <SimulationSessionPanel />
+  );
+}
+
+function SimulationSessionPanel() {
   const { t } = useTranslation();
   const { settings, simulation, fpsStore } = useStudio();
   const fps = useFps(fpsStore);
@@ -175,7 +246,7 @@ export function SessionPanel() {
         </span>
         <div>
           <strong>{t(running ? "running" : "idle")}</strong>
-          <p className="small muted">{t("simulation")}</p>
+          <p className="small muted">{t("sourceSimulation")}</p>
         </div>
       </div>
       <dl className="data-list">
@@ -196,20 +267,103 @@ export function SessionPanel() {
   );
 }
 
+function NativeSessionPanel() {
+  const { t } = useTranslation();
+  const { native, nativeStatus, fpsStore } = useStudio();
+  const counters = useNativeCounters(native);
+  const fps = useFps(fpsStore);
+  const issue = nativeIssueKey(nativeStatus);
+  const engaged = isNativeEngaged(nativeStatus);
+  return (
+    <Panel title={t("status")} icon={Activity}>
+      <div className="session-state">
+        <span
+          className={
+            "state-icon " + (nativeStatus.receiving ? "is-running" : "")
+          }
+        >
+          <Cpu size={19} />
+        </span>
+        <div>
+          <strong>{t(nativeStatusKey(nativeStatus))}</strong>
+          <p className="small muted">{t("sourceNativeDummy")}</p>
+        </div>
+      </div>
+      <dl className="data-list">
+        <div>
+          <dt>{t("active")}</dt>
+          <dd>{engaged ? t("nativeFaceOnly") : t("none")}</dd>
+        </div>
+        <div>
+          <dt>{t("input")}</dt>
+          <dd>{t("nativeInput")}</dd>
+        </div>
+        <div>
+          <dt>{t("nativeFrames")}</dt>
+          <dd>{t(nativeFramesKey(nativeStatus))}</dd>
+        </div>
+        <div>
+          <dt>{t("nativeAccepted")}</dt>
+          <dd className="mono">{counters.framesAccepted}</dd>
+        </div>
+        <div>
+          <dt>{t("nativeRejected")}</dt>
+          <dd className="mono">{counters.framesRejected}</dd>
+        </div>
+        <div>
+          <dt>{t("nativeContainment")}</dt>
+          <dd>
+            {nativeStatus.containment
+              ? t(containmentKey(nativeStatus.containment))
+              : "—"}
+          </dd>
+        </div>
+        {nativeStatus.exitCode !== null && (
+          <div>
+            <dt>{t("nativeExitCode")}</dt>
+            <dd className="mono">{nativeStatus.exitCode}</dd>
+          </div>
+        )}
+        <div>
+          <dt>{t("fps")}</dt>
+          <dd className="mono">{fps || "—"}</dd>
+        </div>
+      </dl>
+      {issue && (
+        <p className="notice warning" role="status">
+          <Info size={16} />
+          {t(issue)}
+        </p>
+      )}
+    </Panel>
+  );
+}
+
 export function SignalsPanel() {
   const { t } = useTranslation();
-  const { settings, simulation } = useStudio();
-  const signals = activeSignals(simulation, settings.tracking.mode);
+  const { settings, simulation, source, nativeStatus } = useStudio();
+  const native = source === "nativeDummy";
+  const signals = sourceSignals(
+    source,
+    simulation,
+    nativeStatus,
+    settings.tracking.mode,
+  );
   return (
-    <Panel title={t("signal")} icon={Activity}>
+    <Panel title={t(native ? "nativeSignals" : "signal")} icon={Activity}>
       {(["head", "expression", "arms"] as const).map((key) => {
         const active = signals[key];
+        const unavailable = native && key === "arms";
         return (
           <div className="signal-row" key={key}>
             <span>{t(key)}</span>
             <span className={active ? "signal-on" : "muted"}>
               <span className={"dot " + (active ? "green" : "")} />
-              {t(active ? "running" : "notActive")}
+              {unavailable
+                ? t("nativeUpperBodyUnavailable")
+                : native
+                  ? t(active ? "nativeReceiving" : "notActive")
+                  : t(active ? "running" : "notActive")}
             </span>
           </div>
         );

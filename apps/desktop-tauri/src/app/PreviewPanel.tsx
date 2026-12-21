@@ -1,16 +1,40 @@
 import { Box, Maximize, RotateCcw } from "lucide-react";
-import type { CSSProperties } from "react";
+import { useMemo, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { AvatarPreview } from "../avatar/AvatarPreview";
-import { DEFAULT_ZOOM, FIT_ZOOM, SIDE_ANGLE } from "../avatar/types";
+import {
+  DEFAULT_ZOOM,
+  FIT_ZOOM,
+  SIDE_ANGLE,
+  type AvatarDriver,
+} from "../avatar/types";
 import { Button } from "../components/ui/button";
 import { formatResolution } from "../settings/types";
+import { nativeStatusKey, sourceLabelKey } from "./status";
 import { useStudio } from "./studioContext";
 
 export function PreviewPanel({ output }: { output: boolean }) {
   const { t } = useTranslation();
-  const { settings, simulation, view, setView, fpsStore } = useStudio();
+  const {
+    settings,
+    simulation,
+    source,
+    native,
+    nativeStatus,
+    view,
+    setView,
+    fpsStore,
+  } = useStudio();
   const running = simulation.running;
+  const nativeSelected = source === "nativeDummy";
+  const driver = useMemo<AvatarDriver>(
+    () =>
+      nativeSelected
+        ? { kind: "native", readFrame: native.latestFrame }
+        : { kind: "simulation", running },
+    [nativeSelected, native, running],
+  );
+  const live = nativeSelected ? nativeStatus.receiving : running;
   const { resolution, background } = settings.output;
   const viewportClass = output
     ? background === "transparent"
@@ -35,8 +59,10 @@ export function PreviewPanel({ output }: { output: boolean }) {
           <h2>{t(output ? "output" : "preview")}</h2>
         </div>
         <span className="subtle-badge">
-          <span className={"dot " + (running ? "green" : "")} />
-          {t(running ? "live" : "idle")}
+          <span className={"dot " + (live ? "green" : "")} />
+          {nativeSelected
+            ? t(live ? "nativeLive" : nativeStatusKey(nativeStatus))
+            : t(running ? "live" : "idle")}
         </span>
       </div>
       <div className={"viewport " + viewportClass}>
@@ -52,7 +78,7 @@ export function PreviewPanel({ output }: { output: boolean }) {
         <div className="canvas-wrap" style={outputFrame}>
           <AvatarPreview
             settings={settings}
-            running={running}
+            driver={driver}
             angle={view.angle}
             zoom={view.zoom}
             output={output}
@@ -65,8 +91,8 @@ export function PreviewPanel({ output }: { output: boolean }) {
           <span className="axis-z">Z</span>
         </div>
         <div className="viewport-bottom">
-          <span>{t("dummy")}</span>
-          <span>{t("simulation")}</span>
+          <span>{t(nativeSelected ? "nativeInput" : "dummy")}</span>
+          <span>{t(sourceLabelKey(source))}</span>
         </div>
       </div>
       <div className="preview-toolbar">

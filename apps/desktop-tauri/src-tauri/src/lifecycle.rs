@@ -8,7 +8,8 @@
 //! - `acknowledge`: the request was received and pending writes are being
 //!   completed; repeated close requests are ignored meanwhile.
 //! - `close`: settings are written (or the user chose to close without
-//!   saving); the window is destroyed.
+//!   saving); Native Core is stopped (bounded, confirmed) and the window is
+//!   destroyed.
 //! - `cancel`: the user kept the app open after a failed write.
 //!
 //! If the frontend never acknowledges (it is not running or not responding),
@@ -180,6 +181,9 @@ pub async fn app_close_response(
     response: CloseResponse,
 ) -> Result<(), LifecycleError> {
     if state.with(|c| c.on_response(response))? == ResponseAction::CloseWindow {
+        if let Some(runtime) = window.try_state::<crate::native_runtime::NativeRuntime>() {
+            crate::native_runtime::commands::shutdown(&runtime).await;
+        }
         window.destroy().map_err(|error| LifecycleError {
             code: LifecycleErrorCode::CloseFailed,
             detail: error.to_string(),
