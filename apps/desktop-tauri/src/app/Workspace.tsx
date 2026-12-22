@@ -1,4 +1,4 @@
-import { Info, Radio, SlidersHorizontal } from "lucide-react";
+import { Info, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
 import { Panel } from "./controls";
@@ -12,6 +12,7 @@ import {
   OutputControls,
   SessionPanel,
   SignalsPanel,
+  SourceCards,
 } from "./panels";
 import { PreviewPanel } from "./PreviewPanel";
 import { useStudio } from "./studioContext";
@@ -23,8 +24,14 @@ import { useStudio } from "./studioContext";
  */
 export function Workspace({ page }: { page: WorkspacePage }) {
   const { t } = useTranslation();
-  const { navigate } = useStudio();
+  const { navigate, source } = useStudio();
   const showSession = page === "studio" || page === "tracking";
+  const notice =
+    page === "obs"
+      ? "obsStatus"
+      : source === "nativeDummy"
+        ? "nativeNotice"
+        : "mockNotice";
 
   return (
     <div className="studio-layout">
@@ -32,7 +39,7 @@ export function Workspace({ page }: { page: WorkspacePage }) {
         <PreviewPanel output={page === "obs"} />
         <div className="notice">
           <Info size={17} />
-          {t(page === "obs" ? "obsStatus" : "mockNotice")}
+          {t(notice)}
         </div>
         {showSession && (
           <div className="lower-panels">
@@ -64,12 +71,8 @@ export function Workspace({ page }: { page: WorkspacePage }) {
                 {t("avatarView")}
               </Button>
             </Panel>
-            <Panel title={t("input")}>
-              <div className="flex gap-2 items-center">
-                <Radio size={16} />
-                <strong>{t("dummy")}</strong>
-              </div>
-              <p className="muted small">{t("noCamera")}</p>
+            <Panel title={t("runtimeSource")}>
+              <SourceCards />
             </Panel>
           </>
         )}
@@ -81,9 +84,8 @@ export function Workspace({ page }: { page: WorkspacePage }) {
             <Panel title={t("motion")}>
               <MotionSliders />
             </Panel>
-            <Panel title={t("input")}>
-              <p>{t("dummy")}</p>
-              <p className="muted small">{t("noCamera")}</p>
+            <Panel title={t("runtimeSource")}>
+              <SourceCards />
             </Panel>
           </>
         )}

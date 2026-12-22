@@ -1,0 +1,1799 @@
+//! Native runtime supervisor: at most one Native Core session at a time.
+//!
+//! - Start, stop and the exit watcher's cleanup are serialized by one
+//!   operation lock, so two starts can never create two processes and a
+//!   restart can never overlap a stop. Snapshots never wait for it.
+//! - Every session has an identity. Its stdout reader may change state only
+//!   while that session is the live one; retiring a session (stop or exit)
+//!   fences its remaining output, which is drained and discarded so the
+//!   tracker never blocks on a full pipe.
+//! - Process startup (`starting`) is distinct from MotionFrame reception
+//!   (`running`, after the first accepted frame).
+//! - A session ends only with confirmation (`TrackerProcess::confirm_released`).
+//!   An unconfirmed end is retained and blocks every restart until it is
+//!   confirmed later.
+//! - Only the latest accepted projected frame and bounded counters are kept.
+//!   Raw stdout, stderr, paths and helper diagnostics never leave this
+//!   module.
+
+use super::executable::resolve_for_current_exe;
+use super::frame::{parse_native_v1_line, NativeMotionFrame, RejectReason};
+use super::framer::LineFramer;
+use super::process::TrackerProcess;
+use super::process::{
+    os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher,
+};
+use serde::Serialize;
+use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+
+/// Whole-frame stale threshold, as in Web Preview (`MOTION_PROTOCOL.md`
+/// §10.14): an older frame is not served.
+pub const STALE_FRAME_MS: u64 = 1800;
+/// `starting` for this long without an accepted frame raises a warning.
+pub const NO_FRAME_WARNING_AFTER: Duration = Duration::from_secs(5);
+
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+const READ_CHUNK_BYTES: usize = 4096;
+const CONFIRM_POLL: Duration = Duration::from_millis(10);
+const EXIT_WATCH_SLICE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Timeouts {
+    /// How long a stop waits for the tracker's exit after terminating it.
+    pub stop_exit: Duration,
+    /// How long release confirmation is retried after the exit.
+    pub release_confirm: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            stop_exit: Duration::from_secs(3),
+            release_confirm: Duration::from_secs(2),
+        }
+    }
+}
+
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+pub type PlanSource = Box<dyn Fn() -> Option<LaunchPlan> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    Idle,
+    /// The process was launched; no valid MotionFrame has been accepted yet.
+    Starting,
+    /// At least one valid MotionFrame was accepted in this session.
+    Running,
+    Stopping,
+    Stopped,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuntimeErrorCode {
+    /// No repository-owned Native Core build was found.
+    ExecutableNotFound,
+    /// Containment could not be established; the tracker never ran.
+    ContainmentFailed,
+    /// The operating system refused to start the tracker.
+    SpawnFailed,
+    /// The tracker exited before its first valid MotionFrame.
+    StartupExit,
+    /// The tracker exited after MotionFrames were received.
+    UnexpectedExit,
+    /// A stop was requested but the end of the tracker is not confirmed.
+    TerminationUnconfirmed,
+    /// Start refused: an earlier session's end is still unconfirmed.
+    PreviousSessionUnresolved,
+}
+
+/// Everything the renderer may learn about the native runtime.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRuntimeSnapshot {
+    pub phase: Phase,
+    /// The current, or most recent, session.
+    pub session_id: Option<u64>,
+    pub containment: Containment,
+    /// The latest accepted frame of the live session, unless stale.
+    pub frame: Option<NativeMotionFrame>,
+    /// Age of the latest accepted frame of the live session.
+    pub frame_age_ms: Option<u64>,
+    pub frames_accepted: u64,
+    pub frames_rejected: u64,
+    pub no_frame_warning: bool,
+    /// An ended session's cleanup is unconfirmed; restart is blocked.
+    pub cleanup_pending: bool,
+    pub error: Option<RuntimeErrorCode>,
+    pub exit_code: Option<i64>,
+    /// Application shutdown has begun: no session is admitted any more.
+    pub shutting_down: bool,
+    /// A start, stop or shutdown accepted by the backend has not returned
+    /// yet (it may still be waiting to run), so this snapshot may not show
+    /// its effect. Observed together with the rest of the snapshot. It says
+    /// nothing about requests the backend has not received.
+    pub operation_pending: bool,
+}
+
+/// Result of [`NativeRuntime::shutdown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// No Native Core process of this runtime is left: its end is confirmed.
+    Released,
+    /// A process was asked to end but its end is not confirmed (yet).
+    Unconfirmed,
+}
+
+struct Session {
+    id: u64,
+    process: Arc<dyn TrackerProcess>,
+    retired: Arc<AtomicBool>,
+}
+
+type Retained = (u64, Arc<dyn TrackerProcess>);
+
+struct Inner {
+    phase: Phase,
+    last_session_id: u64,
+    shown_session_id: Option<u64>,
+    live: Option<Session>,
+    unresolved: Option<Retained>,
+    started_at: Option<Instant>,
+    latest: Option<(NativeMotionFrame, Instant)>,
+    last_timestamp_ms: Option<f64>,
+    frames_accepted: u64,
+    frames_rejected: u64,
+    error: Option<RuntimeErrorCode>,
+    exit_code: Option<i64>,
+    /// Terminal admission fence raised by [`NativeRuntime::shutdown`].
+    shutting_down: bool,
+    /// Registered start/stop/shutdown operations that have not returned.
+    /// Kept in the same lock as the state they change, and released only
+    /// after their last change, so a snapshot never shows an operation as
+    /// finished without its effect.
+    pending_operations: usize,
+}
+
+fn bump(value: u64) -> u64 {
+    (value + 1).min(MAX_SAFE_INTEGER)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A poisoned lock only means a holder panicked; the state stays usable.
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Inner {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Idle,
+            last_session_id: 0,
+            shown_session_id: None,
+            live: None,
+            unresolved: None,
+            started_at: None,
+            latest: None,
+            last_timestamp_ms: None,
+            frames_accepted: 0,
+            frames_rejected: 0,
+            error: None,
+            exit_code: None,
+            shutting_down: false,
+            pending_operations: 0,
+        }
+    }
+
+    fn clear_session_data(&mut self) {
+        self.latest = None;
+        self.last_timestamp_ms = None;
+        self.frames_accepted = 0;
+        self.frames_rejected = 0;
+        self.exit_code = None;
+        self.started_at = None;
+    }
+
+    fn fail(&mut self, error: RuntimeErrorCode) {
+        self.phase = Phase::Error;
+        self.error = Some(error);
+    }
+
+    /// Takes the live session out of service: its output is fenced at once.
+    fn retire_live(&mut self) -> Option<Retained> {
+        let session = self.live.take()?;
+        session.retired.store(true, Ordering::Release);
+        self.latest = None;
+        Some((session.id, session.process))
+    }
+
+    fn is_live(&self, id: u64) -> bool {
+        self.live.as_ref().is_some_and(|live| live.id == id)
+    }
+
+    fn is_unresolved(&self, id: u64) -> bool {
+        self.unresolved
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+    }
+
+    fn commit(&mut self, outcome: Result<NativeMotionFrame, RejectReason>, now: Instant) {
+        match outcome {
+            Ok(frame)
+                if self
+                    .last_timestamp_ms
+                    .is_none_or(|last| frame.timestamp_ms > last) =>
+            {
+                self.last_timestamp_ms = Some(frame.timestamp_ms);
+                self.latest = Some((frame, now));
+                self.frames_accepted = bump(self.frames_accepted);
+                if self.phase == Phase::Starting {
+                    self.phase = Phase::Running;
+                }
+            }
+            // Rejected input changes nothing but a private counter.
+            _ => self.frames_rejected = bump(self.frames_rejected),
+        }
+    }
+
+    /// `own` is the number of pending operations taking this snapshot as
+    /// their own result; only the others count as pending.
+    fn snapshot(
+        &self,
+        now: Instant,
+        containment: Containment,
+        own: usize,
+    ) -> NativeRuntimeSnapshot {
+        let latest = self.latest.filter(|_| self.live.is_some());
+        let age = latest.map(|(_, at)| {
+            u64::try_from(now.saturating_duration_since(at).as_millis())
+                .unwrap_or(MAX_SAFE_INTEGER)
+                .min(MAX_SAFE_INTEGER)
+        });
+        let frame = latest
+            .filter(|_| age.is_some_and(|age| age <= STALE_FRAME_MS))
+            .map(|(frame, _)| frame);
+        NativeRuntimeSnapshot {
+            phase: self.phase,
+            session_id: self.shown_session_id,
+            containment,
+            frame,
+            frame_age_ms: age,
+            frames_accepted: self.frames_accepted,
+            frames_rejected: self.frames_rejected,
+            no_frame_warning: self.phase == Phase::Starting
+                && self.live.is_some()
+                && self.started_at.is_some_and(|started| {
+                    now.saturating_duration_since(started) >= NO_FRAME_WARNING_AFTER
+                }),
+            cleanup_pending: self.unresolved.is_some(),
+            error: self.error,
+            exit_code: self.exit_code,
+            shutting_down: self.shutting_down,
+            operation_pending: self.pending_operations > own,
+        }
+    }
+}
+
+struct Shared {
+    launcher: Arc<dyn Launcher>,
+    plan_source: PlanSource,
+    clock: Clock,
+    timeouts: Timeouts,
+    operations: Mutex<()>,
+    state: Mutex<Inner>,
+}
+
+/// One start, stop or shutdown registered as pending: from when the backend
+/// accepts it, before it may wait for a blocking thread or the operation
+/// lock, until it has returned (dropped).
+pub struct PendingOperation {
+    shared: Arc<Shared>,
+}
+
+impl Drop for PendingOperation {
+    fn drop(&mut self) {
+        let mut state = lock(&self.shared.state);
+        state.pending_operations = state.pending_operations.saturating_sub(1);
+    }
+}
+
+fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if process.confirm_released() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(CONFIRM_POLL.min(deadline - now));
+    }
+}
+
+impl Shared {
+    /// State and pending operations are read in one critical section.
+    fn observe(&self, own: usize) -> NativeRuntimeSnapshot {
+        let now = (self.clock)();
+        let containment = self.launcher.containment();
+        lock(&self.state).snapshot(now, containment, own)
+    }
+
+    fn snapshot(&self) -> NativeRuntimeSnapshot {
+        self.observe(0)
+    }
+
+    /// The result of a start or stop, taken while it is still registered as
+    /// pending: only other operations make it report one.
+    fn operation_result(&self) -> NativeRuntimeSnapshot {
+        self.observe(1)
+    }
+
+    /// Terminates a retired process and confirms its end (bounded).
+    fn end_process(&self, process: &dyn TrackerProcess) -> bool {
+        process.terminate();
+        process.wait_exit(self.timeouts.stop_exit).is_some()
+            && confirm_within(process, self.timeouts.release_confirm)
+    }
+
+    /// Retries the retained unconfirmed end, if any. True when nothing of an
+    /// earlier session is left unconfirmed.
+    fn resolve_unresolved(&self) -> bool {
+        let Some((id, process)) = lock(&self.state).unresolved.clone() else {
+            return true;
+        };
+        if !self.end_process(&*process) {
+            return false;
+        }
+        let mut state = lock(&self.state);
+        if state.is_unresolved(id) {
+            state.unresolved = None;
+        }
+        true
+    }
+
+    /// Ends a session that is already retired, recording the outcome.
+    fn finish_retired(&self, (id, process): Retained, on_released: impl FnOnce(&mut Inner)) {
+        let released = self.end_process(&*process);
+        let mut state = lock(&self.state);
+        if released {
+            on_released(&mut state);
+        } else {
+            state.unresolved = Some((id, process));
+        }
+    }
+}
+
+fn read_stdout(
+    shared: Arc<Shared>,
+    id: u64,
+    retired: Arc<AtomicBool>,
+    mut stdout: Box<dyn Read + Send>,
+) {
+    let mut framer = LineFramer::new();
+    let mut buffer = [0u8; READ_CHUNK_BYTES];
+    let mut dropped_reported = 0u64;
+    // Lines the framer dropped (oversized, invalid UTF-8, unterminated at
+    // EOF) are rejections too.
+    let mut report_dropped = |framer: &LineFramer| {
+        let counters = framer.counters();
+        let dropped = counters
+            .overflow_lines
+            .saturating_add(counters.invalid_utf8_lines)
+            .saturating_add(counters.partial_lines_at_eof);
+        if dropped > dropped_reported {
+            let mut state = lock(&shared.state);
+            if !retired.load(Ordering::Acquire) && state.is_live(id) {
+                for _ in dropped_reported..dropped {
+                    state.frames_rejected = bump(state.frames_rejected);
+                }
+            }
+            dropped_reported = dropped;
+        }
+    };
+    loop {
+        let count = match stdout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if retired.load(Ordering::Acquire) {
+            continue; // Drain and discard a retired session's output.
+        }
+        framer.push(&buffer[..count], |line| {
+            let outcome = parse_native_v1_line(line);
+            let now = (shared.clock)();
+            let mut state = lock(&shared.state);
+            if !retired.load(Ordering::Acquire) && state.is_live(id) {
+                state.commit(outcome, now);
+            }
+        });
+        report_dropped(&framer);
+    }
+    framer.end();
+    report_dropped(&framer);
+}
+
+fn drain(mut stream: Box<dyn Read + Send>) {
+    let mut buffer = [0u8; READ_CHUNK_BYTES];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn watch_exit(shared: Weak<Shared>, id: u64, process: Arc<dyn TrackerProcess>) {
+    let exit = loop {
+        if let Some(exit) = process.wait_exit(EXIT_WATCH_SLICE) {
+            break exit;
+        }
+        if shared.strong_count() == 0 {
+            return;
+        }
+    };
+    let Some(shared) = shared.upgrade() else {
+        return;
+    };
+    let _operation = lock(&shared.operations);
+    let mut state = lock(&shared.state);
+    if state.is_live(id) {
+        // Not requested: a stop retires the session before terminating it.
+        let received = state.frames_accepted > 0;
+        let retained = state.retire_live();
+        state.fail(if received {
+            RuntimeErrorCode::UnexpectedExit
+        } else {
+            RuntimeErrorCode::StartupExit
+        });
+        state.exit_code = exit.code;
+        drop(state);
+        if let Some(retained) = retained {
+            // End anything left in the session's containment.
+            shared.finish_retired(retained, |_| {});
+        }
+        return;
+    }
+    // Retired earlier: confirm an end that a stop could not confirm.
+    let pending = state.is_unresolved(id);
+    drop(state);
+    if pending && confirm_within(&*process, shared.timeouts.release_confirm) {
+        let mut state = lock(&shared.state);
+        if state.is_unresolved(id) {
+            state.unresolved = None;
+            if state.live.is_none() && state.error == Some(RuntimeErrorCode::TerminationUnconfirmed)
+            {
+                state.phase = Phase::Stopped;
+                state.error = None;
+            }
+        }
+    }
+}
+
+/// Cheap to clone: every clone drives the same runtime.
+#[derive(Clone)]
+pub struct NativeRuntime {
+    shared: Arc<Shared>,
+}
+
+impl NativeRuntime {
+    pub fn new(
+        launcher: Arc<dyn Launcher>,
+        plan_source: PlanSource,
+        clock: Clock,
+        timeouts: Timeouts,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                launcher,
+                plan_source,
+                clock,
+                timeouts,
+                operations: Mutex::new(()),
+                state: Mutex::new(Inner::new()),
+            }),
+        }
+    }
+
+    /// The fixed native dummy route of the repository's development build.
+    pub fn production() -> Self {
+        Self::new(
+            os_launcher(),
+            Box::new(|| {
+                resolve_for_current_exe().map(|tracker| LaunchPlan::native_dummy(&tracker))
+            }),
+            Arc::new(Instant::now),
+            Timeouts::default(),
+        )
+    }
+
+    pub fn snapshot(&self) -> NativeRuntimeSnapshot {
+        self.shared.snapshot()
+    }
+
+    /// Registers a start, stop or shutdown as pending. Commands call this as
+    /// soon as they are accepted, before waiting for a blocking thread, and
+    /// pass the registration to the matching `*_registered` operation.
+    pub fn register_operation(&self) -> PendingOperation {
+        lock(&self.shared.state).pending_operations += 1;
+        PendingOperation {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// [`Self::start_registered`] with its own registration (tests).
+    #[cfg(test)]
+    pub fn start(&self) -> NativeRuntimeSnapshot {
+        let pending = self.register_operation();
+        self.start_registered(&pending)
+    }
+
+    /// [`Self::stop_registered`] with its own registration (tests).
+    #[cfg(test)]
+    pub fn stop(&self) -> NativeRuntimeSnapshot {
+        let pending = self.register_operation();
+        self.stop_registered(&pending)
+    }
+
+    /// [`Self::shutdown_registered`] with its own registration, for the
+    /// final exit path.
+    pub fn shutdown(&self) -> ShutdownOutcome {
+        let pending = self.register_operation();
+        self.shutdown_registered(&pending)
+    }
+
+    /// Starts a session unless one is live or shutdown has begun (then
+    /// nothing changes).
+    ///
+    /// Admission is decided while holding the operation lock. A shutdown
+    /// raises its fence first and then waits for that lock, so a start that
+    /// is queued behind it, or arrives later, is refused before it can
+    /// launch; a start that was already admitted finishes first and its
+    /// process is then ended by the shutdown.
+    pub fn start_registered(&self, pending: &PendingOperation) -> NativeRuntimeSnapshot {
+        let shared = &self.shared;
+        debug_assert!(Arc::ptr_eq(&pending.shared, shared));
+        let _operation = lock(&shared.operations);
+        {
+            let state = lock(&shared.state);
+            if state.shutting_down || state.live.is_some() {
+                drop(state);
+                return shared.operation_result();
+            }
+        }
+        if !shared.resolve_unresolved() {
+            let mut state = lock(&shared.state);
+            state.clear_session_data();
+            state.fail(RuntimeErrorCode::PreviousSessionUnresolved);
+            drop(state);
+            return shared.operation_result();
+        }
+        let Some(plan) = (shared.plan_source)() else {
+            let mut state = lock(&shared.state);
+            state.clear_session_data();
+            state.fail(RuntimeErrorCode::ExecutableNotFound);
+            drop(state);
+            return shared.operation_result();
+        };
+
+        let id = {
+            let mut state = lock(&shared.state);
+            // Checked again where the session is committed: nothing above
+            // launched a process.
+            if state.shutting_down {
+                drop(state);
+                return shared.operation_result();
+            }
+            state.last_session_id += 1;
+            let id = state.last_session_id;
+            state.clear_session_data();
+            state.phase = Phase::Starting;
+            state.error = None;
+            state.shown_session_id = Some(id);
+            state.started_at = Some((shared.clock)());
+            id
+        };
+
+        match shared.launcher.launch(&plan) {
+            Err(LaunchError::Containment { retained, .. }) => {
+                let mut state = lock(&shared.state);
+                state.fail(RuntimeErrorCode::ContainmentFailed);
+                if let Some(process) = retained {
+                    state.unresolved = Some((id, process));
+                }
+            }
+            Err(LaunchError::Spawn(_)) => lock(&shared.state).fail(RuntimeErrorCode::SpawnFailed),
+            Ok(launched) => self.observe(id, launched),
+        }
+        shared.operation_result()
+    }
+
+    /// Makes a launched tracker the live session and starts its observers.
+    fn observe(&self, id: u64, launched: LaunchedTracker) {
+        let shared = &self.shared;
+        let retired = Arc::new(AtomicBool::new(false));
+        lock(&shared.state).live = Some(Session {
+            id,
+            process: launched.process.clone(),
+            retired: retired.clone(),
+        });
+
+        let LaunchedTracker {
+            process,
+            stdout,
+            stderr,
+        } = launched;
+        let reader = {
+            let shared = shared.clone();
+            let retired = retired.clone();
+            std::thread::Builder::new()
+                .name("lvk-native-stdout".into())
+                .spawn(move || read_stdout(shared, id, retired, stdout))
+        };
+        let observed = reader.is_ok()
+            && std::thread::Builder::new()
+                .name("lvk-native-stderr".into())
+                .spawn(move || drain(stderr))
+                .is_ok()
+            && {
+                let shared = Arc::downgrade(shared);
+                let process = process.clone();
+                std::thread::Builder::new()
+                    .name("lvk-native-exit".into())
+                    .spawn(move || watch_exit(shared, id, process))
+                    .is_ok()
+            };
+        if !observed {
+            // A tracker that cannot be observed is ended immediately.
+            let retained = {
+                let mut state = lock(&shared.state);
+                state.fail(RuntimeErrorCode::SpawnFailed);
+                state.retire_live()
+            };
+            if let Some(retained) = retained {
+                shared.finish_retired(retained, |_| {});
+            }
+        }
+    }
+
+    /// Stops the live session (or retries an unconfirmed end) and waits,
+    /// bounded, for confirmation.
+    pub fn stop_registered(&self, pending: &PendingOperation) -> NativeRuntimeSnapshot {
+        let shared = &self.shared;
+        debug_assert!(Arc::ptr_eq(&pending.shared, shared));
+        let _operation = lock(&shared.operations);
+        let retired = {
+            let mut state = lock(&shared.state);
+            let retired = state.retire_live();
+            if retired.is_some() {
+                state.phase = Phase::Stopping;
+            }
+            retired
+        };
+        let stopped = |state: &mut Inner| {
+            state.phase = Phase::Stopped;
+            state.error = None;
+            state.exit_code = None;
+        };
+        if let Some(retired) = retired {
+            shared.finish_retired(retired, stopped);
+            let mut state = lock(&shared.state);
+            if state.phase == Phase::Stopping {
+                state.fail(RuntimeErrorCode::TerminationUnconfirmed);
+            }
+        } else if lock(&shared.state).unresolved.is_some() {
+            let resolved = shared.resolve_unresolved();
+            let mut state = lock(&shared.state);
+            if resolved {
+                stopped(&mut state);
+            } else {
+                state.fail(RuntimeErrorCode::TerminationUnconfirmed);
+            }
+        }
+        shared.operation_result()
+    }
+
+    /// Application shutdown: refuses every later start, then performs the
+    /// bounded, confirmed stop and reports whether the end is confirmed.
+    ///
+    /// Idempotent: a repeated call keeps the fence and retries confirming an
+    /// earlier unconfirmed end. Unlike [`Self::stop`], the fence is never
+    /// lifted, so no process can be admitted after shutdown has begun.
+    pub fn shutdown_registered(&self, pending: &PendingOperation) -> ShutdownOutcome {
+        lock(&self.shared.state).shutting_down = true;
+        let snapshot = self.stop_registered(pending);
+        if snapshot.cleanup_pending || snapshot.phase == Phase::Stopping {
+            ShutdownOutcome::Unconfirmed
+        } else {
+            ShutdownOutcome::Released
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_runtime::process::ExitInfo;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Condvar;
+
+    // ---- fakes -------------------------------------------------------------
+
+    struct ChannelReader {
+        receiver: Receiver<Vec<u8>>,
+        pending: Vec<u8>,
+        offset: usize,
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            while self.offset >= self.pending.len() {
+                match self.receiver.recv() {
+                    Ok(chunk) => {
+                        self.pending = chunk;
+                        self.offset = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let count = buffer.len().min(self.pending.len() - self.offset);
+            buffer[..count].copy_from_slice(&self.pending[self.offset..self.offset + count]);
+            self.offset += count;
+            Ok(count)
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct Behavior {
+        ignore_terminate: bool,
+        keep_stdout_after_exit: bool,
+    }
+
+    struct FakeProcess {
+        ignore_terminate: AtomicBool,
+        keep_stdout_after_exit: bool,
+        stdout: Mutex<Option<Sender<Vec<u8>>>>,
+        exit: Mutex<Option<ExitInfo>>,
+        exited: Condvar,
+        terminate_calls: AtomicUsize,
+    }
+
+    impl FakeProcess {
+        fn new(stdout: Option<Sender<Vec<u8>>>, behavior: Behavior) -> Self {
+            Self {
+                ignore_terminate: AtomicBool::new(behavior.ignore_terminate),
+                keep_stdout_after_exit: behavior.keep_stdout_after_exit,
+                stdout: Mutex::new(stdout),
+                exit: Mutex::new(None),
+                exited: Condvar::new(),
+                terminate_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn write(&self, bytes: &[u8]) {
+            if let Some(sender) = lock(&self.stdout).as_ref() {
+                let _ = sender.send(bytes.to_vec());
+            }
+        }
+
+        fn line(&self, line: &str) {
+            self.write(format!("{line}\n").as_bytes());
+        }
+
+        fn exit(&self, code: Option<i64>) {
+            let mut exit = lock(&self.exit);
+            if exit.is_none() {
+                *exit = Some(ExitInfo { code });
+            }
+            self.exited.notify_all();
+            drop(exit);
+            if !self.keep_stdout_after_exit {
+                lock(&self.stdout).take();
+            }
+        }
+
+        fn running(&self) -> bool {
+            lock(&self.exit).is_none()
+        }
+    }
+
+    impl TrackerProcess for FakeProcess {
+        fn terminate(&self) {
+            self.terminate_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.ignore_terminate.load(Ordering::SeqCst) {
+                self.exit(Some(1));
+            }
+        }
+
+        fn wait_exit(&self, timeout: Duration) -> Option<ExitInfo> {
+            let exit = lock(&self.exit);
+            let (exit, _) = self
+                .exited
+                .wait_timeout_while(exit, timeout, |exit| exit.is_none())
+                .unwrap_or_else(|p| p.into_inner());
+            *exit
+        }
+
+        fn confirm_released(&self) -> bool {
+            lock(&self.exit).is_some()
+        }
+    }
+
+    enum Step {
+        Spawn,
+        /// Blocks inside the launcher until released, then spawns.
+        GatedSpawn(Receiver<()>),
+        ContainmentFailure {
+            retain: bool,
+        },
+        SpawnFailure,
+    }
+
+    #[derive(Default)]
+    struct FakeLauncher {
+        script: Mutex<VecDeque<Step>>,
+        behavior: Mutex<Behavior>,
+        launches: AtomicUsize,
+        processes: Mutex<Vec<Arc<FakeProcess>>>,
+    }
+
+    impl FakeLauncher {
+        fn then(&self, step: Step) {
+            lock(&self.script).push_back(step);
+        }
+
+        fn process(&self, index: usize) -> Arc<FakeProcess> {
+            lock(&self.processes)[index].clone()
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(Ordering::SeqCst)
+        }
+
+        fn running(&self) -> usize {
+            lock(&self.processes).iter().filter(|p| p.running()).count()
+        }
+    }
+
+    impl Launcher for FakeLauncher {
+        fn containment(&self) -> Containment {
+            Containment::WindowsJobObject
+        }
+
+        fn launch(&self, _plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            let behavior = *lock(&self.behavior);
+            let step = lock(&self.script).pop_front().unwrap_or(Step::Spawn);
+            let step = match step {
+                Step::GatedSpawn(gate) => {
+                    let _ = gate.recv();
+                    Step::Spawn
+                }
+                step => step,
+            };
+            match step {
+                Step::Spawn => {
+                    let (sender, receiver) = channel();
+                    let process = Arc::new(FakeProcess::new(Some(sender), behavior));
+                    lock(&self.processes).push(process.clone());
+                    Ok(LaunchedTracker {
+                        process,
+                        stdout: Box::new(ChannelReader {
+                            receiver,
+                            pending: Vec::new(),
+                            offset: 0,
+                        }),
+                        stderr: Box::new(io::repeat(b'e').take(100_000)),
+                    })
+                }
+                Step::ContainmentFailure { retain } => Err(LaunchError::Containment {
+                    stage: "test",
+                    retained: retain.then(|| {
+                        let behavior = Behavior {
+                            ignore_terminate: true,
+                            ..behavior
+                        };
+                        let process = Arc::new(FakeProcess::new(None, behavior));
+                        lock(&self.processes).push(process.clone());
+                        process as Arc<dyn TrackerProcess>
+                    }),
+                }),
+                Step::SpawnFailure => Err(LaunchError::Spawn(ErrorKind::NotFound)),
+                Step::GatedSpawn(_) => unreachable!("released above"),
+            }
+        }
+    }
+
+    struct ManualClock {
+        base: Instant,
+        offset_ms: AtomicU64,
+    }
+
+    impl ManualClock {
+        fn advance(&self, ms: u64) {
+            self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+        }
+    }
+
+    struct Harness {
+        runtime: NativeRuntime,
+        launcher: Arc<FakeLauncher>,
+        clock: Arc<ManualClock>,
+    }
+
+    fn test_plan() -> LaunchPlan {
+        LaunchPlan {
+            executable: PathBuf::from("lvk-tracker-core"),
+            args: Vec::new(),
+            cwd: PathBuf::from("."),
+        }
+    }
+
+    fn harness_with(plan: Option<LaunchPlan>) -> Harness {
+        let launcher = Arc::new(FakeLauncher::default());
+        let clock = Arc::new(ManualClock {
+            base: Instant::now(),
+            offset_ms: AtomicU64::new(0),
+        });
+        let tick = clock.clone();
+        let runtime = NativeRuntime::new(
+            launcher.clone(),
+            Box::new(move || plan.clone()),
+            Arc::new(move || {
+                tick.base + Duration::from_millis(tick.offset_ms.load(Ordering::SeqCst))
+            }),
+            Timeouts {
+                stop_exit: Duration::from_millis(100),
+                release_confirm: Duration::from_millis(100),
+            },
+        );
+        Harness {
+            runtime,
+            launcher,
+            clock,
+        }
+    }
+
+    fn harness() -> Harness {
+        harness_with(Some(test_plan()))
+    }
+
+    fn wait_for(
+        runtime: &NativeRuntime,
+        what: &str,
+        condition: impl Fn(&NativeRuntimeSnapshot) -> bool,
+    ) -> NativeRuntimeSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = runtime.snapshot();
+            if condition(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {snapshot:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn frame(timestamp_ms: u64) -> String {
+        format!(
+            r#"{{"schemaVersion":1,"timestampMs":{timestamp_ms},"source":"native","tracking":{{"status":"tracking","confidence":1}},"face":{{"position":{{"x":0.1,"y":0.2,"z":0}},"rotation":{{"pitch":0.01,"yaw":0.02,"roll":0.03}}}},"eyes":{{"leftOpen":0.9,"rightOpen":0.8,"gaze":{{"x":0,"y":0}}}},"mouth":{{"open":0.25,"smile":0.35}}}}"#
+        )
+    }
+
+    // ---- lifecycle ---------------------------------------------------------
+
+    #[test]
+    fn start_receive_stop_and_restart() {
+        let h = harness();
+        assert_eq!(h.runtime.snapshot().phase, Phase::Idle);
+
+        let started = h.runtime.start();
+        assert_eq!(started.phase, Phase::Starting);
+        assert_eq!(started.session_id, Some(1));
+        assert_eq!(started.frame, None);
+        assert_eq!(started.containment, Containment::WindowsJobObject);
+
+        h.launcher.process(0).line(&frame(10));
+        let running = wait_for(&h.runtime, "running", |s| s.phase == Phase::Running);
+        assert_eq!(running.frames_accepted, 1);
+        assert_eq!(running.frame.unwrap().timestamp_ms, 10.0);
+        assert_eq!(running.frame_age_ms, Some(0));
+
+        let stopped = h.runtime.stop();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert_eq!(stopped.frame, None);
+        assert!(!stopped.cleanup_pending);
+        assert_eq!(h.launcher.running(), 0);
+
+        let restarted = h.runtime.start();
+        assert_eq!(restarted.phase, Phase::Starting);
+        assert_eq!(restarted.session_id, Some(2));
+        assert_eq!(restarted.frames_accepted, 0);
+        // A new session opens a new timestamp domain.
+        h.launcher.process(1).line(&frame(1));
+        wait_for(&h.runtime, "second session running", |s| {
+            s.frames_accepted == 1
+        });
+        assert_eq!(h.runtime.stop().phase, Phase::Stopped);
+        assert_eq!(h.launcher.launches(), 2);
+    }
+
+    #[test]
+    fn duplicate_start_is_a_no_op() {
+        let h = harness();
+        let first = h.runtime.start();
+        let second = h.runtime.start();
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(h.launcher.launches(), 1);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn concurrent_starts_create_one_process() {
+        let h = Arc::new(harness());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let h = h.clone();
+                std::thread::spawn(move || h.runtime.start().session_id)
+            })
+            .collect();
+        let ids: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(ids.iter().all(|id| *id == Some(1)));
+        assert_eq!(h.launcher.launches(), 1);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn concurrent_start_and_stop_never_overlap_sessions() {
+        let h = Arc::new(harness());
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    if i % 2 == 0 {
+                        h.runtime.start();
+                    } else {
+                        h.runtime.stop();
+                    }
+                    assert!(h.launcher.running() <= 1, "overlapping sessions");
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let final_state = h.runtime.stop();
+        assert_eq!(h.launcher.running(), 0);
+        assert!(matches!(final_state.phase, Phase::Stopped | Phase::Idle));
+    }
+
+    #[test]
+    fn stop_without_a_session_changes_nothing() {
+        let h = harness();
+        assert_eq!(h.runtime.stop().phase, Phase::Idle);
+        assert_eq!(h.launcher.launches(), 0);
+    }
+
+    // ---- application shutdown ----------------------------------------------
+
+    #[test]
+    fn shutdown_stops_the_live_session_and_refuses_later_starts() {
+        let h = harness();
+        h.runtime.start();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        let after = h.runtime.snapshot();
+        assert_eq!(after.phase, Phase::Stopped);
+        assert!(after.shutting_down);
+
+        let refused = h.runtime.start();
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(refused.phase, Phase::Stopped);
+        assert_eq!(refused.session_id, Some(1));
+        assert!(refused.shutting_down);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn shutdown_without_a_session_is_released_and_fenced() {
+        let h = harness();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.runtime.start().phase, Phase::Idle);
+        assert_eq!(h.launcher.launches(), 0);
+    }
+
+    #[test]
+    fn start_racing_shutdown_cannot_bypass_the_fence() {
+        let h = Arc::new(harness());
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        // This start is admitted and blocks inside the launcher.
+        let admitted = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        let shutdown = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.shutdown())
+        };
+        wait_for(&h.runtime, "fence", |s| s.shutting_down);
+        release.send(()).unwrap();
+        let admitted = admitted.join().unwrap();
+        // The admitted start completed, and the shutdown ended its process.
+        assert_eq!(admitted.session_id, Some(1));
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        // Nothing launches afterwards.
+        h.runtime.start();
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn queued_start_cannot_launch_after_shutdown() {
+        let h = Arc::new(harness());
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        let first = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        let shutdown = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.shutdown())
+        };
+        wait_for(&h.runtime, "fence", |s| s.shutting_down);
+        // Queued behind the first start (and the shutdown) on the operation
+        // lock: whichever order it gets the lock in, it must not launch.
+        let queued = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        release.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        let queued = queued.join().unwrap();
+        assert!(queued.shutting_down);
+        assert!(!matches!(queued.phase, Phase::Starting | Phase::Running));
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(h.launcher.running(), 0);
+        assert!(!matches!(
+            h.runtime.snapshot().phase,
+            Phase::Starting | Phase::Running
+        ));
+    }
+
+    #[test]
+    fn snapshots_report_a_pending_operation_until_it_returns() {
+        let h = Arc::new(harness());
+        assert!(!h.runtime.snapshot().operation_pending);
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        let start = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        assert!(h.runtime.snapshot().operation_pending);
+        release.send(()).unwrap();
+        let started = start.join().unwrap();
+        assert!(!started.operation_pending, "its own result is settled");
+        assert!(!h.runtime.snapshot().operation_pending);
+        h.runtime.stop();
+        assert!(!h.runtime.snapshot().operation_pending);
+    }
+
+    #[test]
+    fn an_accepted_operation_is_pending_while_it_waits_to_execute() {
+        let h = Arc::new(harness());
+        h.runtime.start();
+        // Accepted (registered), then waiting before it runs, as a command
+        // does while it waits for a blocking thread.
+        let pending = h.runtime.register_operation();
+        let (release, gate) = channel::<()>();
+        let stop = {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                gate.recv().unwrap();
+                h.runtime.stop_registered(&pending)
+            })
+        };
+        let waiting = h.runtime.snapshot();
+        assert!(waiting.operation_pending);
+        assert_eq!(waiting.phase, Phase::Starting, "nothing has run yet");
+        release.send(()).unwrap();
+        let stopped = stop.join().unwrap();
+        // Its own result does not count itself; afterwards nothing is pending.
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(!stopped.operation_pending);
+        let settled = h.runtime.snapshot();
+        assert!(!settled.operation_pending);
+        assert_eq!(settled.phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn operation_results_report_other_pending_operations() {
+        let h = harness();
+        let other = h.runtime.register_operation();
+        let started = h.runtime.start();
+        assert_eq!(started.phase, Phase::Starting);
+        assert!(started.operation_pending, "another operation is pending");
+        let stopped = h.runtime.stop();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(stopped.operation_pending);
+        drop(other);
+        assert!(!h.runtime.snapshot().operation_pending);
+        assert!(!h.runtime.stop().operation_pending);
+    }
+
+    #[test]
+    fn a_snapshot_reads_state_and_pending_operations_together() {
+        let containment = Containment::WindowsJobObject;
+        let now = Instant::now();
+        let mut inner = Inner::new();
+        inner.phase = Phase::Stopping;
+        inner.pending_operations = 1;
+        // One observation of one locked state: a stop in progress is never
+        // reported as settled, and its own result does not count itself.
+        assert!(inner.snapshot(now, containment, 0).operation_pending);
+        assert!(!inner.snapshot(now, containment, 1).operation_pending);
+        inner.phase = Phase::Stopped;
+        inner.pending_operations = 0;
+        assert!(!inner.snapshot(now, containment, 0).operation_pending);
+    }
+
+    #[test]
+    fn snapshots_are_coherent_during_concurrent_transitions() {
+        let h = Arc::new(harness());
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let h = h.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let mut seen = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let s = h.runtime.snapshot();
+                        if !s.operation_pending {
+                            // Stopping exists only inside a stop: a settled
+                            // snapshot can never show it.
+                            assert_ne!(s.phase, Phase::Stopping, "{s:?}");
+                        }
+                        seen += 1;
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        h.runtime.start();
+                        h.runtime.stop();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+        let settled = h.runtime.snapshot();
+        assert!(!settled.operation_pending);
+        assert_eq!(settled.phase, Phase::Stopped);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn concurrent_starts_and_shutdown_leave_no_process() {
+        let h = Arc::new(harness());
+        let threads: Vec<_> = (0..12)
+            .map(|i| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    if i == 5 {
+                        h.runtime.shutdown();
+                    } else {
+                        h.runtime.start();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // A start admitted before the fence was ended by the shutdown, which
+        // runs after it; none launched after it.
+        assert!(h.launcher.launches() <= 1);
+        assert_eq!(h.launcher.running(), 0);
+        h.runtime.start();
+        assert!(h.launcher.launches() <= 1);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn ordinary_stop_keeps_restart_available() {
+        let h = harness();
+        h.runtime.start();
+        let stopped = h.runtime.stop();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(!stopped.shutting_down);
+        let restarted = h.runtime.start();
+        assert_eq!(restarted.phase, Phase::Starting);
+        assert_eq!(restarted.session_id, Some(2));
+        assert_eq!(h.launcher.launches(), 2);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn repeated_shutdown_is_idempotent() {
+        let h = harness();
+        h.runtime.start();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        let first = h.runtime.snapshot();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        let again = h.runtime.snapshot();
+        assert_eq!(again.phase, first.phase);
+        assert_eq!(again.session_id, first.session_id);
+        assert!(again.shutting_down);
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(
+            h.launcher.process(0).terminate_calls.load(Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn unconfirmed_shutdown_is_reported_and_later_confirmed() {
+        let h = harness();
+        lock(&h.launcher.behavior).ignore_terminate = true;
+        h.runtime.start();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+        let pending = h.runtime.snapshot();
+        assert!(pending.cleanup_pending);
+        assert!(pending.shutting_down);
+        assert_eq!(
+            pending.error,
+            Some(RuntimeErrorCode::TerminationUnconfirmed)
+        );
+        assert_eq!(h.launcher.running(), 1);
+        // Still unconfirmed on retry, and nothing new launches.
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+        h.runtime.start();
+        assert_eq!(h.launcher.launches(), 1);
+
+        // The process ends; the retry confirms it.
+        h.launcher.process(0).exit(Some(0));
+        wait_for(&h.runtime, "confirmed end", |s| !s.cleanup_pending);
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        assert_eq!(h.launcher.launches(), 1);
+    }
+
+    // ---- launch failures ---------------------------------------------------
+
+    #[test]
+    fn missing_executable_is_reported_without_launching() {
+        let h = harness_with(None);
+        let snapshot = h.runtime.start();
+        assert_eq!(snapshot.phase, Phase::Error);
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::ExecutableNotFound));
+        assert_eq!(h.launcher.launches(), 0);
+    }
+
+    #[test]
+    fn spawn_failure_is_reported() {
+        let h = harness();
+        h.launcher.then(Step::SpawnFailure);
+        let snapshot = h.runtime.start();
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::SpawnFailed));
+        assert_eq!(snapshot.phase, Phase::Error);
+        // The next attempt is an ordinary new start.
+        assert_eq!(h.runtime.start().phase, Phase::Starting);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn containment_failure_never_falls_back() {
+        let h = harness();
+        h.launcher.then(Step::ContainmentFailure { retain: false });
+        let snapshot = h.runtime.start();
+        assert_eq!(snapshot.phase, Phase::Error);
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::ContainmentFailed));
+        assert!(!snapshot.cleanup_pending);
+        // Exactly one attempt: no retry with weaker containment.
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn unconfirmed_refused_launch_blocks_restart() {
+        let h = harness();
+        h.launcher.then(Step::ContainmentFailure { retain: true });
+        let snapshot = h.runtime.start();
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::ContainmentFailed));
+        assert!(snapshot.cleanup_pending);
+
+        let refused = h.runtime.start();
+        assert_eq!(
+            refused.error,
+            Some(RuntimeErrorCode::PreviousSessionUnresolved)
+        );
+        assert_eq!(h.launcher.launches(), 1);
+
+        h.launcher.process(0).exit(Some(1));
+        let started = h.runtime.start();
+        assert_eq!(started.phase, Phase::Starting);
+        assert!(!started.cleanup_pending);
+        assert_eq!(h.launcher.launches(), 2);
+        h.runtime.stop();
+    }
+
+    // ---- exits -------------------------------------------------------------
+
+    #[test]
+    fn exit_before_the_first_frame_is_a_startup_exit() {
+        let h = harness();
+        h.runtime.start();
+        h.launcher.process(0).exit(Some(3221225781));
+        let snapshot = wait_for(&h.runtime, "startup exit", |s| s.phase == Phase::Error);
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::StartupExit));
+        assert_eq!(snapshot.exit_code, Some(3221225781));
+        assert!(!snapshot.cleanup_pending);
+        assert_eq!(h.runtime.start().phase, Phase::Starting);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn exit_after_frames_is_an_unexpected_exit_and_cleans_up() {
+        let h = harness();
+        h.runtime.start();
+        let process = h.launcher.process(0);
+        process.line(&frame(1));
+        wait_for(&h.runtime, "running", |s| s.phase == Phase::Running);
+        process.exit(Some(2));
+        let snapshot = wait_for(&h.runtime, "unexpected exit", |s| s.phase == Phase::Error);
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::UnexpectedExit));
+        assert_eq!(snapshot.exit_code, Some(2));
+        assert_eq!(snapshot.frame, None, "no frame after the session ended");
+        // The containment of the ended session was terminated as well.
+        assert!(process.terminate_calls.load(Ordering::SeqCst) >= 1);
+        assert!(!snapshot.cleanup_pending);
+    }
+
+    #[test]
+    fn unconfirmed_termination_blocks_restart_until_confirmed() {
+        let h = harness();
+        *lock(&h.launcher.behavior) = Behavior {
+            ignore_terminate: true,
+            ..Behavior::default()
+        };
+        h.runtime.start();
+        let stopped = h.runtime.stop();
+        assert_eq!(stopped.phase, Phase::Error);
+        assert_eq!(
+            stopped.error,
+            Some(RuntimeErrorCode::TerminationUnconfirmed)
+        );
+        assert!(stopped.cleanup_pending);
+
+        let refused = h.runtime.start();
+        assert_eq!(
+            refused.error,
+            Some(RuntimeErrorCode::PreviousSessionUnresolved)
+        );
+        assert!(refused.cleanup_pending);
+        assert_eq!(h.launcher.launches(), 1);
+
+        // The tracker finally ends: its exit watcher confirms the release.
+        h.launcher.process(0).exit(Some(0));
+        let resolved = wait_for(&h.runtime, "resolved", |s| !s.cleanup_pending);
+        assert_eq!(
+            resolved.phase,
+            Phase::Error,
+            "the refused start stays reported"
+        );
+        *lock(&h.launcher.behavior) = Behavior::default();
+        assert_eq!(h.runtime.start().phase, Phase::Starting);
+        assert_eq!(h.launcher.launches(), 2);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_stop_retry_confirms_a_late_exit() {
+        let h = harness();
+        *lock(&h.launcher.behavior) = Behavior {
+            ignore_terminate: true,
+            ..Behavior::default()
+        };
+        h.runtime.start();
+        assert_eq!(
+            h.runtime.stop().error,
+            Some(RuntimeErrorCode::TerminationUnconfirmed)
+        );
+        let process = h.launcher.process(0);
+        process.ignore_terminate.store(false, Ordering::SeqCst);
+        let retried = h.runtime.stop();
+        assert_eq!(retried.phase, Phase::Stopped);
+        assert!(!retried.cleanup_pending);
+    }
+
+    // ---- frames ------------------------------------------------------------
+
+    #[test]
+    fn invalid_frames_are_rejected_without_changing_state() {
+        let h = harness();
+        h.runtime.start();
+        let process = h.launcher.process(0);
+        let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(3000));
+        let v2 = frame(5).replace("\"schemaVersion\":1", "\"schemaVersion\":2");
+        let dummy = frame(6).replace("\"native\"", "\"dummy\"");
+        for line in [
+            "not json".to_owned(),
+            "{\"timestampMs\":1}".to_owned(),
+            oversized,
+            v2,
+            dummy,
+            frame(7)[..50].to_owned(),
+        ] {
+            process.line(&line);
+        }
+        process.write(b"\xff\xfe\n");
+        // Five parser rejections plus two framer drops (oversized, bad UTF-8).
+        let snapshot = wait_for(&h.runtime, "rejections", |s| s.frames_rejected == 7);
+        assert_eq!(
+            snapshot.phase,
+            Phase::Starting,
+            "rejected lines are not reception"
+        );
+        assert_eq!(snapshot.frames_accepted, 0);
+        assert_eq!(snapshot.frame, None);
+
+        // Fragmented CRLF input of a valid frame still frames correctly.
+        let valid = format!("{}\r\n", frame(8));
+        let (head, tail) = valid.split_at(40);
+        process.write(head.as_bytes());
+        process.write(tail.as_bytes());
+        let snapshot = wait_for(&h.runtime, "valid frame", |s| s.phase == Phase::Running);
+        assert_eq!(snapshot.frames_accepted, 1);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn timestamps_must_increase_within_a_session() {
+        let h = harness();
+        h.runtime.start();
+        let process = h.launcher.process(0);
+        for ts in [10, 10, 9, 11] {
+            process.line(&frame(ts));
+        }
+        let snapshot = wait_for(&h.runtime, "ordering", |s| {
+            s.frames_accepted + s.frames_rejected == 4
+        });
+        assert_eq!(snapshot.frames_accepted, 2);
+        assert_eq!(snapshot.frames_rejected, 2);
+        assert_eq!(snapshot.frame.unwrap().timestamp_ms, 11.0);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn retired_session_output_never_reaches_the_next_session() {
+        let h = harness();
+        *lock(&h.launcher.behavior) = Behavior {
+            keep_stdout_after_exit: true,
+            ..Behavior::default()
+        };
+        h.runtime.start();
+        let retired = h.launcher.process(0);
+        h.runtime.stop();
+        h.runtime.start();
+        assert_eq!(h.runtime.snapshot().session_id, Some(2));
+
+        // Late output of session 1 is drained and discarded.
+        retired.line(&frame(100));
+        retired.line(&frame(101));
+        std::thread::sleep(Duration::from_millis(50));
+        let snapshot = h.runtime.snapshot();
+        assert_eq!(snapshot.frames_accepted, 0);
+        assert_eq!(snapshot.frames_rejected, 0);
+        assert_eq!(snapshot.frame, None);
+
+        h.launcher.process(1).line(&frame(1));
+        let snapshot = wait_for(&h.runtime, "session 2 frame", |s| s.frames_accepted == 1);
+        assert_eq!(snapshot.frame.unwrap().timestamp_ms, 1.0);
+        h.runtime.stop();
+        lock(&retired.stdout).take();
+    }
+
+    #[test]
+    fn stale_frames_are_not_served() {
+        let h = harness();
+        h.runtime.start();
+        h.launcher.process(0).line(&frame(1));
+        wait_for(&h.runtime, "frame", |s| s.frame.is_some());
+
+        h.clock.advance(STALE_FRAME_MS);
+        let fresh = h.runtime.snapshot();
+        assert!(fresh.frame.is_some(), "inclusive threshold");
+        h.clock.advance(1);
+        let stale = h.runtime.snapshot();
+        assert_eq!(stale.frame, None);
+        assert_eq!(stale.frame_age_ms, Some(STALE_FRAME_MS + 1));
+        assert_eq!(stale.phase, Phase::Running, "the process is still running");
+
+        h.launcher.process(0).line(&frame(2));
+        let recovered = wait_for(&h.runtime, "fresh frame", |s| s.frame.is_some());
+        assert_eq!(recovered.frame_age_ms, Some(0));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_missing_first_frame_raises_a_warning() {
+        let h = harness();
+        h.runtime.start();
+        assert!(!h.runtime.snapshot().no_frame_warning);
+        h.clock.advance(NO_FRAME_WARNING_AFTER.as_millis() as u64);
+        let snapshot = h.runtime.snapshot();
+        assert!(snapshot.no_frame_warning);
+        assert_eq!(snapshot.phase, Phase::Starting);
+        h.launcher.process(0).line(&frame(1));
+        let snapshot = wait_for(&h.runtime, "running", |s| s.phase == Phase::Running);
+        assert!(!snapshot.no_frame_warning);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn snapshot_wire_format_is_stable() {
+        let h = harness();
+        let value = serde_json::to_value(h.runtime.snapshot()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "phase": "idle",
+                "sessionId": null,
+                "containment": "windowsJobObject",
+                "frame": null,
+                "frameAgeMs": null,
+                "framesAccepted": 0,
+                "framesRejected": 0,
+                "noFrameWarning": false,
+                "cleanupPending": false,
+                "error": null,
+                "exitCode": null,
+                "shuttingDown": false,
+                "operationPending": false
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(RuntimeErrorCode::PreviousSessionUnresolved).unwrap(),
+            serde_json::json!("previousSessionUnresolved")
+        );
+    }
+
+    // ---- real processes ----------------------------------------------------
+
+    #[cfg(unix)]
+    fn shell_runtime(script: String) -> NativeRuntime {
+        use std::ffi::OsString;
+        let plan = LaunchPlan {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            cwd: std::env::temp_dir(),
+        };
+        NativeRuntime::new(
+            os_launcher(),
+            Box::new(move || Some(plan.clone())),
+            Arc::new(Instant::now),
+            Timeouts::default(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_child_process_frames_stop_and_restart() {
+        let script = format!(
+            "printf '%s\\n' '{}' '{}'; exec sleep 30",
+            frame(1),
+            frame(2)
+        );
+        let runtime = shell_runtime(script);
+        runtime.start();
+        let running = wait_for(&runtime, "two frames", |s| s.frames_accepted == 2);
+        assert_eq!(running.phase, Phase::Running);
+        assert_eq!(running.containment, Containment::ChildProcess);
+        assert_eq!(runtime.stop().phase, Phase::Stopped);
+        runtime.start();
+        wait_for(&runtime, "restart", |s| {
+            s.session_id == Some(2) && s.frames_accepted == 2
+        });
+        assert_eq!(runtime.stop().phase, Phase::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_child_process_startup_exit_code() {
+        let runtime = shell_runtime("echo 'not a frame'; echo noise >&2; exit 3".into());
+        runtime.start();
+        let snapshot = wait_for(&runtime, "exit", |s| s.phase == Phase::Error);
+        assert_eq!(snapshot.error, Some(RuntimeErrorCode::StartupExit));
+        assert_eq!(snapshot.exit_code, Some(3));
+        assert_eq!(snapshot.frames_rejected, 1);
+    }
+
+    /// Runs the repository's real Native Core dummy route. Needs a built
+    /// `native/tracker-core/build/.../lvk-tracker-core`:
+    /// `cargo test -- --ignored real_native_core`.
+    #[test]
+    #[ignore = "requires a local Native Core build"]
+    fn real_native_core_dummy_route() {
+        use crate::native_runtime::executable::resolve_from;
+        let tracker = resolve_from(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            .expect("build native/tracker-core first");
+        let plan = LaunchPlan::native_dummy(&tracker);
+        let runtime = NativeRuntime::new(
+            os_launcher(),
+            Box::new(move || Some(plan.clone())),
+            Arc::new(Instant::now),
+            Timeouts::default(),
+        );
+        for session in 1..=2 {
+            let started = runtime.start();
+            assert_eq!(started.session_id, Some(session));
+            #[cfg(windows)]
+            assert_eq!(started.containment, Containment::WindowsJobObject);
+            let running = wait_for(&runtime, "native frames", |s| s.frames_accepted >= 30);
+            assert_eq!(running.phase, Phase::Running);
+            assert_eq!(running.frames_rejected, 0);
+            let frame = running.frame.expect("fresh frame");
+            let value = serde_json::to_value(frame).unwrap();
+            assert_eq!(value["schemaVersion"], 1);
+            assert_eq!(value["source"], "native");
+            let stopped = runtime.stop();
+            assert_eq!(stopped.phase, Phase::Stopped);
+            assert!(!stopped.cleanup_pending);
+        }
+        // Application shutdown ends a running tracker with a confirmed end
+        // and admits no session afterwards.
+        runtime.start();
+        wait_for(&runtime, "native frames", |s| s.frames_accepted >= 1);
+        assert_eq!(runtime.shutdown(), ShutdownOutcome::Released);
+        let refused = runtime.start();
+        assert!(refused.shutting_down);
+        assert_eq!(refused.session_id, Some(3));
+        assert_eq!(refused.phase, Phase::Stopped);
+    }
+}

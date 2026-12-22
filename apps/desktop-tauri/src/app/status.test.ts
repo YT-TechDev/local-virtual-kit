@@ -1,11 +1,137 @@
 import { describe, expect, it } from "vitest";
 import { en } from "../i18n/resources/en";
+import {
+  NATIVE_CONTAINMENTS,
+  NATIVE_ERROR_CODES,
+  NATIVE_PHASES,
+} from "../runtime/nativeRuntime";
+import {
+  createNativeSession,
+  type NativeSessionStatus,
+} from "../runtime/nativeSession";
+import { RUNTIME_SOURCES } from "../runtime/runtimeSource";
 import { BACKEND_ERROR_CODES, LOAD_ISSUE_CODES } from "../settings/adapter";
 import {
+  containmentKey,
   errorMessageKey,
   loadIssueMessageKey,
+  nativeErrorKey,
+  nativeFramesKey,
+  nativeIssueKey,
+  nativeStatusKey,
+  nativeTone,
   persistenceStatus,
+  sourceLabelKey,
 } from "./status";
+
+const nativeStatus = (
+  patch: Partial<NativeSessionStatus>,
+): NativeSessionStatus => ({
+  ...createNativeSession(null).getStatus(),
+  available: true,
+  ...patch,
+});
+
+describe("native runtime status", () => {
+  it("has a translation for every phase, error, containment and source", () => {
+    for (const phase of NATIVE_PHASES) {
+      expect(en[nativeStatusKey(nativeStatus({ phase }))]).toBeTruthy();
+    }
+    for (const code of NATIVE_ERROR_CODES) {
+      expect(en[nativeErrorKey(code)]).toBeTruthy();
+    }
+    for (const containment of NATIVE_CONTAINMENTS) {
+      expect(en[containmentKey(containment)]).toBeTruthy();
+    }
+    for (const source of RUNTIME_SOURCES) {
+      expect(en[sourceLabelKey(source)]).toBeTruthy();
+    }
+  });
+
+  it("shows pending start and stop before the backend answers", () => {
+    expect(nativeStatusKey(nativeStatus({ busy: "start" }))).toBe(
+      "nativeStarting",
+    );
+    expect(
+      nativeStatusKey(nativeStatus({ busy: "stop", phase: "running" })),
+    ).toBe("nativeStopping");
+  });
+
+  it("distinguishes process start from frame reception", () => {
+    expect(nativeFramesKey(nativeStatus({ phase: "starting" }))).toBe(
+      "nativeWaiting",
+    );
+    expect(
+      nativeFramesKey(nativeStatus({ phase: "running", receiving: true })),
+    ).toBe("nativeReceiving");
+    expect(nativeFramesKey(nativeStatus({ phase: "running" }))).toBe(
+      "nativeNotReceiving",
+    );
+    expect(nativeTone(nativeStatus({ phase: "starting" }))).toBe("neutral");
+    expect(nativeTone(nativeStatus({ receiving: true }))).toBe("ok");
+  });
+
+  it("reports problems honestly, most important first", () => {
+    expect(nativeIssueKey(nativeStatus({}))).toBeNull();
+    expect(nativeIssueKey(nativeStatus({ noFrameWarning: true }))).toBe(
+      "nativeNoFrame",
+    );
+    expect(nativeIssueKey(nativeStatus({ cleanupPending: true }))).toBe(
+      "nativeCleanupPending",
+    );
+    expect(
+      nativeIssueKey(
+        nativeStatus({ cleanupPending: true, error: "terminationUnconfirmed" }),
+      ),
+    ).toBe("nativeErrorTerminationUnconfirmed");
+    expect(
+      nativeIssueKey(
+        nativeStatus({ error: "unexpectedExit", ipcError: "ipcFailed" }),
+      ),
+    ).toBe("errorIpcFailed");
+    expect(nativeTone(nativeStatus({ error: "startupExit" }))).toBe("warning");
+    expect(nativeIssueKey(nativeStatus({ shuttingDown: true }))).toBe(
+      "nativeShuttingDown",
+    );
+  });
+
+  it("never presents an uncertain state as stopped or not started", () => {
+    for (const phase of ["idle", "stopped", "running"] as const) {
+      expect(nativeStatusKey(nativeStatus({ phase, uncertain: true }))).toBe(
+        "nativeChecking",
+      );
+    }
+    // A pending start or stop is still shown as such.
+    expect(
+      nativeStatusKey(nativeStatus({ busy: "stop", uncertain: true })),
+    ).toBe("nativeStopping");
+    // Before the first answer there is nothing to warn about yet.
+    expect(nativeIssueKey(nativeStatus({ uncertain: true }))).toBeNull();
+    expect(
+      nativeIssueKey(nativeStatus({ uncertain: true, ipcError: "ipcFailed" })),
+    ).toBe("nativeUncertain");
+    // Pending backend work is explained, not shown as a settled state.
+    expect(
+      nativeIssueKey(nativeStatus({ uncertain: true, operationPending: true })),
+    ).toBe("nativeUncertain");
+    expect(
+      nativeStatusKey(
+        nativeStatus({
+          phase: "idle",
+          uncertain: true,
+          operationPending: true,
+        }),
+      ),
+    ).toBe("nativeChecking");
+    expect(
+      nativeTone(
+        nativeStatus({ uncertain: true, ipcError: "invalidResponse" }),
+      ),
+    ).toBe("warning");
+    expect(en.nativeChecking).toBeTruthy();
+    expect(en.nativeUncertain).toBeTruthy();
+  });
+});
 
 describe("persistence status", () => {
   it("describes the desktop states truthfully", () => {

@@ -87,6 +87,9 @@ importers:
 
   apps/desktop-tauri:
     dependencies:
+      '@lvk/motion-protocol':
+        specifier: workspace:*
+        version: link:../../packages/motion-protocol
       '@radix-ui/react-slot':
         specifier: ^1.2.4
         version: 1.5.4(@types/react-dom@19.2.3(@types/react@19.2.16))(@types/react@19.2.16)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)

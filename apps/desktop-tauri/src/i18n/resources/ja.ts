@@ -15,7 +15,6 @@ export const ja: Record<TranslationKey, string> = {
 
   // Build and runtime
   previewBuild: "開発プレビュー",
-  simulation: "シミュレーションのみ",
   offline: "実行時の外部通信なし",
   versionTag: "v{{version}}",
 
@@ -29,7 +28,7 @@ export const ja: Record<TranslationKey, string> = {
   // Page headings
   settingsTitle: "アプリ設定",
   studioDesc:
-    "アバターとシミュレーションのトラッキングセッションを操作します。",
+    "シミュレーションまたは Native Core ダミーパイプラインでアバターを操作します。",
   trackingDesc: "シミュレーションする動作を選択します。",
   avatarDesc:
     "内蔵のプロシージャルモデルを確認できます。モデル読込とリグ設定は未実装です。",
@@ -74,7 +73,6 @@ export const ja: Record<TranslationKey, string> = {
   modelImport: "モデルを読み込む",
   unavailable: "未実装",
   input: "入力ソース",
-  noCamera: "カメラ・ネイティブ接続なし。",
   inspector: "インスペクター",
 
   // Session and signals
@@ -87,6 +85,69 @@ export const ja: Record<TranslationKey, string> = {
   expression: "表情",
   arms: "腕",
   notActive: "無効",
+
+  // Runtime source
+  runtimeSource: "実行ソース",
+  sourceSimulation: "シミュレーション",
+  sourceNativeDummy: "Native Core（ダミー）",
+  sourceSimulationDesc:
+    "アプリ内で生成する合成モーション。カメラもプロセスも使いません。",
+  sourceNativeDummyDesc:
+    "ローカルの Native Core を内蔵ダミーカメラで実行します。実際のカメラトラッキングではありません。",
+  sourceLocked:
+    "実行ソースを変更するには、実行中のセッションを停止してください。",
+  sourceDesktopOnly: "Native Core はデスクトップアプリからのみ起動できます。",
+
+  // Native Core session
+  nativeStart: "Native Core 開始",
+  nativeStop: "Native Core 停止",
+  nativeIdle: "未起動",
+  nativeStarting: "起動中…",
+  nativeChecking: "確認中…",
+  nativeRunning: "実行中",
+  nativeStopping: "停止中…",
+  nativeStopped: "停止済み",
+  nativeError: "エラー",
+  nativeLive: "NATIVE ダミー",
+  nativeNotice:
+    "Native Core ダミーパイプライン — Native Core が生成する合成テストデータです。カメラは開かず、トラッキングも行いません。",
+  nativeInput: "Native Core ダミーカメラ",
+  nativeFrames: "MotionFrame",
+  nativeReceiving: "受信中",
+  nativeWaiting: "最初のフレームを待機中",
+  nativeNotReceiving: "受信なし",
+  nativeAccepted: "受理したフレーム",
+  nativeRejected: "破棄した行",
+  nativeNoFrame:
+    "Native Core は起動しましたが、有効な MotionFrame をまだ受信していません。",
+  nativeUncertain:
+    "Native Core が実行中かどうかを確認できません。確認を続けています。セッションがある場合は停止で終了できます。",
+  nativeShuttingDown:
+    "LVK Studio を終了中のため、Native Core の新しいセッションは開始できません。",
+  nativeCleanupPending:
+    "以前の Native Core プロセスの終了を確認できていません。新しいセッションを開始する前に、もう一度停止してください。",
+  nativeExitCode: "終了コード",
+  nativeContainment: "プロセスの封じ込め",
+  containmentWindowsJobObject: "Windows ジョブオブジェクト（アプリと共に終了）",
+  containmentChildProcess: "子プロセス",
+  nativeFaceOnly: "顔（Native Core v1）",
+  nativeSignals: "Native Core 信号",
+  nativeUpperBodyUnavailable: "Native Core v1 では利用不可",
+  amplitudeSimulationOnly: "動きの振幅はシミュレーションにのみ適用されます。",
+
+  // Native Core errors (by machine-readable code)
+  nativeErrorExecutableNotFound:
+    "Native Core のビルドが見つかりません。先にこのリポジトリで Native Core をビルドしてください。",
+  nativeErrorContainmentFailed:
+    "プロセスの封じ込めを設定できなかったため、Native Core を起動しませんでした。",
+  nativeErrorSpawnFailed: "OS が Native Core を起動できませんでした。",
+  nativeErrorStartupExit:
+    "Native Core が有効な MotionFrame を送信する前に終了しました。",
+  nativeErrorUnexpectedExit: "Native Core が予期せず終了しました。",
+  nativeErrorTerminationUnconfirmed:
+    "Native Core に停止を要求しましたが、終了を確認できませんでした。",
+  nativeErrorPreviousSessionUnresolved:
+    "以前の Native Core セッションがまだ終了していないため、新しいセッションを開始しませんでした。",
 
   // Avatar controls
   color: "アバターの色",
@@ -127,6 +188,10 @@ export const ja: Record<TranslationKey, string> = {
     "最新の設定を保存できませんでした。LVK Studio を開いたままにして再試行するか、保存せずに閉じてください。",
   keepOpen: "開いたままにする",
   closeWithoutSaving: "保存せずに閉じる",
+  nativeCleanupTitle: "Native Core が停止していません",
+  nativeCleanupBody:
+    "Native Core の停止を確認できなかったため、ウィンドウを開いたままにしています。もう一度試すか、LVK Studio を開いたままにしてください。",
+  tryAgain: "再試行",
 
   // Appearance
   theme: "テーマ",
@@ -146,7 +211,7 @@ export const ja: Record<TranslationKey, string> = {
 
   // Diagnostics
   diagnosticDesc:
-    "このビルドは Native Core などのプロセスを起動しません。この画面の情報はシミュレーションとローカル設定のみを示します。",
+    "Native Core は「Native Core（ダミー）」を選んで開始したときだけ起動し、停止するか LVK Studio を閉じると終了します。ダミーカメラを使い、カメラは開きません。この画面の情報は現在のセッションとローカル設定のみを示します。",
   settingsStorage: "設定の保存先",
   storageTauri: "ローカルファイル（デスクトップアプリ）",
   storageBrowser: "メモリのみ（ブラウザプレビュー）",

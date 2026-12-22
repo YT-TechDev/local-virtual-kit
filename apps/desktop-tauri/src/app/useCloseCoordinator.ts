@@ -11,8 +11,11 @@ import {
 export interface CloseGuard {
   /** Set while the user must decide after a failed save on close. */
   readonly failure: SettingsErrorCode | null;
+  /** Set while the user must decide after unconfirmed Native Core cleanup. */
+  readonly cleanupUnconfirmed: boolean;
   readonly busy: boolean;
   readonly closeWithoutSaving: () => void;
+  readonly retryClose: () => void;
   readonly keepOpen: () => void;
 }
 
@@ -22,6 +25,7 @@ export function useCloseCoordinator(
   flush: () => Promise<FlushOutcome>,
 ): CloseGuard {
   const [failure, setFailure] = useState<SettingsErrorCode | null>(null);
+  const [cleanupUnconfirmed, setCleanupUnconfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [coordinator] = useState(() =>
     enabled
@@ -29,6 +33,7 @@ export function useCloseCoordinator(
           flush,
           respond: createCloseResponder(invoke),
           onSaveFailed: setFailure,
+          onCleanupUnconfirmed: () => setCleanupUnconfirmed(true),
         })
       : null,
   );
@@ -41,21 +46,26 @@ export function useCloseCoordinator(
   }, [coordinator]);
 
   const decide = useCallback(
-    async (choice: "close" | "keep") => {
+    async (choice: "close" | "retry" | "keep") => {
       if (!coordinator) return;
       setBusy(true);
       if (choice === "close") await coordinator.closeWithoutSaving();
+      else if (choice === "retry") await coordinator.retryClose();
       else await coordinator.keepOpen();
       setBusy(false);
       setFailure(null);
+      // Cleanup may be unconfirmed again after this decision.
+      setCleanupUnconfirmed(coordinator.awaitingCleanupDecision());
     },
     [coordinator],
   );
 
   return {
     failure,
+    cleanupUnconfirmed,
     busy,
     closeWithoutSaving: useCallback(() => void decide("close"), [decide]),
+    retryClose: useCallback(() => void decide("retry"), [decide]),
     keepOpen: useCallback(() => void decide("keep"), [decide]),
   };
 }

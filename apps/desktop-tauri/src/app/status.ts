@@ -1,5 +1,12 @@
 import type { TranslationKey } from "../i18n/resources/en";
 import type {
+  NativeContainment,
+  NativeErrorCode,
+  NativePhase,
+} from "../runtime/nativeRuntime";
+import type { NativeSessionStatus } from "../runtime/nativeSession";
+import type { RuntimeSource } from "../runtime/runtimeSource";
+import type {
   LoadIssueCode,
   SettingsAdapterKind,
   SettingsErrorCode,
@@ -85,3 +92,89 @@ export const TONE_DOT_CLASS: Record<StatusTone, string> = {
   neutral: "dot",
   warning: "dot warning",
 };
+
+const SOURCE_KEYS = {
+  simulation: "sourceSimulation",
+  nativeDummy: "sourceNativeDummy",
+} as const satisfies Record<RuntimeSource, TranslationKey>;
+
+const NATIVE_PHASE_KEYS = {
+  idle: "nativeIdle",
+  starting: "nativeStarting",
+  running: "nativeRunning",
+  stopping: "nativeStopping",
+  stopped: "nativeStopped",
+  error: "nativeError",
+} as const satisfies Record<NativePhase, TranslationKey>;
+
+const NATIVE_ERROR_KEYS = {
+  executableNotFound: "nativeErrorExecutableNotFound",
+  containmentFailed: "nativeErrorContainmentFailed",
+  spawnFailed: "nativeErrorSpawnFailed",
+  startupExit: "nativeErrorStartupExit",
+  unexpectedExit: "nativeErrorUnexpectedExit",
+  terminationUnconfirmed: "nativeErrorTerminationUnconfirmed",
+  previousSessionUnresolved: "nativeErrorPreviousSessionUnresolved",
+} as const satisfies Record<NativeErrorCode, TranslationKey>;
+
+const CONTAINMENT_KEYS = {
+  windowsJobObject: "containmentWindowsJobObject",
+  childProcess: "containmentChildProcess",
+} as const satisfies Record<NativeContainment, TranslationKey>;
+
+export function sourceLabelKey(source: RuntimeSource) {
+  return SOURCE_KEYS[source];
+}
+
+export function nativeErrorKey(code: NativeErrorCode) {
+  return NATIVE_ERROR_KEYS[code];
+}
+
+export function containmentKey(containment: NativeContainment) {
+  return CONTAINMENT_KEYS[containment];
+}
+
+/** Session state as shown to the user, including pending start/stop. */
+export function nativeStatusKey(status: NativeSessionStatus) {
+  if (status.busy === "start") return NATIVE_PHASE_KEYS.starting;
+  if (status.busy === "stop") return NATIVE_PHASE_KEYS.stopping;
+  // Never shown as stopped or not started while that is not known.
+  if (status.uncertain) return "nativeChecking";
+  return NATIVE_PHASE_KEYS[status.phase];
+}
+
+/** Whether valid MotionFrames arrive; process start alone is not enough. */
+export function nativeFramesKey(status: NativeSessionStatus) {
+  if (status.receiving) return "nativeReceiving" as const;
+  if (status.busy === "start" || status.phase === "starting")
+    return "nativeWaiting" as const;
+  return "nativeNotReceiving" as const;
+}
+
+export type NativeIssueKey =
+  | ErrorMessageKey
+  | (typeof NATIVE_ERROR_KEYS)[NativeErrorCode]
+  | "nativeUncertain"
+  | "nativeCleanupPending"
+  | "nativeShuttingDown"
+  | "nativeNoFrame";
+
+/** The most important problem to show, if any. */
+export function nativeIssueKey(
+  status: NativeSessionStatus,
+): NativeIssueKey | null {
+  if (status.uncertain && (status.ipcError || status.operationPending)) {
+    return "nativeUncertain";
+  }
+  if (status.ipcError) return errorMessageKey(status.ipcError);
+  if (status.error) return nativeErrorKey(status.error);
+  if (status.cleanupPending) return "nativeCleanupPending";
+  if (status.shuttingDown) return "nativeShuttingDown";
+  if (status.noFrameWarning) return "nativeNoFrame";
+  return null;
+}
+
+export function nativeTone(status: NativeSessionStatus): StatusTone {
+  if (nativeIssueKey(status)) return "warning";
+  return status.receiving ? "ok" : "neutral";
+}

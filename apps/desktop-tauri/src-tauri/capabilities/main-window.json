@@ -1,13 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "The main LVK Studio window may only load, save and reset its own settings, and answer its own close request. No core plugin, filesystem, shell, network or process permission is granted.",
+  "description": "The main LVK Studio window may only load, save and reset its own settings, answer its own close request, and start, stop and observe the fixed native dummy pipeline. No core plugin, filesystem, shell, network or process permission is granted.",
   "windows": ["main"],
   "local": true,
   "permissions": [
     "allow-settings-load",
     "allow-settings-save",
     "allow-settings-reset",
-    "allow-app-close-response"
+    "allow-app-close-response",
+    "allow-native-runtime-start",
+    "allow-native-runtime-stop",
+    "allow-native-runtime-snapshot"
   ]
 }

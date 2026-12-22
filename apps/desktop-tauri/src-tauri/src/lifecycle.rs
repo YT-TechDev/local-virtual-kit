@@ -8,12 +8,24 @@
 //! - `acknowledge`: the request was received and pending writes are being
 //!   completed; repeated close requests are ignored meanwhile.
 //! - `close`: settings are written (or the user chose to close without
-//!   saving); the window is destroyed.
-//! - `cancel`: the user kept the app open after a failed write.
+//!   saving). The close is now committed: Native Core shutdown begins, which
+//!   refuses every later start and waits, bounded, for the end of its
+//!   process. The window is destroyed only once that end is confirmed.
+//! - `cancel`: the user kept the app open after a failed write, or after
+//!   Native Core cleanup could not be confirmed.
+//!
+//! If Native Core cannot confirm that its process ended, the window stays
+//! open and `close` is answered with `nativeCleanupUnconfirmed`; the close
+//! request stays pending so the frontend can let the user try again
+//! (`close`) or keep the app open (`cancel`). The Windows Job Object
+//! (kill-on-close) remains the kernel backstop when Studio exits, but it is
+//! not treated as confirmation.
 //!
 //! If the frontend never acknowledges (it is not running or not responding),
 //! a repeated close request after [`UNACKNOWLEDGED_CLOSE_GRACE`] closes the
-//! window, so a close can never hang indefinitely.
+//! window without it, but never without Native Core cleanup: the window is
+//! destroyed once cleanup is confirmed, and otherwise stays open so that a
+//! later close request tries again.
 //!
 //! The state machine is independent of Tauri; only the glue at the bottom
 //! touches windows.
@@ -45,12 +57,29 @@ pub enum CloseRequestDecision {
     PreventAndNotify,
     /// Keep the window open; this close is already being handled.
     Prevent,
+    /// Keep the window open, end Native Core and close once that end is
+    /// confirmed (the frontend never acknowledged).
+    PreventAndCleanUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseAction {
     None,
-    CloseWindow,
+    /// The close is committed: end Native Core, then close the window.
+    CleanUpAndClose,
+}
+
+/// Whether Native Core confirmed the end of its process during a close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupOutcome {
+    Confirmed,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupAction {
+    DestroyWindow,
+    KeepOpen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -60,6 +89,9 @@ pub enum LifecycleErrorCode {
     NoCloseRequest,
     /// The window could not be closed.
     CloseFailed,
+    /// Native Core did not confirm the end of its process; the window stays
+    /// open and the close request stays pending.
+    NativeCleanupUnconfirmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -72,7 +104,14 @@ pub struct LifecycleError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Open,
-    Requested { at: Instant, acknowledged: bool },
+    Requested {
+        at: Instant,
+        acknowledged: bool,
+    },
+    /// The close is committed and Native Core is being ended.
+    CleaningUp {
+        acknowledged: bool,
+    },
     Closing,
 }
 
@@ -101,10 +140,12 @@ impl CloseCoordinator {
                 at,
                 acknowledged: false,
             } if now.saturating_duration_since(at) >= UNACKNOWLEDGED_CLOSE_GRACE => {
-                self.phase = Phase::Closing;
-                CloseRequestDecision::Allow
+                self.phase = Phase::CleaningUp {
+                    acknowledged: false,
+                };
+                CloseRequestDecision::PreventAndCleanUp
             }
-            Phase::Requested { .. } => CloseRequestDecision::Prevent,
+            Phase::Requested { .. } | Phase::CleaningUp { .. } => CloseRequestDecision::Prevent,
             Phase::Closing => CloseRequestDecision::Allow,
         }
     }
@@ -128,14 +169,37 @@ impl CloseCoordinator {
                 ResponseAction::None
             }
             CloseResponse::Close => {
-                self.phase = Phase::Closing;
-                ResponseAction::CloseWindow
+                self.phase = Phase::CleaningUp { acknowledged: true };
+                ResponseAction::CleanUpAndClose
             }
             CloseResponse::Cancel => {
                 self.phase = Phase::Open;
                 ResponseAction::None
             }
         })
+    }
+
+    /// Records the end of Native Core cleanup. Only a confirmed end lets the
+    /// window close; otherwise the close request is pending again, so a later
+    /// `close` response (or, without a frontend, a later close request after
+    /// the grace period) tries again.
+    pub fn on_cleanup_finished(&mut self, outcome: CleanupOutcome, now: Instant) -> CleanupAction {
+        let Phase::CleaningUp { acknowledged } = self.phase else {
+            return CleanupAction::KeepOpen;
+        };
+        match outcome {
+            CleanupOutcome::Confirmed => {
+                self.phase = Phase::Closing;
+                CleanupAction::DestroyWindow
+            }
+            CleanupOutcome::Unconfirmed => {
+                self.phase = Phase::Requested {
+                    at: now,
+                    acknowledged,
+                };
+                CleanupAction::KeepOpen
+            }
+        }
     }
 }
 
@@ -162,6 +226,21 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent, main_label: &st
     match decision {
         CloseRequestDecision::Allow => {}
         CloseRequestDecision::Prevent => api.prevent_close(),
+        CloseRequestDecision::PreventAndCleanUp => {
+            api.prevent_close();
+            let window = window.clone();
+            tauri::async_runtime::spawn(async move {
+                let outcome = native_cleanup(&window).await;
+                let action = window
+                    .state::<LifecycleState>()
+                    .with(|c| c.on_cleanup_finished(outcome, Instant::now()));
+                if action == CleanupAction::DestroyWindow {
+                    // If this fails the window stays open and closing is
+                    // allowed from now on.
+                    let _ = window.destroy();
+                }
+            });
+        }
         CloseRequestDecision::PreventAndNotify => {
             api.prevent_close();
             // If this fails the frontend never acknowledges, and a repeated
@@ -173,19 +252,40 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent, main_label: &st
     }
 }
 
+/// Begins Native Core shutdown (no session is admitted afterwards) and waits,
+/// bounded, for the end of its process.
+async fn native_cleanup<M: Manager<tauri::Wry>>(manager: &M) -> CleanupOutcome {
+    use crate::native_runtime::{commands, NativeRuntime, ShutdownOutcome};
+    // Without a runtime, no Native Core process exists.
+    let Some(runtime) = manager.try_state::<NativeRuntime>() else {
+        return CleanupOutcome::Confirmed;
+    };
+    match commands::shutdown(&runtime).await {
+        ShutdownOutcome::Released => CleanupOutcome::Confirmed,
+        ShutdownOutcome::Unconfirmed => CleanupOutcome::Unconfirmed,
+    }
+}
+
 #[tauri::command]
 pub async fn app_close_response(
     window: WebviewWindow,
     state: State<'_, LifecycleState>,
     response: CloseResponse,
 ) -> Result<(), LifecycleError> {
-    if state.with(|c| c.on_response(response))? == ResponseAction::CloseWindow {
-        window.destroy().map_err(|error| LifecycleError {
+    if state.with(|c| c.on_response(response))? == ResponseAction::None {
+        return Ok(());
+    }
+    let outcome = native_cleanup(&window).await;
+    match state.with(|c| c.on_cleanup_finished(outcome, Instant::now())) {
+        CleanupAction::DestroyWindow => window.destroy().map_err(|error| LifecycleError {
             code: LifecycleErrorCode::CloseFailed,
             detail: error.to_string(),
-        })?;
+        }),
+        CleanupAction::KeepOpen => Err(LifecycleError {
+            code: LifecycleErrorCode::NativeCleanupUnconfirmed,
+            detail: "Native Core did not confirm the end of its process".into(),
+        }),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -220,13 +320,26 @@ mod tests {
     }
 
     #[test]
-    fn close_response_closes_the_window_once() {
+    fn close_response_closes_the_window_once_cleanup_is_confirmed() {
         let mut c = CloseCoordinator::default();
         requested(&mut c, Instant::now());
         c.on_response(CloseResponse::Acknowledge).unwrap();
         assert_eq!(
             c.on_response(CloseResponse::Close).unwrap(),
-            ResponseAction::CloseWindow
+            ResponseAction::CleanUpAndClose
+        );
+        // Cleanup is running: nothing closes the window meanwhile.
+        assert_eq!(
+            c.on_close_requested(Instant::now()),
+            CloseRequestDecision::Prevent
+        );
+        assert_eq!(
+            c.on_response(CloseResponse::Close).unwrap_err().code,
+            LifecycleErrorCode::NoCloseRequest
+        );
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Confirmed, Instant::now()),
+            CleanupAction::DestroyWindow
         );
         assert_eq!(
             c.on_close_requested(Instant::now()),
@@ -236,6 +349,79 @@ mod tests {
             c.on_response(CloseResponse::Close).unwrap_err().code,
             LifecycleErrorCode::NoCloseRequest
         );
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_keeps_the_window_open_and_the_request_pending() {
+        let mut c = CloseCoordinator::default();
+        let t0 = Instant::now();
+        requested(&mut c, t0);
+        c.on_response(CloseResponse::Acknowledge).unwrap();
+        assert_eq!(
+            c.on_response(CloseResponse::Close).unwrap(),
+            ResponseAction::CleanUpAndClose
+        );
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Unconfirmed, t0),
+            CleanupAction::KeepOpen
+        );
+        // The frontend is told and decides; window close requests do not
+        // bypass it, however late they arrive.
+        let late = t0 + UNACKNOWLEDGED_CLOSE_GRACE * 10;
+        assert_eq!(c.on_close_requested(late), CloseRequestDecision::Prevent);
+        // Trying again ends Native Core again; only a confirmed end closes.
+        assert_eq!(
+            c.on_response(CloseResponse::Close).unwrap(),
+            ResponseAction::CleanUpAndClose
+        );
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Unconfirmed, late),
+            CleanupAction::KeepOpen
+        );
+        assert_eq!(
+            c.on_response(CloseResponse::Close).unwrap(),
+            ResponseAction::CleanUpAndClose
+        );
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Confirmed, late),
+            CleanupAction::DestroyWindow
+        );
+    }
+
+    #[test]
+    fn keeping_the_app_open_after_unconfirmed_cleanup_starts_over_later() {
+        let mut c = CloseCoordinator::default();
+        requested(&mut c, Instant::now());
+        c.on_response(CloseResponse::Acknowledge).unwrap();
+        c.on_response(CloseResponse::Close).unwrap();
+        c.on_cleanup_finished(CleanupOutcome::Unconfirmed, Instant::now());
+        assert_eq!(
+            c.on_response(CloseResponse::Cancel).unwrap(),
+            ResponseAction::None
+        );
+        requested(&mut c, Instant::now());
+    }
+
+    #[test]
+    fn cancel_before_commitment_never_cleans_up() {
+        let mut c = CloseCoordinator::default();
+        requested(&mut c, Instant::now());
+        // Acknowledge and cancel never commit the close, so Native Core is
+        // never shut down by them.
+        assert_eq!(
+            c.on_response(CloseResponse::Acknowledge).unwrap(),
+            ResponseAction::None
+        );
+        assert_eq!(
+            c.on_response(CloseResponse::Cancel).unwrap(),
+            ResponseAction::None
+        );
+        // A stray cleanup result changes nothing outside a committed close.
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Confirmed, Instant::now()),
+            CleanupAction::KeepOpen
+        );
+        requested(&mut c, Instant::now());
     }
 
     #[test]
@@ -257,9 +443,44 @@ mod tests {
         requested(&mut c, t0);
         let early = t0 + UNACKNOWLEDGED_CLOSE_GRACE - Duration::from_millis(1);
         assert_eq!(c.on_close_requested(early), CloseRequestDecision::Prevent);
+        let t1 = t0 + UNACKNOWLEDGED_CLOSE_GRACE;
+        // The frontend is bypassed, Native Core cleanup is not.
         assert_eq!(
-            c.on_close_requested(t0 + UNACKNOWLEDGED_CLOSE_GRACE),
-            CloseRequestDecision::Allow
+            c.on_close_requested(t1),
+            CloseRequestDecision::PreventAndCleanUp
+        );
+        assert_eq!(c.on_close_requested(t1), CloseRequestDecision::Prevent);
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Confirmed, t1),
+            CleanupAction::DestroyWindow
+        );
+        assert_eq!(c.on_close_requested(t1), CloseRequestDecision::Allow);
+    }
+
+    #[test]
+    fn unacknowledged_close_with_unconfirmed_cleanup_stays_open_and_retries() {
+        let mut c = CloseCoordinator::default();
+        let t0 = Instant::now();
+        requested(&mut c, t0);
+        let t1 = t0 + UNACKNOWLEDGED_CLOSE_GRACE;
+        assert_eq!(
+            c.on_close_requested(t1),
+            CloseRequestDecision::PreventAndCleanUp
+        );
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Unconfirmed, t1),
+            CleanupAction::KeepOpen
+        );
+        // A later close request, after another grace period, tries again.
+        assert_eq!(c.on_close_requested(t1), CloseRequestDecision::Prevent);
+        let t2 = t1 + UNACKNOWLEDGED_CLOSE_GRACE;
+        assert_eq!(
+            c.on_close_requested(t2),
+            CloseRequestDecision::PreventAndCleanUp
+        );
+        assert_eq!(
+            c.on_cleanup_finished(CleanupOutcome::Confirmed, t2),
+            CleanupAction::DestroyWindow
         );
     }
 
@@ -289,6 +510,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(LifecycleErrorCode::NoCloseRequest).unwrap(),
             serde_json::json!("noCloseRequest")
+        );
+        assert_eq!(
+            serde_json::to_value(LifecycleErrorCode::NativeCleanupUnconfirmed).unwrap(),
+            serde_json::json!("nativeCleanupUnconfirmed")
         );
     }
 }

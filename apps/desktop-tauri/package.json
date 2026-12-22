@@ -2,13 +2,17 @@
   "name": "@lvk/desktop-tauri",
   "private": true,
   "version": "0.17.0",
-  "description": "LVK Studio desktop foundation on Tauri v2. Simulation only; the Electron app remains the operational desktop application.",
+  "description": "LVK Studio desktop foundation on Tauri v2. Runs the simulation or the repo-owned Native Core dummy pipeline; the Electron app remains the operational desktop application.",
   "type": "module",
   "scripts": {
+    "predev:web": "pnpm --filter @lvk/motion-protocol build",
     "dev:web": "vite",
+    "prebuild": "pnpm --filter @lvk/motion-protocol build",
     "build": "tsc -b && vite build",
+    "pretypecheck": "pnpm --filter @lvk/motion-protocol build",
     "typecheck": "tsc -b",
     "lint": "eslint .",
+    "pretest": "pnpm --filter @lvk/motion-protocol build",
     "test": "vitest run",
     "preview": "vite preview",
     "tauri": "tauri",
@@ -16,6 +20,7 @@
     "tauri:build": "tauri build --no-bundle"
   },
   "dependencies": {
+    "@lvk/motion-protocol": "workspace:*",
     "@radix-ui/react-slot": "^1.2.4",
     "@react-three/fiber": "^9.6.1",
     "@tauri-apps/api": "^2.13.0",

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import capability from "../../src-tauri/capabilities/main-window.json";
 import { LIFECYCLE_COMMANDS } from "../app/closeCoordinator";
+import { NATIVE_RUNTIME_COMMANDS } from "../runtime/nativeRuntime";
 import { SettingsError } from "./adapter";
 import { createBrowserMockSettingsAdapter } from "./browserMockAdapter";
 import { selectSettingsAdapter } from "./selectAdapter";
@@ -40,7 +41,8 @@ describe("IPC contract", () => {
   it("command names match the Rust handlers and capability permissions exactly", () => {
     const settingsNames = Object.values(SETTINGS_COMMANDS);
     const lifecycleNames = Object.values(LIFECYCLE_COMMANDS);
-    const names = [...settingsNames, ...lifecycleNames];
+    const nativeNames = Object.values(NATIVE_RUNTIME_COMMANDS);
+    const names = [...settingsNames, ...lifecycleNames, ...nativeNames];
     const buildRs = rustSources["../../src-tauri/build.rs"];
     const libRs = rustSources["../../src-tauri/src/lib.rs"];
     for (const name of names) expect(buildRs).toContain(`"${name}"`);
@@ -49,6 +51,9 @@ describe("IPC contract", () => {
     }
     for (const name of lifecycleNames) {
       expect(libRs).toContain(`lifecycle::${name}`);
+    }
+    for (const name of nativeNames) {
+      expect(libRs).toContain(`native_runtime::commands::${name}`);
     }
     expect([...capability.permissions].sort()).toEqual(
       names.map((name) => `allow-${name.replace(/_/g, "-")}`).sort(),

@@ -1,0 +1,89 @@
+import { describe, expect, it } from "vitest";
+import {
+  NATIVE_FRAME_STALE_MS,
+  type NativeMotionFrame,
+} from "../runtime/nativeRuntime";
+import type { NativeFrameSample } from "../runtime/nativeSession";
+import {
+  NEUTRAL_FACE_POSE,
+  eyeScale,
+  mapNativeFrameToPose,
+  nativePoseAt,
+  sampleAgeMs,
+} from "./nativePose";
+
+const FRAME: NativeMotionFrame = {
+  schemaVersion: 1,
+  timestampMs: 100,
+  source: "native",
+  tracking: { status: "tracking", confidence: 0.9 },
+  face: {
+    position: { x: 0.25, y: -0.5, z: 2 },
+    rotation: { pitch: 0.2, yaw: -1.5, roll: 0.1 },
+  },
+  eyes: { leftOpen: 1.2, rightOpen: -0.1, gaze: { x: 0.3, y: -3 } },
+  mouth: { open: 0.4, smile: 0.5 },
+};
+
+const sample = (
+  patch: Partial<NativeFrameSample> = {},
+  frame: NativeMotionFrame = FRAME,
+): NativeFrameSample => ({
+  frame,
+  sessionId: 1,
+  ageMs: 10,
+  receivedAtMs: 1000,
+  ...patch,
+});
+
+describe("native pose mapping", () => {
+  it("follows the Web Preview mapping conventions", () => {
+    expect(mapNativeFrameToPose(FRAME)).toEqual({
+      rootPosition: [0.25 * 3.2, -0.5 * 2.4, 1 * 0.9],
+      headRotation: [0.2, -1, 0.1],
+      eyeOpen: { left: 1, right: 0 },
+      gaze: [0.3, -1],
+      mouth: { open: 0.4, smile: 0.5 },
+    });
+  });
+
+  it("maps openness to the avatar's eye height", () => {
+    expect(eyeScale(1)).toBe(1);
+    expect(eyeScale(0)).toBeCloseTo(0.25);
+  });
+
+  it("renders a fresh tracking frame", () => {
+    expect(nativePoseAt(sample(), 1500)).toEqual(mapNativeFrameToPose(FRAME));
+  });
+
+  it("is neutral without a usable frame", () => {
+    expect(nativePoseAt(null, 1000)).toBeNull();
+    for (const status of ["lost", "not_started"] as const) {
+      expect(
+        nativePoseAt(
+          sample({}, { ...FRAME, tracking: { status, confidence: 0 } }),
+          1000,
+        ),
+      ).toBeNull();
+    }
+    expect(NEUTRAL_FACE_POSE).toEqual({
+      rootPosition: [0, 0, 0],
+      headRotation: [0, 0, 0],
+      eyeOpen: { left: 1, right: 1 },
+      gaze: [0, 0],
+      mouth: { open: 0, smile: 0 },
+    });
+  });
+
+  it("goes neutral once the frame is stale, also when polling stalls", () => {
+    const s = sample({ ageMs: 100, receivedAtMs: 1000 });
+    expect(sampleAgeMs(s, 1500)).toBe(600);
+    expect(sampleAgeMs(s, 900)).toBe(100);
+    const lastFresh = 1000 + NATIVE_FRAME_STALE_MS - 100;
+    expect(nativePoseAt(s, lastFresh)).not.toBeNull();
+    expect(nativePoseAt(s, lastFresh + 1)).toBeNull();
+    expect(
+      nativePoseAt(sample({ ageMs: NATIVE_FRAME_STALE_MS + 1 }), 1000),
+    ).toBeNull();
+  });
+});
