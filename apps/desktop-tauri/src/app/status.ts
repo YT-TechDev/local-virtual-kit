@@ -5,7 +5,7 @@ import type {
   NativePhase,
 } from "../runtime/nativeRuntime";
 import type { NativeSessionStatus } from "../runtime/nativeSession";
-import type { RuntimeSource } from "../runtime/runtimeSource";
+import type { ShownSource } from "../runtime/runtimeSource";
 import type {
   LoadIssueCode,
   SettingsAdapterKind,
@@ -96,7 +96,23 @@ export const TONE_DOT_CLASS: Record<StatusTone, string> = {
 const SOURCE_KEYS = {
   simulation: "sourceSimulation",
   nativeDummy: "sourceNativeDummy",
-} as const satisfies Record<RuntimeSource, TranslationKey>;
+  nativeCamera: "sourceNativeCamera",
+  nativeUnknown: "sourceNativeUnknown",
+} as const satisfies Record<ShownSource, TranslationKey>;
+
+const SOURCE_INPUT_KEYS = {
+  simulation: "dummy",
+  nativeDummy: "nativeInput",
+  nativeCamera: "nativeCameraInput",
+  nativeUnknown: "nativeChecking",
+} as const satisfies Record<ShownSource, TranslationKey>;
+
+const SOURCE_NOTICE_KEYS = {
+  simulation: "mockNotice",
+  nativeDummy: "nativeNotice",
+  nativeCamera: "nativeCameraNotice",
+  nativeUnknown: "nativeUnknownNotice",
+} as const satisfies Record<ShownSource, TranslationKey>;
 
 const NATIVE_PHASE_KEYS = {
   idle: "nativeIdle",
@@ -109,6 +125,13 @@ const NATIVE_PHASE_KEYS = {
 
 const NATIVE_ERROR_KEYS = {
   executableNotFound: "nativeErrorExecutableNotFound",
+  cameraUnsupported: "nativeErrorCameraUnsupported",
+  pythonNotConfigured: "nativeErrorPythonNotConfigured",
+  pythonInvalid: "nativeErrorPythonInvalid",
+  modelNotConfigured: "nativeErrorModelNotConfigured",
+  modelInvalid: "nativeErrorModelInvalid",
+  helperUnavailable: "nativeErrorHelperUnavailable",
+  mediapipeUnverified: "nativeErrorMediapipeUnverified",
   containmentFailed: "nativeErrorContainmentFailed",
   spawnFailed: "nativeErrorSpawnFailed",
   startupExit: "nativeErrorStartupExit",
@@ -122,8 +145,16 @@ const CONTAINMENT_KEYS = {
   childProcess: "containmentChildProcess",
 } as const satisfies Record<NativeContainment, TranslationKey>;
 
-export function sourceLabelKey(source: RuntimeSource) {
+export function sourceLabelKey(source: ShownSource) {
   return SOURCE_KEYS[source];
+}
+
+export function sourceInputKey(source: ShownSource) {
+  return SOURCE_INPUT_KEYS[source];
+}
+
+export function sourceNoticeKey(source: ShownSource) {
+  return SOURCE_NOTICE_KEYS[source];
 }
 
 export function nativeErrorKey(code: NativeErrorCode) {
@@ -151,9 +182,21 @@ export function nativeFramesKey(status: NativeSessionStatus) {
   return "nativeNotReceiving" as const;
 }
 
+/**
+ * Whether the camera route tracks a face. Reported apart from reception: Native
+ * Core keeps sending frames while no face is found.
+ */
+export function faceTrackingKey(status: NativeSessionStatus) {
+  if (!status.receiving) return "faceNoFrames" as const;
+  return status.tracking === "tracking"
+    ? ("faceTracked" as const)
+    : ("faceNotTracked" as const);
+}
+
 export type NativeIssueKey =
   | ErrorMessageKey
   | (typeof NATIVE_ERROR_KEYS)[NativeErrorCode]
+  | "nativeErrorCameraStartupExit"
   | "nativeUncertain"
   | "nativeCleanupPending"
   | "nativeShuttingDown"
@@ -167,6 +210,9 @@ export function nativeIssueKey(
     return "nativeUncertain";
   }
   if (status.ipcError) return errorMessageKey(status.ipcError);
+  if (status.error === "startupExit" && status.route === "camera") {
+    return "nativeErrorCameraStartupExit";
+  }
   if (status.error) return nativeErrorKey(status.error);
   if (status.cleanupPending) return "nativeCleanupPending";
   if (status.shuttingDown) return "nativeShuttingDown";
@@ -176,5 +222,8 @@ export function nativeIssueKey(
 
 export function nativeTone(status: NativeSessionStatus): StatusTone {
   if (nativeIssueKey(status)) return "warning";
+  if (status.route === "camera" && status.tracking !== "tracking") {
+    return "neutral";
+  }
   return status.receiving ? "ok" : "neutral";
 }

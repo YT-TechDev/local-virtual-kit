@@ -10,7 +10,12 @@ import {
 } from "../avatar/types";
 import { Button } from "../components/ui/button";
 import { formatResolution } from "../settings/types";
-import { nativeStatusKey, sourceLabelKey } from "./status";
+import {
+  faceTrackingKey,
+  nativeStatusKey,
+  sourceInputKey,
+  sourceLabelKey,
+} from "./status";
 import { useStudio } from "./studioContext";
 
 export function PreviewPanel({ output }: { output: boolean }) {
@@ -20,13 +25,13 @@ export function PreviewPanel({ output }: { output: boolean }) {
     simulation,
     source,
     native,
-    nativeStatus,
+    sourceStatus,
     view,
     setView,
     fpsStore,
   } = useStudio();
   const running = simulation.running;
-  const nativeSelected = source === "nativeDummy";
+  const nativeSelected = source !== "simulation";
   const driver = useMemo<AvatarDriver>(
     () =>
       nativeSelected
@@ -34,7 +39,21 @@ export function PreviewPanel({ output }: { output: boolean }) {
         : { kind: "simulation", running },
     [nativeSelected, native, running],
   );
-  const live = nativeSelected ? nativeStatus.receiving : running;
+  // With the camera, only a tracked face is live; the avatar is otherwise
+  // neutral although frames arrive.
+  const nativeLive =
+    sourceStatus.receiving &&
+    (source === "nativeDummy" || sourceStatus.tracking === "tracking");
+  const live = nativeSelected ? nativeLive : running;
+  const badge = !nativeSelected
+    ? running
+      ? "live"
+      : "idle"
+    : !sourceStatus.receiving
+      ? nativeStatusKey(sourceStatus)
+      : source === "nativeDummy"
+        ? "nativeLive"
+        : faceTrackingKey(sourceStatus);
   const { resolution, background } = settings.output;
   const viewportClass = output
     ? background === "transparent"
@@ -60,9 +79,7 @@ export function PreviewPanel({ output }: { output: boolean }) {
         </div>
         <span className="subtle-badge">
           <span className={"dot " + (live ? "green" : "")} />
-          {nativeSelected
-            ? t(live ? "nativeLive" : nativeStatusKey(nativeStatus))
-            : t(running ? "live" : "idle")}
+          {t(badge)}
         </span>
       </div>
       <div className={"viewport " + viewportClass}>
@@ -91,7 +108,7 @@ export function PreviewPanel({ output }: { output: boolean }) {
           <span className="axis-z">Z</span>
         </div>
         <div className="viewport-bottom">
-          <span>{t(nativeSelected ? "nativeInput" : "dummy")}</span>
+          <span>{t(sourceInputKey(source))}</span>
           <span>{t(sourceLabelKey(source))}</span>
         </div>
       </div>

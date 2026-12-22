@@ -86,7 +86,7 @@ Do not implement tracking logic inside Electron.
 
 ### Tauri Desktop Foundation
 
-`apps/desktop-tauri` (`@lvk/desktop-tauri`) is the v0.17.0 foundation for a later Electron replacement: Tauri v2 with a Rust backend (`src-tauri`, crate `lvk-studio`, `Cargo.lock` committed) and a React / TypeScript / Vite / Tailwind CSS / shadcn/ui / Lucide / i18next / Three.js / React Three Fiber frontend. All assets and translations are bundled locally. It uses the repository-local `@tauri-apps/cli`; builds run with `--no-bundle` (no installers). Linux builds need `libwebkit2gtk-4.1-dev`. The frontend depends on the workspace `@lvk/motion-protocol` (built by its `pre*` scripts); the Rust crate uses `windows-sys` on Windows for Job Object containment. The Native Core (Dummy) source needs a local `native/tracker-core` build.
+`apps/desktop-tauri` (`@lvk/desktop-tauri`) is the v0.17.0 foundation for a later Electron replacement: Tauri v2 with a Rust backend (`src-tauri`, crate `lvk-studio`, `Cargo.lock` committed) and a React / TypeScript / Vite / Tailwind CSS / shadcn/ui / Lucide / i18next / Three.js / React Three Fiber frontend. All assets and translations are bundled locally. It uses the repository-local `@tauri-apps/cli`; builds run with `--no-bundle` (no installers). Linux builds need `libwebkit2gtk-4.1-dev`. The frontend depends on the workspace `@lvk/motion-protocol` (built by its `pre*` scripts); the Rust crate uses `windows-sys` on Windows for Job Object containment. The Native Core (Dummy) source needs a local `native/tracker-core` build. Native Core (Camera, experimental) is Windows only and also needs OpenCV in that build, a Face Landmarker model, and a virtual environment (CPython 3.11) with the packages pinned in `apps/desktop-tauri/mediapipe/requirements-windows-py311.txt`; the app installs and downloads none of this and refuses any MediaPipe other than the verified 0.10.33 (see `apps/desktop-tauri/README.md`).
 
 ---
 
@@ -161,7 +161,8 @@ Tauri Rust checks (run from `apps/desktop-tauri/src-tauri` after building the fr
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-# Real Native Core dummy route through the Rust supervisor (needs a native/tracker-core build)
+# Real Native Core through the Rust supervisor: dummy route, and a camera start that must fail
+# without MediaPipe (needs a native/tracker-core build; opens no camera)
 cargo test --locked -- --ignored real_native_core
 ```
 

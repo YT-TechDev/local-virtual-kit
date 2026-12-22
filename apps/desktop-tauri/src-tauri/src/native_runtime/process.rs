@@ -11,11 +11,16 @@
 //! - Other platforms (development and tests only): a direct child process
 //!   (`child.rs`), reported as such.
 //!
-//! The plan is built here from the resolved executable and a constant
-//! argument list; the renderer never supplies a path, argument or
-//! environment value.
+//! The plan is built here for one of the closed native routes, from the
+//! resolved executable, constant arguments and (camera route) the checked
+//! local files of `camera.rs`; the renderer never supplies a path, argument
+//! or environment value.
 
+use super::camera::{resolve_camera_files, CameraFiles, EnvReader};
 use super::executable::ResolvedTracker;
+use super::mediapipe_package::PackageCheck;
+use super::route::NativeRoute;
+use super::supervisor::RuntimeErrorCode;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::io::Read;
@@ -37,18 +42,82 @@ pub const NATIVE_DUMMY_ARGS: [&str; 8] = [
     "--realtime",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The camera route's constant arguments: the default webcam through OpenCV
+/// and Native Core's existing MediaPipe Face Landmarker helper backend, with
+/// the capture defaults of the Electron route (640x480, nominal 60 FPS).
+/// The three local files are appended by [`LaunchPlan::native_camera`].
+pub const NATIVE_CAMERA_ARGS: [&str; 16] = [
+    "--camera-source",
+    "opencv",
+    "--camera-index",
+    "0",
+    "--camera-width",
+    "640",
+    "--camera-height",
+    "480",
+    "--camera-fps",
+    "60",
+    "--face-detector",
+    "noop",
+    "--tracking-backend",
+    "mediapipe-face-landmarker",
+    "--continuous",
+    "--realtime",
+];
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub executable: PathBuf,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
 }
 
+/// The plan holds private local paths, so its `Debug` output has none.
+impl std::fmt::Debug for LaunchPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPlan").finish_non_exhaustive()
+    }
+}
+
 impl LaunchPlan {
+    /// The plan of a route, or the fixed code of what is missing. Nothing is
+    /// started and no other route is ever substituted.
+    pub fn for_route(
+        route: NativeRoute,
+        tracker: &ResolvedTracker,
+        env: EnvReader<'_>,
+        has_verified_mediapipe: PackageCheck<'_>,
+    ) -> Result<Self, RuntimeErrorCode> {
+        match route {
+            NativeRoute::Dummy => Ok(Self::native_dummy(tracker)),
+            NativeRoute::Camera => {
+                resolve_camera_files(&tracker.repo_root, env, has_verified_mediapipe)
+                    .map(|files| Self::native_camera(tracker, &files))
+            }
+        }
+    }
+
     pub fn native_dummy(tracker: &ResolvedTracker) -> Self {
         Self {
             executable: tracker.executable.clone(),
             args: NATIVE_DUMMY_ARGS.iter().map(OsString::from).collect(),
+            cwd: tracker.repo_root.clone(),
+        }
+    }
+
+    fn native_camera(tracker: &ResolvedTracker, files: &CameraFiles) -> Self {
+        let mut args: Vec<_> = NATIVE_CAMERA_ARGS.iter().map(OsString::from).collect();
+        for (option, path) in [
+            ("--mediapipe-python", &files.python),
+            ("--mediapipe-helper-script", &files.helper_script),
+            ("--mediapipe-model-asset", &files.model),
+        ] {
+            args.push(option.into());
+            args.push(path.into());
+        }
+        Self {
+            executable: tracker.executable.clone(),
+            args,
             cwd: tracker.repo_root.clone(),
         }
     }
@@ -135,6 +204,81 @@ pub fn os_launcher() -> Arc<dyn Launcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_runtime::camera::test_files::Fixture;
+
+    fn tracker_in(root: &std::path::Path) -> ResolvedTracker {
+        ResolvedTracker {
+            executable: root.join("native/tracker-core/build/lvk-tracker-core"),
+            repo_root: root.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn the_camera_plan_has_exactly_the_approved_arguments() {
+        let fixture = Fixture::new("plan");
+        let tracker = tracker_in(&fixture.root);
+        let plan = LaunchPlan::for_route(
+            NativeRoute::Camera,
+            &tracker,
+            &fixture.env(),
+            &Fixture::verified,
+        )
+        .unwrap();
+        assert_eq!(plan.executable, tracker.executable);
+        assert_eq!(plan.cwd, tracker.repo_root);
+        let mut expected: Vec<OsString> = [
+            "--camera-source opencv --camera-index 0",
+            "--camera-width 640 --camera-height 480 --camera-fps 60",
+            "--face-detector noop --tracking-backend mediapipe-face-landmarker",
+            "--continuous --realtime",
+        ]
+        .iter()
+        .flat_map(|part| part.split(' '))
+        .map(OsString::from)
+        .collect();
+        expected.extend([
+            OsString::from("--mediapipe-python"),
+            fixture.python.clone().into(),
+            OsString::from("--mediapipe-helper-script"),
+            fixture.helper_script().into(),
+            OsString::from("--mediapipe-model-asset"),
+            fixture.model.clone().into(),
+        ]);
+        // Paths with spaces stay single arguments.
+        assert_eq!(plan.args, expected);
+    }
+
+    #[test]
+    fn a_camera_plan_is_refused_rather_than_replaced() {
+        let fixture = Fixture::new("refused plan");
+        let tracker = tracker_in(&fixture.root);
+        assert_eq!(
+            LaunchPlan::for_route(NativeRoute::Camera, &tracker, &|_| None, &Fixture::verified),
+            Err(RuntimeErrorCode::PythonNotConfigured)
+        );
+        // The dummy route never reads the camera configuration.
+        let dummy = LaunchPlan::for_route(
+            NativeRoute::Dummy,
+            &tracker,
+            &|name| panic!("dummy route read {name}"),
+            &|_| panic!("dummy route checked MediaPipe"),
+        );
+        assert_eq!(dummy, Ok(LaunchPlan::native_dummy(&tracker)));
+    }
+
+    #[test]
+    fn debug_output_contains_no_path_or_argument() {
+        let fixture = Fixture::new("debug");
+        let tracker = tracker_in(&fixture.root);
+        let plan = LaunchPlan::for_route(
+            NativeRoute::Camera,
+            &tracker,
+            &fixture.env(),
+            &Fixture::verified,
+        );
+        assert_eq!(format!("{plan:?}"), "Ok(LaunchPlan { .. })");
+        assert_eq!(format!("{tracker:?}"), "ResolvedTracker { .. }");
+    }
 
     #[test]
     fn the_dummy_plan_is_fixed_and_camera_free() {

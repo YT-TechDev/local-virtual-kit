@@ -2,23 +2,35 @@
 
 `@lvk/desktop-tauri` is the v0.17.0 foundation for a Tauri v2 desktop app that can later replace the Electron shell in `apps/desktop` without changing Native Core, the MotionFrame contract, or Web Preview behavior.
 
-**Current scope:** the app runs a built-in dummy avatar driven by **simulated** motion. It does not access a camera, does not start or talk to Native Core, does not consume MotionFrame data, and does not serve an OBS endpoint. Electron remains the working desktop app.
+**Current scope:** the app shows a built-in dummy avatar driven by one of three runtime sources. Electron remains the working desktop app; there is no MotionFrame WebSocket bridge, OBS endpoint, or installer here.
+
+| Source                             | What runs after Start                                                                                     | Where                            |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Simulation (default)               | synthetic motion in the webview; no process, no camera                                                    | everywhere                       |
+| Native Core (Dummy)                | the local Native Core build with its synthetic dummy camera                                               | desktop app (Windows, Linux dev) |
+| Native Core (Camera, experimental) | Native Core with the default webcam (OpenCV) and its MediaPipe Face Landmarker helper; face tracking only | desktop app on Windows           |
+
+Nothing starts by itself. Selecting a source starts no process and opens no camera; that takes a separate Start. The source and session are never saved, so every launch begins with Simulation stopped. Only one source runs at a time.
 
 ## Layout
 
 ```txt
 apps/desktop-tauri/
-  src/                React UI (layout, theme, i18n, dummy avatar, simulation)
-  src-tauri/          Rust backend (window lifecycle, settings persistence)
-  fixtures/settings/  Shared settings fixture checked by Rust and TypeScript tests
+  src/                     React UI (layout, theme, i18n, dummy avatar, simulation)
+  src/runtime/             Runtime sources and the typed Native Core session client
+  src-tauri/               Rust backend (window lifecycle, settings, Native Core supervision)
+  src-tauri/src/native_runtime/  Routes, launch configuration, process containment, frame validation
+  fixtures/settings/       Shared settings fixture checked by Rust and TypeScript tests
+  fixtures/motion-frames/  Shared MotionFrame v1 vectors checked by Rust and TypeScript tests
 ```
 
 ## Responsibilities
 
-| Layer | Owns                                                                                                                                                       | Does not own                                                    |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| React | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking                                                                                | filesystem, processes, camera, tracking, network                |
-| Rust  | window creation, navigation, and close policy; typed, versioned, validated settings persistence through `settings_load`, `settings_save`, `settings_reset` | tracking, MotionFrame, OBS, any other command or plugin surface |
+| Layer       | Owns                                                                                                                                                                                                                                                                              | Does not own                                                                     |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received v1 frames to the avatar                                                                                                                                        | filesystem, processes, camera, tracking, network                                 |
+| Rust        | window creation, navigation, and close policy; typed, versioned, validated settings persistence through `settings_load`, `settings_save`, `settings_reset`; Native Core launch configuration, containment, and session state through `native_runtime_start`, `_stop`, `_snapshot` | tracking, camera access, MotionFrame schema, any other command or plugin surface |
+| Native Core | camera access, tracking, the MediaPipe helper process, MotionFrame output (unchanged by this app)                                                                                                                                                                                 | UI, sessions                                                                     |
 
 The settings model and store in `src-tauri/src/settings/` do not depend on Tauri.
 
@@ -50,11 +62,82 @@ cargo fmt --all -- --check
 cargo check --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+
+# Real Native Core through the Rust supervisor (needs a native/tracker-core build; uses no camera)
+cargo test --locked -- --ignored real_native_core
 ```
 
 The release binary is written to `src-tauri/target/release/lvk-studio` (`lvk-studio.exe` on Windows).
 
 Prerequisites: Rust 1.92 or newer. Windows needs the Microsoft C++ Build Tools and the WebView2 Runtime (preinstalled on current Windows 10/11). Linux needs `libwebkit2gtk-4.1-dev`.
+
+## Native Core sources
+
+Both Native Core sources use the development build in this repository. The app walks up from its own executable to the repository root and starts the first existing file of `native/tracker-core/build/` + (none, `Debug/`, `Release/`, `RelWithDebInfo/`, `MinSizeRel/`) + `lvk-tracker-core(.exe)`. A binary copied out of the repository finds no Native Core.
+
+### Native Core (Camera, experimental): prerequisites
+
+Windows only. Nothing is downloaded or installed by the app; all of this must exist locally first:
+
+1. **Native Core built with OpenCV**, with its runtime DLLs next to `lvk-tracker-core.exe` (including `lvk-fnv1a32.dll`, which the build puts there). See the Windows runtime DLL adjacency contract in [`docs/LOCAL_RUNTIME_CHECKLIST.md`](../../docs/LOCAL_RUNTIME_CHECKLIST.md). A build without OpenCV can run the dummy source only.
+2. **A virtual environment of its own with the pinned packages** (Windows x64, CPython 3.11) and a **Face Landmarker model** (`.task`). Other MediaPipe versions are refused, see [MediaPipe version](#mediapipe-version). From the repository root, with any local Python 3.11:
+
+   ```powershell
+   python -m venv <new-folder>
+   <new-folder>\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r apps\desktop-tauri\mediapipe\requirements-windows-py311.txt
+   ```
+
+   This setup step downloads from PyPI; the app itself never does.
+
+3. Two environment variables, set before LVK Studio starts:
+
+   | Variable                         | Value                                              |
+   | -------------------------------- | -------------------------------------------------- |
+   | `LVK_MEDIAPIPE_SMOKE_PYTHON`     | absolute path of `<new-folder>\Scripts\python.exe` |
+   | `LVK_MEDIAPIPE_MODEL_ASSET_PATH` | absolute path of the local model file              |
+
+   `PYTHONPATH` and `PYTHONHOME` must not be set: they could make Python load other packages.
+
+4. Windows camera permission for desktop apps, and no other app using the camera.
+
+Rust checks both files and the repository's helper script before it starts anything: absolute path on a local drive (no network share, also not behind a link or a mapped drive), existing file, an `.exe` as Python, no quotes or control characters, and only characters of the system's ANSI code page, because Native Core receives its arguments in it. A failed check refuses the start with a message that names the variable but never its value. Last, it checks the MediaPipe package. Passing all of this is no proof of function: whether Python, MediaPipe, the model, and the camera work shows when frames arrive.
+
+Everything else is fixed: camera index 0, 640x480, nominal 60 FPS. The webview can name only the route (`dummy` or `camera`), never a path, argument, or environment value.
+
+### MediaPipe version
+
+LVK is local-only, but published MediaPipe versions differ in this respect. Before every camera start, Rust therefore requires the verified build, `mediapipe` 0.10.33 on Python 3.11: an isolated virtual environment (no system packages) with exactly this version, and with exactly the native library of its PyPI wheel, compared by size and SHA-256. Anything else is refused before a process starts.
+
+What the choice rests on (December 2026):
+
+| `mediapipe`    | Windows wheel: networking libraries linked by its native files | Unmodified helper on Linux without network, 45 s of frames and a normal stop |
+| -------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 0.10.33        | none                                                           | no socket was ever created, also not in 5 minutes                            |
+| 0.10.35        | WinINet, with an uploader for `play.googleapis.com/log`        | tried to resolve a host name when the session ended                          |
+| 1.0.0 to 1.5.0 | WinINet, same uploader                                         | not run                                                                      |
+
+0.10.33 is the newest version without the uploader. Its Python code differs from 0.10.35, the version of this repository's earlier Windows validation reports, only in the CA certificates it passes to the native library and in converter tools that the helper does not use. The tracking results of both for the same frames were identical.
+
+Two other packages of the environment have code that could use a network: OpenCV's FFmpeg plugin, which is loaded only to open videos, and Python's own `socket` module. The helper uses neither, and created no socket in those runs.
+
+Limits of this safeguard:
+
+- It checks files, not traffic. LVK neither observes nor blocks network traffic. Real Windows behavior has to be confirmed there with a network trace.
+- It checks only the native library and version of the MediaPipe package. The other packages are pinned by the requirements file, not checked at start.
+- It covers this app only. The Electron app and its development routes accept any MediaPipe version.
+- 0.10.33 is from March 2026 and will not get fixes. Of the 18 pinned packages, only `pillow` 13.0.0 has a known advisory, CVE-2026-137940 (a crash in `ImageMath`), without a fixed version. No package of the set other than Pillow itself uses `ImageMath`.
+
+To move to another version, repeat both checks above, check the resolved packages for known advisories, and then change the constant in `src-tauri/src/native_runtime/mediapipe_package.rs` and the requirements file together.
+
+### What the UI tells apart
+
+- **Starting** → process started, no valid MotionFrame yet. **Receiving** → frames arrive. **Face tracked / No face tracked** → the tracking status inside those frames. Without a tracked face, or without fresh frames, the avatar is neutral; nothing is synthesized. The arms stay neutral.
+- If Native Core cannot start MediaPipe or open the camera, it exits and the session ends with an error. No other source, camera backend, or tracking backend takes its place.
+- If the result of a request is lost, or after a webview reload, the state is unknown until the backend answers. Until then Start and source changes are refused, Stop is available, and the session is not labeled as the dummy or camera route unless that is known.
+
+### Process containment (Windows)
+
+Native Core is created suspended in a Job Object owned by LVK Studio, its membership is verified, and only then is it resumed; if that fails, nothing runs. The Python helper and everything it starts inherit the Job. Stop, a normal close, and an exit of Native Core end the whole tree and confirm it; an unconfirmed end blocks the next start and keeps the window open. If LVK Studio itself is terminated, Windows closes the Job and ends the tree.
 
 ## Settings
 
@@ -72,19 +155,24 @@ Settings are stored as `settings.json` in the platform config directory under th
 - A malformed, invalid, or unsupported file is kept as `settings.rejected-<timestamp>.json` and defaults are used.
 - If that file cannot be moved aside, or a file exists but cannot be opened, it is left untouched and the UI shows that changes are not saved. Rust itself refuses to save or reset over a file it cannot use (error `recoveryFailed`), so the original is never overwritten or discarded.
 - Closing the window waits for the latest change to be written. If that write fails, a dialog offers to keep the app open (to try again) or to close without saving. If the page never answers the close request, a repeated close after 3 seconds exits anyway.
-- The simulation state is never persisted.
+- The runtime source and the state of the simulation or Native Core are never persisted.
 - Outside Tauri (`dev:web`) an in-memory mock is used and the UI says so. Inside Tauri there is no mock fallback: a backend failure is reported as such.
 
 ## Security
 
-- No camera, microphone, network, telemetry, remote assets, or runtime downloads.
-- Capability `main-window` grants only the three settings commands and `app_close_response` (the page's answer to a close request); no core or plugin permissions. `withGlobalTauri` is off.
+- LVK Studio has no microphone, network, telemetry, remote asset, or runtime download code. The webview has no camera access; only Native Core opens the webcam, and only during a Native Core (Camera, experimental) session.
+- Camera images stay in Native Core and its local helper. They are not saved or uploaded, and neither they nor landmarks, raw helper output, or local paths reach the webview.
+- MediaPipe is third-party software from Google, and some versions contain an uploader for usage statistics. The app starts only one verified version without it, see [MediaPipe version](#mediapipe-version).
+- Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), and the three native runtime commands; no core or plugin permissions. `withGlobalTauri` is off.
 - The production CSP allows only bundled assets and Tauri IPC (`connect-src ipc: http://ipc.localhost`); it is enforced on `tauri:build` binaries. `devCsp` keeps the development allowances (inline styles, the Vite HMR socket) separate, but on desktop `tauri:dev` loads the Vite page directly, so check CSP behavior with a built binary.
 - Navigation is limited to the bundled app origin (plus the Vite dev URL in development builds); new windows are denied.
 
 ## Known limitations
 
-- Simulation only; Native Core, MotionFrame bridge, camera, calibration, and OBS output are not implemented.
+- The MotionFrame bridge, OBS output, camera selection, calibration, and upper-body tracking are not implemented.
 - Only the built-in dummy avatar is available.
-- Validation so far ran on Linux (webkit2gtk). Windows (WebView2) runtime behavior must be checked manually.
+- The camera source has not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the camera only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
+- If the MediaPipe helper stops working during a session, Native Core may keep sending frames without a tracked face. Stop and start again. (Long sessions losing tracking are a known finding of the route itself, see `docs/reports/v0.13.0-local-face-landmark-validation-follow-up-2026-07-17.md`.)
+- The MediaPipe helper has 10 seconds to become ready. A slower first import ends the start with an error; try again.
+- Windows (WebView2) runtime behavior must be checked manually.
 - React Three Fiber 9.6 with three r184 logs a `THREE.Clock` deprecation warning to the WebView console (third-party, harmless).

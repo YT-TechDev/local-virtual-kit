@@ -1,19 +1,41 @@
 import type { TrackingMode } from "../settings/types";
 import { activeSignals, type SimulationState } from "../simulation/simulation";
-import { isNativeEngaged, type NativeSessionStatus } from "./nativeSession";
+import type { NativeRoute } from "./nativeRuntime";
+import {
+  engagedRoute,
+  isNativeEngaged,
+  type NativeSessionStatus,
+} from "./nativeSession";
 
 /**
  * Where avatar motion comes from. Kept only in memory: every launch starts
  * with the simulation, and Native Core runs only after an explicit Start.
+ * Selecting a source never starts a process or opens a camera.
  */
-export const RUNTIME_SOURCES = ["simulation", "nativeDummy"] as const;
+export const RUNTIME_SOURCES = [
+  "simulation",
+  "nativeDummy",
+  "nativeCamera",
+] as const;
 export type RuntimeSource = (typeof RUNTIME_SOURCES)[number];
 
 export const DEFAULT_RUNTIME_SOURCE: RuntimeSource = "simulation";
 
-/** True while the selected source has an active (or unsettled) session. */
+/**
+ * What the Studio shows. `nativeUnknown`: a Native Core session may exist,
+ * but which route it runs is not known (yet). It is never a selection.
+ */
+export type ShownSource = RuntimeSource | "nativeUnknown";
+
+/** The Native Core route of a source; null for every other source. */
+export function sourceRoute(source: ShownSource): NativeRoute | null {
+  if (source === "nativeDummy") return "dummy";
+  return source === "nativeCamera" ? "camera" : null;
+}
+
+/** True while the shown source has an active (or unsettled) session. */
 export function isSessionActive(
-  source: RuntimeSource,
+  source: ShownSource,
   simulation: SimulationState,
   native: NativeSessionStatus,
 ): boolean {
@@ -31,17 +53,55 @@ export function canChangeSource(
   return !simulation.running && !isNativeEngaged(native);
 }
 
+/** Whether a source can run here at all, regardless of active sessions. */
+export function isSourceAvailable(
+  source: RuntimeSource,
+  native: NativeSessionStatus,
+): boolean {
+  if (source === "simulation") return true;
+  return (
+    native.available &&
+    (source !== "nativeCamera" || native.cameraSupported === true)
+  );
+}
+
 /**
  * The source the Studio shows and controls. An engaged Native Core session,
  * including one whose state is uncertain or one found after the webview was
- * reloaded, always shows as Native Core: its Stop stays reachable and the
- * simulation cannot be started over it.
+ * reloaded, always shows as Native Core with the route that is known for it:
+ * its Stop stays reachable and the simulation cannot be started over it.
  */
 export function effectiveRuntimeSource(
   selected: RuntimeSource,
   native: NativeSessionStatus,
-): RuntimeSource {
-  return native.available && isNativeEngaged(native) ? "nativeDummy" : selected;
+): ShownSource {
+  if (!native.available || !isNativeEngaged(native)) return selected;
+  const route = engagedRoute(native);
+  if (route === null) return "nativeUnknown";
+  return route === "camera" ? "nativeCamera" : "nativeDummy";
+}
+
+/**
+ * The Native Core status as far as it concerns the shown source: the outcome
+ * of an ended session or refused start of the other route is left out.
+ */
+export function nativeStatusForSource(
+  source: ShownSource,
+  native: NativeSessionStatus,
+): NativeSessionStatus {
+  const route = sourceRoute(source);
+  if (route === null || native.route === null || native.route === route) {
+    return native;
+  }
+  if (isNativeEngaged(native)) return native;
+  return {
+    ...native,
+    phase: "idle",
+    route: null,
+    sessionId: null,
+    error: null,
+    exitCode: null,
+  };
 }
 
 /** The simulation starts only while no Native Core session may exist. */
@@ -60,19 +120,22 @@ export function selectRuntimeSource(
   native: NativeSessionStatus,
 ): RuntimeSource {
   if (next === current || !canChangeSource(simulation, native)) return current;
-  if (next === "nativeDummy" && !native.available) return current;
-  return next;
+  return isSourceAvailable(next, native) ? next : current;
 }
 
-/** Which signals drive the avatar for the selected source. */
+/** Which signals drive the avatar for the shown source. */
 export function sourceSignals(
-  source: RuntimeSource,
+  source: ShownSource,
   simulation: SimulationState,
   native: NativeSessionStatus,
   mode: TrackingMode,
 ): { head: boolean; expression: boolean; arms: boolean } {
   if (source === "simulation") return activeSignals(simulation, mode);
-  // The Native Core v1 route carries face data only; upper body is never
-  // driven from it.
-  return { head: native.receiving, expression: native.receiving, arms: false };
+  // The Native Core v1 routes carry face data only; upper body is never
+  // driven from them. With the camera, receiving a frame does not mean that
+  // a face is tracked.
+  const face =
+    native.receiving &&
+    (source === "nativeDummy" || native.tracking === "tracking");
+  return { head: face, expression: face, arms: false };
 }

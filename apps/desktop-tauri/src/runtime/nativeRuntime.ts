@@ -7,15 +7,23 @@ import {
 import type { InvokeFn } from "../settings/tauriAdapter";
 
 /**
- * Typed client for the Native Core runtime IPC commands. None of the commands
- * take arguments: the executable, its arguments and its environment are fixed
- * in the Rust backend and cannot be chosen by the webview.
+ * Typed client for the Native Core runtime IPC commands. The only argument is
+ * the closed route of a start: the executable, its arguments, its environment
+ * and local files are decided in the Rust backend and cannot be chosen by the
+ * webview.
  */
 export const NATIVE_RUNTIME_COMMANDS = {
   start: "native_runtime_start",
   stop: "native_runtime_stop",
   snapshot: "native_runtime_snapshot",
 } as const;
+
+/**
+ * What Native Core runs: its synthetic dummy camera, or (experimental) the
+ * local webcam with MediaPipe face tracking.
+ */
+export const NATIVE_ROUTES = ["dummy", "camera"] as const;
+export type NativeRoute = (typeof NATIVE_ROUTES)[number];
 
 export const NATIVE_PHASES = [
   "idle",
@@ -35,6 +43,13 @@ export type NativeContainment = (typeof NATIVE_CONTAINMENTS)[number];
 
 export const NATIVE_ERROR_CODES = [
   "executableNotFound",
+  "cameraUnsupported",
+  "pythonNotConfigured",
+  "pythonInvalid",
+  "modelNotConfigured",
+  "modelInvalid",
+  "helperUnavailable",
+  "mediapipeUnverified",
   "containmentFailed",
   "spawnFailed",
   "startupExit",
@@ -55,6 +70,13 @@ export const NATIVE_FRAME_STALE_MS = 1800;
 
 export interface NativeRuntimeSnapshot {
   readonly phase: NativePhase;
+  /**
+   * The route of the latest start attempt the backend admitted. While a
+   * session is live, or its end is unconfirmed, it is that session's route.
+   */
+  readonly route: NativeRoute | null;
+  /** Whether this build can start the camera route; not whether it works. */
+  readonly cameraSupported: boolean;
   readonly sessionId: number | null;
   readonly containment: NativeContainment;
   /** Latest accepted frame of the live session, only while it is fresh. */
@@ -124,6 +146,8 @@ export function parseNativeRuntimeSnapshot(
   if (!isRecord(value)) return null;
   const {
     phase,
+    route,
+    cameraSupported,
     sessionId,
     containment,
     frame,
@@ -139,6 +163,8 @@ export function parseNativeRuntimeSnapshot(
   } = value;
   if (
     !isOneOf(NATIVE_PHASES, phase) ||
+    !(route === null || isOneOf(NATIVE_ROUTES, route)) ||
+    typeof cameraSupported !== "boolean" ||
     !isNullableCount(sessionId) ||
     !isOneOf(NATIVE_CONTAINMENTS, containment) ||
     !isNullableCount(frameAgeMs) ||
@@ -153,6 +179,14 @@ export function parseNativeRuntimeSnapshot(
   ) {
     return null;
   }
+  // Everything after the first admitted start belongs to a route. A session
+  // without one is refused instead of being taken for either route.
+  if (
+    route === null &&
+    (phase !== "idle" || sessionId !== null || cleanupPending)
+  ) {
+    return null;
+  }
   let parsedFrame: NativeMotionFrame | null = null;
   if (frame !== null) {
     parsedFrame = parseNativeFrame(frame);
@@ -161,6 +195,8 @@ export function parseNativeRuntimeSnapshot(
   }
   return {
     phase,
+    route,
+    cameraSupported,
     sessionId,
     containment,
     frame: parsedFrame,
@@ -177,7 +213,7 @@ export function parseNativeRuntimeSnapshot(
 }
 
 export interface NativeRuntimeClient {
-  start(): Promise<NativeRuntimeSnapshot>;
+  start(route: NativeRoute): Promise<NativeRuntimeSnapshot>;
   stop(): Promise<NativeRuntimeSnapshot>;
   snapshot(): Promise<NativeRuntimeSnapshot>;
 }
@@ -185,10 +221,13 @@ export interface NativeRuntimeClient {
 export function createNativeRuntimeClient(
   invoke: InvokeFn = tauriInvoke,
 ): NativeRuntimeClient {
-  const call = async (command: string): Promise<NativeRuntimeSnapshot> => {
+  const call = async (
+    command: string,
+    args?: { readonly route: NativeRoute },
+  ): Promise<NativeRuntimeSnapshot> => {
     let response: unknown;
     try {
-      response = await invoke(command);
+      response = await (args ? invoke(command, args) : invoke(command));
     } catch {
       // Backend details are not shown in the UI; the code is enough.
       throw new NativeRuntimeIpcError("ipcFailed");
@@ -198,7 +237,7 @@ export function createNativeRuntimeClient(
     return snapshot;
   };
   return {
-    start: () => call(NATIVE_RUNTIME_COMMANDS.start),
+    start: (route) => call(NATIVE_RUNTIME_COMMANDS.start, { route }),
     stop: () => call(NATIVE_RUNTIME_COMMANDS.stop),
     snapshot: () => call(NATIVE_RUNTIME_COMMANDS.snapshot),
   };

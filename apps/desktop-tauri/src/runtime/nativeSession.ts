@@ -4,6 +4,7 @@ import {
   type NativeErrorCode,
   type NativeMotionFrame,
   type NativePhase,
+  type NativeRoute,
   type NativeRuntimeClient,
   type NativeRuntimeIpcErrorCode,
   type NativeRuntimeSnapshot,
@@ -36,7 +37,14 @@ import {
  *   single-flight) however often it fails.
  * - `operationPending` covers only requests the backend has accepted; a
  *   request still in transit to the backend is not visible to it.
+ * - The route of a session is what the backend reports. A route that was
+ *   only requested here is kept apart, and only while the outcome of that
+ *   start is unknown; otherwise an unknown route stays unknown, so a camera
+ *   session is never presented as the dummy route (see `engagedRoute`).
  */
+
+/** Whether the latest fresh frame carries a tracked face. */
+export type NativeTracking = NativeMotionFrame["tracking"]["status"];
 
 export type NativeBusy = "start" | "stop" | null;
 
@@ -45,10 +53,21 @@ export interface NativeSessionStatus {
   readonly available: boolean;
   readonly busy: NativeBusy;
   readonly phase: NativePhase;
+  /** Route of the latest admitted start, as reported by the backend. */
+  readonly route: NativeRoute | null;
+  /**
+   * Route of a start requested here whose outcome is not known yet: it is
+   * in flight, or its result was lost and nothing has settled it since.
+   */
+  readonly requestedRoute: NativeRoute | null;
+  /** Null until the backend has answered once. */
+  readonly cameraSupported: boolean | null;
   readonly sessionId: number | null;
   readonly containment: NativeContainment | null;
   /** True while the latest snapshot carried a fresh valid frame. */
   readonly receiving: boolean;
+  /** Tracking status of that frame; null while not receiving. */
+  readonly tracking: NativeTracking | null;
   readonly noFrameWarning: boolean;
   readonly cleanupPending: boolean;
   readonly error: NativeErrorCode | null;
@@ -119,8 +138,28 @@ export function canStopNative(status: NativeSessionStatus): boolean {
   );
 }
 
-export function canStartNative(status: NativeSessionStatus): boolean {
-  return status.available && !status.shuttingDown && !isNativeEngaged(status);
+export function canStartNative(
+  status: NativeSessionStatus,
+  route: NativeRoute,
+): boolean {
+  return (
+    status.available &&
+    !status.shuttingDown &&
+    !isNativeEngaged(status) &&
+    (route !== "camera" || status.cameraSupported === true)
+  );
+}
+
+/**
+ * The route of the session that exists or may exist, for an engaged status:
+ * the backend's route for a session it reported, otherwise the route
+ * requested here. Null means unknown (nothing has been reported since the
+ * webview loaded, or another operation is pending): any route may be running.
+ */
+export function engagedRoute(status: NativeSessionStatus): NativeRoute | null {
+  return ACTIVE_PHASES.has(status.phase) || status.cleanupPending
+    ? status.route
+    : status.requestedRoute;
 }
 
 const INITIAL_COUNTERS: NativeCounters = Object.freeze({
@@ -133,9 +172,13 @@ function initialStatus(available: boolean): NativeSessionStatus {
     available,
     busy: null,
     phase: "idle",
+    route: null,
+    requestedRoute: null,
+    cameraSupported: null,
     sessionId: null,
     containment: null,
     receiving: false,
+    tracking: null,
     noFrameWarning: false,
     cleanupPending: false,
     error: null,
@@ -167,7 +210,7 @@ export interface NativeSession {
   latestFrame(): NativeFrameSample | null;
   /** Enables polling while mounted; returns the matching detach. */
   attach(): () => void;
-  start(): Promise<void>;
+  start(route: NativeRoute): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -235,9 +278,13 @@ export function createNativeSession(
         : null;
     setStatus({
       phase: snapshot.phase,
+      route: snapshot.route,
+      requestedRoute: snapshot.operationPending ? status.requestedRoute : null,
+      cameraSupported: snapshot.cameraSupported,
       sessionId: id,
       containment: snapshot.containment,
       receiving: sample !== null,
+      tracking: sample?.frame.tracking.status ?? null,
       noFrameWarning: snapshot.noFrameWarning,
       cleanupPending: snapshot.cleanupPending,
       error: snapshot.error,
@@ -257,6 +304,7 @@ export function createNativeSession(
     sample = null;
     setStatus({
       receiving: false,
+      tracking: null,
       ipcError:
         error instanceof NativeRuntimeIpcError ? error.code : "ipcFailed",
     });
@@ -304,18 +352,16 @@ export function createNativeSession(
     }
   };
 
-  const run = async (kind: "start" | "stop") => {
-    if (!client) return;
-    if (kind === "start" ? !canStartNative(status) : !canStopNative(status)) {
-      return;
-    }
+  const run = async (
+    busy: "start" | "stop",
+    request: () => Promise<NativeRuntimeSnapshot>,
+    requestedRoute: NativeRoute | null,
+  ) => {
     epoch++;
     cancelTimer();
-    setStatus({ busy: kind, ipcError: null });
+    setStatus({ busy, requestedRoute, ipcError: null });
     try {
-      const snapshot = await (kind === "start"
-        ? client.start()
-        : client.stop());
+      const snapshot = await request();
       epoch++;
       apply(snapshot);
     } catch (error) {
@@ -325,7 +371,10 @@ export function createNativeSession(
       // assumed until an authoritative snapshot says which.
       setStatus({ uncertain: true });
     }
-    setStatus({ busy: null });
+    setStatus({
+      busy: null,
+      requestedRoute: status.uncertain ? status.requestedRoute : null,
+    });
     schedule(NATIVE_POLL_INTERVAL_MS);
   };
 
@@ -353,7 +402,14 @@ export function createNativeSession(
         if (attached === 0) cancelTimer();
       };
     },
-    start: () => run("start"),
-    stop: () => run("stop"),
+    async start(route) {
+      if (!client || !canStartNative(status, route)) return;
+      await run("start", () => client.start(route), route);
+    },
+    async stop() {
+      if (!client || !canStopNative(status)) return;
+      // A stop does not settle which route a lost start may have started.
+      await run("stop", () => client.stop(), status.requestedRoute);
+    },
   };
 }

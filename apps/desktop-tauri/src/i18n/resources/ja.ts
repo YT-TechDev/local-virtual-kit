@@ -15,7 +15,7 @@ export const ja: Record<TranslationKey, string> = {
 
   // Build and runtime
   previewBuild: "開発プレビュー",
-  offline: "実行時の外部通信なし",
+  offline: "LVK による外部通信なし",
   versionTag: "v{{version}}",
 
   // Simulation controls and status
@@ -28,8 +28,8 @@ export const ja: Record<TranslationKey, string> = {
   // Page headings
   settingsTitle: "アプリ設定",
   studioDesc:
-    "シミュレーションまたは Native Core ダミーパイプラインでアバターを操作します。",
-  trackingDesc: "シミュレーションする動作を選択します。",
+    "シミュレーションまたはローカルの Native Core セッションでアバターを操作します。",
+  trackingDesc: "実行ソース、トラッキングモード、動きを選択します。",
   avatarDesc:
     "内蔵のプロシージャルモデルを確認できます。モデル読込とリグ設定は未実装です。",
   obsDesc:
@@ -90,16 +90,23 @@ export const ja: Record<TranslationKey, string> = {
   runtimeSource: "実行ソース",
   sourceSimulation: "シミュレーション",
   sourceNativeDummy: "Native Core（ダミー）",
+  sourceNativeCamera: "Native Core（カメラ・実験的）",
+  sourceNativeUnknown: "Native Core（確認中…）",
   sourceSimulationDesc:
     "アプリ内で生成する合成モーション。カメラもプロセスも使いません。",
   sourceNativeDummyDesc:
     "ローカルの Native Core を内蔵ダミーカメラで実行します。実際のカメラトラッキングではありません。",
+  sourceNativeCameraDesc:
+    "既定の Web カメラとローカルの MediaPipe 環境で顔をトラッキングします。カメラは開始を押したときだけ開きます。",
   sourceLocked:
     "実行ソースを変更するには、実行中のセッションを停止してください。",
   sourceDesktopOnly: "Native Core はデスクトップアプリからのみ起動できます。",
+  sourceCameraWindowsOnly:
+    "Native Core（カメラ・実験的）は Windows でのみ利用できます。",
 
   // Native Core session
   nativeStart: "Native Core 開始",
+  nativeCameraStart: "カメラトラッキング開始",
   nativeStop: "Native Core 停止",
   nativeIdle: "未起動",
   nativeStarting: "起動中…",
@@ -111,7 +118,12 @@ export const ja: Record<TranslationKey, string> = {
   nativeLive: "NATIVE ダミー",
   nativeNotice:
     "Native Core ダミーパイプライン — Native Core が生成する合成テストデータです。カメラは開かず、トラッキングも行いません。",
+  nativeCameraNotice:
+    "実験的な顔トラッキングです。セッション中は Native Core が Web カメラを読み取り、MediaPipe がこの PC 上で顔をトラッキングします。LVK はカメラ画像を保存も送信もしません。",
+  nativeUnknownNotice:
+    "Native Core セッションが実行中かどうかを確認しています。確認できるまではカメラを使用中の可能性があります。停止で終了できます。",
   nativeInput: "Native Core ダミーカメラ",
+  nativeCameraInput: "既定の Web カメラ",
   nativeFrames: "MotionFrame",
   nativeReceiving: "受信中",
   nativeWaiting: "最初のフレームを待機中",
@@ -126,6 +138,12 @@ export const ja: Record<TranslationKey, string> = {
     "LVK Studio を終了中のため、Native Core の新しいセッションは開始できません。",
   nativeCleanupPending:
     "以前の Native Core プロセスの終了を確認できていません。新しいセッションを開始する前に、もう一度停止してください。",
+  faceTracking: "顔トラッキング",
+  faceTracked: "顔を検出中",
+  faceNotTracked: "顔を検出していません",
+  faceNoFrames: "—",
+  faceTrackingHint:
+    "顔を検出していない間もフレームは届き、アバターは中立の姿勢になります。検出されない状態が続く場合は、MediaPipe が動作していない可能性があるため、停止してから開始し直してください。",
   nativeExitCode: "終了コード",
   nativeContainment: "プロセスの封じ込め",
   containmentWindowsJobObject: "Windows ジョブオブジェクト（アプリと共に終了）",
@@ -138,6 +156,22 @@ export const ja: Record<TranslationKey, string> = {
   // Native Core errors (by machine-readable code)
   nativeErrorExecutableNotFound:
     "Native Core のビルドが見つかりません。先にこのリポジトリで Native Core をビルドしてください。",
+  nativeErrorCameraUnsupported:
+    "カメラトラッキングは Windows でのみ利用できるため、何も起動しませんでした。",
+  nativeErrorPythonNotConfigured:
+    "MediaPipe 用の Python が設定されていません。LVK_MEDIAPIPE_SMOKE_PYTHON にローカルの python.exe を設定し、LVK Studio を再起動してください。何も起動していません。",
+  nativeErrorPythonInvalid:
+    "LVK_MEDIAPIPE_SMOKE_PYTHON が、ローカルドライブ上の使用可能な Python プログラムを指していません。何も起動していません。",
+  nativeErrorModelNotConfigured:
+    "顔モデルが設定されていません。LVK_MEDIAPIPE_MODEL_ASSET_PATH にローカルの Face Landmarker モデルファイルを設定し、LVK Studio を再起動してください。何も起動していません。",
+  nativeErrorModelInvalid:
+    "LVK_MEDIAPIPE_MODEL_ASSET_PATH が、ローカルドライブ上の使用可能なファイルを指していません。何も起動していません。",
+  nativeErrorHelperUnavailable:
+    "このリポジトリの MediaPipe ヘルパースクリプトが見つからないか、そのパスを使用できません。何も起動していません。",
+  nativeErrorMediapipeUnverified:
+    "設定された Python が、LVK で検証済みの MediaPipe（0.10.33）を含む Python 3.11 の仮想環境ではないか、PYTHONPATH または PYTHONHOME が設定されています。LVK Studio の README に従って環境を準備してください。何も起動していません。",
+  nativeErrorCameraStartupExit:
+    "Native Core が有効な MotionFrame を送信する前に終了しました。OpenCV 対応でビルドされているか、指定の Python パッケージがすべてインストールされているか、モデルファイルが有効か、他のアプリがカメラを使用していないかを確認してください。",
   nativeErrorContainmentFailed:
     "プロセスの封じ込めを設定できなかったため、Native Core を起動しませんでした。",
   nativeErrorSpawnFailed: "OS が Native Core を起動できませんでした。",
@@ -205,13 +239,14 @@ export const ja: Record<TranslationKey, string> = {
 
   // Not implemented categories
   notImplementedDesc:
-    "このビルドでは未実装です。LVK Studio はまだカメラやその他のハードウェアにアクセスしません。",
+    "カメラの選択とキャリブレーションは未実装です。Native Core（カメラ・実験的）は既定の Web カメラを固定設定で使用します。",
   device: "物理デバイス",
+  deviceDefault: "既定の Web カメラ（カメラセッション中のみ）",
   notConnected: "未接続",
 
   // Diagnostics
   diagnosticDesc:
-    "Native Core は「Native Core（ダミー）」を選んで開始したときだけ起動し、停止するか LVK Studio を閉じると終了します。ダミーカメラを使い、カメラは開きません。この画面の情報は現在のセッションとローカル設定のみを示します。",
+    "Native Core は、そのいずれかのソースを選んで開始したときだけ起動し、停止するか LVK Studio を閉じると終了します。カメラを開くのはカメラのソースだけです。この画面の情報は現在のセッションとローカル設定のみを示します。",
   settingsStorage: "設定の保存先",
   storageTauri: "ローカルファイル（デスクトップアプリ）",
   storageBrowser: "メモリのみ（ブラウザプレビュー）",
@@ -223,7 +258,7 @@ export const ja: Record<TranslationKey, string> = {
   runtimeBrowser: "ブラウザプレビュー",
   privacy: "プライバシー",
   privacyDesc:
-    "カメラアクセス、リモート推論、テレメトリー、外部 API 呼び出しなし。",
+    "LVK が Web カメラを開くのは「Native Core（カメラ・実験的）」のセッション中だけです。顔トラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。MediaPipe は Google の別パッケージで、利用統計の送信機能を含むバージョンがあります。そのため LVK は、通信コードが見つからなかった検証済みの 1 つのバージョンだけを起動し、それ以外は拒否します。LVK は通信の監視は行いません。",
 
   // Persistence status
   saved: "この端末に保存済み",

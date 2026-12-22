@@ -3,7 +3,7 @@ import type {
   NativeSession,
   NativeSessionStatus,
 } from "../runtime/nativeSession";
-import type { RuntimeSource } from "../runtime/runtimeSource";
+import type { RuntimeSource, ShownSource } from "../runtime/runtimeSource";
 import type { LoadIssue, SettingsAdapterKind } from "../settings/adapter";
 import type { PersistenceState } from "../settings/persistence";
 import type { Settings } from "../settings/types";
@@ -28,11 +28,17 @@ export interface StudioContextValue {
   readonly settingsWritable: boolean;
   readonly simulation: SimulationState;
   readonly dispatchSimulation: Dispatch<SimulationAction>;
-  /** Selected runtime source; in memory only, never persisted. */
-  readonly source: RuntimeSource;
+  /**
+   * The source to show and control: the selection (in memory only, never
+   * persisted), or Native Core while a session of it exists or may exist.
+   */
+  readonly source: ShownSource;
   readonly selectSource: (next: RuntimeSource) => void;
   readonly native: NativeSession;
+  /** The whole Native Core state; decides what is locked or allowed. */
   readonly nativeStatus: NativeSessionStatus;
+  /** The part of it that concerns the shown source, for display. */
+  readonly sourceStatus: NativeSessionStatus;
   readonly fpsStore: FpsStore;
   readonly view: ViewState;
   readonly setView: (recipe: (current: ViewState) => ViewState) => void;

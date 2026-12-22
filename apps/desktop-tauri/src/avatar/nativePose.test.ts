@@ -3,7 +3,10 @@ import {
   NATIVE_FRAME_STALE_MS,
   type NativeMotionFrame,
 } from "../runtime/nativeRuntime";
-import type { NativeFrameSample } from "../runtime/nativeSession";
+import {
+  createNativeSession,
+  type NativeFrameSample,
+} from "../runtime/nativeSession";
 import {
   NEUTRAL_FACE_POSE,
   eyeScale,
@@ -85,5 +88,45 @@ describe("native pose mapping", () => {
     expect(
       nativePoseAt(sample({ ageMs: NATIVE_FRAME_STALE_MS + 1 }), 1000),
     ).toBeNull();
+  });
+
+  it("drives head and expression from a camera session, without a fallback", async () => {
+    let frame: NativeMotionFrame | null = FRAME;
+    const respond = async () => ({
+      phase: "running" as const,
+      route: "camera" as const,
+      cameraSupported: true,
+      sessionId: 1,
+      containment: "windowsJobObject" as const,
+      frame,
+      frameAgeMs: 10,
+      framesAccepted: 1,
+      framesRejected: 0,
+      noFrameWarning: false,
+      cleanupPending: false,
+      error: null,
+      exitCode: null,
+      shuttingDown: false,
+      operationPending: false,
+    });
+    const timers: (() => void)[] = [];
+    const session = createNativeSession(
+      { start: respond, stop: respond, snapshot: respond },
+      { now: () => 1000, setTimer: (callback) => timers.push(callback) },
+    );
+    session.attach();
+    const poll = async () => {
+      timers.pop()?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return nativePoseAt(session.latestFrame(), 1000);
+    };
+    expect(await poll()).toEqual(mapNativeFrameToPose(FRAME));
+    // Face loss, no fresh frame, recovery: never an invented movement.
+    frame = { ...FRAME, tracking: { status: "lost", confidence: 0 } };
+    expect(await poll()).toBeNull();
+    frame = null;
+    expect(await poll()).toBeNull();
+    frame = FRAME;
+    expect(await poll()).toEqual(mapNativeFrameToPose(FRAME));
   });
 });
