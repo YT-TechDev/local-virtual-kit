@@ -1,3 +1,4 @@
+import type { UpperBodyRegion } from "@lvk/motion-protocol";
 import {
   NativeRuntimeIpcError,
   type NativeContainment,
@@ -9,6 +10,11 @@ import {
   type NativeRuntimeIpcErrorCode,
   type NativeRuntimeSnapshot,
 } from "./nativeRuntime";
+import {
+  createUpperBodyReceiver,
+  upperBodyAt,
+  type NativeUpperBodySample,
+} from "./nativeUpperBody";
 
 /**
  * In-memory view of the Native Core runtime for the webview. Nothing here is
@@ -41,10 +47,17 @@ import {
  *   only requested here is kept apart, and only while the outcome of that
  *   start is unknown; otherwise an unknown route stays unknown, so a camera
  *   session is never presented as the dummy route (see `engagedRoute`).
+ * - The upper body is kept apart from the Face frame and passes the same
+ *   fences. It is dropped when a start or stop begins, on an IPC failure, and
+ *   with every applied snapshot that carries none; `nativeUpperBody.ts` says
+ *   how long the latest one may be shown without a new snapshot.
  */
 
 /** Whether the latest fresh frame carries a tracked face. */
 export type NativeTracking = NativeMotionFrame["tracking"]["status"];
+
+/** State of the session's upper body; see `docs/MOTION_PROTOCOL.md` §10.3. */
+export type NativeUpperBodyState = UpperBodyRegion["state"];
 
 export type NativeBusy = "start" | "stop" | null;
 
@@ -68,6 +81,11 @@ export interface NativeSessionStatus {
   readonly receiving: boolean;
   /** Tracking status of that frame; null while not receiving. */
   readonly tracking: NativeTracking | null;
+  /**
+   * Upper-body state of the latest snapshot, independent of the Face; null
+   * when the session has none, as with every route that can be started.
+   */
+  readonly upperBody: NativeUpperBodyState | null;
   readonly noFrameWarning: boolean;
   readonly cleanupPending: boolean;
   readonly error: NativeErrorCode | null;
@@ -179,6 +197,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     containment: null,
     receiving: false,
     tracking: null,
+    upperBody: null,
     noFrameWarning: false,
     cleanupPending: false,
     error: null,
@@ -208,6 +227,8 @@ export interface NativeSession {
   subscribeCounters(listener: () => void): () => void;
   /** Latest accepted frame; read by the renderer without React updates. */
   latestFrame(): NativeFrameSample | null;
+  /** Latest upper body, read the same way and valid as `upperBodyAt` says. */
+  latestUpperBody(): NativeUpperBodySample | null;
   /** Enables polling while mounted; returns the matching detach. */
   attach(): () => void;
   start(route: NativeRoute): Promise<void>;
@@ -228,6 +249,8 @@ export function createNativeSession(
   let status = initialStatus(client !== null);
   let counters = INITIAL_COUNTERS;
   let sample: NativeFrameSample | null = null;
+  let body: NativeUpperBodySample | null = null;
+  const receiver = createUpperBodyReceiver();
   const statusListeners = new Set<() => void>();
   const counterListeners = new Set<() => void>();
 
@@ -258,23 +281,29 @@ export function createNativeSession(
    * after the latest start/stop ended) unless it belongs to an older
    * session; fenced-out responses change nothing, uncertainty included. A
    * response that reports a pending backend operation establishes or keeps
-   * uncertainty; only one without settles it.
+   * uncertainty; only one without settles it. `requestedAtMs` is the local
+   * time just before the request.
    */
-  const apply = (snapshot: NativeRuntimeSnapshot) => {
+  const apply = (snapshot: NativeRuntimeSnapshot, requestedAtMs: number) => {
     const id = snapshot.sessionId;
     if (newestSessionId !== null && (id === null || id < newestSessionId)) {
       return;
     }
     newestSessionId = id;
     resync = false;
+    const receivedAtMs = now();
     sample =
       snapshot.frame && id !== null && snapshot.frameAgeMs !== null
         ? {
             frame: snapshot.frame,
             sessionId: id,
             ageMs: snapshot.frameAgeMs,
-            receivedAtMs: now(),
+            receivedAtMs,
           }
+        : null;
+    body =
+      snapshot.effectiveUpperBody && id !== null
+        ? receiver.receive(id, snapshot.effectiveUpperBody, requestedAtMs)
         : null;
     setStatus({
       phase: snapshot.phase,
@@ -285,6 +314,7 @@ export function createNativeSession(
       containment: snapshot.containment,
       receiving: sample !== null,
       tracking: sample?.frame.tracking.status ?? null,
+      upperBody: body && upperBodyAt(body, receivedAtMs).state,
       noFrameWarning: snapshot.noFrameWarning,
       cleanupPending: snapshot.cleanupPending,
       error: snapshot.error,
@@ -302,9 +332,11 @@ export function createNativeSession(
 
   const failIpc = (error: unknown) => {
     sample = null;
+    body = null;
     setStatus({
       receiving: false,
       tracking: null,
+      upperBody: null,
       ipcError:
         error instanceof NativeRuntimeIpcError ? error.code : "ipcFailed",
     });
@@ -339,8 +371,9 @@ export function createNativeSession(
     const requested = epoch;
     let delay = NATIVE_POLL_INTERVAL_MS;
     try {
+      const requestedAtMs = now();
       const snapshot = await client.snapshot();
-      if (requested === epoch) apply(snapshot);
+      if (requested === epoch) apply(snapshot, requestedAtMs);
     } catch (error) {
       if (requested === epoch) {
         failIpc(error);
@@ -359,11 +392,13 @@ export function createNativeSession(
   ) => {
     epoch++;
     cancelTimer();
-    setStatus({ busy, requestedRoute, ipcError: null });
+    body = null;
+    setStatus({ busy, requestedRoute, upperBody: null, ipcError: null });
     try {
+      const requestedAtMs = now();
       const snapshot = await request();
       epoch++;
-      apply(snapshot);
+      apply(snapshot, requestedAtMs);
     } catch (error) {
       epoch++;
       failIpc(error);
@@ -390,6 +425,7 @@ export function createNativeSession(
       return () => counterListeners.delete(listener);
     },
     latestFrame: () => sample,
+    latestUpperBody: () => body,
     attach() {
       attached++;
       resync = true;

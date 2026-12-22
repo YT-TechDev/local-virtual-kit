@@ -1,4 +1,5 @@
 import type { NativeFrameSample } from "../runtime/nativeSession";
+import type { NativeUpperBodySample } from "../runtime/nativeUpperBody";
 import type { Settings } from "../settings/types";
 
 /**
@@ -11,6 +12,7 @@ export type AvatarDriver =
   | {
       readonly kind: "native";
       readonly readFrame: () => NativeFrameSample | null;
+      readonly readUpperBody: () => NativeUpperBodySample | null;
     };
 
 /** Inputs shared by the 3D preview and its 2D fallback. */

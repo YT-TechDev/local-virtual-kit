@@ -1,8 +1,13 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import {
+  PUBLIC_MAX_OBSERVATION_AGE_MS,
+  createNeutralMotionFrame,
   isNativeMotionFrame,
+  parsePublicMotionFrameText,
   projectMotionFrameV1,
   type MotionFrame,
+  type MotionFrameV2,
+  type UpperBodyRegion,
 } from "@lvk/motion-protocol";
 import type { InvokeFn } from "../settings/tauriAdapter";
 
@@ -59,8 +64,28 @@ export const NATIVE_ERROR_CODES = [
 ] as const;
 export type NativeErrorCode = (typeof NATIVE_ERROR_CODES)[number];
 
-/** A canonical v1 MotionFrame from the Native Core route. */
-export type NativeMotionFrame = MotionFrame & { readonly source: "native" };
+/**
+ * The Face lane of a canonical MotionFrame from Native Core. The `upperBody`
+ * of a v2 frame is validated and left out: it is only what that frame says,
+ * and what may be shown is `NativeRuntimeSnapshot.effectiveUpperBody`.
+ */
+export type NativeMotionFrame = (
+  | MotionFrame
+  | Omit<MotionFrameV2, "upperBody">
+) & { readonly source: "native" };
+
+/**
+ * The upper body that may be shown, decided by the backend from every frame
+ * it accepted (`docs/MOTION_PROTOCOL.md` §10.14).
+ */
+export interface EffectiveUpperBody {
+  readonly region: UpperBodyRegion;
+  /**
+   * How long the observation in `region` stayed usable when the backend took
+   * the snapshot; null for a region without an observation.
+   */
+  readonly remainingMs: number | null;
+}
 
 /**
  * Same staleness threshold as the Rust supervisor and the Web Preview: a
@@ -83,6 +108,8 @@ export interface NativeRuntimeSnapshot {
   readonly frame: NativeMotionFrame | null;
   /** Age of the latest accepted frame of the live session. */
   readonly frameAgeMs: number | null;
+  /** Null without a v2 frame, so for every route that can be started. */
+  readonly effectiveUpperBody: EffectiveUpperBody | null;
   readonly framesAccepted: number;
   readonly framesRejected: number;
   readonly noFrameWarning: boolean;
@@ -129,14 +156,47 @@ const isCount = (value: unknown): value is number =>
 const isNullableCount = (value: unknown): value is number | null =>
   value === null || isCount(value);
 
+/** The shared parser's canonical v2 projection of an IPC value, or null. */
+function parseFrameV2(value: unknown): MotionFrameV2 | null {
+  const parsed = parsePublicMotionFrameText(JSON.stringify(value));
+  return parsed.ok && parsed.version === 2 ? parsed.frame : null;
+}
+
 /**
  * Validates a received frame with the shared MotionFrame contract and returns
- * a fresh canonical v1 projection, or null when it is not a native v1 frame.
+ * a fresh canonical projection, or null when it is not a native v1 or v2
+ * frame. Neither version is ever converted into the other.
  */
 export function parseNativeFrame(value: unknown): NativeMotionFrame | null {
-  if (!isNativeMotionFrame(value)) return null;
-  const frame = projectMotionFrameV1(value);
-  return frame.source === "native" ? (frame as NativeMotionFrame) : null;
+  if (isNativeMotionFrame(value)) {
+    const frame = projectMotionFrameV1(value);
+    return frame.source === "native" ? (frame as NativeMotionFrame) : null;
+  }
+  const frame = parseFrameV2(value);
+  if (frame?.source !== "native") return null;
+  const { schemaVersion, timestampMs, source, tracking, face, eyes, mouth } =
+    frame;
+  return { schemaVersion, timestampMs, source, tracking, face, eyes, mouth };
+}
+
+/** Validates the region with the shared contract, inside a v2 frame. */
+function parseEffectiveUpperBody(value: unknown): EffectiveUpperBody | null {
+  if (!isRecord(value)) return null;
+  const { remainingMs } = value;
+  const region = parseFrameV2({
+    ...createNeutralMotionFrame(0),
+    schemaVersion: 2,
+    upperBody: value.region,
+  })?.upperBody;
+  if (!region) return null;
+  if (!("observationId" in region)) {
+    return remainingMs === null ? { region, remainingMs } : null;
+  }
+  // Age and remaining time never add up to more than the contract allows.
+  return isCount(remainingMs) &&
+    remainingMs <= PUBLIC_MAX_OBSERVATION_AGE_MS - region.ageMs
+    ? { region, remainingMs }
+    : null;
 }
 
 /** Validates a snapshot from the backend; null when anything is unexpected. */
@@ -152,6 +212,7 @@ export function parseNativeRuntimeSnapshot(
     containment,
     frame,
     frameAgeMs,
+    effectiveUpperBody,
     framesAccepted,
     framesRejected,
     noFrameWarning,
@@ -193,6 +254,19 @@ export function parseNativeRuntimeSnapshot(
     // A frame always belongs to a session and carries its age.
     if (!parsedFrame || sessionId === null || frameAgeMs === null) return null;
   }
+  let parsedBody: EffectiveUpperBody | null = null;
+  if (effectiveUpperBody !== null) {
+    parsedBody = parseEffectiveUpperBody(effectiveUpperBody);
+    // It comes from accepted frames of a session, as `frame` does.
+    if (!parsedBody || sessionId === null || frameAgeMs === null) return null;
+  }
+  // A session has one version: v2 always has an effective body, v1 never.
+  if (
+    parsedFrame &&
+    (parsedFrame.schemaVersion === 2) !== (parsedBody !== null)
+  ) {
+    return null;
+  }
   return {
     phase,
     route,
@@ -201,6 +275,7 @@ export function parseNativeRuntimeSnapshot(
     containment,
     frame: parsedFrame,
     frameAgeMs,
+    effectiveUpperBody: parsedBody,
     framesAccepted,
     framesRejected,
     noFrameWarning,

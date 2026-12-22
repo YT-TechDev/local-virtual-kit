@@ -9,9 +9,10 @@ import {
   type AvatarDriver,
 } from "../avatar/types";
 import { Button } from "../components/ui/button";
+import { sourceSignals } from "../runtime/runtimeSource";
 import { formatResolution } from "../settings/types";
 import {
-  faceTrackingKey,
+  nativeLiveKey,
   nativeStatusKey,
   sourceInputKey,
   sourceLabelKey,
@@ -35,25 +36,30 @@ export function PreviewPanel({ output }: { output: boolean }) {
   const driver = useMemo<AvatarDriver>(
     () =>
       nativeSelected
-        ? { kind: "native", readFrame: native.latestFrame }
+        ? {
+            kind: "native",
+            readFrame: native.latestFrame,
+            readUpperBody: native.latestUpperBody,
+          }
         : { kind: "simulation", running },
     [nativeSelected, native, running],
   );
-  // With the camera, only a tracked face is live; the avatar is otherwise
-  // neutral although frames arrive.
-  const nativeLive =
-    sourceStatus.receiving &&
-    (source === "nativeDummy" || sourceStatus.tracking === "tracking");
-  const live = nativeSelected ? nativeLive : running;
+  // With the camera, only a tracked face or upper body is live; the avatar is
+  // otherwise neutral although frames arrive.
+  const signals = sourceSignals(
+    source,
+    simulation,
+    sourceStatus,
+    settings.tracking.mode,
+  );
+  const live = nativeSelected ? signals.head || signals.arms : running;
   const badge = !nativeSelected
     ? running
       ? "live"
       : "idle"
     : !sourceStatus.receiving
       ? nativeStatusKey(sourceStatus)
-      : source === "nativeDummy"
-        ? "nativeLive"
-        : faceTrackingKey(sourceStatus);
+      : nativeLiveKey(source, sourceStatus, signals);
   const { resolution, background } = settings.output;
   const viewportClass = output
     ? background === "transparent"

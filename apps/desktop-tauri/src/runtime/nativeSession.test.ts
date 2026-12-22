@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   NativeRuntimeIpcError,
+  type EffectiveUpperBody,
   type NativeMotionFrame,
   type NativeRoute,
   type NativeRuntimeClient,
@@ -14,7 +15,9 @@ import {
   createNativeSession,
   engagedRoute,
   isNativeEngaged,
+  type NativeSession,
 } from "./nativeSession";
+import { upperBodyAt } from "./nativeUpperBody";
 import {
   canChangeSource,
   canStartSimulation,
@@ -50,6 +53,7 @@ function snapshot(
     containment: "windowsJobObject",
     frame: null,
     frameAgeMs: null,
+    effectiveUpperBody: null,
     framesAccepted: 0,
     framesRejected: 0,
     noFrameWarning: false,
@@ -1153,6 +1157,184 @@ describe("native session routes", () => {
     expect(session.getStatus()).toMatchObject({
       receiving: false,
       tracking: null,
+    });
+  });
+});
+
+describe("native session upper body", () => {
+  const arm = (observationId: number, ageMs = 0) =>
+    ({
+      state: "partial",
+      observationId,
+      ageMs,
+      parts: { leftUpperArm: { x: 0, y: -1, z: 0 } },
+    }) as const;
+  const FRAME_V2: NativeMotionFrame = { ...FRAME, schemaVersion: 2 };
+  const withBody = (
+    id: number,
+    effectiveUpperBody: EffectiveUpperBody,
+    patch: Partial<NativeRuntimeSnapshot> = {},
+  ) => running(id, { frame: FRAME_V2, effectiveUpperBody, ...patch });
+  const shown = (session: NativeSession, atMs: number) => {
+    const body = session.latestUpperBody();
+    return body && upperBodyAt(body, atMs);
+  };
+
+  /** A session 1 that has just been started and reports `arm(4)`. */
+  async function started() {
+    const env = await attachedIdle();
+    void env.session.start("dummy");
+    await env.settle(
+      env.pending("start")[0],
+      withBody(1, { region: arm(4), remainingMs: 300 }),
+    );
+    expect(env.session.getStatus().upperBody).toBe("partial");
+    return env;
+  }
+
+  it("has none in a v1 session", async () => {
+    const { session, pending, settle } = await attachedIdle();
+    void session.start("camera");
+    await settle(pending("start")[0], running(1));
+    expect(session.latestFrame()).not.toBeNull();
+    expect(session.latestUpperBody()).toBeNull();
+    expect(session.getStatus().upperBody).toBeNull();
+  });
+
+  it("is independent of the Face, and the Face of it", async () => {
+    const { session, calls, timers, settle } = await started();
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(
+        1,
+        { region: arm(5), remainingMs: 400 },
+        {
+          frame: {
+            ...FRAME_V2,
+            tracking: { status: "lost", confidence: 0 },
+          },
+        },
+      ),
+    );
+    expect(session.getStatus()).toMatchObject({
+      tracking: "lost",
+      upperBody: "partial",
+    });
+    expect(shown(session, 1400)).toEqual(arm(5));
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: { state: "failed" }, remainingMs: null }),
+    );
+    expect(session.getStatus()).toMatchObject({
+      tracking: "tracking",
+      receiving: true,
+      upperBody: "failed",
+    });
+    expect(shown(session, 1000)).toEqual({ state: "failed" });
+  });
+
+  it("counts the remaining time from the request, not the response", async () => {
+    const { session, calls, timers, settle, setNow } = await started();
+    setNow(2000);
+    timers.fire();
+    setNow(2250);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(5), remainingMs: 300 }),
+    );
+    expect(session.getStatus().upperBody).toBe("partial");
+    expect(shown(session, 2300)).toEqual(arm(5));
+    expect(shown(session, 2301)).toEqual({ state: "unobserved" });
+
+    // A response slower than that brings nothing usable.
+    timers.fire();
+    setNow(2700);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(6), remainingMs: 400 }),
+    );
+    expect(session.getStatus().upperBody).toBe("unobserved");
+    expect(shown(session, 2700)).toEqual({ state: "unobserved" });
+  });
+
+  it("expires while polling stalls and is not revived by a repeat", async () => {
+    const { session, calls, timers, settle, setNow } = await started();
+    timers.fire(); // This poll stays unanswered.
+    expect(shown(session, 1300)).toEqual(arm(4));
+    expect(shown(session, 1301)).toEqual({ state: "unobserved" });
+    setNow(1310);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(4), remainingMs: 400 }),
+    );
+    expect(session.getStatus().upperBody).toBe("unobserved");
+    expect(shown(session, 1310)).toEqual({ state: "unobserved" });
+  });
+
+  it("is dropped at once by an IPC failure", async () => {
+    const { session, calls, timers, settle } = await started();
+    timers.fire();
+    await settle(calls.at(-1), new Error("ipc down"));
+    expect(session.latestUpperBody()).toBeNull();
+    expect(session.getStatus().upperBody).toBeNull();
+  });
+
+  it("does not survive a stop, nor a poll answered after it", async () => {
+    const { session, calls, pending, timers, settle } = await started();
+    timers.fire();
+    const inFlight = calls.at(-1);
+    void session.stop();
+    expect(session.latestUpperBody()).toBeNull();
+    expect(session.getStatus().upperBody).toBeNull();
+    await settle(inFlight, withBody(1, { region: arm(9), remainingMs: 400 }));
+    expect(session.latestUpperBody()).toBeNull();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(session.latestUpperBody()).toBeNull();
+  });
+
+  it("belongs to one session: a newer one starts over", async () => {
+    const { session, calls, pending, timers, settle } = await started();
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    void session.start("camera");
+    await settle(
+      pending("start")[1],
+      withBody(2, { region: arm(1), remainingMs: 400 }, { route: "camera" }),
+    );
+    expect(session.latestUpperBody()).toMatchObject({ sessionId: 2 });
+    expect(shown(session, 1400)).toEqual(arm(1));
+    // A response of the retired session changes nothing.
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: { state: "failed" }, remainingMs: null }),
+    );
+    expect(session.getStatus().upperBody).toBe("partial");
+    expect(session.latestUpperBody()).toMatchObject({ sessionId: 2 });
+  });
+
+  it("is kept while the backend reports a pending operation", async () => {
+    const { session, calls, timers, settle } = await started();
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(
+        1,
+        { region: arm(5), remainingMs: 400 },
+        { operationPending: true },
+      ),
+    );
+    expect(session.getStatus()).toMatchObject({
+      uncertain: true,
+      upperBody: "partial",
     });
   });
 });

@@ -12,7 +12,8 @@ import { DEFAULT_ZOOM } from "./types";
 
 // Canvas 2D rendering of the same avatar, used when WebGL is unavailable.
 // Clearly labeled as a fallback in the viewport. It follows the same driver
-// as the 3D preview: synthetic motion, or received native frames only.
+// as the 3D preview: synthetic motion, or received native frames only. It has
+// no torso or elbow joints, so of those frames it shows the Face only.
 
 // Scene units of the 3D avatar to fallback canvas units (head radius ratio).
 const UNITS = 100;

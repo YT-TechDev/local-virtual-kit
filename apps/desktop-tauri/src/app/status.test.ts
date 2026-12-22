@@ -19,12 +19,14 @@ import {
   nativeErrorKey,
   nativeFramesKey,
   nativeIssueKey,
+  nativeLiveKey,
   nativeStatusKey,
   nativeTone,
   persistenceStatus,
   sourceInputKey,
   sourceLabelKey,
   sourceNoticeKey,
+  upperBodyKey,
 } from "./status";
 
 const nativeStatus = (
@@ -98,6 +100,39 @@ describe("native runtime status", () => {
     expect(nativeFramesKey(receiving("lost"))).toBe("nativeReceiving");
     expect(nativeTone(receiving("tracking"))).toBe("ok");
     expect(nativeTone(receiving("lost"))).toBe("neutral");
+  });
+
+  it("describes the upper body apart from the face", () => {
+    const states = [
+      null,
+      "observed",
+      "partial",
+      "no_detection",
+      "unobserved",
+      "unavailable",
+      "failed",
+    ] as const;
+    const texts = states.map(
+      (upperBody) => en[upperBodyKey(nativeStatus({ upperBody }))],
+    );
+    expect(new Set(texts).size).toBe(states.length);
+    // Every session that can be started has none.
+    expect(upperBodyKey(nativeStatus({ receiving: true }))).toBe(
+      "nativeUpperBodyUnavailable",
+    );
+    // The headline names what moves the avatar.
+    const status = nativeStatus({
+      receiving: true,
+      tracking: "lost",
+      upperBody: "partial",
+    });
+    const key = (head: boolean, arms: boolean) =>
+      nativeLiveKey("nativeCamera", status, { head, arms });
+    expect(key(false, true)).toBe("upperBodyPartial");
+    expect(key(false, false)).toBe("faceNotTracked");
+    expect(
+      nativeLiveKey("nativeDummy", status, { head: true, arms: true }),
+    ).toBe("nativeLive");
   });
 
   it("explains a camera start that failed in Native Core", () => {
