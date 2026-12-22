@@ -6,7 +6,7 @@
 //! environment are fixed in Rust, never supplied by the renderer. Start and
 //! stop wait (bounded) on a blocking thread; the snapshot never waits.
 
-use super::supervisor::{NativeRuntime, NativeRuntimeSnapshot, ShutdownOutcome};
+use super::supervisor::{NativeRuntime, NativeRuntimeSnapshot, PendingOperation, ShutdownOutcome};
 use serde::Serialize;
 use tauri::State;
 
@@ -22,12 +22,16 @@ pub struct NativeRuntimeCommandError {
     pub code: NativeRuntimeCommandErrorCode,
 }
 
+/// Runs a start, stop or shutdown on a blocking thread. It is registered as
+/// pending before it can wait for that thread, so snapshots report it from
+/// the moment the command is accepted until it returns.
 async fn blocking<T: Send + 'static>(
     runtime: &NativeRuntime,
-    operation: fn(&NativeRuntime) -> T,
+    operation: fn(&NativeRuntime, &PendingOperation) -> T,
 ) -> Result<T, NativeRuntimeCommandError> {
+    let pending = runtime.register_operation();
     let runtime = runtime.clone();
-    tauri::async_runtime::spawn_blocking(move || operation(&runtime))
+    tauri::async_runtime::spawn_blocking(move || operation(&runtime, &pending))
         .await
         .map_err(|_| NativeRuntimeCommandError {
             code: NativeRuntimeCommandErrorCode::OperationFailed,
@@ -38,14 +42,14 @@ async fn blocking<T: Send + 'static>(
 pub async fn native_runtime_start(
     runtime: State<'_, NativeRuntime>,
 ) -> Result<NativeRuntimeSnapshot, NativeRuntimeCommandError> {
-    blocking(&runtime, NativeRuntime::start).await
+    blocking(&runtime, NativeRuntime::start_registered).await
 }
 
 #[tauri::command]
 pub async fn native_runtime_stop(
     runtime: State<'_, NativeRuntime>,
 ) -> Result<NativeRuntimeSnapshot, NativeRuntimeCommandError> {
-    blocking(&runtime, NativeRuntime::stop).await
+    blocking(&runtime, NativeRuntime::stop_registered).await
 }
 
 #[tauri::command]
@@ -57,7 +61,7 @@ pub fn native_runtime_snapshot(runtime: State<'_, NativeRuntime>) -> NativeRunti
 /// waits, bounded, for the end of the process. A failed blocking task proves
 /// nothing, so it is reported as unconfirmed.
 pub async fn shutdown(runtime: &NativeRuntime) -> ShutdownOutcome {
-    blocking(runtime, NativeRuntime::shutdown)
+    blocking(runtime, NativeRuntime::shutdown_registered)
         .await
         .unwrap_or(ShutdownOutcome::Unconfirmed)
 }

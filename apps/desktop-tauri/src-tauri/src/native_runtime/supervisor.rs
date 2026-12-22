@@ -25,7 +25,7 @@ use super::process::{
 };
 use serde::Serialize;
 use std::io::{ErrorKind, Read};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -113,8 +113,10 @@ pub struct NativeRuntimeSnapshot {
     pub exit_code: Option<i64>,
     /// Application shutdown has begun: no session is admitted any more.
     pub shutting_down: bool,
-    /// A start, stop or shutdown is in progress (or waiting for another one),
-    /// so this snapshot may not yet show its effect.
+    /// A start, stop or shutdown accepted by the backend has not returned
+    /// yet (it may still be waiting to run), so this snapshot may not show
+    /// its effect. Observed together with the rest of the snapshot. It says
+    /// nothing about requests the backend has not received.
     pub operation_pending: bool,
 }
 
@@ -150,6 +152,11 @@ struct Inner {
     exit_code: Option<i64>,
     /// Terminal admission fence raised by [`NativeRuntime::shutdown`].
     shutting_down: bool,
+    /// Registered start/stop/shutdown operations that have not returned.
+    /// Kept in the same lock as the state they change, and released only
+    /// after their last change, so a snapshot never shows an operation as
+    /// finished without its effect.
+    pending_operations: usize,
 }
 
 fn bump(value: u64) -> u64 {
@@ -179,6 +186,7 @@ impl Inner {
             error: None,
             exit_code: None,
             shutting_down: false,
+            pending_operations: 0,
         }
     }
 
@@ -233,7 +241,14 @@ impl Inner {
         }
     }
 
-    fn snapshot(&self, now: Instant, containment: Containment) -> NativeRuntimeSnapshot {
+    /// `own` is the number of pending operations taking this snapshot as
+    /// their own result; only the others count as pending.
+    fn snapshot(
+        &self,
+        now: Instant,
+        containment: Containment,
+        own: usize,
+    ) -> NativeRuntimeSnapshot {
         let latest = self.latest.filter(|_| self.live.is_some());
         let age = latest.map(|(_, at)| {
             u64::try_from(now.saturating_duration_since(at).as_millis())
@@ -260,7 +275,7 @@ impl Inner {
             error: self.error,
             exit_code: self.exit_code,
             shutting_down: self.shutting_down,
-            operation_pending: false,
+            operation_pending: self.pending_operations > own,
         }
     }
 }
@@ -271,25 +286,20 @@ struct Shared {
     clock: Clock,
     timeouts: Timeouts,
     operations: Mutex<()>,
-    /// Starts, stops and shutdowns that have begun and not yet returned.
-    pending_operations: AtomicUsize,
     state: Mutex<Inner>,
 }
 
-/// Counts an operation as pending from before it waits for the operation
-/// lock until it returns.
-struct PendingOperation<'a>(&'a AtomicUsize);
-
-impl<'a> PendingOperation<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
-    }
+/// One start, stop or shutdown registered as pending: from when the backend
+/// accepts it, before it may wait for a blocking thread or the operation
+/// lock, until it has returned (dropped).
+pub struct PendingOperation {
+    shared: Arc<Shared>,
 }
 
-impl Drop for PendingOperation<'_> {
+impl Drop for PendingOperation {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut state = lock(&self.shared.state);
+        state.pending_operations = state.pending_operations.saturating_sub(1);
     }
 }
 
@@ -308,19 +318,21 @@ fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
 }
 
 impl Shared {
-    fn snapshot(&self) -> NativeRuntimeSnapshot {
+    /// State and pending operations are read in one critical section.
+    fn observe(&self, own: usize) -> NativeRuntimeSnapshot {
         let now = (self.clock)();
-        let mut snapshot = lock(&self.state).snapshot(now, self.launcher.containment());
-        snapshot.operation_pending = self.pending_operations.load(Ordering::SeqCst) > 0;
-        snapshot
+        let containment = self.launcher.containment();
+        lock(&self.state).snapshot(now, containment, own)
     }
 
-    /// The result of a start or stop, taken while it is still counted as
+    fn snapshot(&self) -> NativeRuntimeSnapshot {
+        self.observe(0)
+    }
+
+    /// The result of a start or stop, taken while it is still registered as
     /// pending: only other operations make it report one.
     fn operation_result(&self) -> NativeRuntimeSnapshot {
-        let mut snapshot = self.snapshot();
-        snapshot.operation_pending = self.pending_operations.load(Ordering::SeqCst) > 1;
-        snapshot
+        self.observe(1)
     }
 
     /// Terminates a retired process and confirms its end (bounded).
@@ -488,7 +500,6 @@ impl NativeRuntime {
                 clock,
                 timeouts,
                 operations: Mutex::new(()),
-                pending_operations: AtomicUsize::new(0),
                 state: Mutex::new(Inner::new()),
             }),
         }
@@ -510,6 +521,37 @@ impl NativeRuntime {
         self.shared.snapshot()
     }
 
+    /// Registers a start, stop or shutdown as pending. Commands call this as
+    /// soon as they are accepted, before waiting for a blocking thread, and
+    /// pass the registration to the matching `*_registered` operation.
+    pub fn register_operation(&self) -> PendingOperation {
+        lock(&self.shared.state).pending_operations += 1;
+        PendingOperation {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// [`Self::start_registered`] with its own registration (tests).
+    #[cfg(test)]
+    pub fn start(&self) -> NativeRuntimeSnapshot {
+        let pending = self.register_operation();
+        self.start_registered(&pending)
+    }
+
+    /// [`Self::stop_registered`] with its own registration (tests).
+    #[cfg(test)]
+    pub fn stop(&self) -> NativeRuntimeSnapshot {
+        let pending = self.register_operation();
+        self.stop_registered(&pending)
+    }
+
+    /// [`Self::shutdown_registered`] with its own registration, for the
+    /// final exit path.
+    pub fn shutdown(&self) -> ShutdownOutcome {
+        let pending = self.register_operation();
+        self.shutdown_registered(&pending)
+    }
+
     /// Starts a session unless one is live or shutdown has begun (then
     /// nothing changes).
     ///
@@ -518,9 +560,9 @@ impl NativeRuntime {
     /// is queued behind it, or arrives later, is refused before it can
     /// launch; a start that was already admitted finishes first and its
     /// process is then ended by the shutdown.
-    pub fn start(&self) -> NativeRuntimeSnapshot {
+    pub fn start_registered(&self, pending: &PendingOperation) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
-        let _pending = PendingOperation::enter(&shared.pending_operations);
+        debug_assert!(Arc::ptr_eq(&pending.shared, shared));
         let _operation = lock(&shared.operations);
         {
             let state = lock(&shared.state);
@@ -626,9 +668,9 @@ impl NativeRuntime {
 
     /// Stops the live session (or retries an unconfirmed end) and waits,
     /// bounded, for confirmation.
-    pub fn stop(&self) -> NativeRuntimeSnapshot {
+    pub fn stop_registered(&self, pending: &PendingOperation) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
-        let _pending = PendingOperation::enter(&shared.pending_operations);
+        debug_assert!(Arc::ptr_eq(&pending.shared, shared));
         let _operation = lock(&shared.operations);
         let retired = {
             let mut state = lock(&shared.state);
@@ -667,9 +709,9 @@ impl NativeRuntime {
     /// Idempotent: a repeated call keeps the fence and retries confirming an
     /// earlier unconfirmed end. Unlike [`Self::stop`], the fence is never
     /// lifted, so no process can be admitted after shutdown has begun.
-    pub fn shutdown(&self) -> ShutdownOutcome {
+    pub fn shutdown_registered(&self, pending: &PendingOperation) -> ShutdownOutcome {
         lock(&self.shared.state).shutting_down = true;
-        let snapshot = self.stop();
+        let snapshot = self.stop_registered(pending);
         if snapshot.cleanup_pending || snapshot.phase == Phase::Stopping {
             ShutdownOutcome::Unconfirmed
         } else {
@@ -1167,6 +1209,112 @@ mod tests {
         assert!(!h.runtime.snapshot().operation_pending);
         h.runtime.stop();
         assert!(!h.runtime.snapshot().operation_pending);
+    }
+
+    #[test]
+    fn an_accepted_operation_is_pending_while_it_waits_to_execute() {
+        let h = Arc::new(harness());
+        h.runtime.start();
+        // Accepted (registered), then waiting before it runs, as a command
+        // does while it waits for a blocking thread.
+        let pending = h.runtime.register_operation();
+        let (release, gate) = channel::<()>();
+        let stop = {
+            let h = h.clone();
+            std::thread::spawn(move || {
+                gate.recv().unwrap();
+                h.runtime.stop_registered(&pending)
+            })
+        };
+        let waiting = h.runtime.snapshot();
+        assert!(waiting.operation_pending);
+        assert_eq!(waiting.phase, Phase::Starting, "nothing has run yet");
+        release.send(()).unwrap();
+        let stopped = stop.join().unwrap();
+        // Its own result does not count itself; afterwards nothing is pending.
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(!stopped.operation_pending);
+        let settled = h.runtime.snapshot();
+        assert!(!settled.operation_pending);
+        assert_eq!(settled.phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn operation_results_report_other_pending_operations() {
+        let h = harness();
+        let other = h.runtime.register_operation();
+        let started = h.runtime.start();
+        assert_eq!(started.phase, Phase::Starting);
+        assert!(started.operation_pending, "another operation is pending");
+        let stopped = h.runtime.stop();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(stopped.operation_pending);
+        drop(other);
+        assert!(!h.runtime.snapshot().operation_pending);
+        assert!(!h.runtime.stop().operation_pending);
+    }
+
+    #[test]
+    fn a_snapshot_reads_state_and_pending_operations_together() {
+        let containment = Containment::WindowsJobObject;
+        let now = Instant::now();
+        let mut inner = Inner::new();
+        inner.phase = Phase::Stopping;
+        inner.pending_operations = 1;
+        // One observation of one locked state: a stop in progress is never
+        // reported as settled, and its own result does not count itself.
+        assert!(inner.snapshot(now, containment, 0).operation_pending);
+        assert!(!inner.snapshot(now, containment, 1).operation_pending);
+        inner.phase = Phase::Stopped;
+        inner.pending_operations = 0;
+        assert!(!inner.snapshot(now, containment, 0).operation_pending);
+    }
+
+    #[test]
+    fn snapshots_are_coherent_during_concurrent_transitions() {
+        let h = Arc::new(harness());
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let h = h.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let mut seen = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let s = h.runtime.snapshot();
+                        if !s.operation_pending {
+                            // Stopping exists only inside a stop: a settled
+                            // snapshot can never show it.
+                            assert_ne!(s.phase, Phase::Stopping, "{s:?}");
+                        }
+                        seen += 1;
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        h.runtime.start();
+                        h.runtime.stop();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.join().unwrap() > 0);
+        }
+        let settled = h.runtime.snapshot();
+        assert!(!settled.operation_pending);
+        assert_eq!(settled.phase, Phase::Stopped);
+        assert_eq!(h.launcher.running(), 0);
     }
 
     #[test]

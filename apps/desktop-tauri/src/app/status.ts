@@ -163,7 +163,9 @@ export type NativeIssueKey =
 export function nativeIssueKey(
   status: NativeSessionStatus,
 ): NativeIssueKey | null {
-  if (status.uncertain && status.ipcError) return "nativeUncertain";
+  if (status.uncertain && (status.ipcError || status.operationPending)) {
+    return "nativeUncertain";
+  }
   if (status.ipcError) return errorMessageKey(status.ipcError);
   if (status.error) return nativeErrorKey(status.error);
   if (status.cleanupPending) return "nativeCleanupPending";

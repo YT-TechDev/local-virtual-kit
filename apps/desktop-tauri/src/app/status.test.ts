@@ -110,6 +110,19 @@ describe("native runtime status", () => {
     expect(
       nativeIssueKey(nativeStatus({ uncertain: true, ipcError: "ipcFailed" })),
     ).toBe("nativeUncertain");
+    // Pending backend work is explained, not shown as a settled state.
+    expect(
+      nativeIssueKey(nativeStatus({ uncertain: true, operationPending: true })),
+    ).toBe("nativeUncertain");
+    expect(
+      nativeStatusKey(
+        nativeStatus({
+          phase: "idle",
+          uncertain: true,
+          operationPending: true,
+        }),
+      ),
+    ).toBe("nativeChecking");
     expect(
       nativeTone(
         nativeStatus({ uncertain: true, ipcError: "invalidResponse" }),

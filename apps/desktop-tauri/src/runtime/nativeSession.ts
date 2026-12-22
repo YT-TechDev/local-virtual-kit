@@ -23,13 +23,19 @@ import {
  *   latest start/stop began or ended are discarded, and a snapshot of an
  *   older session never replaces a newer one.
  * - A failed, missing or malformed start/stop result proves nothing: the
- *   request may have taken effect. The state is then uncertain until an
- *   authoritative snapshot arrives: one requested after the operation ended
- *   here, taken while no start/stop was in progress in the backend, and not
- *   fenced out. The same holds from creation until the first snapshot, so a
- *   reloaded webview never assumes that no session exists. While uncertain,
- *   Start is refused, Stop stays available, and polling retries (bounded)
- *   however often it fails.
+ *   request may have taken effect. The state is then uncertain. So is any
+ *   applied result or snapshot that reports another backend operation still
+ *   pending (`operationPending`), whether it answers a start, a stop or a
+ *   poll, and the state from creation until the first snapshot, so a
+ *   reloaded webview never assumes that no session exists.
+ * - Only an authoritative response settles it: the result of a start/stop
+ *   or a snapshot requested after the latest start/stop ended here, not
+ *   fenced out by epoch or session id, and with no backend operation
+ *   pending. While uncertain, Start, source changes and the simulation are
+ *   refused, Stop stays available, and polling retries (bounded,
+ *   single-flight) however often it fails.
+ * - `operationPending` covers only requests the backend has accepted; a
+ *   request still in transit to the backend is not visible to it.
  */
 
 export type NativeBusy = "start" | "stop" | null;
@@ -49,11 +55,14 @@ export interface NativeSessionStatus {
   readonly exitCode: number | null;
   readonly ipcError: NativeRuntimeIpcErrorCode | null;
   /**
-   * The backend state is not known: nothing authoritative has been received
-   * since creation, or since a start/stop whose result was lost or invalid.
-   * A Native Core process may or may not exist.
+   * The backend state is not settled: nothing authoritative has been
+   * received since creation, since a start/stop whose result was lost or
+   * invalid, or while the backend reports an operation still pending. A
+   * Native Core process may or may not exist.
    */
   readonly uncertain: boolean;
+  /** The latest applied response reported a pending backend operation. */
+  readonly operationPending: boolean;
   /** Studio is closing: Native Core admits no session any more. */
   readonly shuttingDown: boolean;
 }
@@ -134,6 +143,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     ipcError: null,
     // In the desktop app a session may already exist (a reloaded webview).
     uncertain: available,
+    operationPending: false,
     shuttingDown: false,
   });
 }
@@ -201,10 +211,13 @@ export function createNativeSession(
   };
 
   /**
-   * Applies a snapshot unless it belongs to an older session. `settles` says
-   * whether it is authoritative for an uncertain state.
+   * Applies a current response (a start/stop result, or a poll requested
+   * after the latest start/stop ended) unless it belongs to an older
+   * session; fenced-out responses change nothing, uncertainty included. A
+   * response that reports a pending backend operation establishes or keeps
+   * uncertainty; only one without settles it.
    */
-  const apply = (snapshot: NativeRuntimeSnapshot, settles: boolean) => {
+  const apply = (snapshot: NativeRuntimeSnapshot) => {
     const id = snapshot.sessionId;
     if (newestSessionId !== null && (id === null || id < newestSessionId)) {
       return;
@@ -230,7 +243,8 @@ export function createNativeSession(
       error: snapshot.error,
       exitCode: snapshot.exitCode,
       ipcError: null,
-      uncertain: status.uncertain && !settles,
+      uncertain: snapshot.operationPending,
+      operationPending: snapshot.operationPending,
       shuttingDown: snapshot.shuttingDown,
     });
     setCounters({
@@ -278,9 +292,7 @@ export function createNativeSession(
     let delay = NATIVE_POLL_INTERVAL_MS;
     try {
       const snapshot = await client.snapshot();
-      // While a start/stop is in progress in the backend the snapshot may
-      // predate its effect: shown, but not authoritative.
-      if (requested === epoch) apply(snapshot, !snapshot.operationPending);
+      if (requested === epoch) apply(snapshot);
     } catch (error) {
       if (requested === epoch) {
         failIpc(error);
@@ -305,7 +317,7 @@ export function createNativeSession(
         ? client.start()
         : client.stop());
       epoch++;
-      apply(snapshot, true);
+      apply(snapshot);
     } catch (error) {
       epoch++;
       failIpc(error);

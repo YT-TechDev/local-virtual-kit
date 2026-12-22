@@ -55,6 +55,8 @@ describe("runtime source", () => {
       // A start or stop whose result was lost: a session may exist.
       { uncertain: true },
       { phase: "stopped" as const, uncertain: true },
+      // A backend operation is still pending.
+      { phase: "idle" as const, uncertain: true, operationPending: true },
     ]) {
       expect(canChangeSource(INITIAL_SIMULATION, native(patch))).toBe(false);
       expect(

@@ -13,6 +13,12 @@ import {
   createNativeSession,
   isNativeEngaged,
 } from "./nativeSession";
+import {
+  canChangeSource,
+  canStartSimulation,
+  effectiveRuntimeSource,
+} from "./runtimeSource";
+import { INITIAL_SIMULATION } from "../simulation/simulation";
 
 const FRAME: NativeMotionFrame = {
   schemaVersion: 1,
@@ -686,5 +692,175 @@ describe("native session with uncertain backend state", () => {
     expect(controls(session).canStart).toBe(false);
     await session.start();
     expect(calls.filter((c) => c.command === "start")).toHaveLength(0);
+  });
+});
+
+/** Controls plus what the Studio derives from them for the other source. */
+const lockedOut = (session: ReturnType<typeof createNativeSession>) => {
+  const status = session.getStatus();
+  return {
+    uncertain: status.uncertain,
+    canStart: canStartNative(status),
+    canStop: canStopNative(status),
+    canChangeSource: canChangeSource(INITIAL_SIMULATION, status),
+    canStartSimulation: canStartSimulation(INITIAL_SIMULATION, status),
+    shownSource: effectiveRuntimeSource("simulation", status),
+  };
+};
+
+const UNSETTLED = {
+  uncertain: true,
+  canStart: false,
+  canStop: true,
+  canChangeSource: false,
+  canStartSimulation: false,
+  shownSource: "nativeDummy",
+} as const;
+
+describe("native session with pending backend operations", () => {
+  it("stays uncertain when Stop after a failed Start reports pending work", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start();
+    await settle(pending("start")[0], new Error("lost"));
+    void session.stop();
+    // The lost start is still pending in the backend: idle is not settled.
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "idle", operationPending: true }),
+    );
+    expect(lockedOut(session)).toEqual(UNSETTLED);
+    expect(session.getStatus().operationPending).toBe(true);
+    // Reconciliation continues.
+    expect(timers.delays()).toEqual([NATIVE_POLL_INTERVAL_MS]);
+
+    // The lost start ran after the stop: the backend now runs session 1.
+    timers.fire();
+    await settle(pending("snapshot").at(-1), running(1));
+    expect(session.getStatus()).toMatchObject({
+      phase: "running",
+      sessionId: 1,
+      uncertain: false,
+      operationPending: false,
+    });
+    expect(lockedOut(session)).toMatchObject({
+      uncertain: false,
+      canStart: false,
+      canStop: true,
+      canStartSimulation: false,
+    });
+  });
+
+  it("does not settle on Start or Stop results that report other pending work", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start();
+    await settle(
+      pending("start")[0],
+      snapshot({ phase: "starting", sessionId: 1, operationPending: true }),
+    );
+    expect(lockedOut(session)).toEqual(UNSETTLED);
+    timers.fire();
+    await settle(pending("snapshot").at(-1), running(1));
+    expect(session.getStatus().uncertain).toBe(false);
+
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1, operationPending: true }),
+    );
+    expect(session.getStatus().phase).toBe("stopped");
+    expect(lockedOut(session)).toEqual(UNSETTLED);
+    expect(timers.delays()).toEqual([NATIVE_POLL_INTERVAL_MS]);
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(lockedOut(session)).toEqual({
+      uncertain: false,
+      canStart: true,
+      canStop: false,
+      canChangeSource: true,
+      canStartSimulation: true,
+      shownSource: "simulation",
+    });
+    expect(timers.delays()).toEqual([]);
+  });
+
+  it("becomes uncertain when a poll reports pending work after it was settled", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start();
+    await settle(pending("start")[0], running(1));
+    expect(session.getStatus().uncertain).toBe(false);
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      running(1, { operationPending: true }),
+    );
+    expect(lockedOut(session)).toEqual(UNSETTLED);
+    timers.fire();
+    await settle(pending("snapshot").at(-1), running(1));
+    expect(session.getStatus()).toMatchObject({
+      phase: "running",
+      uncertain: false,
+    });
+  });
+
+  it("keeps uncertainty through repeated failures after a pending result", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start();
+    await settle(pending("start")[0], running(1));
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1, operationPending: true }),
+    );
+    for (let attempt = 0; attempt < 4; attempt++) {
+      timers.fire();
+      expect(timers.delays()).toEqual([]); // single-flight
+      await settle(pending("snapshot").at(-1), new Error("lost"));
+      expect(lockedOut(session)).toEqual(UNSETTLED);
+      expect(timers.delays()).toEqual([NATIVE_POLL_RETRY_MS]);
+    }
+    // Stop stays reachable and is sent while uncertain.
+    void session.stop();
+    expect(pending("stop")).toHaveLength(2);
+    await settle(
+      pending("stop")[1],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(lockedOut(session).canStart).toBe(true);
+    // Start was never sent again meanwhile.
+    expect(pending("start")).toHaveLength(1);
+  });
+
+  it("never lets stale or fenced-out responses settle a pending operation", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    void session.start();
+    await settle(pending("start")[0], running(2));
+    timers.fire();
+    const olderPoll = calls.at(-1);
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 2, operationPending: true }),
+    );
+    // Requested before the stop: discarded although it reports nothing
+    // pending.
+    await settle(olderPoll, snapshot({ phase: "stopped", sessionId: 2 }));
+    expect(lockedOut(session)).toEqual(UNSETTLED);
+    // An older session's settled snapshot is fenced out.
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(lockedOut(session)).toEqual(UNSETTLED);
+    expect(session.getStatus().sessionId).toBe(2);
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({ phase: "stopped", sessionId: 2 }),
+    );
+    expect(lockedOut(session).uncertain).toBe(false);
   });
 });
