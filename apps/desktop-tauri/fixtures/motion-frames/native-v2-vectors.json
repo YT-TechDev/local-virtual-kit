@@ -1,0 +1,821 @@
+{
+  "description": "Shared native MotionFrame v2 vectors. Expected outcomes are parsePublicMotionFrameText from @lvk/motion-protocol followed by the session rules: version 2 only, source \"native\" only. Synthetic values; no producer that LVK Studio can start emits v2. Checked by src-tauri/src/native_runtime/frame.rs and src/runtime/nativeFrame.test.ts.",
+  "vectors": [
+    {
+      "name": "observed with all five parts",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "partial with a lost Face",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"lost\",\"confidence\":0.000000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "lost", "confidence": 0 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "partial",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 }
+          }
+        }
+      }
+    },
+    {
+      "name": "partial with one arm part",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "partial",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 }
+          }
+        }
+      }
+    },
+    {
+      "name": "partial with four parts",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "partial",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 }
+          }
+        }
+      }
+    },
+    {
+      "name": "no_detection",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"no_detection\",\"observationId\":9,\"ageMs\":15}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "no_detection",
+          "observationId": 9,
+          "ageMs": 15
+        }
+      }
+    },
+    {
+      "name": "unobserved",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"unobserved\"}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": { "state": "unobserved" }
+      }
+    },
+    {
+      "name": "unavailable",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"unavailable\"}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": { "state": "unavailable" }
+      }
+    },
+    {
+      "name": "failed",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"failed\"}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": { "state": "failed" }
+      }
+    },
+    {
+      "name": "largest observationId and age",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":9007199254740991,\"ageMs\":400,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 9007199254740991,
+          "ageMs": 400,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "integers written as 7.0, 1.2e2 and schemaVersion 2.0",
+      "line": "{\"schemaVersion\":2.0,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7.0,\"ageMs\":1.2e2,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "negative zero age and components",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":-0,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":-0,\"y\":-1,\"z\":-0.0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 0,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "direction norm 0.9990000000000001 is within the tolerance",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-0.9990000000000001,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -0.9990000000000001, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "direction norm 1.0008 is not renormalized",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0.6,\"y\":-0.8,\"z\":0.04},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0.6, "y": -0.8, "z": 0.04 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "shoulder line barely facing the camera",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1e-9,\"y\":1,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1e-9, "y": 1, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "out-of-range Face values are accepted unchanged",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":-3,\"smile\":1e300},\"upperBody\":{\"state\":\"unobserved\"}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": -3, "smile": 1e300 },
+        "upperBody": { "state": "unobserved" }
+      }
+    },
+    {
+      "name": "duplicate keys keep the last value",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"failed\",\"state\":\"observed\",\"observationId\":0,\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "escaped keys and other key order",
+      "line": "{\"upperBody\":{\"ageMs\":1,\"observationId\":3,\"\\u0073tate\":\"no_detection\"},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"source\":\"native\",\"timestampMs\":-5.5,\"schemaVersion\":2}",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": -5.5,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": { "state": "no_detection", "observationId": 3, "ageMs": 1 }
+      }
+    },
+    {
+      "name": "exactly 2048 bytes",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             ",
+      "accept": {
+        "schemaVersion": 2,
+        "timestampMs": 1033,
+        "source": "native",
+        "tracking": { "status": "tracking", "confidence": 0.9 },
+        "face": {
+          "position": { "x": 0.1, "y": -0.2, "z": 0.3 },
+          "rotation": { "pitch": 0.1, "yaw": -0.2, "roll": 0.05 }
+        },
+        "eyes": {
+          "leftOpen": 1,
+          "rightOpen": 0.8,
+          "gaze": { "x": 0, "y": 0.1 }
+        },
+        "mouth": { "open": 0.25, "smile": 0 },
+        "upperBody": {
+          "state": "observed",
+          "observationId": 7,
+          "ageMs": 120,
+          "parts": {
+            "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+            "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+            "leftForearm": { "x": 0.707107, "y": -0.707107, "z": 0 },
+            "rightUpperArm": { "x": -0.707107, "y": -0.707107, "z": 0 },
+            "rightForearm": { "x": 0, "y": 0, "z": 1 }
+          }
+        }
+      }
+    },
+    {
+      "name": "2049 bytes",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ",
+      "reject": "tooLarge"
+    },
+    {
+      "name": "2049 bytes with fewer characters",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"unobserved\"}}　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　　 ",
+      "reject": "tooLarge"
+    },
+    {
+      "name": "v1 frame",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":17,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "schemaVersion 1 with an upperBody",
+      "line": "{\"schemaVersion\":1,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "schemaVersion 3",
+      "line": "{\"schemaVersion\":3,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "schemaVersion as string",
+      "line": "{\"schemaVersion\":\"2\",\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "unsupportedVersion"
+    },
+    {
+      "name": "truncated JSON",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}",
+      "reject": "invalidJson"
+    },
+    {
+      "name": "trailing garbage",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}x",
+      "reject": "invalidJson"
+    },
+    {
+      "name": "dummy source",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"dummy\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "nonNativeSource"
+    },
+    {
+      "name": "dummy source with an invalid region",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"dummy\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"lost\"}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown source",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"camera\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "missing upperBody",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "null upperBody",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":null}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "array upperBody",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":[\"unobserved\"]}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown top-level key",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}},\"landmarks\":[]}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "__proto__ at the top level",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}},\"__proto__\":1}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "__proto__ in the region",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"unobserved\",\"__proto__\":{}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in tracking",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":1,\"id\":4},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in face",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"matrix\":[],\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in a position",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"w\":0,\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in a rotation",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"w\":0,\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in eyes",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"blink\":0,\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in the gaze",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"z\":0,\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in mouth",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0,\"smile\":0,\"pucker\":0},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in the region",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}},\"confidence\":1}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown part",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftHand\":{\"x\":0,\"y\":-1,\"z\":0}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown part besides all five",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1},\"neck\":{\"x\":0,\"y\":-1,\"z\":0}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown key in a part",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0,\"visibility\":1},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "missing mouth",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "Face number as string",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":\"1\"},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown tracking status",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"partial\",\"confidence\":1},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unknown body state",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"tracking\"}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "body state as number",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":1}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "missing body state",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "observed with four parts",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "partial with five parts",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "partial without parts",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "observed without observationId",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "observed without ageMs",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "parts as array",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":[]}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "left forearm without its upper arm",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "right forearm without its upper arm",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"partial\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "null part",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":null,\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "part without z",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "zero vector",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":0,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "component above 1 within the norm tolerance",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1.0005,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "direction norm 0.999 is outside the tolerance in doubles",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-0.999,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "direction norm above the tolerance",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0.6,\"y\":-0.8,\"z\":0.05},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "shoulder line at a right angle to the camera",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":0,\"y\":0,\"z\":-1},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "shoulder line of a subject facing away",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":-1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "ageMs 401",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":401,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "negative ageMs",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":-1,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "fractional ageMs",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":12.5,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "ageMs as string",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":\"120\",\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "observationId 0",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":0,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "fractional observationId",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7.5,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "observationId above the safe integers",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":9007199254740992,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "no_detection with parts",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"no_detection\",\"observationId\":9,\"ageMs\":15,\"parts\":{}}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "no_detection without observationId",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"no_detection\",\"ageMs\":15}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "unobserved with observationId",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"unobserved\",\"observationId\":1}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "failed with ageMs",
+      "line": "{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"failed\",\"ageMs\":1}}",
+      "reject": "invalidFrame"
+    },
+    {
+      "name": "top-level array",
+      "line": "[{\"schemaVersion\":2,\"timestampMs\":1033,\"source\":\"native\",\"tracking\":{\"status\":\"tracking\",\"confidence\":0.900000},\"face\":{\"position\":{\"x\":0.100000,\"y\":-0.200000,\"z\":0.300000},\"rotation\":{\"pitch\":0.100000,\"yaw\":-0.200000,\"roll\":0.050000}},\"eyes\":{\"leftOpen\":1.000000,\"rightOpen\":0.800000,\"gaze\":{\"x\":0.000000,\"y\":0.100000}},\"mouth\":{\"open\":0.250000,\"smile\":0.000000},\"upperBody\":{\"state\":\"observed\",\"observationId\":7,\"ageMs\":120,\"parts\":{\"shoulderLine\":{\"x\":1,\"y\":0,\"z\":0},\"leftUpperArm\":{\"x\":0,\"y\":-1,\"z\":0},\"leftForearm\":{\"x\":0.707107,\"y\":-0.707107,\"z\":0},\"rightUpperArm\":{\"x\":-0.707107,\"y\":-0.707107,\"z\":0},\"rightForearm\":{\"x\":0,\"y\":0,\"z\":1}}}}]",
+      "reject": "invalidFrame"
+    }
+  ]
+}

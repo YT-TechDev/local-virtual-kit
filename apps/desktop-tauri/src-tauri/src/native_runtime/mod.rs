@@ -14,6 +14,10 @@
 //! IPC boundary through three narrowly scoped commands. Camera frames, raw
 //! helper output and local paths never do, and no network endpoint is
 //! created.
+//!
+//! The consumer also accepts MotionFrame v2 and decides which upper-body
+//! observation may be shown (`upper_body.rs`), but no route emits v2: only
+//! the tests of this module inject such a producer.
 
 mod camera;
 #[cfg(not(windows))]
@@ -26,6 +30,7 @@ mod mediapipe_package;
 mod process;
 mod route;
 mod supervisor;
+mod upper_body;
 #[cfg(windows)]
 mod windows_job;
 #[cfg(all(test, windows))]

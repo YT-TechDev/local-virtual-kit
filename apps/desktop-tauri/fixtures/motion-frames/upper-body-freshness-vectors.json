@@ -1,0 +1,1082 @@
+{
+  "description": "Upper-body observation sequences on one connection or session (docs/MOTION_PROTOCOL.md §10.14). A step either accepts the region of an accepted frame at atMs or reads the effective body at atMs, with the whole milliseconds the observation stays usable. Expected values come from the Web Preview's UpperBodyFreshness, which src/runtime/nativeUpperBody.test.ts replays; src-tauri/src/native_runtime/upper_body.rs must give the same results.",
+  "sequences": [
+    {
+      "name": "nothing received",
+      "steps": [
+        {
+          "atMs": 0,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "deadline is inclusive",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 1,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 0,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 1,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 400
+          }
+        },
+        {
+          "atMs": 399,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 1,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 1
+          }
+        },
+        {
+          "atMs": 400,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 1,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 402,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "producer age shortens the deadline",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 250,
+            "parts": {
+              "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+              "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "leftForearm": { "x": 0, "y": -1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        {
+          "atMs": 150,
+          "read": {
+            "region": {
+              "state": "observed",
+              "observationId": 1,
+              "ageMs": 250,
+              "parts": {
+                "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+                "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+                "leftForearm": { "x": 0, "y": -1, "z": 0 },
+                "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+                "rightForearm": { "x": 0, "y": -1, "z": 0 }
+              }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 151,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "age 400 is usable only at the receipt",
+      "steps": [
+        {
+          "atMs": 10,
+          "accept": {
+            "state": "partial",
+            "observationId": 1,
+            "ageMs": 400,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 1,
+              "ageMs": 400,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 11,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "no_detection is an observation",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "no_detection",
+            "observationId": 4,
+            "ageMs": 100
+          }
+        },
+        {
+          "atMs": 300,
+          "read": {
+            "region": {
+              "state": "no_detection",
+              "observationId": 4,
+              "ageMs": 100
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 301,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "ageing repeats at the producer rate keep the deadline",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 20,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 100,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 120,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 100,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 120,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 280
+          }
+        },
+        {
+          "atMs": 380,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 400,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 380,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 400,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 381,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a repeat with an unchanged age does not extend the deadline",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 300,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 300,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 100
+          }
+        },
+        {
+          "atMs": 400,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 400,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a repeat with a larger age tightens the deadline",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 100,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 350,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 150,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 350,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 151,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a repeat never revives an expired observation",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 401,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 402,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 402,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 403,
+          "accept": {
+            "state": "partial",
+            "observationId": 6,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 403,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 6,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 400
+          }
+        }
+      ]
+    },
+    {
+      "name": "a repeat after an unread expiry is not consistent",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 390,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 100,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 390,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 100,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a higher id replaces the observation and its deadline",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "accept": {
+            "state": "partial",
+            "observationId": 6,
+            "ageMs": 390,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 6,
+              "ageMs": 390,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 10
+          }
+        },
+        {
+          "atMs": 20,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 6,
+              "ageMs": 390,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 21,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "ids may skip",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 1,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 1,
+          "accept": {
+            "state": "partial",
+            "observationId": 9007199254740991,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 1,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 9007199254740991,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 400
+          }
+        }
+      ]
+    },
+    {
+      "name": "a lower id is unobserved until the current id repeats",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 50,
+          "accept": {
+            "state": "partial",
+            "observationId": 4,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 50,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 100,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 100,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 100,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 100,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 300
+          }
+        },
+        {
+          "atMs": 400,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 100,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a lower id after expiry stays unobserved",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 500,
+          "accept": {
+            "state": "partial",
+            "observationId": 4,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 500,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 501,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 501,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a repeat with a lower age is inconsistent",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 50,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 49,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 20,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 50,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 20,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 50,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 330
+          }
+        },
+        {
+          "atMs": 350,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 50,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 351,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a repeat with other parts is inconsistent",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 10,
+            "parts": { "leftUpperArm": { "x": 0, "y": 1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 20,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 20,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 20,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 20,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 380
+          }
+        },
+        {
+          "atMs": 400,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 20,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "a repeat with another state is inconsistent",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "observed",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+              "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "leftForearm": { "x": 0, "y": -1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        {
+          "atMs": 10,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 10,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 20,
+          "accept": { "state": "no_detection", "observationId": 5, "ageMs": 20 }
+        },
+        {
+          "atMs": 20,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 30,
+          "accept": {
+            "state": "observed",
+            "observationId": 5,
+            "ageMs": 30,
+            "parts": {
+              "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+              "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "leftForearm": { "x": 0, "y": -1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        {
+          "atMs": 30,
+          "read": {
+            "region": {
+              "state": "observed",
+              "observationId": 5,
+              "ageMs": 30,
+              "parts": {
+                "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+                "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+                "leftForearm": { "x": 0, "y": -1, "z": 0 },
+                "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+                "rightForearm": { "x": 0, "y": -1, "z": 0 }
+              }
+            },
+            "remainingMs": 370
+          }
+        }
+      ]
+    },
+    {
+      "name": "negative and positive zero are the same direction",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 10,
+            "parts": { "leftUpperArm": { "x": -0.0, "y": -1, "z": -0.0 } }
+          }
+        },
+        {
+          "atMs": 10,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 10,
+              "parts": { "leftUpperArm": { "x": -0.0, "y": -1, "z": -0.0 } }
+            },
+            "remainingMs": 390
+          }
+        }
+      ]
+    },
+    {
+      "name": "unobserved suspends the observation",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        { "atMs": 10, "accept": { "state": "unobserved" } },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        },
+        {
+          "atMs": 20,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 20,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 20,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 20,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 380
+          }
+        },
+        {
+          "atMs": 400,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 5,
+              "ageMs": 20,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 0
+          }
+        },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "unavailable suspends the observation",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        { "atMs": 10, "accept": { "state": "unavailable" } },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "unavailable" }, "remainingMs": null }
+        },
+        {
+          "atMs": 500,
+          "read": { "region": { "state": "unavailable" }, "remainingMs": null }
+        },
+        {
+          "atMs": 510,
+          "accept": {
+            "state": "partial",
+            "observationId": 6,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 510,
+          "read": {
+            "region": {
+              "state": "partial",
+              "observationId": 6,
+              "ageMs": 0,
+              "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+            },
+            "remainingMs": 400
+          }
+        }
+      ]
+    },
+    {
+      "name": "unavailable before any observation",
+      "steps": [
+        { "atMs": 0, "accept": { "state": "unavailable" } },
+        {
+          "atMs": 0,
+          "read": { "region": { "state": "unavailable" }, "remainingMs": null }
+        },
+        { "atMs": 10, "accept": { "state": "unobserved" } },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "expiry does not hide unavailable",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        { "atMs": 10, "accept": { "state": "unavailable" } },
+        {
+          "atMs": 401,
+          "read": { "region": { "state": "unavailable" }, "remainingMs": null }
+        },
+        {
+          "atMs": 410,
+          "accept": {
+            "state": "partial",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 410,
+          "read": { "region": { "state": "unobserved" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "failed is final",
+      "steps": [
+        {
+          "atMs": 0,
+          "accept": {
+            "state": "observed",
+            "observationId": 5,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+              "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "leftForearm": { "x": 0, "y": -1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        { "atMs": 10, "accept": { "state": "failed" } },
+        {
+          "atMs": 10,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        },
+        {
+          "atMs": 20,
+          "accept": {
+            "state": "observed",
+            "observationId": 6,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 1, "y": 0, "z": 0 },
+              "leftUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "leftForearm": { "x": 0, "y": -1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": -1, "z": 0 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        {
+          "atMs": 20,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        },
+        { "atMs": 30, "accept": { "state": "unobserved" } },
+        {
+          "atMs": 30,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        },
+        { "atMs": 40, "accept": { "state": "unavailable" } },
+        {
+          "atMs": 40,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        },
+        {
+          "atMs": 1000,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "failed before any observation is final",
+      "steps": [
+        { "atMs": 0, "accept": { "state": "failed" } },
+        {
+          "atMs": 1,
+          "accept": {
+            "state": "partial",
+            "observationId": 1,
+            "ageMs": 0,
+            "parts": { "leftUpperArm": { "x": 0, "y": -1, "z": 0 } }
+          }
+        },
+        {
+          "atMs": 1,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        }
+      ]
+    },
+    {
+      "name": "failed after an unavailable body is final",
+      "steps": [
+        { "atMs": 0, "accept": { "state": "unavailable" } },
+        { "atMs": 1, "accept": { "state": "failed" } },
+        { "atMs": 2, "accept": { "state": "unavailable" } },
+        {
+          "atMs": 2,
+          "read": { "region": { "state": "failed" }, "remainingMs": null }
+        }
+      ]
+    }
+  ]
+}

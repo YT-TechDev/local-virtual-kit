@@ -3,6 +3,7 @@
 //! The renderer may name a route and nothing else. What a route launches,
 //! and whether it is available, is decided in Rust.
 
+use super::frame::MotionFrameVersion;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -32,12 +33,28 @@ impl NativeRoute {
             Self::Camera => Duration::from_secs(15),
         }
     }
+
+    /// The MotionFrame schema version that a session of this route must emit
+    /// from its first to its last frame. Both routes are Face-only v1: no
+    /// route that can be started produces v2 or upper-body data.
+    pub const fn motion_frame_version(self) -> MotionFrameVersion {
+        match self {
+            Self::Dummy | Self::Camera => MotionFrameVersion::V1,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn every_startable_route_is_v1() {
+        for route in [NativeRoute::Dummy, NativeRoute::Camera] {
+            assert_eq!(route.motion_frame_version(), MotionFrameVersion::V1);
+        }
+    }
 
     #[test]
     fn only_the_two_route_names_are_accepted() {
@@ -50,6 +67,8 @@ mod tests {
             json!("Camera"),
             json!("opencv"),
             json!("simulation"),
+            json!("upperBody"),
+            json!("cameraV2"),
             json!("camera --frames 1"),
             json!(1),
             json!(["camera"]),
