@@ -143,7 +143,7 @@ fn synthetic_tree_node() {
             // Core, so an accepted frame means that the tree is complete.
             let mut launcher = spawn_node("launcher");
             await_ready(&mut launcher);
-            for timestamp_ms in 1.. {
+            for timestamp_ms in 1..=u64::MAX {
                 say(&frame(timestamp_ms));
                 std::thread::sleep(Duration::from_millis(20));
             }
