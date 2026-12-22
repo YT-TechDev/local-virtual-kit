@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   NativeRuntimeIpcError,
   type NativeMotionFrame,
+  type NativeRoute,
   type NativeRuntimeClient,
   type NativeRuntimeSnapshot,
 } from "./nativeRuntime";
@@ -11,6 +12,7 @@ import {
   canStartNative,
   canStopNative,
   createNativeSession,
+  engagedRoute,
   isNativeEngaged,
 } from "./nativeSession";
 import {
@@ -38,6 +40,12 @@ function snapshot(
 ): NativeRuntimeSnapshot {
   return {
     phase: "idle",
+    // The backend names a route from the first admitted start on.
+    route:
+      (patch.phase ?? "idle") !== "idle" || patch.sessionId != null
+        ? "dummy"
+        : null,
+    cameraSupported: true,
     sessionId: null,
     containment: "windowsJobObject",
     frame: null,
@@ -66,6 +74,7 @@ const running = (id: number, patch: Partial<NativeRuntimeSnapshot> = {}) =>
 
 type Call = {
   command: "start" | "stop" | "snapshot";
+  route?: NativeRoute;
   resolve: (value: NativeRuntimeSnapshot) => void;
   reject: (error: unknown) => void;
 };
@@ -73,12 +82,12 @@ type Call = {
 /** A client whose calls settle only when the test says so. */
 function controlledClient() {
   const calls: Call[] = [];
-  const call = (command: Call["command"]) =>
+  const call = (command: Call["command"], route?: NativeRoute) =>
     new Promise<NativeRuntimeSnapshot>((resolve, reject) => {
-      calls.push({ command, resolve, reject });
+      calls.push({ command, route, resolve, reject });
     });
   const client: NativeRuntimeClient = {
-    start: () => call("start"),
+    start: (route) => call("start", route),
     stop: () => call("stop"),
     snapshot: () => call("snapshot"),
   };
@@ -154,7 +163,7 @@ describe("native session", () => {
   it("is unavailable without a desktop client and never starts", async () => {
     const session = createNativeSession(null);
     session.attach();
-    await session.start();
+    await session.start("dummy");
     await session.stop();
     expect(session.getStatus()).toMatchObject({
       available: false,
@@ -162,7 +171,7 @@ describe("native session", () => {
       busy: null,
       uncertain: false,
     });
-    expect(canStartNative(session.getStatus())).toBe(false);
+    expect(canStartNative(session.getStatus(), "dummy")).toBe(false);
     expect(session.latestFrame()).toBeNull();
   });
 
@@ -178,7 +187,7 @@ describe("native session", () => {
       phase: "idle",
       uncertain: false,
     });
-    expect(canStartNative(session.getStatus())).toBe(true);
+    expect(canStartNative(session.getStatus(), "dummy")).toBe(true);
   });
 
   it("picks up a session that is already running in the backend", async () => {
@@ -198,7 +207,7 @@ describe("native session", () => {
     const { session, calls, pending, timers, settle, setNow } =
       await attachedIdle();
 
-    const started = session.start();
+    const started = session.start("dummy");
     expect(session.getStatus().busy).toBe("start");
     expect(isNativeEngaged(session.getStatus())).toBe(true);
     await settle(
@@ -247,7 +256,7 @@ describe("native session", () => {
     expect(session.latestFrame()).toBeNull();
     expect(timers.delays()).toEqual([]);
 
-    const restarted = session.start();
+    const restarted = session.start("dummy");
     await settle(
       pending("start")[1],
       snapshot({ phase: "starting", sessionId: 2 }),
@@ -261,15 +270,15 @@ describe("native session", () => {
 
   it("ignores duplicate and overlapping start and stop requests", async () => {
     const { session, pending, settle } = await attachedIdle();
-    void session.start();
-    void session.start();
+    void session.start("dummy");
+    void session.start("dummy");
     void session.stop();
     expect(pending("start")).toHaveLength(1);
     expect(pending("stop")).toHaveLength(0);
     await settle(pending("start")[0], running(1));
 
     // A running session cannot be started again.
-    void session.start();
+    void session.start("dummy");
     expect(pending("start")).toHaveLength(1);
     void session.stop();
     void session.stop();
@@ -278,7 +287,7 @@ describe("native session", () => {
 
   it("polls single-flight at a bounded interval", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     timers.fire();
     expect(pending("snapshot")).toHaveLength(2); // resync + this poll
@@ -292,7 +301,7 @@ describe("native session", () => {
 
   it("discards a poll answered after a stop began", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     timers.fire();
     const inFlight = calls.at(-1);
@@ -315,7 +324,7 @@ describe("native session", () => {
 
   it("never lets an older session replace a newer one", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(5));
     timers.fire();
     await settle(calls.at(-1), running(4, { framesAccepted: 1 }));
@@ -326,7 +335,7 @@ describe("native session", () => {
 
   it("reports IPC failures, retries slower, and recovers", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     timers.fire();
     await settle(calls.at(-1), new NativeRuntimeIpcError("invalidResponse"));
@@ -346,7 +355,7 @@ describe("native session", () => {
 
   it("resyncs after a failed start instead of guessing", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("ipc down"));
     expect(session.getStatus()).toMatchObject({
       busy: null,
@@ -370,7 +379,7 @@ describe("native session", () => {
 
   it("keeps polling while an earlier end is unconfirmed and allows a retry", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     void session.stop();
     await settle(
@@ -384,7 +393,7 @@ describe("native session", () => {
     );
     const status = session.getStatus();
     expect(isNativeEngaged(status)).toBe(true);
-    expect(canStartNative(status)).toBe(false);
+    expect(canStartNative(status, "dummy")).toBe(false);
     expect(canStopNative(status)).toBe(true);
     expect(timers.delays()).toEqual([NATIVE_POLL_INTERVAL_MS]);
     timers.fire();
@@ -428,7 +437,7 @@ const controls = (session: ReturnType<typeof createNativeSession>) => {
   const status = session.getStatus();
   return {
     engaged: isNativeEngaged(status),
-    canStart: canStartNative(status),
+    canStart: canStartNative(status, "dummy"),
     canStop: canStopNative(status),
   };
 };
@@ -436,7 +445,7 @@ const controls = (session: ReturnType<typeof createNativeSession>) => {
 describe("native session with uncertain backend state", () => {
   it("does not assume that a start whose result was lost did nothing", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     // The backend started session 1, but the response never arrives intact.
     await settle(
       pending("start")[0],
@@ -460,7 +469,7 @@ describe("native session with uncertain backend state", () => {
 
   it("keeps reconciling, bounded, while snapshots keep failing", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("lost"));
     for (let attempt = 1; attempt <= 5; attempt++) {
       timers.fire();
@@ -477,10 +486,10 @@ describe("native session with uncertain backend state", () => {
 
   it("refuses another start while uncertain and keeps the source locked", async () => {
     const { session, pending, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("lost"));
-    await session.start();
-    await session.start();
+    await session.start("dummy");
+    await session.start("dummy");
     expect(pending("start")).toHaveLength(1);
     // Source switching and simulation start are derived from engagement
     // (see runtimeSource.test.ts); both are blocked here.
@@ -489,7 +498,7 @@ describe("native session with uncertain backend state", () => {
 
   it("offers Stop while uncertain and settles on its result", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("lost"));
     const stopping = session.stop();
     expect(session.getStatus().busy).toBe("stop");
@@ -516,7 +525,7 @@ describe("native session with uncertain backend state", () => {
 
   it("restores an accurate running state from a later snapshot", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("lost"));
     timers.fire();
     await settle(pending("snapshot").at(-1), new Error("still lost"));
@@ -540,7 +549,7 @@ describe("native session with uncertain backend state", () => {
 
   it("restores normal controls from a later stopped snapshot", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("lost"));
     timers.fire();
     // The request never reached the backend: nothing was started.
@@ -560,7 +569,7 @@ describe("native session with uncertain backend state", () => {
 
   it("does not assume that a stop whose result was lost did nothing", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     void session.stop();
     // The backend stopped session 1, but the response was lost.
@@ -590,7 +599,7 @@ describe("native session with uncertain backend state", () => {
 
   it("never lets an older snapshot settle a newer operation", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     timers.fire();
     const olderPoll = calls.at(-1);
@@ -645,7 +654,7 @@ describe("native session with uncertain backend state", () => {
       canStart: false,
       canStop: true,
     });
-    await session.start();
+    await session.start("dummy");
     expect(pending("start")).toHaveLength(0);
 
     session.attach();
@@ -690,7 +699,7 @@ describe("native session with uncertain backend state", () => {
       uncertain: false,
     });
     expect(controls(session).canStart).toBe(false);
-    await session.start();
+    await session.start("dummy");
     expect(calls.filter((c) => c.command === "start")).toHaveLength(0);
   });
 });
@@ -700,7 +709,7 @@ const lockedOut = (session: ReturnType<typeof createNativeSession>) => {
   const status = session.getStatus();
   return {
     uncertain: status.uncertain,
-    canStart: canStartNative(status),
+    canStart: canStartNative(status, "dummy"),
     canStop: canStopNative(status),
     canChangeSource: canChangeSource(INITIAL_SIMULATION, status),
     canStartSimulation: canStartSimulation(INITIAL_SIMULATION, status),
@@ -717,10 +726,19 @@ const UNSETTLED = {
   shownSource: "nativeDummy",
 } as const;
 
+/**
+ * As above after a session is reported stopped while something else is still
+ * pending: what that may start is not known, so no route is claimed.
+ */
+const UNSETTLED_AFTER_STOP = {
+  ...UNSETTLED,
+  shownSource: "nativeUnknown",
+} as const;
+
 describe("native session with pending backend operations", () => {
   it("stays uncertain when Stop after a failed Start reports pending work", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], new Error("lost"));
     void session.stop();
     // The lost start is still pending in the backend: idle is not settled.
@@ -752,7 +770,7 @@ describe("native session with pending backend operations", () => {
 
   it("does not settle on Start or Stop results that report other pending work", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(
       pending("start")[0],
       snapshot({ phase: "starting", sessionId: 1, operationPending: true }),
@@ -768,7 +786,7 @@ describe("native session with pending backend operations", () => {
       snapshot({ phase: "stopped", sessionId: 1, operationPending: true }),
     );
     expect(session.getStatus().phase).toBe("stopped");
-    expect(lockedOut(session)).toEqual(UNSETTLED);
+    expect(lockedOut(session)).toEqual(UNSETTLED_AFTER_STOP);
     expect(timers.delays()).toEqual([NATIVE_POLL_INTERVAL_MS]);
     timers.fire();
     await settle(
@@ -788,7 +806,7 @@ describe("native session with pending backend operations", () => {
 
   it("becomes uncertain when a poll reports pending work after it was settled", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     expect(session.getStatus().uncertain).toBe(false);
     timers.fire();
@@ -807,7 +825,7 @@ describe("native session with pending backend operations", () => {
 
   it("keeps uncertainty through repeated failures after a pending result", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(1));
     void session.stop();
     await settle(
@@ -818,7 +836,7 @@ describe("native session with pending backend operations", () => {
       timers.fire();
       expect(timers.delays()).toEqual([]); // single-flight
       await settle(pending("snapshot").at(-1), new Error("lost"));
-      expect(lockedOut(session)).toEqual(UNSETTLED);
+      expect(lockedOut(session)).toEqual(UNSETTLED_AFTER_STOP);
       expect(timers.delays()).toEqual([NATIVE_POLL_RETRY_MS]);
     }
     // Stop stays reachable and is sent while uncertain.
@@ -835,7 +853,7 @@ describe("native session with pending backend operations", () => {
 
   it("never lets stale or fenced-out responses settle a pending operation", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start();
+    void session.start("dummy");
     await settle(pending("start")[0], running(2));
     timers.fire();
     const olderPoll = calls.at(-1);
@@ -847,14 +865,14 @@ describe("native session with pending backend operations", () => {
     // Requested before the stop: discarded although it reports nothing
     // pending.
     await settle(olderPoll, snapshot({ phase: "stopped", sessionId: 2 }));
-    expect(lockedOut(session)).toEqual(UNSETTLED);
+    expect(lockedOut(session)).toEqual(UNSETTLED_AFTER_STOP);
     // An older session's settled snapshot is fenced out.
     timers.fire();
     await settle(
       pending("snapshot").at(-1),
       snapshot({ phase: "stopped", sessionId: 1 }),
     );
-    expect(lockedOut(session)).toEqual(UNSETTLED);
+    expect(lockedOut(session)).toEqual(UNSETTLED_AFTER_STOP);
     expect(session.getStatus().sessionId).toBe(2);
     timers.fire();
     await settle(
@@ -862,5 +880,279 @@ describe("native session with pending backend operations", () => {
       snapshot({ phase: "stopped", sessionId: 2 }),
     );
     expect(lockedOut(session).uncertain).toBe(false);
+  });
+});
+
+/** The camera route in the same harness. */
+const camera = (patch: Partial<NativeRuntimeSnapshot>) =>
+  snapshot({ route: "camera", ...patch });
+const cameraRunning = (
+  id: number,
+  patch: Partial<NativeRuntimeSnapshot> = {},
+) => running(id, { route: "camera", ...patch });
+
+const shown = (session: ReturnType<typeof createNativeSession>) =>
+  effectiveRuntimeSource("simulation", session.getStatus());
+
+describe("native session routes", () => {
+  it("requests the given route and shows it before the backend answers", async () => {
+    const { session, pending, settle } = await attachedIdle();
+    void session.start("camera");
+    expect(pending("start").map((call) => call.route)).toEqual(["camera"]);
+    expect(session.getStatus()).toMatchObject({
+      busy: "start",
+      requestedRoute: "camera",
+      route: null,
+    });
+    expect(shown(session)).toBe("nativeCamera");
+    await settle(
+      pending("start")[0],
+      camera({ phase: "starting", sessionId: 1 }),
+    );
+    expect(session.getStatus()).toMatchObject({
+      phase: "starting",
+      route: "camera",
+      requestedRoute: null,
+    });
+    expect(shown(session)).toBe("nativeCamera");
+  });
+
+  it("keeps the camera route through reception, stop and unconfirmed cleanup", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start("camera");
+    await settle(pending("start")[0], cameraRunning(1));
+    expect(shown(session)).toBe("nativeCamera");
+    void session.stop();
+    expect(session.getStatus().busy).toBe("stop");
+    expect(shown(session)).toBe("nativeCamera");
+    await settle(
+      pending("stop")[0],
+      camera({
+        phase: "error",
+        sessionId: 1,
+        error: "terminationUnconfirmed",
+        cleanupPending: true,
+      }),
+    );
+    expect(lockedOut(session)).toMatchObject({
+      canStart: false,
+      canStop: true,
+      canChangeSource: false,
+      shownSource: "nativeCamera",
+    });
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      camera({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(lockedOut(session)).toMatchObject({
+      canStart: true,
+      canChangeSource: true,
+      shownSource: "simulation",
+    });
+  });
+
+  it("finds a running camera session after a reload without starting one", async () => {
+    const { session, pending, timers, settle } = setup();
+    // Nothing is known yet: no route is claimed, least of all the dummy one.
+    expect(engagedRoute(session.getStatus())).toBeNull();
+    expect(lockedOut(session)).toEqual(UNSETTLED_AFTER_STOP);
+    session.attach();
+    timers.fire();
+    await settle(pending("snapshot")[0], new Error("not ready"));
+    expect(shown(session)).toBe("nativeUnknown");
+    timers.fire();
+    await settle(pending("snapshot")[1], cameraRunning(7));
+    expect(session.getStatus()).toMatchObject({
+      route: "camera",
+      sessionId: 7,
+      tracking: "tracking",
+      uncertain: false,
+    });
+    expect(shown(session)).toBe("nativeCamera");
+    await session.start("dummy");
+    await session.start("camera");
+    expect(pending("start")).toHaveLength(0);
+  });
+
+  it("stops an unidentified session after a reload", async () => {
+    const { session, pending, settle } = setup();
+    session.attach();
+    void session.stop();
+    expect(pending("stop")).toHaveLength(1);
+    expect(shown(session)).toBe("nativeUnknown");
+    await settle(
+      pending("stop")[0],
+      camera({ phase: "stopped", sessionId: 7 }),
+    );
+    expect(session.getStatus()).toMatchObject({
+      phase: "stopped",
+      route: "camera",
+      uncertain: false,
+    });
+  });
+
+  it("does not take a lost camera start for the earlier dummy session", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy");
+    await settle(pending("start")[0], running(1));
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    void session.start("camera");
+    await settle(pending("start")[1], new Error("lost"));
+    // The backend last reported the dummy route; a camera may be open now.
+    expect(session.getStatus()).toMatchObject({
+      route: "dummy",
+      requestedRoute: "camera",
+      uncertain: true,
+    });
+    expect(lockedOut(session)).toEqual({
+      ...UNSETTLED,
+      shownSource: "nativeCamera",
+    });
+    // A pending backend operation settles nothing, in either direction.
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({ phase: "stopped", sessionId: 1, operationPending: true }),
+    );
+    expect(shown(session)).toBe("nativeCamera");
+    // Nor does a stop whose result is lost.
+    void session.stop();
+    await settle(pending("stop")[1], new Error("lost"));
+    expect(lockedOut(session)).toEqual({
+      ...UNSETTLED,
+      shownSource: "nativeCamera",
+    });
+    timers.fire();
+    await settle(pending("snapshot").at(-1), cameraRunning(2));
+    expect(session.getStatus()).toMatchObject({
+      route: "camera",
+      requestedRoute: null,
+      uncertain: false,
+    });
+  });
+
+  it("trusts the backend's route over the requested one", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy");
+    await settle(pending("start")[0], new Error("lost"));
+    // Another (earlier) request won in the backend.
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      cameraRunning(1, { operationPending: true }),
+    );
+    expect(session.getStatus().uncertain).toBe(true);
+    expect(shown(session)).toBe("nativeCamera");
+  });
+
+  it("never lets an older response change the route of a newer session", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy");
+    await settle(pending("start")[0], running(1));
+    timers.fire();
+    const olderPoll = calls.at(-1);
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    void session.start("camera");
+    await settle(
+      pending("start")[1],
+      camera({ phase: "starting", sessionId: 2 }),
+    );
+    await settle(olderPoll, running(1));
+    expect(session.getStatus()).toMatchObject({
+      route: "camera",
+      sessionId: 2,
+      phase: "starting",
+      receiving: false,
+    });
+    timers.fire();
+    await settle(pending("snapshot").at(-1), running(1));
+    expect(session.getStatus()).toMatchObject({
+      route: "camera",
+      sessionId: 2,
+    });
+    expect(session.latestFrame()).toBeNull();
+  });
+
+  it("reports a refused camera start and never starts anything else", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    void session.start("camera");
+    await settle(
+      pending("start")[0],
+      camera({ phase: "error", error: "pythonNotConfigured" }),
+    );
+    expect(session.getStatus()).toMatchObject({
+      phase: "error",
+      route: "camera",
+      error: "pythonNotConfigured",
+      sessionId: null,
+      receiving: false,
+    });
+    expect(timers.delays()).toEqual([]);
+    expect(calls.map((call) => call.command)).toEqual(["snapshot", "start"]);
+    // Corrected configuration: an explicit new start is possible.
+    expect(canStartNative(session.getStatus(), "camera")).toBe(true);
+  });
+
+  it("offers the camera route only where the backend supports it", async () => {
+    const { session, pending, timers, settle } = setup();
+    expect(session.getStatus().cameraSupported).toBeNull();
+    session.attach();
+    timers.fire();
+    await settle(pending("snapshot")[0], snapshot({ cameraSupported: false }));
+    expect(canStartNative(session.getStatus(), "camera")).toBe(false);
+    expect(canStartNative(session.getStatus(), "dummy")).toBe(true);
+    await session.start("camera");
+    expect(pending("start")).toHaveLength(0);
+  });
+
+  it("separates frame reception from face tracking", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start("camera");
+    await settle(pending("start")[0], cameraRunning(1));
+    expect(session.getStatus()).toMatchObject({
+      receiving: true,
+      tracking: "tracking",
+    });
+    timers.fire();
+    const lost: NativeMotionFrame = {
+      ...FRAME,
+      tracking: { status: "lost", confidence: 0 },
+    };
+    await settle(pending("snapshot").at(-1), cameraRunning(1, { frame: lost }));
+    expect(session.getStatus()).toMatchObject({
+      receiving: true,
+      tracking: "lost",
+    });
+    // Recovery is visible without a restart.
+    timers.fire();
+    await settle(pending("snapshot").at(-1), cameraRunning(1));
+    expect(session.getStatus().tracking).toBe("tracking");
+    // Neither a stale frame nor a failed poll keeps the last status.
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      cameraRunning(1, { frame: null, frameAgeMs: 4000 }),
+    );
+    expect(session.getStatus()).toMatchObject({
+      receiving: false,
+      tracking: null,
+    });
+    timers.fire();
+    await settle(pending("snapshot").at(-1), cameraRunning(1));
+    timers.fire();
+    await settle(pending("snapshot").at(-1), new Error("lost"));
+    expect(session.getStatus()).toMatchObject({
+      receiving: false,
+      tracking: null,
+    });
   });
 });

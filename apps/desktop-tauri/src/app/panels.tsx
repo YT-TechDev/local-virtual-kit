@@ -1,6 +1,7 @@
 import {
   Activity,
   Box,
+  Camera,
   Cpu,
   Info,
   PersonStanding,
@@ -13,8 +14,10 @@ import { Button } from "../components/ui/button";
 import { isNativeEngaged } from "../runtime/nativeSession";
 import {
   canChangeSource,
+  isSourceAvailable,
   RUNTIME_SOURCES,
   sourceSignals,
+  type RuntimeSource,
 } from "../runtime/runtimeSource";
 import { useNativeCounters } from "../runtime/useNativeSession";
 import {
@@ -29,12 +32,20 @@ import { withTrackingMode } from "../simulation/simulation";
 import { Field, Panel, Select, Toggle } from "./controls";
 import {
   containmentKey,
+  faceTrackingKey,
   nativeFramesKey,
   nativeIssueKey,
   nativeStatusKey,
+  sourceInputKey,
   sourceLabelKey,
 } from "./status";
 import { useStudio } from "./studioContext";
+
+const SOURCE_CARDS = {
+  simulation: { icon: Sparkles, desc: "sourceSimulationDesc" },
+  nativeDummy: { icon: Cpu, desc: "sourceNativeDummyDesc" },
+  nativeCamera: { icon: Camera, desc: "sourceNativeCameraDesc" },
+} as const satisfies Record<RuntimeSource, unknown>;
 
 export function SourceCards() {
   const { t } = useTranslation();
@@ -44,24 +55,22 @@ export function SourceCards() {
     <div className="mode-list">
       {RUNTIME_SOURCES.map((option) => {
         const chosen = source === option;
-        const native = option === "nativeDummy";
+        const { icon: Icon, desc } = SOURCE_CARDS[option];
         return (
           <button
             type="button"
             key={option}
             className={"mode-card " + (chosen ? "chosen" : "")}
-            disabled={locked || (native && !nativeStatus.available)}
+            disabled={locked || !isSourceAvailable(option, nativeStatus)}
             onClick={() => selectSource(option)}
             aria-pressed={chosen}
           >
             <span className="mode-icon">
-              {native ? <Cpu size={21} /> : <Sparkles size={21} />}
+              <Icon size={21} />
             </span>
             <span className="mode-text">
               <strong>{t(sourceLabelKey(option))}</strong>
-              <small>
-                {t(native ? "sourceNativeDummyDesc" : "sourceSimulationDesc")}
-              </small>
+              <small>{t(desc)}</small>
             </span>
             <span className="radio-ring">{chosen && <span />}</span>
           </button>
@@ -70,6 +79,9 @@ export function SourceCards() {
       {locked && <p className="muted small">{t("sourceLocked")}</p>}
       {!nativeStatus.available && (
         <p className="muted small">{t("sourceDesktopOnly")}</p>
+      )}
+      {nativeStatus.cameraSupported === false && (
+        <p className="muted small">{t("sourceCameraWindowsOnly")}</p>
       )}
     </div>
   );
@@ -148,7 +160,7 @@ export function MotionSliders() {
           />
         </div>
       ))}
-      {source === "nativeDummy" && (
+      {source !== "simulation" && (
         <p className="muted small">{t("amplitudeSimulationOnly")}</p>
       )}
     </>
@@ -226,10 +238,10 @@ export function OutputControls() {
 
 export function SessionPanel() {
   const { source } = useStudio();
-  return source === "nativeDummy" ? (
-    <NativeSessionPanel />
-  ) : (
+  return source === "simulation" ? (
     <SimulationSessionPanel />
+  ) : (
+    <NativeSessionPanel />
   );
 }
 
@@ -269,31 +281,37 @@ function SimulationSessionPanel() {
 
 function NativeSessionPanel() {
   const { t } = useTranslation();
-  const { native, nativeStatus, fpsStore } = useStudio();
+  const { native, sourceStatus, source, fpsStore } = useStudio();
   const counters = useNativeCounters(native);
   const fps = useFps(fpsStore);
-  const issue = nativeIssueKey(nativeStatus);
-  const engaged = isNativeEngaged(nativeStatus);
+  const issue = nativeIssueKey(sourceStatus);
+  const engaged = isNativeEngaged(sourceStatus);
+  const camera = source === "nativeCamera";
+  // The counters belong to the latest session, which this source may not own.
+  const { framesAccepted, framesRejected } =
+    sourceStatus.sessionId === null
+      ? { framesAccepted: 0, framesRejected: 0 }
+      : counters;
   return (
     <Panel title={t("status")} icon={Activity}>
       <div className="session-state">
         <span
           className={
-            "state-icon " + (nativeStatus.receiving ? "is-running" : "")
+            "state-icon " + (sourceStatus.receiving ? "is-running" : "")
           }
         >
-          <Cpu size={19} />
+          {camera ? <Camera size={19} /> : <Cpu size={19} />}
         </span>
         <div>
-          <strong>{t(nativeStatusKey(nativeStatus))}</strong>
-          <p className="small muted">{t("sourceNativeDummy")}</p>
+          <strong>{t(nativeStatusKey(sourceStatus))}</strong>
+          <p className="small muted">{t(sourceLabelKey(source))}</p>
         </div>
       </div>
       <dl className="data-list">
         <div>
           <dt>{t("active")}</dt>
           <dd>
-            {nativeStatus.uncertain
+            {sourceStatus.uncertain
               ? t("nativeChecking")
               : engaged
                 ? t("nativeFaceOnly")
@@ -302,32 +320,38 @@ function NativeSessionPanel() {
         </div>
         <div>
           <dt>{t("input")}</dt>
-          <dd>{t("nativeInput")}</dd>
+          <dd>{t(sourceInputKey(source))}</dd>
         </div>
         <div>
           <dt>{t("nativeFrames")}</dt>
-          <dd>{t(nativeFramesKey(nativeStatus))}</dd>
+          <dd>{t(nativeFramesKey(sourceStatus))}</dd>
         </div>
+        {camera && (
+          <div>
+            <dt>{t("faceTracking")}</dt>
+            <dd>{t(faceTrackingKey(sourceStatus))}</dd>
+          </div>
+        )}
         <div>
           <dt>{t("nativeAccepted")}</dt>
-          <dd className="mono">{counters.framesAccepted}</dd>
+          <dd className="mono">{framesAccepted}</dd>
         </div>
         <div>
           <dt>{t("nativeRejected")}</dt>
-          <dd className="mono">{counters.framesRejected}</dd>
+          <dd className="mono">{framesRejected}</dd>
         </div>
         <div>
           <dt>{t("nativeContainment")}</dt>
           <dd>
-            {nativeStatus.containment
-              ? t(containmentKey(nativeStatus.containment))
+            {sourceStatus.containment
+              ? t(containmentKey(sourceStatus.containment))
               : "—"}
           </dd>
         </div>
-        {nativeStatus.exitCode !== null && (
+        {sourceStatus.exitCode !== null && (
           <div>
             <dt>{t("nativeExitCode")}</dt>
-            <dd className="mono">{nativeStatus.exitCode}</dd>
+            <dd className="mono">{sourceStatus.exitCode}</dd>
           </div>
         )}
         <div>
@@ -341,18 +365,24 @@ function NativeSessionPanel() {
           {t(issue)}
         </p>
       )}
+      {camera && sourceStatus.receiving && !issue && (
+        <p className="notice">
+          <Info size={16} />
+          {t("faceTrackingHint")}
+        </p>
+      )}
     </Panel>
   );
 }
 
 export function SignalsPanel() {
   const { t } = useTranslation();
-  const { settings, simulation, source, nativeStatus } = useStudio();
-  const native = source === "nativeDummy";
+  const { settings, simulation, source, sourceStatus } = useStudio();
+  const native = source !== "simulation";
   const signals = sourceSignals(
     source,
     simulation,
-    nativeStatus,
+    sourceStatus,
     settings.tracking.mode,
   );
   return (
@@ -368,7 +398,13 @@ export function SignalsPanel() {
               {unavailable
                 ? t("nativeUpperBodyUnavailable")
                 : native
-                  ? t(active ? "nativeReceiving" : "notActive")
+                  ? t(
+                      !active
+                        ? "notActive"
+                        : source === "nativeCamera"
+                          ? "faceTracked"
+                          : "nativeReceiving",
+                    )
                   : t(active ? "running" : "notActive")}
             </span>
           </div>
@@ -380,6 +416,7 @@ export function SignalsPanel() {
 
 export function ModelSummary({ withSource }: { withSource: boolean }) {
   const { t } = useTranslation();
+  const { source } = useStudio();
   return (
     <div className="model-row">
       <div className="model-icon">
@@ -388,7 +425,7 @@ export function ModelSummary({ withSource }: { withSource: boolean }) {
       {withSource ? (
         <div>
           <strong>{t("builtIn")}</strong>
-          <small>{t("dummy")}</small>
+          <small>{t(sourceInputKey(source))}</small>
         </div>
       ) : (
         <strong>{t("builtIn")}</strong>

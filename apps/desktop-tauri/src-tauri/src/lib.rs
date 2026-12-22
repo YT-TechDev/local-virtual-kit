@@ -2,10 +2,12 @@
 //!
 //! This build owns the window lifecycle (including a coordinated close that
 //! lets pending settings writes finish), typed local settings, and the
-//! development-only native dummy pipeline: Native Core's fixed dummy route
-//! under Rust process supervision, started only by an explicit user action.
-//! It does not access cameras, launch tracking helpers or open network
-//! endpoints. Simulation remains the default and is independent of it.
+//! development-only native routes: Native Core under Rust process
+//! supervision, started only by an explicit user action, either with its
+//! dummy camera or (experimental, Windows only) with the local webcam and
+//! its MediaPipe face tracking helper. This process itself opens no camera
+//! and no network endpoint. Simulation remains the default and is
+//! independent of it.
 
 mod commands;
 mod lifecycle;

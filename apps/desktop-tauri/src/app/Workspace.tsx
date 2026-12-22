@@ -15,6 +15,7 @@ import {
   SourceCards,
 } from "./panels";
 import { PreviewPanel } from "./PreviewPanel";
+import { sourceNoticeKey } from "./status";
 import { useStudio } from "./studioContext";
 
 /**
@@ -26,12 +27,7 @@ export function Workspace({ page }: { page: WorkspacePage }) {
   const { t } = useTranslation();
   const { navigate, source } = useStudio();
   const showSession = page === "studio" || page === "tracking";
-  const notice =
-    page === "obs"
-      ? "obsStatus"
-      : source === "nativeDummy"
-        ? "nativeNotice"
-        : "mockNotice";
+  const notice = page === "obs" ? "obsStatus" : sourceNoticeKey(source);
 
   return (
     <div className="studio-layout">

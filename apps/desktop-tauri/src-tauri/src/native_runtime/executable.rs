@@ -24,10 +24,17 @@ const CONFIG_DIRS: [&str; 5] = ["", "Debug", "Release", "RelWithDebInfo", "MinSi
 const MAX_ROOT_SEARCH_DEPTH: usize = 8;
 
 /// A resolved development build of Native Core.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedTracker {
     pub executable: PathBuf,
     pub repo_root: PathBuf,
+}
+
+/// Both fields are private local paths, so the `Debug` output has neither.
+impl std::fmt::Debug for ResolvedTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedTracker").finish_non_exhaustive()
+    }
 }
 
 pub fn is_lvk_repo_root(path: &Path) -> bool {

@@ -2,7 +2,7 @@
 //!
 //! This mirrors the shared contract in `packages/motion-protocol`
 //! (`parsePublicMotionFrameText`, `isMotionFrame`, `projectMotionFrameV1`)
-//! for the one route this module serves:
+//! for the native routes, which all emit v1:
 //!
 //! 1. Text above [`PUBLIC_MOTION_FRAME_MAX_BYTES`] UTF-8 bytes is rejected
 //!    before JSON parsing.
@@ -198,7 +198,7 @@ fn project_v1(frame: &Record) -> Result<(NativeMotionFrame, bool), RejectReason>
     Ok((projection, native))
 }
 
-/// Accepts one framed stdout line of the native dummy route.
+/// Accepts one framed stdout line of a native route.
 pub fn parse_native_v1_line(text: &str) -> Result<NativeMotionFrame, RejectReason> {
     if text.len() > PUBLIC_MOTION_FRAME_MAX_BYTES {
         return Err(RejectReason::TooLarge);

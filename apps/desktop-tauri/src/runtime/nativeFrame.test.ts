@@ -48,6 +48,8 @@ const NATIVE_FRAME = {
 
 const SNAPSHOT = {
   phase: "running",
+  route: "camera",
+  cameraSupported: true,
   sessionId: 2,
   containment: "windowsJobObject",
   frame: NATIVE_FRAME,
@@ -126,6 +128,8 @@ describe("runtime snapshot validation", () => {
     const idle = {
       ...SNAPSHOT,
       phase: "idle",
+      route: null,
+      cameraSupported: false,
       sessionId: null,
       containment: "childProcess",
       frame: null,
@@ -137,11 +141,20 @@ describe("runtime snapshot validation", () => {
     const failed = {
       ...idle,
       phase: "error",
+      route: "dummy",
       sessionId: 3,
       error: "startupExit",
       exitCode: 3221225781,
     };
     expect(parseNativeRuntimeSnapshot(failed)).toEqual(failed);
+    // A start refused before any session existed names only its route.
+    const refused = {
+      ...idle,
+      phase: "error",
+      route: "camera",
+      error: "modelNotConfigured",
+    };
+    expect(parseNativeRuntimeSnapshot(refused)).toEqual(refused);
   });
 
   it("serves only the canonical frame projection", () => {
@@ -154,6 +167,10 @@ describe("runtime snapshot validation", () => {
 
   it.each([
     ["unknown phase", { phase: "paused" }],
+    ["unknown route", { route: "opencv" }],
+    ["session without a route", { route: null }],
+    ["missing route", { route: undefined }],
+    ["string camera support", { cameraSupported: "true" }],
     ["unknown error code", { error: "crashed" }],
     ["unknown containment", { containment: "none" }],
     ["negative counter", { framesAccepted: -1 }],
@@ -180,18 +197,20 @@ describe("runtime snapshot validation", () => {
 });
 
 describe("native runtime client", () => {
-  it("calls the fixed commands without arguments", async () => {
+  it("calls the fixed commands with nothing but the closed route", async () => {
     const calls: { command: string; args?: Record<string, unknown> }[] = [];
     const invoke: InvokeFn = async (command, args) => {
       calls.push({ command, args });
       return SNAPSHOT;
     };
     const client = createNativeRuntimeClient(invoke);
-    await client.start();
+    await client.start("dummy");
+    await client.start("camera");
     await client.snapshot();
     await client.stop();
     expect(calls).toEqual([
-      { command: NATIVE_RUNTIME_COMMANDS.start, args: undefined },
+      { command: NATIVE_RUNTIME_COMMANDS.start, args: { route: "dummy" } },
+      { command: NATIVE_RUNTIME_COMMANDS.start, args: { route: "camera" } },
       { command: NATIVE_RUNTIME_COMMANDS.snapshot, args: undefined },
       { command: NATIVE_RUNTIME_COMMANDS.stop, args: undefined },
     ]);
@@ -201,7 +220,7 @@ describe("native runtime client", () => {
     const failing = createNativeRuntimeClient(async () => {
       throw new Error("native_runtime_start not allowed by ACL");
     });
-    const error = await failing.start().catch((e: unknown) => e);
+    const error = await failing.start("camera").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(NativeRuntimeIpcError);
     expect((error as NativeRuntimeIpcError).code).toBe("ipcFailed");
     expect((error as Error).message).not.toContain("ACL");

@@ -1,11 +1,13 @@
 //! Tauri commands of the native runtime.
 //!
 //! Each command is callable only through its explicit capability permission
-//! (see `build.rs` and `capabilities/main-window.json`). None takes an
-//! argument: the executable, its arguments, working directory and
-//! environment are fixed in Rust, never supplied by the renderer. Start and
-//! stop wait (bounded) on a blocking thread; the snapshot never waits.
+//! (see `build.rs` and `capabilities/main-window.json`). The only argument
+//! is the closed [`NativeRoute`] of a start: the executable, its arguments,
+//! working directory, environment and local files are decided in Rust, never
+//! supplied by the renderer. Start and stop wait (bounded) on a blocking
+//! thread; the snapshot never waits.
 
+use super::route::NativeRoute;
 use super::supervisor::{NativeRuntime, NativeRuntimeSnapshot, PendingOperation, ShutdownOutcome};
 use serde::Serialize;
 use tauri::State;
@@ -27,7 +29,7 @@ pub struct NativeRuntimeCommandError {
 /// the moment the command is accepted until it returns.
 async fn blocking<T: Send + 'static>(
     runtime: &NativeRuntime,
-    operation: fn(&NativeRuntime, &PendingOperation) -> T,
+    operation: impl FnOnce(&NativeRuntime, &PendingOperation) -> T + Send + 'static,
 ) -> Result<T, NativeRuntimeCommandError> {
     let pending = runtime.register_operation();
     let runtime = runtime.clone();
@@ -41,8 +43,12 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 pub async fn native_runtime_start(
     runtime: State<'_, NativeRuntime>,
+    route: NativeRoute,
 ) -> Result<NativeRuntimeSnapshot, NativeRuntimeCommandError> {
-    blocking(&runtime, NativeRuntime::start_registered).await
+    blocking(&runtime, move |runtime, pending| {
+        runtime.start_registered(pending, route)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -1,6 +1,7 @@
 import { Camera, Globe, Info, SunMoon, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
+import { engagedRoute, isNativeEngaged } from "../runtime/nativeSession";
 import { PREVIEW_FPS_VALUES, THEME_PREFERENCES } from "../settings/types";
 import { Field, Panel, Select } from "./controls";
 import { SETTINGS_CATEGORIES, type Category } from "./navigation";
@@ -26,9 +27,18 @@ function NativeCoreSummary() {
     return <span className="muted">{t("sourceDesktopOnly")}</span>;
   }
   const issue = nativeIssueKey(nativeStatus);
+  // The latest session's route, unless another one may be running by now.
+  const route = isNativeEngaged(nativeStatus)
+    ? engagedRoute(nativeStatus)
+    : nativeStatus.route;
   return (
     <span>
       {t(nativeStatusKey(nativeStatus))}
+      {route && (
+        <span className="muted small block">
+          {t(route === "camera" ? "sourceNativeCamera" : "sourceNativeDummy")}
+        </span>
+      )}
       {nativeStatus.containment && (
         <span className="muted small block">
           {t(containmentKey(nativeStatus.containment))}
@@ -78,6 +88,7 @@ function CategoryContent({ category }: { category: Category }) {
     settings,
     updateSettings,
     simulation,
+    nativeStatus,
     persistence,
     adapterKind,
     settingsWritable,
@@ -107,7 +118,12 @@ function CategoryContent({ category }: { category: Category }) {
             <Button
               variant="outline"
               size="sm"
-              disabled={simulation.running || !settingsWritable}
+              // A reset changes the tracking mode, which a session fixes.
+              disabled={
+                simulation.running ||
+                isNativeEngaged(nativeStatus) ||
+                !settingsWritable
+              }
               onClick={requestReset}
             >
               {t("reset")}
@@ -232,7 +248,7 @@ function CategoryContent({ category }: { category: Category }) {
             {t("notImplementedDesc")}
           </p>
           <Field label={t("device")}>
-            <span className="muted">{t("notConnected")}</span>
+            <span className="muted">{t("deviceDefault")}</span>
           </Field>
           <Button variant="outline" disabled>
             <Camera size={16} />

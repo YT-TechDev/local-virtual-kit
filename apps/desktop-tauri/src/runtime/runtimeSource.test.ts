@@ -6,11 +6,14 @@ import {
 import { createNativeSession, type NativeSessionStatus } from "./nativeSession";
 import {
   DEFAULT_RUNTIME_SOURCE,
+  RUNTIME_SOURCES,
   canChangeSource,
   canStartSimulation,
   effectiveRuntimeSource,
   isSessionActive,
+  nativeStatusForSource,
   selectRuntimeSource,
+  sourceRoute,
   sourceSignals,
 } from "./runtimeSource";
 
@@ -75,18 +78,29 @@ describe("runtime source", () => {
   });
 
   it("shows and controls Native Core while a session may exist", () => {
-    for (const patch of [
-      { uncertain: true },
-      { phase: "running" as const, receiving: true },
-      { phase: "error" as const, cleanupPending: true },
-      { busy: "stop" as const },
-    ]) {
-      // Found after a reload, the selection is still the default; Stop must
-      // stay reachable all the same.
-      expect(effectiveRuntimeSource("simulation", native(patch))).toBe(
-        "nativeDummy",
-      );
-      expect(canStartSimulation(INITIAL_SIMULATION, native(patch))).toBe(false);
+    for (const [route, expected] of [
+      ["dummy", "nativeDummy"],
+      ["camera", "nativeCamera"],
+    ] as const) {
+      for (const patch of [
+        { uncertain: true, requestedRoute: route },
+        { uncertain: true, phase: "running" as const, route },
+        { phase: "running" as const, receiving: true, route },
+        { phase: "error" as const, cleanupPending: true, route },
+        { busy: "start" as const, requestedRoute: route },
+        { busy: "stop" as const, phase: "running" as const, route },
+      ]) {
+        // Found after a reload, the selection is still the default; Stop must
+        // stay reachable all the same. A selection never relabels a session.
+        for (const selected of RUNTIME_SOURCES) {
+          expect(effectiveRuntimeSource(selected, native(patch))).toBe(
+            expected,
+          );
+        }
+        expect(canStartSimulation(INITIAL_SIMULATION, native(patch))).toBe(
+          false,
+        );
+      }
     }
     for (const phase of ["idle", "stopped", "error"] as const) {
       expect(effectiveRuntimeSource("simulation", native({ phase }))).toBe(
@@ -111,6 +125,80 @@ describe("runtime source", () => {
         createNativeSession(null).getStatus(),
       ),
     ).toBe(true);
+  });
+
+  it("claims no route while it is unknown", () => {
+    for (const patch of [
+      { uncertain: true },
+      { uncertain: true, busy: "stop" as const },
+      // The latest session ended; what is pending now is not known.
+      { uncertain: true, phase: "stopped" as const, route: "dummy" as const },
+    ]) {
+      for (const selected of RUNTIME_SOURCES) {
+        expect(effectiveRuntimeSource(selected, native(patch))).toBe(
+          "nativeUnknown",
+        );
+      }
+      expect(canStartSimulation(INITIAL_SIMULATION, native(patch))).toBe(false);
+      expect(
+        isSessionActive("nativeUnknown", INITIAL_SIMULATION, native(patch)),
+      ).toBe(true);
+    }
+    expect(RUNTIME_SOURCES).not.toContain("nativeUnknown");
+    expect(sourceRoute("nativeUnknown")).toBeNull();
+    expect(sourceRoute("simulation")).toBeNull();
+    expect(sourceRoute("nativeDummy")).toBe("dummy");
+    expect(sourceRoute("nativeCamera")).toBe("camera");
+  });
+
+  it("selects the camera only where the backend supports it", () => {
+    const select = (patch: Partial<NativeSessionStatus>) =>
+      selectRuntimeSource(
+        "simulation",
+        "nativeCamera",
+        INITIAL_SIMULATION,
+        native(patch),
+      );
+    expect(select({ cameraSupported: true })).toBe("nativeCamera");
+    expect(select({ cameraSupported: false })).toBe("simulation");
+    // Not known yet, and outside the desktop app.
+    expect(select({ cameraSupported: null })).toBe("simulation");
+    expect(select({ cameraSupported: true, available: false })).toBe(
+      "simulation",
+    );
+    // Never while another session runs.
+    expect(
+      select({ cameraSupported: true, phase: "running", route: "dummy" }),
+    ).toBe("simulation");
+    expect(
+      selectRuntimeSource(
+        "simulation",
+        "nativeCamera",
+        simulating,
+        native({ cameraSupported: true }),
+      ),
+    ).toBe("simulation");
+  });
+
+  it("shows a source only the outcome of its own session", () => {
+    const failed = native({
+      phase: "error",
+      route: "camera",
+      error: "pythonNotConfigured",
+      sessionId: 2,
+      exitCode: 1,
+    });
+    expect(nativeStatusForSource("nativeCamera", failed)).toBe(failed);
+    expect(nativeStatusForSource("nativeDummy", failed)).toMatchObject({
+      phase: "idle",
+      route: null,
+      error: null,
+      exitCode: null,
+      sessionId: null,
+    });
+    // Whatever may still run is never hidden.
+    const unresolved = { ...failed, cleanupPending: true };
+    expect(nativeStatusForSource("nativeDummy", unresolved)).toBe(unresolved);
   });
 
   it("never selects Native Core outside the desktop app", () => {
@@ -154,5 +242,29 @@ describe("runtime source", () => {
         "face",
       ),
     ).toEqual({ head: false, expression: false, arms: false });
+  });
+
+  it("counts camera signals only while a face is tracked", () => {
+    const received = (tracking: NativeSessionStatus["tracking"]) =>
+      sourceSignals(
+        "nativeCamera",
+        simulating,
+        native({
+          phase: "running",
+          route: "camera",
+          receiving: tracking !== null,
+          tracking,
+        }),
+        "faceUpperBody",
+      );
+    const none = { head: false, expression: false, arms: false };
+    expect(received("tracking")).toEqual({
+      head: true,
+      expression: true,
+      arms: false,
+    });
+    expect(received("lost")).toEqual(none);
+    expect(received("not_started")).toEqual(none);
+    expect(received(null)).toEqual(none);
   });
 });

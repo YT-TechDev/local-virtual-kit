@@ -14,6 +14,7 @@ import { BACKEND_ERROR_CODES, LOAD_ISSUE_CODES } from "../settings/adapter";
 import {
   containmentKey,
   errorMessageKey,
+  faceTrackingKey,
   loadIssueMessageKey,
   nativeErrorKey,
   nativeFramesKey,
@@ -21,7 +22,9 @@ import {
   nativeStatusKey,
   nativeTone,
   persistenceStatus,
+  sourceInputKey,
   sourceLabelKey,
+  sourceNoticeKey,
 } from "./status";
 
 const nativeStatus = (
@@ -43,9 +46,16 @@ describe("native runtime status", () => {
     for (const containment of NATIVE_CONTAINMENTS) {
       expect(en[containmentKey(containment)]).toBeTruthy();
     }
-    for (const source of RUNTIME_SOURCES) {
+    for (const source of [...RUNTIME_SOURCES, "nativeUnknown"] as const) {
       expect(en[sourceLabelKey(source)]).toBeTruthy();
+      expect(en[sourceInputKey(source)]).toBeTruthy();
+      expect(en[sourceNoticeKey(source)]).toBeTruthy();
     }
+    // An unknown route is labelled as neither route.
+    const labels = [...RUNTIME_SOURCES, "nativeUnknown" as const].map(
+      (source) => en[sourceLabelKey(source)],
+    );
+    expect(new Set(labels).size).toBe(labels.length);
   });
 
   it("shows pending start and stop before the backend answers", () => {
@@ -69,6 +79,36 @@ describe("native runtime status", () => {
     );
     expect(nativeTone(nativeStatus({ phase: "starting" }))).toBe("neutral");
     expect(nativeTone(nativeStatus({ receiving: true }))).toBe("ok");
+  });
+
+  it("distinguishes frame reception from a tracked face", () => {
+    const receiving = (tracking: NativeSessionStatus["tracking"]) =>
+      nativeStatus({
+        phase: "running",
+        route: "camera",
+        receiving: true,
+        tracking,
+      });
+    expect(faceTrackingKey(receiving("tracking"))).toBe("faceTracked");
+    expect(faceTrackingKey(receiving("lost"))).toBe("faceNotTracked");
+    expect(faceTrackingKey(receiving("not_started"))).toBe("faceNotTracked");
+    expect(faceTrackingKey(nativeStatus({ phase: "running" }))).toBe(
+      "faceNoFrames",
+    );
+    expect(nativeFramesKey(receiving("lost"))).toBe("nativeReceiving");
+    expect(nativeTone(receiving("tracking"))).toBe("ok");
+    expect(nativeTone(receiving("lost"))).toBe("neutral");
+  });
+
+  it("explains a camera start that failed in Native Core", () => {
+    expect(
+      nativeIssueKey(nativeStatus({ error: "startupExit", route: "camera" })),
+    ).toBe("nativeErrorCameraStartupExit");
+    expect(
+      nativeIssueKey(nativeStatus({ error: "startupExit", route: "dummy" })),
+    ).toBe("nativeErrorStartupExit");
+    // The dummy route has no such requirements, so its texts name none.
+    expect(en.nativeErrorStartupExit).not.toMatch(/camera|MediaPipe|OpenCV/);
   });
 
   it("reports problems honestly, most important first", () => {

@@ -23,12 +23,15 @@ import {
   canStartNative,
   canStopNative,
   createNativeSession,
+  isNativeEngaged,
 } from "../runtime/nativeSession";
 import {
   DEFAULT_RUNTIME_SOURCE,
   canStartSimulation,
   effectiveRuntimeSource,
+  nativeStatusForSource,
   selectRuntimeSource,
+  sourceRoute,
   type RuntimeSource,
 } from "../runtime/runtimeSource";
 import { useNativeStatus } from "../runtime/useNativeSession";
@@ -67,10 +70,13 @@ import { Workspace } from "./Workspace";
 
 function ResetDialog({
   busy,
+  locked,
   onCancel,
   onConfirm,
 }: {
   busy: boolean;
+  /** A reset changes the tracking mode, which a session fixes. */
+  locked: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -103,7 +109,7 @@ function ResetDialog({
           >
             {t("cancel")}
           </Button>
-          <Button disabled={busy} onClick={onConfirm}>
+          <Button disabled={busy || locked} onClick={onConfirm}>
             {t("confirm")}
           </Button>
         </div>
@@ -245,7 +251,17 @@ export function App({
   // A Native Core session confirmed by the backend (for example found after
   // the webview was reloaded) becomes the selection, so its outcome stays
   // visible after Stop. A merely uncertain state is not adopted.
-  if (source !== selectedSource && !nativeStatus.uncertain) setSource(source);
+  if (
+    source !== "nativeUnknown" &&
+    source !== selectedSource &&
+    !nativeStatus.uncertain
+  ) {
+    setSource(source);
+  }
+  const sourceStatus = useMemo(
+    () => nativeStatusForSource(source, nativeStatus),
+    [source, nativeStatus],
+  );
   const [view, setView] = useState<ViewState>({ angle: 0, zoom: DEFAULT_ZOOM });
   const [fpsStore] = useState(createFpsStore);
   const [mobileNav, setMobileNav] = useState(false);
@@ -294,6 +310,7 @@ export function App({
       selectSource,
       native,
       nativeStatus,
+      sourceStatus,
       fpsStore,
       view,
       setView,
@@ -311,6 +328,7 @@ export function App({
       selectSource,
       native,
       nativeStatus,
+      sourceStatus,
       fpsStore,
       view,
       navigate,
@@ -319,7 +337,8 @@ export function App({
   );
 
   const running = simulation.running;
-  const nativeSelected = source === "nativeDummy";
+  const nativeSelected = source !== "simulation";
+  const route = sourceRoute(source);
   // In native mode the button stops a live session, retries an unconfirmed
   // end, or ends a session whose state is uncertain; otherwise it starts a
   // new session.
@@ -427,26 +446,35 @@ export function App({
                 <>
                   <span className="status-inline">
                     <span
-                      className={TONE_DOT_CLASS[nativeTone(nativeStatus)]}
+                      className={TONE_DOT_CLASS[nativeTone(sourceStatus)]}
                     />
-                    {t(nativeStatusKey(nativeStatus))}
+                    {t(nativeStatusKey(sourceStatus))}
                   </span>
                   <Button
                     variant={nativeStopAction ? "destructive" : "default"}
                     disabled={
                       nativeStatus.busy !== null ||
-                      (!nativeStopAction && !canStartNative(nativeStatus))
+                      (!nativeStopAction &&
+                        (route === null ||
+                          !canStartNative(nativeStatus, route)))
                     }
-                    onClick={() =>
-                      void (nativeStopAction ? native.stop() : native.start())
-                    }
+                    onClick={() => {
+                      if (nativeStopAction) void native.stop();
+                      else if (route !== null) void native.start(route);
+                    }}
                   >
                     {nativeStopAction ? (
                       <Square size={14} fill="currentColor" />
                     ) : (
                       <Play size={15} fill="currentColor" />
                     )}
-                    {t(nativeStopAction ? "nativeStop" : "nativeStart")}
+                    {nativeStopAction
+                      ? t("nativeStop")
+                      : t(
+                          source === "nativeCamera"
+                            ? "nativeCameraStart"
+                            : "nativeStart",
+                        )}
                   </Button>
                 </>
               ) : (
@@ -520,6 +548,7 @@ export function App({
         {resetOpen && (
           <ResetDialog
             busy={resetting}
+            locked={running || isNativeEngaged(nativeStatus)}
             onCancel={closeReset}
             onConfirm={() => void confirmReset()}
           />

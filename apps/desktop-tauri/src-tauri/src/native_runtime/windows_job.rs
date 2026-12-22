@@ -1,8 +1,8 @@
 //! Windows launcher: the tracker runs inside a Rust-owned Job Object.
 //!
 //! Admission follows the ownership rules of the Electron adapter
-//! (`apps/desktop/native/windows-job-owner`), reduced to the dummy route,
-//! without depending on Electron or its Node-API addon:
+//! (`apps/desktop/native/windows-job-owner`), reduced to the two native
+//! routes, without depending on Electron or its Node-API addon:
 //!
 //! 1. One unnamed Job with a non-inheritable handle; its limits are set and
 //!    read back as exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -21,6 +21,14 @@
 //! accounting query reports zero active processes in the Job. Closing the Job
 //! handle (owner exit, or dropping an unreleased session) is the kernel's
 //! kill-on-close backstop, never a confirmation.
+//!
+//! The camera route needs no other mechanism. Native Core starts its Python
+//! helper as an ordinary child: without a Job of its own and without asking
+//! for breakaway, which this Job does not permit. The helper and everything
+//! it starts are therefore members of this Job before they run, also when
+//! Python's virtual environment launcher adds a nested Job that lets its
+//! children break away (from that Job only). `windows_tree_tests.rs` proves
+//! this with synthetic processes.
 
 use super::process::{
     Containment, ExitInfo, LaunchError, LaunchPlan, LaunchedTracker, Launcher, TrackerProcess,
@@ -77,7 +85,7 @@ fn owned(handle: HANDLE) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) }
 }
 
-fn raw(handle: &OwnedHandle) -> HANDLE {
+pub(super) fn raw(handle: &OwnedHandle) -> HANDLE {
     handle.as_raw_handle() as HANDLE
 }
 
@@ -276,12 +284,12 @@ impl Drop for AttributeList {
     }
 }
 
-fn is_alive(process: &OwnedHandle) -> bool {
+pub(super) fn is_alive(process: &OwnedHandle) -> bool {
     // SAFETY: valid process handle.
     unsafe { WaitForSingleObject(raw(process), 0) == WAIT_TIMEOUT }
 }
 
-fn is_in_job(process: &OwnedHandle, job: &OwnedHandle) -> bool {
+pub(super) fn is_in_job(process: &OwnedHandle, job: &OwnedHandle) -> bool {
     let mut member = 0;
     // SAFETY: valid handles and out pointer.
     let ok = unsafe { IsProcessInJob(raw(process), raw(job), &mut member) };
@@ -299,7 +307,7 @@ fn launch_contained(plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
 
 /// Creates, verifies and resumes the contained tracker. Returns the owner
 /// and the parent's stdout and stderr read ends.
-fn spawn_contained(plan: &LaunchPlan) -> Result<(JobTracker, File, File), LaunchError> {
+pub(super) fn spawn_contained(plan: &LaunchPlan) -> Result<(JobTracker, File, File), LaunchError> {
     let application = wide_nul(plan.executable.as_os_str())
         .ok_or(LaunchError::Spawn(io::ErrorKind::InvalidInput))?;
     let mut command_line =
@@ -403,9 +411,9 @@ fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
 }
 
 /// The Job and the exact tracker process handle of one launch.
-struct JobTracker {
-    job: OwnedHandle,
-    process: OwnedHandle,
+pub(super) struct JobTracker {
+    pub(super) job: OwnedHandle,
+    pub(super) process: OwnedHandle,
 }
 
 impl TrackerProcess for JobTracker {

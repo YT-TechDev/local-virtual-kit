@@ -2,7 +2,7 @@
   "name": "@lvk/desktop-tauri",
   "private": true,
   "version": "0.17.0",
-  "description": "LVK Studio desktop foundation on Tauri v2. Runs the simulation or the repo-owned Native Core dummy pipeline; the Electron app remains the operational desktop application.",
+  "description": "LVK Studio desktop foundation on Tauri v2. Runs the simulation or a development-only route of the repo-owned Native Core; the Electron app remains the operational desktop application.",
   "type": "module",
   "scripts": {
     "predev:web": "pnpm --filter @lvk/motion-protocol build",
