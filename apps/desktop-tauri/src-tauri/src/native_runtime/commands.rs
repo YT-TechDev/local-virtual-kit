@@ -6,7 +6,7 @@
 //! environment are fixed in Rust, never supplied by the renderer. Start and
 //! stop wait (bounded) on a blocking thread; the snapshot never waits.
 
-use super::supervisor::{NativeRuntime, NativeRuntimeSnapshot};
+use super::supervisor::{NativeRuntime, NativeRuntimeSnapshot, ShutdownOutcome};
 use serde::Serialize;
 use tauri::State;
 
@@ -22,10 +22,10 @@ pub struct NativeRuntimeCommandError {
     pub code: NativeRuntimeCommandErrorCode,
 }
 
-async fn blocking(
+async fn blocking<T: Send + 'static>(
     runtime: &NativeRuntime,
-    operation: fn(&NativeRuntime) -> NativeRuntimeSnapshot,
-) -> Result<NativeRuntimeSnapshot, NativeRuntimeCommandError> {
+    operation: fn(&NativeRuntime) -> T,
+) -> Result<T, NativeRuntimeCommandError> {
     let runtime = runtime.clone();
     tauri::async_runtime::spawn_blocking(move || operation(&runtime))
         .await
@@ -53,9 +53,13 @@ pub fn native_runtime_snapshot(runtime: State<'_, NativeRuntime>) -> NativeRunti
     runtime.snapshot()
 }
 
-/// Bounded, confirmed stop used by the application close lifecycle.
-pub async fn shutdown(runtime: &NativeRuntime) {
-    let _ = blocking(runtime, NativeRuntime::shutdown).await;
+/// Application shutdown for the close lifecycle: refuses later starts and
+/// waits, bounded, for the end of the process. A failed blocking task proves
+/// nothing, so it is reported as unconfirmed.
+pub async fn shutdown(runtime: &NativeRuntime) -> ShutdownOutcome {
+    blocking(runtime, NativeRuntime::shutdown)
+        .await
+        .unwrap_or(ShutdownOutcome::Unconfirmed)
 }
 
 #[cfg(test)]

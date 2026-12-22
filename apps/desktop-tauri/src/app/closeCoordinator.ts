@@ -16,6 +16,22 @@ export const LIFECYCLE_COMMANDS = {
 
 export type CloseResponse = "acknowledge" | "close" | "cancel";
 
+/**
+ * The backend's answer to `close` when Native Core could not confirm that
+ * its process ended: the window stays open and the close request stays
+ * pending until the user tries again (`close`) or keeps the app open
+ * (`cancel`).
+ */
+export const NATIVE_CLEANUP_UNCONFIRMED = "nativeCleanupUnconfirmed";
+
+function isNativeCleanupUnconfirmed(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === NATIVE_CLEANUP_UNCONFIRMED
+  );
+}
+
 /** A write that has not settled by then is treated as failed. */
 export const CLOSE_FLUSH_TIMEOUT_MS = 5000;
 
@@ -26,6 +42,8 @@ export interface CloseCoordinatorOptions {
   readonly respond: (response: CloseResponse) => Promise<unknown>;
   /** The latest settings could not be saved; the user must decide. */
   readonly onSaveFailed: (code: SettingsErrorCode) => void;
+  /** Native Core did not confirm its end; the window stays open. */
+  readonly onCleanupUnconfirmed: () => void;
   readonly timeoutMs?: number;
 }
 
@@ -34,11 +52,20 @@ export interface CloseCoordinator {
   request(): Promise<void>;
   /** After a failed save: close anyway. */
   closeWithoutSaving(): Promise<void>;
-  /** After a failed save: keep the app open. */
+  /** After unconfirmed Native Core cleanup: try closing again. */
+  retryClose(): Promise<void>;
+  /** After a failed save or unconfirmed cleanup: keep the app open. */
   keepOpen(): Promise<void>;
+  /** True while unconfirmed Native Core cleanup awaits the user's decision. */
+  awaitingCleanupDecision(): boolean;
 }
 
-type Phase = "idle" | "saving" | "awaitingUser" | "closing";
+type Phase =
+  | "idle"
+  | "saving"
+  | "awaitingUser"
+  | "closing"
+  | "awaitingCleanupDecision";
 
 function withTimeout(
   work: Promise<FlushOutcome>,
@@ -58,6 +85,7 @@ export function createCloseCoordinator({
   flush,
   respond,
   onSaveFailed,
+  onCleanupUnconfirmed,
   timeoutMs = CLOSE_FLUSH_TIMEOUT_MS,
 }: CloseCoordinatorOptions): CloseCoordinator {
   let phase: Phase = "idle";
@@ -73,9 +101,19 @@ export function createCloseCoordinator({
 
   async function close() {
     phase = "closing";
-    // If the backend cannot be reached the window stays open; a later close
-    // request starts over.
-    if (!(await send("close"))) phase = "idle";
+    try {
+      await respond("close");
+    } catch (error) {
+      if (isNativeCleanupUnconfirmed(error)) {
+        // Never reported as closed: the user tries again or keeps it open.
+        phase = "awaitingCleanupDecision";
+        onCleanupUnconfirmed();
+        return;
+      }
+      // If the backend cannot be reached the window stays open; a later
+      // close request starts over.
+      phase = "idle";
+    }
   }
 
   return {
@@ -97,11 +135,17 @@ export function createCloseCoordinator({
     async closeWithoutSaving() {
       if (phase === "awaitingUser") await close();
     },
+    async retryClose() {
+      if (phase === "awaitingCleanupDecision") await close();
+    },
     async keepOpen() {
-      if (phase !== "awaitingUser") return;
+      if (phase !== "awaitingUser" && phase !== "awaitingCleanupDecision") {
+        return;
+      }
       phase = "idle";
       await send("cancel");
     },
+    awaitingCleanupDecision: () => phase === "awaitingCleanupDecision",
   };
 }
 

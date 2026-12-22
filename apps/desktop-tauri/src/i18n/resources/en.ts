@@ -101,6 +101,7 @@ export const en = {
   nativeStop: "Stop Native Core",
   nativeIdle: "Not started",
   nativeStarting: "Starting…",
+  nativeChecking: "Checking…",
   nativeRunning: "Running",
   nativeStopping: "Stopping…",
   nativeStopped: "Stopped",
@@ -117,6 +118,10 @@ export const en = {
   nativeRejected: "Rejected lines",
   nativeNoFrame:
     "Native Core started, but no valid MotionFrame has arrived yet.",
+  nativeUncertain:
+    "LVK Studio could not confirm whether Native Core is running. It keeps checking; Stop ends a session if one exists.",
+  nativeShuttingDown:
+    "LVK Studio is closing, so Native Core cannot start a new session.",
   nativeCleanupPending:
     "The end of an earlier Native Core process is not confirmed. Stop again before starting a new session.",
   nativeExitCode: "Exit code",
@@ -181,6 +186,10 @@ export const en = {
     "Your latest settings could not be saved. Keep LVK Studio open to try again, or close without saving.",
   keepOpen: "Keep open",
   closeWithoutSaving: "Close without saving",
+  nativeCleanupTitle: "Native Core has not stopped",
+  nativeCleanupBody:
+    "LVK Studio could not confirm that Native Core stopped, so the window stays open. Try again, or keep LVK Studio open.",
+  tryAgain: "Try again",
 
   // Appearance
   theme: "Theme",

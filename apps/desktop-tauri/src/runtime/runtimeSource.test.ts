@@ -7,6 +7,8 @@ import { createNativeSession, type NativeSessionStatus } from "./nativeSession";
 import {
   DEFAULT_RUNTIME_SOURCE,
   canChangeSource,
+  canStartSimulation,
+  effectiveRuntimeSource,
   isSessionActive,
   selectRuntimeSource,
   sourceSignals,
@@ -50,6 +52,9 @@ describe("runtime source", () => {
       { phase: "running" as const, receiving: true },
       { phase: "stopping" as const },
       { phase: "error" as const, cleanupPending: true },
+      // A start or stop whose result was lost: a session may exist.
+      { uncertain: true },
+      { phase: "stopped" as const, uncertain: true },
     ]) {
       expect(canChangeSource(INITIAL_SIMULATION, native(patch))).toBe(false);
       expect(
@@ -65,6 +70,45 @@ describe("runtime source", () => {
     for (const phase of ["stopped", "error", "idle"] as const) {
       expect(canChangeSource(INITIAL_SIMULATION, native({ phase }))).toBe(true);
     }
+  });
+
+  it("shows and controls Native Core while a session may exist", () => {
+    for (const patch of [
+      { uncertain: true },
+      { phase: "running" as const, receiving: true },
+      { phase: "error" as const, cleanupPending: true },
+      { busy: "stop" as const },
+    ]) {
+      // Found after a reload, the selection is still the default; Stop must
+      // stay reachable all the same.
+      expect(effectiveRuntimeSource("simulation", native(patch))).toBe(
+        "nativeDummy",
+      );
+      expect(canStartSimulation(INITIAL_SIMULATION, native(patch))).toBe(false);
+    }
+    for (const phase of ["idle", "stopped", "error"] as const) {
+      expect(effectiveRuntimeSource("simulation", native({ phase }))).toBe(
+        "simulation",
+      );
+      expect(effectiveRuntimeSource("nativeDummy", native({ phase }))).toBe(
+        "nativeDummy",
+      );
+    }
+    expect(canStartSimulation(INITIAL_SIMULATION, idleNative())).toBe(true);
+    expect(canStartSimulation(simulating, idleNative())).toBe(false);
+    // The browser preview has no Native Core and keeps its selection.
+    expect(
+      effectiveRuntimeSource(
+        "simulation",
+        createNativeSession(null).getStatus(),
+      ),
+    ).toBe("simulation");
+    expect(
+      canStartSimulation(
+        INITIAL_SIMULATION,
+        createNativeSession(null).getStatus(),
+      ),
+    ).toBe(true);
   });
 
   it("never selects Native Core outside the desktop app", () => {

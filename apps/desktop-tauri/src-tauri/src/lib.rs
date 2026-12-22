@@ -49,12 +49,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building LVK Studio");
     app.run(|handle, event| {
-        // Every exit path (including a close that bypassed the frontend)
-        // ends with a bounded, confirmed stop of Native Core. On Windows the
-        // Job's kill-on-close remains the kernel backstop.
+        // The main window closes only after Native Core confirmed its end
+        // (see `lifecycle`). Any other exit path still raises the shutdown
+        // fence and makes a bounded attempt here. The outcome cannot be
+        // reported any more because the process is exiting; on Windows the
+        // Job's kill-on-close is the kernel backstop for an unconfirmed end.
         if let tauri::RunEvent::Exit = event {
             if let Some(runtime) = handle.try_state::<native_runtime::NativeRuntime>() {
-                runtime.shutdown();
+                let _outcome = runtime.shutdown();
             }
         }
     });

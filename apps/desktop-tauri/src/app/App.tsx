@@ -26,6 +26,8 @@ import {
 } from "../runtime/nativeSession";
 import {
   DEFAULT_RUNTIME_SOURCE,
+  canStartSimulation,
+  effectiveRuntimeSource,
   selectRuntimeSource,
   type RuntimeSource,
 } from "../runtime/runtimeSource";
@@ -162,6 +164,52 @@ function CloseFailedDialog({
   );
 }
 
+/**
+ * Shown when Native Core could not confirm that its process ended while
+ * closing. The window stays open; it is never reported as closed.
+ */
+function NativeCleanupDialog({
+  busy,
+  onKeepOpen,
+  onRetry,
+}: {
+  busy: boolean;
+  onKeepOpen: () => void;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  const retryRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    retryRef.current?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onKeepOpen();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onKeepOpen]);
+  return (
+    <div className="modal-overlay">
+      <section
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={t("nativeCleanupTitle")}
+        className="modal"
+      >
+        <h2>{t("nativeCleanupTitle")}</h2>
+        <p>{t("nativeCleanupBody")}</p>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" disabled={busy} onClick={onKeepOpen}>
+            {t("keepOpen")}
+          </Button>
+          <Button ref={retryRef} disabled={busy} onClick={onRetry}>
+            {t("tryAgain")}
+          </Button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function App({
   adapter,
   initial,
@@ -190,7 +238,14 @@ export function App({
   );
   useEffect(() => native.attach(), [native]);
   const nativeStatus = useNativeStatus(native);
-  const [source, setSource] = useState<RuntimeSource>(DEFAULT_RUNTIME_SOURCE);
+  const [selectedSource, setSource] = useState<RuntimeSource>(
+    DEFAULT_RUNTIME_SOURCE,
+  );
+  const source = effectiveRuntimeSource(selectedSource, nativeStatus);
+  // A Native Core session confirmed by the backend (for example found after
+  // the webview was reloaded) becomes the selection, so its outcome stays
+  // visible after Stop. A merely uncertain state is not adopted.
+  if (source !== selectedSource && !nativeStatus.uncertain) setSource(source);
   const [view, setView] = useState<ViewState>({ angle: 0, zoom: DEFAULT_ZOOM });
   const [fpsStore] = useState(createFpsStore);
   const [mobileNav, setMobileNav] = useState(false);
@@ -265,8 +320,9 @@ export function App({
 
   const running = simulation.running;
   const nativeSelected = source === "nativeDummy";
-  // In native mode the button stops a live session or retries an
-  // unconfirmed end; otherwise it starts a new session.
+  // In native mode the button stops a live session, retries an unconfirmed
+  // end, or ends a session whose state is uncertain; otherwise it starts a
+  // new session.
   const nativeStopAction =
     canStopNative(nativeStatus) || nativeStatus.busy === "stop";
   const sourceKey = sourceLabelKey(source);
@@ -401,6 +457,9 @@ export function App({
                   </span>
                   <Button
                     variant={running ? "destructive" : "default"}
+                    disabled={
+                      !running && !canStartSimulation(simulation, nativeStatus)
+                    }
                     onClick={() =>
                       dispatchSimulation({ type: running ? "stop" : "start" })
                     }
@@ -471,6 +530,13 @@ export function App({
             busy={closeGuard.busy}
             onKeepOpen={closeGuard.keepOpen}
             onCloseAnyway={closeGuard.closeWithoutSaving}
+          />
+        )}
+        {closeGuard.cleanupUnconfirmed && (
+          <NativeCleanupDialog
+            busy={closeGuard.busy}
+            onKeepOpen={closeGuard.keepOpen}
+            onRetry={closeGuard.retryClose}
           />
         )}
       </div>

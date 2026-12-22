@@ -25,7 +25,7 @@ use super::process::{
 };
 use serde::Serialize;
 use std::io::{ErrorKind, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,20 @@ pub struct NativeRuntimeSnapshot {
     pub cleanup_pending: bool,
     pub error: Option<RuntimeErrorCode>,
     pub exit_code: Option<i64>,
+    /// Application shutdown has begun: no session is admitted any more.
+    pub shutting_down: bool,
+    /// A start, stop or shutdown is in progress (or waiting for another one),
+    /// so this snapshot may not yet show its effect.
+    pub operation_pending: bool,
+}
+
+/// Result of [`NativeRuntime::shutdown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// No Native Core process of this runtime is left: its end is confirmed.
+    Released,
+    /// A process was asked to end but its end is not confirmed (yet).
+    Unconfirmed,
 }
 
 struct Session {
@@ -134,6 +148,8 @@ struct Inner {
     frames_rejected: u64,
     error: Option<RuntimeErrorCode>,
     exit_code: Option<i64>,
+    /// Terminal admission fence raised by [`NativeRuntime::shutdown`].
+    shutting_down: bool,
 }
 
 fn bump(value: u64) -> u64 {
@@ -162,6 +178,7 @@ impl Inner {
             frames_rejected: 0,
             error: None,
             exit_code: None,
+            shutting_down: false,
         }
     }
 
@@ -242,6 +259,8 @@ impl Inner {
             cleanup_pending: self.unresolved.is_some(),
             error: self.error,
             exit_code: self.exit_code,
+            shutting_down: self.shutting_down,
+            operation_pending: false,
         }
     }
 }
@@ -252,7 +271,26 @@ struct Shared {
     clock: Clock,
     timeouts: Timeouts,
     operations: Mutex<()>,
+    /// Starts, stops and shutdowns that have begun and not yet returned.
+    pending_operations: AtomicUsize,
     state: Mutex<Inner>,
+}
+
+/// Counts an operation as pending from before it waits for the operation
+/// lock until it returns.
+struct PendingOperation<'a>(&'a AtomicUsize);
+
+impl<'a> PendingOperation<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PendingOperation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
@@ -272,7 +310,17 @@ fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
 impl Shared {
     fn snapshot(&self) -> NativeRuntimeSnapshot {
         let now = (self.clock)();
-        lock(&self.state).snapshot(now, self.launcher.containment())
+        let mut snapshot = lock(&self.state).snapshot(now, self.launcher.containment());
+        snapshot.operation_pending = self.pending_operations.load(Ordering::SeqCst) > 0;
+        snapshot
+    }
+
+    /// The result of a start or stop, taken while it is still counted as
+    /// pending: only other operations make it report one.
+    fn operation_result(&self) -> NativeRuntimeSnapshot {
+        let mut snapshot = self.snapshot();
+        snapshot.operation_pending = self.pending_operations.load(Ordering::SeqCst) > 1;
+        snapshot
     }
 
     /// Terminates a retired process and confirms its end (bounded).
@@ -440,6 +488,7 @@ impl NativeRuntime {
                 clock,
                 timeouts,
                 operations: Mutex::new(()),
+                pending_operations: AtomicUsize::new(0),
                 state: Mutex::new(Inner::new()),
             }),
         }
@@ -461,30 +510,48 @@ impl NativeRuntime {
         self.shared.snapshot()
     }
 
-    /// Starts a session unless one is live (then nothing changes).
+    /// Starts a session unless one is live or shutdown has begun (then
+    /// nothing changes).
+    ///
+    /// Admission is decided while holding the operation lock. A shutdown
+    /// raises its fence first and then waits for that lock, so a start that
+    /// is queued behind it, or arrives later, is refused before it can
+    /// launch; a start that was already admitted finishes first and its
+    /// process is then ended by the shutdown.
     pub fn start(&self) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
+        let _pending = PendingOperation::enter(&shared.pending_operations);
         let _operation = lock(&shared.operations);
-        if lock(&shared.state).live.is_some() {
-            return shared.snapshot();
+        {
+            let state = lock(&shared.state);
+            if state.shutting_down || state.live.is_some() {
+                drop(state);
+                return shared.operation_result();
+            }
         }
         if !shared.resolve_unresolved() {
             let mut state = lock(&shared.state);
             state.clear_session_data();
             state.fail(RuntimeErrorCode::PreviousSessionUnresolved);
             drop(state);
-            return shared.snapshot();
+            return shared.operation_result();
         }
         let Some(plan) = (shared.plan_source)() else {
             let mut state = lock(&shared.state);
             state.clear_session_data();
             state.fail(RuntimeErrorCode::ExecutableNotFound);
             drop(state);
-            return shared.snapshot();
+            return shared.operation_result();
         };
 
         let id = {
             let mut state = lock(&shared.state);
+            // Checked again where the session is committed: nothing above
+            // launched a process.
+            if state.shutting_down {
+                drop(state);
+                return shared.operation_result();
+            }
             state.last_session_id += 1;
             let id = state.last_session_id;
             state.clear_session_data();
@@ -506,7 +573,7 @@ impl NativeRuntime {
             Err(LaunchError::Spawn(_)) => lock(&shared.state).fail(RuntimeErrorCode::SpawnFailed),
             Ok(launched) => self.observe(id, launched),
         }
-        shared.snapshot()
+        shared.operation_result()
     }
 
     /// Makes a launched tracker the live session and starts its observers.
@@ -561,6 +628,7 @@ impl NativeRuntime {
     /// bounded, for confirmation.
     pub fn stop(&self) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
+        let _pending = PendingOperation::enter(&shared.pending_operations);
         let _operation = lock(&shared.operations);
         let retired = {
             let mut state = lock(&shared.state);
@@ -590,12 +658,23 @@ impl NativeRuntime {
                 state.fail(RuntimeErrorCode::TerminationUnconfirmed);
             }
         }
-        shared.snapshot()
+        shared.operation_result()
     }
 
-    /// Application close: the same bounded, confirmed stop.
-    pub fn shutdown(&self) -> NativeRuntimeSnapshot {
-        self.stop()
+    /// Application shutdown: refuses every later start, then performs the
+    /// bounded, confirmed stop and reports whether the end is confirmed.
+    ///
+    /// Idempotent: a repeated call keeps the fence and retries confirming an
+    /// earlier unconfirmed end. Unlike [`Self::stop`], the fence is never
+    /// lifted, so no process can be admitted after shutdown has begun.
+    pub fn shutdown(&self) -> ShutdownOutcome {
+        lock(&self.shared.state).shutting_down = true;
+        let snapshot = self.stop();
+        if snapshot.cleanup_pending || snapshot.phase == Phase::Stopping {
+            ShutdownOutcome::Unconfirmed
+        } else {
+            ShutdownOutcome::Released
+        }
     }
 }
 
@@ -714,7 +793,11 @@ mod tests {
 
     enum Step {
         Spawn,
-        ContainmentFailure { retain: bool },
+        /// Blocks inside the launcher until released, then spawns.
+        GatedSpawn(Receiver<()>),
+        ContainmentFailure {
+            retain: bool,
+        },
         SpawnFailure,
     }
 
@@ -752,7 +835,15 @@ mod tests {
         fn launch(&self, _plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
             self.launches.fetch_add(1, Ordering::SeqCst);
             let behavior = *lock(&self.behavior);
-            match lock(&self.script).pop_front().unwrap_or(Step::Spawn) {
+            let step = lock(&self.script).pop_front().unwrap_or(Step::Spawn);
+            let step = match step {
+                Step::GatedSpawn(gate) => {
+                    let _ = gate.recv();
+                    Step::Spawn
+                }
+                step => step,
+            };
+            match step {
                 Step::Spawn => {
                     let (sender, receiver) = channel();
                     let process = Arc::new(FakeProcess::new(Some(sender), behavior));
@@ -780,6 +871,7 @@ mod tests {
                     }),
                 }),
                 Step::SpawnFailure => Err(LaunchError::Spawn(ErrorKind::NotFound)),
+                Step::GatedSpawn(_) => unreachable!("released above"),
             }
         }
     }
@@ -853,6 +945,14 @@ mod tests {
                 Instant::now() < deadline,
                 "timed out waiting for {what}: {snapshot:?}"
             );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -957,12 +1057,203 @@ mod tests {
         assert_eq!(h.launcher.launches(), 0);
     }
 
+    // ---- application shutdown ----------------------------------------------
+
     #[test]
-    fn shutdown_stops_the_live_session() {
+    fn shutdown_stops_the_live_session_and_refuses_later_starts() {
         let h = harness();
         h.runtime.start();
-        assert_eq!(h.runtime.shutdown().phase, Phase::Stopped);
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
         assert_eq!(h.launcher.running(), 0);
+        let after = h.runtime.snapshot();
+        assert_eq!(after.phase, Phase::Stopped);
+        assert!(after.shutting_down);
+
+        let refused = h.runtime.start();
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(refused.phase, Phase::Stopped);
+        assert_eq!(refused.session_id, Some(1));
+        assert!(refused.shutting_down);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn shutdown_without_a_session_is_released_and_fenced() {
+        let h = harness();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.runtime.start().phase, Phase::Idle);
+        assert_eq!(h.launcher.launches(), 0);
+    }
+
+    #[test]
+    fn start_racing_shutdown_cannot_bypass_the_fence() {
+        let h = Arc::new(harness());
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        // This start is admitted and blocks inside the launcher.
+        let admitted = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        let shutdown = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.shutdown())
+        };
+        wait_for(&h.runtime, "fence", |s| s.shutting_down);
+        release.send(()).unwrap();
+        let admitted = admitted.join().unwrap();
+        // The admitted start completed, and the shutdown ended its process.
+        assert_eq!(admitted.session_id, Some(1));
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        // Nothing launches afterwards.
+        h.runtime.start();
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn queued_start_cannot_launch_after_shutdown() {
+        let h = Arc::new(harness());
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        let first = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        let shutdown = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.shutdown())
+        };
+        wait_for(&h.runtime, "fence", |s| s.shutting_down);
+        // Queued behind the first start (and the shutdown) on the operation
+        // lock: whichever order it gets the lock in, it must not launch.
+        let queued = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        release.send(()).unwrap();
+        first.join().unwrap();
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        let queued = queued.join().unwrap();
+        assert!(queued.shutting_down);
+        assert!(!matches!(queued.phase, Phase::Starting | Phase::Running));
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(h.launcher.running(), 0);
+        assert!(!matches!(
+            h.runtime.snapshot().phase,
+            Phase::Starting | Phase::Running
+        ));
+    }
+
+    #[test]
+    fn snapshots_report_a_pending_operation_until_it_returns() {
+        let h = Arc::new(harness());
+        assert!(!h.runtime.snapshot().operation_pending);
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        let start = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start())
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        assert!(h.runtime.snapshot().operation_pending);
+        release.send(()).unwrap();
+        let started = start.join().unwrap();
+        assert!(!started.operation_pending, "its own result is settled");
+        assert!(!h.runtime.snapshot().operation_pending);
+        h.runtime.stop();
+        assert!(!h.runtime.snapshot().operation_pending);
+    }
+
+    #[test]
+    fn concurrent_starts_and_shutdown_leave_no_process() {
+        let h = Arc::new(harness());
+        let threads: Vec<_> = (0..12)
+            .map(|i| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    if i == 5 {
+                        h.runtime.shutdown();
+                    } else {
+                        h.runtime.start();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // A start admitted before the fence was ended by the shutdown, which
+        // runs after it; none launched after it.
+        assert!(h.launcher.launches() <= 1);
+        assert_eq!(h.launcher.running(), 0);
+        h.runtime.start();
+        assert!(h.launcher.launches() <= 1);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn ordinary_stop_keeps_restart_available() {
+        let h = harness();
+        h.runtime.start();
+        let stopped = h.runtime.stop();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert!(!stopped.shutting_down);
+        let restarted = h.runtime.start();
+        assert_eq!(restarted.phase, Phase::Starting);
+        assert_eq!(restarted.session_id, Some(2));
+        assert_eq!(h.launcher.launches(), 2);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn repeated_shutdown_is_idempotent() {
+        let h = harness();
+        h.runtime.start();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        let first = h.runtime.snapshot();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        let again = h.runtime.snapshot();
+        assert_eq!(again.phase, first.phase);
+        assert_eq!(again.session_id, first.session_id);
+        assert!(again.shutting_down);
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(
+            h.launcher.process(0).terminate_calls.load(Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn unconfirmed_shutdown_is_reported_and_later_confirmed() {
+        let h = harness();
+        lock(&h.launcher.behavior).ignore_terminate = true;
+        h.runtime.start();
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+        let pending = h.runtime.snapshot();
+        assert!(pending.cleanup_pending);
+        assert!(pending.shutting_down);
+        assert_eq!(
+            pending.error,
+            Some(RuntimeErrorCode::TerminationUnconfirmed)
+        );
+        assert_eq!(h.launcher.running(), 1);
+        // Still unconfirmed on retry, and nothing new launches.
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+        h.runtime.start();
+        assert_eq!(h.launcher.launches(), 1);
+
+        // The process ends; the retry confirms it.
+        h.launcher.process(0).exit(Some(0));
+        wait_for(&h.runtime, "confirmed end", |s| !s.cleanup_pending);
+        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        assert_eq!(h.launcher.launches(), 1);
     }
 
     // ---- launch failures ---------------------------------------------------
@@ -1254,7 +1545,9 @@ mod tests {
                 "noFrameWarning": false,
                 "cleanupPending": false,
                 "error": null,
-                "exitCode": null
+                "exitCode": null,
+                "shuttingDown": false,
+                "operationPending": false
             })
         );
         assert_eq!(
@@ -1345,5 +1638,14 @@ mod tests {
             assert_eq!(stopped.phase, Phase::Stopped);
             assert!(!stopped.cleanup_pending);
         }
+        // Application shutdown ends a running tracker with a confirmed end
+        // and admits no session afterwards.
+        runtime.start();
+        wait_for(&runtime, "native frames", |s| s.frames_accepted >= 1);
+        assert_eq!(runtime.shutdown(), ShutdownOutcome::Released);
+        let refused = runtime.start();
+        assert!(refused.shutting_down);
+        assert_eq!(refused.session_id, Some(3));
+        assert_eq!(refused.phase, Phase::Stopped);
     }
 }

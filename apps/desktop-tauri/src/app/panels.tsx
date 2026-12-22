@@ -292,7 +292,13 @@ function NativeSessionPanel() {
       <dl className="data-list">
         <div>
           <dt>{t("active")}</dt>
-          <dd>{engaged ? t("nativeFaceOnly") : t("none")}</dd>
+          <dd>
+            {nativeStatus.uncertain
+              ? t("nativeChecking")
+              : engaged
+                ? t("nativeFaceOnly")
+                : t("none")}
+          </dd>
         </div>
         <div>
           <dt>{t("input")}</dt>

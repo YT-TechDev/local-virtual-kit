@@ -138,6 +138,8 @@ export function containmentKey(containment: NativeContainment) {
 export function nativeStatusKey(status: NativeSessionStatus) {
   if (status.busy === "start") return NATIVE_PHASE_KEYS.starting;
   if (status.busy === "stop") return NATIVE_PHASE_KEYS.stopping;
+  // Never shown as stopped or not started while that is not known.
+  if (status.uncertain) return "nativeChecking";
   return NATIVE_PHASE_KEYS[status.phase];
 }
 
@@ -152,16 +154,20 @@ export function nativeFramesKey(status: NativeSessionStatus) {
 export type NativeIssueKey =
   | ErrorMessageKey
   | (typeof NATIVE_ERROR_KEYS)[NativeErrorCode]
+  | "nativeUncertain"
   | "nativeCleanupPending"
+  | "nativeShuttingDown"
   | "nativeNoFrame";
 
 /** The most important problem to show, if any. */
 export function nativeIssueKey(
   status: NativeSessionStatus,
 ): NativeIssueKey | null {
+  if (status.uncertain && status.ipcError) return "nativeUncertain";
   if (status.ipcError) return errorMessageKey(status.ipcError);
   if (status.error) return nativeErrorKey(status.error);
   if (status.cleanupPending) return "nativeCleanupPending";
+  if (status.shuttingDown) return "nativeShuttingDown";
   if (status.noFrameWarning) return "nativeNoFrame";
   return null;
 }

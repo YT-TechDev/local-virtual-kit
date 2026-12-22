@@ -67,6 +67,13 @@ export interface NativeRuntimeSnapshot {
   readonly cleanupPending: boolean;
   readonly error: NativeErrorCode | null;
   readonly exitCode: number | null;
+  /** Application shutdown has begun: no session is admitted any more. */
+  readonly shuttingDown: boolean;
+  /**
+   * A start, stop or shutdown is in progress in the backend, so this
+   * snapshot may not yet show its effect.
+   */
+  readonly operationPending: boolean;
 }
 
 export type NativeRuntimeIpcErrorCode = "ipcFailed" | "invalidResponse";
@@ -127,6 +134,8 @@ export function parseNativeRuntimeSnapshot(
     cleanupPending,
     error,
     exitCode,
+    shuttingDown,
+    operationPending,
   } = value;
   if (
     !isOneOf(NATIVE_PHASES, phase) ||
@@ -138,7 +147,9 @@ export function parseNativeRuntimeSnapshot(
     typeof noFrameWarning !== "boolean" ||
     typeof cleanupPending !== "boolean" ||
     !(error === null || isOneOf(NATIVE_ERROR_CODES, error)) ||
-    !(exitCode === null || Number.isSafeInteger(exitCode))
+    !(exitCode === null || Number.isSafeInteger(exitCode)) ||
+    typeof shuttingDown !== "boolean" ||
+    typeof operationPending !== "boolean"
   ) {
     return null;
   }
@@ -160,6 +171,8 @@ export function parseNativeRuntimeSnapshot(
     cleanupPending,
     error,
     exitCode: exitCode as number | null,
+    shuttingDown,
+    operationPending,
   };
 }
 

@@ -103,6 +103,7 @@ export const ja: Record<TranslationKey, string> = {
   nativeStop: "Native Core 停止",
   nativeIdle: "未起動",
   nativeStarting: "起動中…",
+  nativeChecking: "確認中…",
   nativeRunning: "実行中",
   nativeStopping: "停止中…",
   nativeStopped: "停止済み",
@@ -119,6 +120,10 @@ export const ja: Record<TranslationKey, string> = {
   nativeRejected: "破棄した行",
   nativeNoFrame:
     "Native Core は起動しましたが、有効な MotionFrame をまだ受信していません。",
+  nativeUncertain:
+    "Native Core が実行中かどうかを確認できません。確認を続けています。セッションがある場合は停止で終了できます。",
+  nativeShuttingDown:
+    "LVK Studio を終了中のため、Native Core の新しいセッションは開始できません。",
   nativeCleanupPending:
     "以前の Native Core プロセスの終了を確認できていません。新しいセッションを開始する前に、もう一度停止してください。",
   nativeExitCode: "終了コード",
@@ -183,6 +188,10 @@ export const ja: Record<TranslationKey, string> = {
     "最新の設定を保存できませんでした。LVK Studio を開いたままにして再試行するか、保存せずに閉じてください。",
   keepOpen: "開いたままにする",
   closeWithoutSaving: "保存せずに閉じる",
+  nativeCleanupTitle: "Native Core が停止していません",
+  nativeCleanupBody:
+    "Native Core の停止を確認できなかったため、ウィンドウを開いたままにしています。もう一度試すか、LVK Studio を開いたままにしてください。",
+  tryAgain: "再試行",
 
   // Appearance
   theme: "テーマ",

@@ -90,6 +90,33 @@ describe("native runtime status", () => {
       ),
     ).toBe("errorIpcFailed");
     expect(nativeTone(nativeStatus({ error: "startupExit" }))).toBe("warning");
+    expect(nativeIssueKey(nativeStatus({ shuttingDown: true }))).toBe(
+      "nativeShuttingDown",
+    );
+  });
+
+  it("never presents an uncertain state as stopped or not started", () => {
+    for (const phase of ["idle", "stopped", "running"] as const) {
+      expect(nativeStatusKey(nativeStatus({ phase, uncertain: true }))).toBe(
+        "nativeChecking",
+      );
+    }
+    // A pending start or stop is still shown as such.
+    expect(
+      nativeStatusKey(nativeStatus({ busy: "stop", uncertain: true })),
+    ).toBe("nativeStopping");
+    // Before the first answer there is nothing to warn about yet.
+    expect(nativeIssueKey(nativeStatus({ uncertain: true }))).toBeNull();
+    expect(
+      nativeIssueKey(nativeStatus({ uncertain: true, ipcError: "ipcFailed" })),
+    ).toBe("nativeUncertain");
+    expect(
+      nativeTone(
+        nativeStatus({ uncertain: true, ipcError: "invalidResponse" }),
+      ),
+    ).toBe("warning");
+    expect(en.nativeChecking).toBeTruthy();
+    expect(en.nativeUncertain).toBeTruthy();
   });
 });
 

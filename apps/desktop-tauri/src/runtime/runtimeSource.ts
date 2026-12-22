@@ -31,6 +31,27 @@ export function canChangeSource(
   return !simulation.running && !isNativeEngaged(native);
 }
 
+/**
+ * The source the Studio shows and controls. An engaged Native Core session,
+ * including one whose state is uncertain or one found after the webview was
+ * reloaded, always shows as Native Core: its Stop stays reachable and the
+ * simulation cannot be started over it.
+ */
+export function effectiveRuntimeSource(
+  selected: RuntimeSource,
+  native: NativeSessionStatus,
+): RuntimeSource {
+  return native.available && isNativeEngaged(native) ? "nativeDummy" : selected;
+}
+
+/** The simulation starts only while no Native Core session may exist. */
+export function canStartSimulation(
+  simulation: SimulationState,
+  native: NativeSessionStatus,
+): boolean {
+  return !simulation.running && !isNativeEngaged(native);
+}
+
 /** Returns the next source, or the current one when a change is not allowed. */
 export function selectRuntimeSource(
   current: RuntimeSource,

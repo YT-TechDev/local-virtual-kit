@@ -19,4 +19,4 @@ mod supervisor;
 #[cfg(windows)]
 mod windows_job;
 
-pub use supervisor::NativeRuntime;
+pub use supervisor::{NativeRuntime, ShutdownOutcome};

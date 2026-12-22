@@ -58,6 +58,8 @@ const SNAPSHOT = {
   cleanupPending: false,
   error: null,
   exitCode: null,
+  shuttingDown: false,
+  operationPending: false,
 } as const;
 
 describe("shared native v1 vectors", () => {
@@ -157,6 +159,8 @@ describe("runtime snapshot validation", () => {
     ["negative counter", { framesAccepted: -1 }],
     ["fractional session id", { sessionId: 1.5 }],
     ["string flag", { cleanupPending: "false" }],
+    ["missing shutdown flag", { shuttingDown: undefined }],
+    ["string pending flag", { operationPending: "true" }],
     ["fractional exit code", { exitCode: 0.5 }],
     ["non-native frame", { frame: { ...NATIVE_FRAME, source: "dummy" } }],
     ["v2 frame", { frame: { ...NATIVE_FRAME, schemaVersion: 2 } }],

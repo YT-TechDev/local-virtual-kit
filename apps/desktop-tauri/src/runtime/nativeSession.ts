@@ -17,10 +17,19 @@ import {
  * - Start and stop are single-flight; polling pauses while one is pending.
  * - Polling is single-flight: the next snapshot is requested only after the
  *   previous one has settled, at a bounded interval, and only while a session
- *   is starting, running or stopping (or an earlier end is unconfirmed).
+ *   is starting, running or stopping, an earlier end is unconfirmed, or the
+ *   backend state is uncertain.
  * - Every start, stop or poll result is fenced: results requested before the
  *   latest start/stop began or ended are discarded, and a snapshot of an
  *   older session never replaces a newer one.
+ * - A failed, missing or malformed start/stop result proves nothing: the
+ *   request may have taken effect. The state is then uncertain until an
+ *   authoritative snapshot arrives: one requested after the operation ended
+ *   here, taken while no start/stop was in progress in the backend, and not
+ *   fenced out. The same holds from creation until the first snapshot, so a
+ *   reloaded webview never assumes that no session exists. While uncertain,
+ *   Start is refused, Stop stays available, and polling retries (bounded)
+ *   however often it fails.
  */
 
 export type NativeBusy = "start" | "stop" | null;
@@ -39,6 +48,14 @@ export interface NativeSessionStatus {
   readonly error: NativeErrorCode | null;
   readonly exitCode: number | null;
   readonly ipcError: NativeRuntimeIpcErrorCode | null;
+  /**
+   * The backend state is not known: nothing authoritative has been received
+   * since creation, or since a start/stop whose result was lost or invalid.
+   * A Native Core process may or may not exist.
+   */
+  readonly uncertain: boolean;
+  /** Studio is closing: Native Core admits no session any more. */
+  readonly shuttingDown: boolean;
 }
 
 export interface NativeCounters {
@@ -65,26 +82,36 @@ const ACTIVE_PHASES: ReadonlySet<NativePhase> = new Set([
   "stopping",
 ]);
 
-/** A session is starting, running, stopping or not yet confirmed ended. */
+/**
+ * A session is starting, running, stopping, not yet confirmed ended, or may
+ * exist (uncertain). Nothing else may take over while this holds.
+ */
 export function isNativeEngaged(status: NativeSessionStatus): boolean {
   return (
     status.busy !== null ||
     ACTIVE_PHASES.has(status.phase) ||
-    status.cleanupPending
+    status.cleanupPending ||
+    status.uncertain
   );
 }
 
-/** Whether Stop applies: a live session or an unconfirmed earlier end. */
+/**
+ * Whether Stop applies: a live session, an unconfirmed earlier end, or an
+ * uncertain state (Stop ends a session if one exists and changes nothing
+ * otherwise).
+ */
 export function canStopNative(status: NativeSessionStatus): boolean {
   return (
     status.available &&
     status.busy === null &&
-    (ACTIVE_PHASES.has(status.phase) || status.cleanupPending)
+    (ACTIVE_PHASES.has(status.phase) ||
+      status.cleanupPending ||
+      status.uncertain)
   );
 }
 
 export function canStartNative(status: NativeSessionStatus): boolean {
-  return status.available && !isNativeEngaged(status);
+  return status.available && !status.shuttingDown && !isNativeEngaged(status);
 }
 
 const INITIAL_COUNTERS: NativeCounters = Object.freeze({
@@ -105,6 +132,9 @@ function initialStatus(available: boolean): NativeSessionStatus {
     error: null,
     exitCode: null,
     ipcError: null,
+    // In the desktop app a session may already exist (a reloaded webview).
+    uncertain: available,
+    shuttingDown: false,
   });
 }
 
@@ -154,7 +184,7 @@ export function createNativeSession(
   let attached = 0;
   let timer: unknown = null;
   let pollInFlight = false;
-  // One poll regardless of phase, to learn the backend state.
+  // Poll regardless of phase until a snapshot is applied (after attach).
   let resync = false;
 
   const setStatus = (patch: Partial<NativeSessionStatus>) => {
@@ -170,12 +200,17 @@ export function createNativeSession(
     counterListeners.forEach((listener) => listener());
   };
 
-  const apply = (snapshot: NativeRuntimeSnapshot) => {
+  /**
+   * Applies a snapshot unless it belongs to an older session. `settles` says
+   * whether it is authoritative for an uncertain state.
+   */
+  const apply = (snapshot: NativeRuntimeSnapshot, settles: boolean) => {
     const id = snapshot.sessionId;
     if (newestSessionId !== null && (id === null || id < newestSessionId)) {
       return;
     }
     newestSessionId = id;
+    resync = false;
     sample =
       snapshot.frame && id !== null && snapshot.frameAgeMs !== null
         ? {
@@ -195,6 +230,8 @@ export function createNativeSession(
       error: snapshot.error,
       exitCode: snapshot.exitCode,
       ipcError: null,
+      uncertain: status.uncertain && !settles,
+      shuttingDown: snapshot.shuttingDown,
     });
     setCounters({
       framesAccepted: snapshot.framesAccepted,
@@ -221,7 +258,10 @@ export function createNativeSession(
     client !== null &&
     attached > 0 &&
     status.busy === null &&
-    (resync || ACTIVE_PHASES.has(status.phase) || status.cleanupPending);
+    (resync ||
+      status.uncertain ||
+      ACTIVE_PHASES.has(status.phase) ||
+      status.cleanupPending);
 
   const schedule = (delay: number) => {
     if (timer !== null || pollInFlight || !shouldPoll()) return;
@@ -234,12 +274,13 @@ export function createNativeSession(
   const poll = async () => {
     if (!client || pollInFlight || !shouldPoll()) return;
     pollInFlight = true;
-    resync = false;
     const requested = epoch;
     let delay = NATIVE_POLL_INTERVAL_MS;
     try {
       const snapshot = await client.snapshot();
-      if (requested === epoch) apply(snapshot);
+      // While a start/stop is in progress in the backend the snapshot may
+      // predate its effect: shown, but not authoritative.
+      if (requested === epoch) apply(snapshot, !snapshot.operationPending);
     } catch (error) {
       if (requested === epoch) {
         failIpc(error);
@@ -264,11 +305,13 @@ export function createNativeSession(
         ? client.start()
         : client.stop());
       epoch++;
-      apply(snapshot);
+      apply(snapshot, true);
     } catch (error) {
       epoch++;
       failIpc(error);
-      resync = true;
+      // The request may have taken effect: neither started nor stopped is
+      // assumed until an authoritative snapshot says which.
+      setStatus({ uncertain: true });
     }
     setStatus({ busy: null });
     schedule(NATIVE_POLL_INTERVAL_MS);

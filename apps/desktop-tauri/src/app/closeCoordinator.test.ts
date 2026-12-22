@@ -15,6 +15,7 @@ import {
   createCloseCoordinator,
   createCloseResponder,
   LIFECYCLE_COMMANDS,
+  NATIVE_CLEANUP_UNCONFIRMED,
   type CloseResponse,
 } from "./closeCoordinator";
 
@@ -44,8 +45,9 @@ function deferred<T>(): Deferred<T> {
  * writes stay pending until the test settles them. Every save and every
  * response to the backend is recorded in one ordered log.
  */
-function shutdownHarness(respondFails = false) {
+function shutdownHarness(respondFails = false, closeErrors: unknown[] = []) {
   const log: string[] = [];
+  let cleanupReports = 0;
   const writes: Deferred<Settings>[] = [];
   const resets: Deferred<Settings>[] = [];
   const states: PersistenceState[] = [];
@@ -79,8 +81,14 @@ function shutdownHarness(respondFails = false) {
     respond: async (response: CloseResponse) => {
       log.push(`respond:${response}`);
       if (respondFails) throw new Error("backend unreachable");
+      if (response === "close" && closeErrors.length > 0) {
+        throw closeErrors.shift();
+      }
     },
     onSaveFailed: (code) => failures.push(code),
+    onCleanupUnconfirmed: () => {
+      cleanupReports += 1;
+    },
   });
   const lastState = () => states[states.length - 1];
   return {
@@ -91,8 +99,11 @@ function shutdownHarness(respondFails = false) {
     controller,
     coordinator,
     lastState,
+    cleanupReports: () => cleanupReports,
   };
 }
+
+const unconfirmed = { code: NATIVE_CLEANUP_UNCONFIRMED, detail: "test" };
 
 /** Lets queued promise callbacks run without advancing the debounce timer. */
 const settle = () => vi.advanceTimersByTimeAsync(0);
@@ -299,8 +310,97 @@ describe("close coordination", () => {
   it("decisions are ignored unless a failed save is waiting for one", async () => {
     const h = shutdownHarness();
     await h.coordinator.closeWithoutSaving();
+    await h.coordinator.retryClose();
     await h.coordinator.keepOpen();
     expect(h.log).toEqual([]);
+  });
+});
+
+describe("close with unconfirmed Native Core cleanup", () => {
+  it("is never treated as closed; the user can try again until it is confirmed", async () => {
+    const h = shutdownHarness(false, [unconfirmed, unconfirmed]);
+    await h.coordinator.request();
+    expect(h.cleanupReports()).toBe(1);
+    expect(h.coordinator.awaitingCleanupDecision()).toBe(true);
+    expect(h.log).toEqual(["respond:acknowledge", "respond:close"]);
+
+    // Close requests while the user decides start nothing new.
+    await h.coordinator.request();
+    await h.coordinator.closeWithoutSaving();
+    expect(h.log).toEqual(["respond:acknowledge", "respond:close"]);
+
+    await h.coordinator.retryClose();
+    expect(h.cleanupReports()).toBe(2);
+    expect(h.coordinator.awaitingCleanupDecision()).toBe(true);
+    await h.coordinator.retryClose();
+    expect(h.cleanupReports()).toBe(2);
+    expect(h.coordinator.awaitingCleanupDecision()).toBe(false);
+    expect(h.log).toEqual([
+      "respond:acknowledge",
+      "respond:close",
+      "respond:close",
+      "respond:close",
+    ]);
+    // Closed now: later decisions do nothing.
+    await h.coordinator.retryClose();
+    await h.coordinator.keepOpen();
+    expect(h.log).toHaveLength(4);
+  });
+
+  it("keeping the app open cancels the pending close; a later close starts over", async () => {
+    const h = shutdownHarness(false, [unconfirmed]);
+    h.controller.schedule(withTheme("light"));
+    const first = h.coordinator.request();
+    await settle();
+    h.writes[0].resolve(withTheme("light"));
+    await first;
+    expect(h.cleanupReports()).toBe(1);
+    await h.coordinator.keepOpen();
+    expect(h.coordinator.awaitingCleanupDecision()).toBe(false);
+    expect(h.log).toEqual([
+      "respond:acknowledge",
+      "save:light",
+      "respond:close",
+      "respond:cancel",
+    ]);
+    expect(h.lastState()).toEqual({ kind: "saved" });
+
+    await h.coordinator.request();
+    expect(h.log.slice(4)).toEqual(["respond:acknowledge", "respond:close"]);
+  });
+
+  it("can follow closing without saving after a failed save", async () => {
+    const h = shutdownHarness(false, [unconfirmed]);
+    h.controller.schedule(withTheme("light"));
+    const closing = h.coordinator.request();
+    await settle();
+    h.writes[0].reject(new SettingsError("writeFailed", "disk full"));
+    await closing;
+    await h.coordinator.closeWithoutSaving();
+    expect(h.failures).toEqual(["writeFailed"]);
+    expect(h.cleanupReports()).toBe(1);
+    // Retrying does not write the unsaved settings again.
+    await h.coordinator.retryClose();
+    expect(h.log).toEqual([
+      "respond:acknowledge",
+      "save:light",
+      "respond:close",
+      "respond:close",
+    ]);
+  });
+
+  it("other close failures still start over on the next request", async () => {
+    const h = shutdownHarness(false, [new Error("ipc")]);
+    await h.coordinator.request();
+    expect(h.cleanupReports()).toBe(0);
+    await h.coordinator.retryClose();
+    await h.coordinator.request();
+    expect(h.log).toEqual([
+      "respond:acknowledge",
+      "respond:close",
+      "respond:acknowledge",
+      "respond:close",
+    ]);
   });
 });
 
