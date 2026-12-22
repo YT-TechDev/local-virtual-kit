@@ -168,8 +168,10 @@ export const ja: Record<TranslationKey, string> = {
     "LVK_MEDIAPIPE_MODEL_ASSET_PATH が、ローカルドライブ上の使用可能なファイルを指していません。何も起動していません。",
   nativeErrorHelperUnavailable:
     "このリポジトリの MediaPipe ヘルパースクリプトが見つからないか、そのパスを使用できません。何も起動していません。",
+  nativeErrorMediapipeUnverified:
+    "設定された Python が、LVK で検証済みの MediaPipe（0.10.21）を含む仮想環境ではないか、PYTHONPATH または PYTHONHOME が設定されています。LVK Studio の README に従って環境を準備してください。何も起動していません。",
   nativeErrorCameraStartupExit:
-    "Native Core が有効な MotionFrame を送信する前に終了しました。OpenCV 対応でビルドされているか、Python に MediaPipe があるか、モデルファイルが有効か、他のアプリがカメラを使用していないかを確認してください。",
+    "Native Core が有効な MotionFrame を送信する前に終了しました。OpenCV 対応でビルドされているか、指定の Python パッケージと Visual C++ 再頒布可能パッケージがすべてインストールされているか、モデルファイルが有効か、他のアプリがカメラを使用していないかを確認してください。",
   nativeErrorContainmentFailed:
     "プロセスの封じ込めを設定できなかったため、Native Core を起動しませんでした。",
   nativeErrorSpawnFailed: "OS が Native Core を起動できませんでした。",
@@ -256,7 +258,7 @@ export const ja: Record<TranslationKey, string> = {
   runtimeBrowser: "ブラウザプレビュー",
   privacy: "プライバシー",
   privacyDesc:
-    "LVK が Web カメラを開くのは「Native Core（カメラ・実験的）」のセッション中だけです。顔トラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。このセッションでは、ご自身でインストールした MediaPipe パッケージも動作します。MediaPipe のバージョンによっては独自の利用統計を Google に送信することがあり、LVK はこれを制御しません。",
+    "LVK が Web カメラを開くのは「Native Core（カメラ・実験的）」のセッション中だけです。顔トラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。MediaPipe は Google の別パッケージで、利用統計の送信機能を含むバージョンがあります。そのため LVK は、通信コードが見つからなかった検証済みの 1 つのバージョンだけを起動し、それ以外は拒否します。LVK は通信の監視は行いません。",
 
   // Persistence status
   saved: "この端末に保存済み",

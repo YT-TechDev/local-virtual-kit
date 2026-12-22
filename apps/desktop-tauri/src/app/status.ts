@@ -131,6 +131,7 @@ const NATIVE_ERROR_KEYS = {
   modelNotConfigured: "nativeErrorModelNotConfigured",
   modelInvalid: "nativeErrorModelInvalid",
   helperUnavailable: "nativeErrorHelperUnavailable",
+  mediapipeUnverified: "nativeErrorMediapipeUnverified",
   containmentFailed: "nativeErrorContainmentFailed",
   spawnFailed: "nativeErrorSpawnFailed",
   startupExit: "nativeErrorStartupExit",

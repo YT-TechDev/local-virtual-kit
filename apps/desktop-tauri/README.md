@@ -80,19 +80,53 @@ Both Native Core sources use the development build in this repository. The app w
 Windows only. Nothing is downloaded or installed by the app; all of this must exist locally first:
 
 1. **Native Core built with OpenCV**, with its runtime DLLs next to `lvk-tracker-core.exe` (including `lvk-fnv1a32.dll`, which the build puts there). See the Windows runtime DLL adjacency contract in [`docs/LOCAL_RUNTIME_CHECKLIST.md`](../../docs/LOCAL_RUNTIME_CHECKLIST.md). A build without OpenCV can run the dummy source only.
-2. **Python with MediaPipe**, usually a virtual environment, and a **Face Landmarker model** (`.task`).
+2. **A virtual environment of its own with the pinned packages** (Windows x64, CPython 3.11), the Microsoft Visual C++ Redistributable (x64), and a **Face Landmarker model** (`.task`). Other MediaPipe versions are refused, see [MediaPipe version](#mediapipe-version). From the repository root, with any local Python 3.11:
+
+   ```powershell
+   python -m venv <new-folder>
+   <new-folder>\Scripts\python.exe -m pip install --require-hashes --only-binary :all: -r apps\desktop-tauri\mediapipe\requirements-windows-py311.txt
+   ```
+
+   This setup step downloads from PyPI; the app itself never does.
+
 3. Two environment variables, set before LVK Studio starts:
 
-   | Variable                         | Value                                   |
-   | -------------------------------- | --------------------------------------- |
-   | `LVK_MEDIAPIPE_SMOKE_PYTHON`     | absolute path of the local `python.exe` |
-   | `LVK_MEDIAPIPE_MODEL_ASSET_PATH` | absolute path of the local model file   |
+   | Variable                         | Value                                              |
+   | -------------------------------- | -------------------------------------------------- |
+   | `LVK_MEDIAPIPE_SMOKE_PYTHON`     | absolute path of `<new-folder>\Scripts\python.exe` |
+   | `LVK_MEDIAPIPE_MODEL_ASSET_PATH` | absolute path of the local model file              |
+
+   `PYTHONPATH` and `PYTHONHOME` must not be set: they could make Python load other packages.
 
 4. Windows camera permission for desktop apps, and no other app using the camera.
 
-Rust checks both files and the repository's helper script before it starts anything: absolute path on a local drive (no network share, also not behind a link or a mapped drive), existing file, an `.exe` as Python, no quotes or control characters, and only characters of the system's ANSI code page, because Native Core receives its arguments in it. A failed check refuses the start with a message that names the variable but never its value. Passing it only means that the files exist: whether Python, MediaPipe, the model, and the camera work shows when frames arrive.
+Rust checks both files and the repository's helper script before it starts anything: absolute path on a local drive (no network share, also not behind a link or a mapped drive), existing file, an `.exe` as Python, no quotes or control characters, and only characters of the system's ANSI code page, because Native Core receives its arguments in it. A failed check refuses the start with a message that names the variable but never its value. Last, it checks the MediaPipe package. Passing all of this is no proof of function: whether Python, MediaPipe, the model, and the camera work shows when frames arrive.
 
 Everything else is fixed: camera index 0, 640x480, nominal 60 FPS. The webview can name only the route (`dummy` or `camera`), never a path, argument, or environment value.
+
+### MediaPipe version
+
+LVK is local-only, but published MediaPipe versions differ in this respect. Before every camera start, Rust therefore requires the verified build, `mediapipe` 0.10.21 for CPython 3.11: an isolated virtual environment (no system packages) with exactly this version, and with exactly the native files of its PyPI wheel, compared by size and SHA-256. Anything else is refused before a process starts.
+
+What the choice rests on (December 2026):
+
+| `mediapipe`        | Windows wheel: networking libraries linked by its native files | Unmodified helper on Linux without network, 45 s of frames and a normal stop |
+| ------------------ | -------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 0.10.21            | none                                                           | no socket was ever created                                                   |
+| 0.10.30 to 0.10.33 | none                                                           | 0.10.33: no socket was ever created                                          |
+| 0.10.35            | WinINet, with an uploader for `play.googleapis.com/log`        | tried to resolve a host name when the session ended                          |
+| 1.0.0 to 1.5.0     | WinINet, same uploader                                         | not run                                                                      |
+
+The tracking results of 0.10.21 and 0.10.35 for the same frames were equal. Other packages of the environment could use a network (`jaxlib`, OpenCV's FFmpeg plugin, Python's own `socket` module), but the helper does not import `jaxlib`, opens no video through OpenCV, and created no socket in that run.
+
+Limits of this safeguard:
+
+- It checks files, not traffic. LVK neither observes nor blocks network traffic. Real Windows behavior has to be confirmed there with a network trace.
+- It checks only the MediaPipe package. The other packages are pinned by the requirements file, not checked at start.
+- It covers this app only. The Electron app and its development routes accept any MediaPipe version.
+- 0.10.21 is from February 2025 and requires `protobuf` 4.x, which has no fix for CVE-2026-0994 (denial of service in `json_format.ParseDict`). Neither the helper nor the MediaPipe package uses that function.
+
+To move to another version, repeat both checks above, then change the constant in `src-tauri/src/native_runtime/mediapipe_package.rs` and the requirements file together.
 
 ### What the UI tells apart
 
@@ -127,7 +161,7 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 - LVK Studio has no microphone, network, telemetry, remote asset, or runtime download code. The webview has no camera access; only Native Core opens the webcam, and only during a Native Core (Camera, experimental) session.
 - Camera images stay in Native Core and its local helper. They are not saved or uploaded, and neither they nor landmarks, raw helper output, or local paths reach the webview.
-- **MediaPipe is third-party software that you install yourself, and some versions contain Google's usage statistics uploader.** The published Windows wheel of `mediapipe` 0.10.35 includes a client for `play.googleapis.com/log`; the 0.10.21 wheel does not (static inspection of both files; traffic was not measured, and no documented off switch was found). LVK does not control this. To rule it out, block outbound traffic of that Python at the firewall or use a version without the uploader.
+- MediaPipe is third-party software from Google, and some versions contain an uploader for usage statistics. The app starts only one verified version without it, see [MediaPipe version](#mediapipe-version).
 - Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), and the three native runtime commands; no core or plugin permissions. `withGlobalTauri` is off.
 - The production CSP allows only bundled assets and Tauri IPC (`connect-src ipc: http://ipc.localhost`); it is enforced on `tauri:build` binaries. `devCsp` keeps the development allowances (inline styles, the Vite HMR socket) separate, but on desktop `tauri:dev` loads the Vite page directly, so check CSP behavior with a built binary.
 - Navigation is limited to the bundled app origin (plus the Vite dev URL in development builds); new windows are denied.

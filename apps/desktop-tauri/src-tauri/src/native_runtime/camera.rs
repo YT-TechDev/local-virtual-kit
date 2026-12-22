@@ -12,11 +12,16 @@
 //! contains no quote, and (Windows) survives the ANSI conversion unchanged;
 //! best-fit conversion could otherwise turn another character into a quote.
 //!
+//! Last, the Python environment must contain the verified MediaPipe build
+//! (`mediapipe_package.rs`), so that a version that LVK has not checked for
+//! network code never starts.
+//!
 //! Failures are fixed codes: no path, variable value or operating system
-//! message leaves this module. Passing these checks says only that the files
-//! exist. It is no evidence that Python, MediaPipe, the model or a camera
-//! works; Native Core reports that by producing frames or by exiting.
+//! message leaves this module. Passing these checks is no evidence that
+//! Python, MediaPipe, the model or a camera works; Native Core reports that
+//! by producing frames or by exiting.
 
+use super::mediapipe_package::{PackageCheck, REDIRECTING_ENV};
 use super::supervisor::RuntimeErrorCode;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -51,6 +56,7 @@ pub type EnvReader<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 pub fn resolve_camera_files(
     repo_root: &Path,
     env: EnvReader<'_>,
+    has_verified_mediapipe: PackageCheck<'_>,
 ) -> Result<CameraFiles, RuntimeErrorCode> {
     let python = configured(env(PYTHON_ENV))
         .ok_or(RuntimeErrorCode::PythonNotConfigured)?
@@ -66,6 +72,13 @@ pub fn resolve_camera_files(
         .to_str()
         .and_then(local_file)
         .ok_or(RuntimeErrorCode::HelperUnavailable)?;
+    // Python ignores these variables when they are empty.
+    let redirected = REDIRECTING_ENV
+        .iter()
+        .any(|name| env(name).is_some_and(|value| !value.is_empty()));
+    if redirected || !has_verified_mediapipe(&python) {
+        return Err(RuntimeErrorCode::MediapipeUnverified);
+    }
     Ok(CameraFiles {
         python,
         helper_script,
@@ -246,8 +259,15 @@ pub mod test_files {
             move |name| match name {
                 PYTHON_ENV => Some(python.clone().into_os_string()),
                 MODEL_ENV => Some(model.clone().into_os_string()),
+                name if REDIRECTING_ENV.contains(&name) => None,
                 other => panic!("unexpected variable {other}"),
             }
+        }
+
+        /// A package check for tests of everything else: the synthetic
+        /// Python has no environment that could be checked.
+        pub fn verified(_python: &Path) -> bool {
+            true
         }
     }
 
@@ -271,11 +291,13 @@ mod tests {
         python: Option<OsString>,
         model: Option<OsString>,
     ) -> Result<CameraFiles, RuntimeErrorCode> {
-        resolve_camera_files(&fixture.root, &|name| match name {
+        let env = |name: &str| match name {
             PYTHON_ENV => python.clone(),
             MODEL_ENV => model.clone(),
+            name if REDIRECTING_ENV.contains(&name) => None,
             other => panic!("unexpected variable {other}"),
-        })
+        };
+        resolve_camera_files(&fixture.root, &env, &Fixture::verified)
     }
 
     fn refusal(result: Result<CameraFiles, RuntimeErrorCode>) -> RuntimeErrorCode {
@@ -288,7 +310,7 @@ mod tests {
     #[test]
     fn configured_files_are_used_unchanged() {
         let fixture = Fixture::new("accepted");
-        let files = resolve_camera_files(&fixture.root, &fixture.env())
+        let files = resolve_camera_files(&fixture.root, &fixture.env(), &Fixture::verified)
             .unwrap_or_else(|code| panic!("{code:?}"));
         assert_eq!(files.python, fixture.python);
         assert_eq!(files.model, fixture.model);
@@ -363,15 +385,60 @@ mod tests {
         let fixture = Fixture::new("helper");
         fs::remove_file(fixture.helper_script()).unwrap();
         assert_eq!(
-            refusal(resolve_camera_files(&fixture.root, &fixture.env())),
+            refusal(resolve_camera_files(
+                &fixture.root,
+                &fixture.env(),
+                &Fixture::verified
+            )),
             RuntimeErrorCode::HelperUnavailable
         );
         // A directory of that name is not a script.
         fs::create_dir(fixture.helper_script()).unwrap();
         assert_eq!(
-            refusal(resolve_camera_files(&fixture.root, &fixture.env())),
+            refusal(resolve_camera_files(
+                &fixture.root,
+                &fixture.env(),
+                &Fixture::verified
+            )),
             RuntimeErrorCode::HelperUnavailable
         );
+    }
+
+    #[test]
+    fn an_unverified_mediapipe_is_refused() {
+        let fixture = Fixture::new("unverified");
+        let check = |python: &Path| {
+            assert_eq!(python, fixture.python);
+            false
+        };
+        assert_eq!(
+            refusal(resolve_camera_files(&fixture.root, &fixture.env(), &check)),
+            RuntimeErrorCode::MediapipeUnverified
+        );
+    }
+
+    #[test]
+    fn variables_that_redirect_python_imports_are_refused() {
+        let fixture = Fixture::new("redirected");
+        for redirecting in REDIRECTING_ENV {
+            let resolve = |value: &str| {
+                let configured = fixture.env();
+                let env = |name: &str| {
+                    if name == redirecting {
+                        Some(OsString::from(value))
+                    } else {
+                        configured(name)
+                    }
+                };
+                resolve_camera_files(&fixture.root, &env, &Fixture::verified)
+            };
+            assert_eq!(
+                refusal(resolve("elsewhere")),
+                RuntimeErrorCode::MediapipeUnverified,
+                "{redirecting}"
+            );
+            assert!(resolve("").is_ok(), "{redirecting}");
+        }
     }
 
     #[test]

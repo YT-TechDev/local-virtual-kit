@@ -22,6 +22,7 @@ pub mod commands;
 mod executable;
 mod frame;
 mod framer;
+mod mediapipe_package;
 mod process;
 mod route;
 mod supervisor;

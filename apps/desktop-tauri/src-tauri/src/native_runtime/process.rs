@@ -18,6 +18,7 @@
 
 use super::camera::{resolve_camera_files, CameraFiles, EnvReader};
 use super::executable::ResolvedTracker;
+use super::mediapipe_package::PackageCheck;
 use super::route::NativeRoute;
 use super::supervisor::RuntimeErrorCode;
 use serde::Serialize;
@@ -85,11 +86,14 @@ impl LaunchPlan {
         route: NativeRoute,
         tracker: &ResolvedTracker,
         env: EnvReader<'_>,
+        has_verified_mediapipe: PackageCheck<'_>,
     ) -> Result<Self, RuntimeErrorCode> {
         match route {
             NativeRoute::Dummy => Ok(Self::native_dummy(tracker)),
-            NativeRoute::Camera => resolve_camera_files(&tracker.repo_root, env)
-                .map(|files| Self::native_camera(tracker, &files)),
+            NativeRoute::Camera => {
+                resolve_camera_files(&tracker.repo_root, env, has_verified_mediapipe)
+                    .map(|files| Self::native_camera(tracker, &files))
+            }
         }
     }
 
@@ -213,7 +217,13 @@ mod tests {
     fn the_camera_plan_has_exactly_the_approved_arguments() {
         let fixture = Fixture::new("plan");
         let tracker = tracker_in(&fixture.root);
-        let plan = LaunchPlan::for_route(NativeRoute::Camera, &tracker, &fixture.env()).unwrap();
+        let plan = LaunchPlan::for_route(
+            NativeRoute::Camera,
+            &tracker,
+            &fixture.env(),
+            &Fixture::verified,
+        )
+        .unwrap();
         assert_eq!(plan.executable, tracker.executable);
         assert_eq!(plan.cwd, tracker.repo_root);
         let mut expected: Vec<OsString> = [
@@ -243,13 +253,16 @@ mod tests {
         let fixture = Fixture::new("refused plan");
         let tracker = tracker_in(&fixture.root);
         assert_eq!(
-            LaunchPlan::for_route(NativeRoute::Camera, &tracker, &|_| None),
+            LaunchPlan::for_route(NativeRoute::Camera, &tracker, &|_| None, &Fixture::verified),
             Err(RuntimeErrorCode::PythonNotConfigured)
         );
         // The dummy route never reads the camera configuration.
-        let dummy = LaunchPlan::for_route(NativeRoute::Dummy, &tracker, &|name| {
-            panic!("dummy route read {name}")
-        });
+        let dummy = LaunchPlan::for_route(
+            NativeRoute::Dummy,
+            &tracker,
+            &|name| panic!("dummy route read {name}"),
+            &|_| panic!("dummy route checked MediaPipe"),
+        );
         assert_eq!(dummy, Ok(LaunchPlan::native_dummy(&tracker)));
     }
 
@@ -257,7 +270,12 @@ mod tests {
     fn debug_output_contains_no_path_or_argument() {
         let fixture = Fixture::new("debug");
         let tracker = tracker_in(&fixture.root);
-        let plan = LaunchPlan::for_route(NativeRoute::Camera, &tracker, &fixture.env());
+        let plan = LaunchPlan::for_route(
+            NativeRoute::Camera,
+            &tracker,
+            &fixture.env(),
+            &Fixture::verified,
+        );
         assert_eq!(format!("{plan:?}"), "Ok(LaunchPlan { .. })");
         assert_eq!(format!("{tracker:?}"), "ResolvedTracker { .. }");
     }

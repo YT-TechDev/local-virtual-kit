@@ -166,8 +166,10 @@ export const en = {
     "LVK_MEDIAPIPE_MODEL_ASSET_PATH does not name a usable file on a local drive. Nothing was started.",
   nativeErrorHelperUnavailable:
     "The MediaPipe helper script of this repository is missing or its path cannot be used. Nothing was started.",
+  nativeErrorMediapipeUnverified:
+    "The configured Python is not a virtual environment with the MediaPipe version that LVK has verified (0.10.21), or PYTHONPATH or PYTHONHOME is set. Set it up as described in the LVK Studio README. Nothing was started.",
   nativeErrorCameraStartupExit:
-    "Native Core exited before sending a valid MotionFrame. Check that it was built with OpenCV, that your Python has MediaPipe, that the model file is valid, and that no other app is using the camera.",
+    "Native Core exited before sending a valid MotionFrame. Check that it was built with OpenCV, that all pinned Python packages and the Visual C++ Redistributable are installed, that the model file is valid, and that no other app is using the camera.",
   nativeErrorContainmentFailed:
     "Process containment could not be set up, so Native Core was not started.",
   nativeErrorSpawnFailed: "The operating system could not start Native Core.",
@@ -254,7 +256,7 @@ export const en = {
   runtimeBrowser: "Browser preview",
   privacy: "Privacy",
   privacyDesc:
-    "LVK opens your webcam only while a Native Core (Camera, experimental) session runs. Face tracking runs on this computer; LVK does not save or upload camera images and has no telemetry or external API calls. That session also runs the MediaPipe package you installed yourself. Some MediaPipe versions can send their own usage statistics to Google; LVK does not control this.",
+    "LVK opens your webcam only while a Native Core (Camera, experimental) session runs. Face tracking runs on this computer; LVK does not save or upload camera images and has no telemetry or external API calls. MediaPipe is a separate package from Google, and some versions contain an uploader for usage statistics. LVK therefore starts only one verified version, in which no networking code was found, and refuses all others. LVK does not monitor network traffic.",
 
   // Persistence status
   saved: "Saved on this device",

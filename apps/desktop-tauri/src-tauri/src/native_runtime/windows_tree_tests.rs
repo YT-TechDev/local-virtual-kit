@@ -421,9 +421,14 @@ fn camera_arguments_arrive_unchanged() {
         executable: std::env::current_exe().unwrap(),
         repo_root: fixture.root.clone(),
     };
-    let mut expected = LaunchPlan::for_route(NativeRoute::Camera, &tracker, &fixture.env())
-        .unwrap()
-        .args;
+    let mut expected = LaunchPlan::for_route(
+        NativeRoute::Camera,
+        &tracker,
+        &fixture.env(),
+        &Fixture::verified,
+    )
+    .unwrap()
+    .args;
     assert!(expected.contains(&fixture.python.clone().into_os_string()));
     expected.extend(
         [

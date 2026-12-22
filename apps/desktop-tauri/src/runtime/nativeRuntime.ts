@@ -49,6 +49,7 @@ export const NATIVE_ERROR_CODES = [
   "modelNotConfigured",
   "modelInvalid",
   "helperUnavailable",
+  "mediapipeUnverified",
   "containmentFailed",
   "spawnFailed",
   "startupExit",

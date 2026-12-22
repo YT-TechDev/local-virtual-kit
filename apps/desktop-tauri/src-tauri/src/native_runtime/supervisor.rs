@@ -23,6 +23,7 @@
 use super::executable::resolve_for_current_exe;
 use super::frame::{parse_native_v1_line, NativeMotionFrame, RejectReason};
 use super::framer::LineFramer;
+use super::mediapipe_package::has_verified_mediapipe;
 use super::process::TrackerProcess;
 use super::process::{
     os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher,
@@ -95,6 +96,8 @@ pub enum RuntimeErrorCode {
     ModelInvalid,
     /// The repository-owned MediaPipe helper script is missing or unusable.
     HelperUnavailable,
+    /// Python would not load exactly the MediaPipe build that LVK verified.
+    MediapipeUnverified,
     /// Containment could not be established; the tracker never ran.
     ContainmentFailed,
     /// The operating system refused to start the tracker.
@@ -558,7 +561,12 @@ impl NativeRuntime {
             Box::new(|route| {
                 let tracker =
                     resolve_for_current_exe().ok_or(RuntimeErrorCode::ExecutableNotFound)?;
-                LaunchPlan::for_route(route, &tracker, &|name| std::env::var_os(name))
+                LaunchPlan::for_route(
+                    route,
+                    &tracker,
+                    &|name| std::env::var_os(name),
+                    &has_verified_mediapipe,
+                )
             }),
             Arc::new(Instant::now),
             Timeouts::default(),
@@ -1785,6 +1793,7 @@ mod tests {
             (RuntimeErrorCode::ModelNotConfigured, "modelNotConfigured"),
             (RuntimeErrorCode::ModelInvalid, "modelInvalid"),
             (RuntimeErrorCode::HelperUnavailable, "helperUnavailable"),
+            (RuntimeErrorCode::MediapipeUnverified, "mediapipeUnverified"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(wire));
         }
@@ -1796,6 +1805,7 @@ mod tests {
     fn camera_harness(
         fixture: &Fixture,
         env: impl Fn(&str) -> Option<std::ffi::OsString> + Send + Sync + 'static,
+        has_verified_mediapipe: fn(&std::path::Path) -> bool,
     ) -> Harness {
         let tracker = ResolvedTracker {
             executable: fixture.root.join("lvk-tracker-core"),
@@ -1803,7 +1813,9 @@ mod tests {
         };
         harness_with(
             true,
-            Box::new(move |route| LaunchPlan::for_route(route, &tracker, &env)),
+            Box::new(move |route| {
+                LaunchPlan::for_route(route, &tracker, &env, &has_verified_mediapipe)
+            }),
         )
     }
 
@@ -1919,7 +1931,7 @@ mod tests {
         use crate::native_runtime::camera::{MODEL_ENV, PYTHON_ENV};
         use std::ffi::OsString;
         type Break = fn(&Fixture, &str) -> Option<OsString>;
-        let cases: [(Break, RuntimeErrorCode); 5] = [
+        let cases: [(Break, RuntimeErrorCode); 6] = [
             (|_, _| None, RuntimeErrorCode::PythonNotConfigured),
             (
                 |f, name| (name == PYTHON_ENV).then(|| f.python.with_extension("gone").into()),
@@ -1945,12 +1957,21 @@ mod tests {
                 },
                 RuntimeErrorCode::HelperUnavailable,
             ),
+            // The production check, on a Python without any environment.
+            (
+                |f, name| f.env()(name),
+                RuntimeErrorCode::MediapipeUnverified,
+            ),
         ];
         for (index, (env, expected)) in cases.into_iter().enumerate() {
             let fixture = Arc::new(Fixture::new(&format!("start {index}")));
             let h = {
                 let files = fixture.clone();
-                camera_harness(&fixture, move |name| env(&files, name))
+                camera_harness(
+                    &fixture,
+                    move |name| env(&files, name),
+                    has_verified_mediapipe,
+                )
             };
             let refused = h.runtime.start_route(NativeRoute::Camera);
             assert_eq!(refused.phase, Phase::Error);
@@ -1977,9 +1998,11 @@ mod tests {
         let configured = Arc::new(AtomicBool::new(false));
         let h = {
             let (configured, env) = (configured.clone(), fixture.env());
-            camera_harness(&fixture, move |name| {
-                configured.load(Ordering::SeqCst).then(|| env(name))?
-            })
+            camera_harness(
+                &fixture,
+                move |name| configured.load(Ordering::SeqCst).then(|| env(name))?,
+                Fixture::verified,
+            )
         };
         assert_eq!(
             h.runtime.start_route(NativeRoute::Camera).error,
@@ -2148,7 +2171,7 @@ mod tests {
         let runtime = NativeRuntime::new(
             os_launcher(),
             true,
-            Box::new(move |route| LaunchPlan::for_route(route, &tracker, &env)),
+            Box::new(move |route| LaunchPlan::for_route(route, &tracker, &env, &Fixture::verified)),
             Arc::new(Instant::now),
             Timeouts::default(),
         );
