@@ -16,12 +16,14 @@
 //!   the renderer can always tell which route a session, or an unconfirmed
 //!   end, belongs to. A route that cannot start fails with its own code; no
 //!   other route is ever started instead.
-//! - Only the latest accepted projected frame and bounded counters are kept.
-//!   Raw stdout, stderr, paths and helper diagnostics never leave this
-//!   module.
+//! - The MotionFrame version of a session is fixed by its route before the
+//!   launch; frames of any other version are rejected.
+//! - Only the latest accepted projected frame, one upper-body observation
+//!   (v2 only) and bounded counters are kept. Raw stdout, stderr, paths and
+//!   helper diagnostics never leave this module.
 
 use super::executable::resolve_for_current_exe;
-use super::frame::{parse_native_v1_line, NativeMotionFrame, RejectReason};
+use super::frame::{parse_native_line, MotionFrameVersion, NativeMotionFrame, RejectReason};
 use super::framer::LineFramer;
 use super::mediapipe_package::has_verified_mediapipe;
 use super::process::TrackerProcess;
@@ -29,6 +31,7 @@ use super::process::{
     os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher,
 };
 use super::route::{NativeRoute, CAMERA_ROUTE_SUPPORTED};
+use super::upper_body::{EffectiveUpperBody, UpperBodyFreshness};
 use serde::Serialize;
 use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,6 +133,10 @@ pub struct NativeRuntimeSnapshot {
     pub frame: Option<NativeMotionFrame>,
     /// Age of the latest accepted frame of the live session.
     pub frame_age_ms: Option<u64>,
+    /// What may be shown of the live session's upper body, decided from every
+    /// accepted frame and not only from `frame`. `None` without a v2 frame,
+    /// so for every route that can be started.
+    pub effective_upper_body: Option<EffectiveUpperBody>,
     pub frames_accepted: u64,
     pub frames_rejected: u64,
     pub no_frame_warning: bool,
@@ -175,6 +182,8 @@ struct Inner {
     started_at: Option<Instant>,
     latest: Option<(NativeMotionFrame, Instant)>,
     last_timestamp_ms: Option<f64>,
+    /// Created by the first accepted v2 frame of the live session.
+    upper_body: Option<UpperBodyFreshness>,
     frames_accepted: u64,
     frames_rejected: u64,
     error: Option<RuntimeErrorCode>,
@@ -211,6 +220,7 @@ impl Inner {
             started_at: None,
             latest: None,
             last_timestamp_ms: None,
+            upper_body: None,
             frames_accepted: 0,
             frames_rejected: 0,
             error: None,
@@ -223,6 +233,7 @@ impl Inner {
     fn clear_session_data(&mut self) {
         self.latest = None;
         self.last_timestamp_ms = None;
+        self.upper_body = None;
         self.frames_accepted = 0;
         self.frames_rejected = 0;
         self.exit_code = None;
@@ -239,6 +250,7 @@ impl Inner {
         let session = self.live.take()?;
         session.retired.store(true, Ordering::Release);
         self.latest = None;
+        self.upper_body = None;
         Some((session.id, session.process))
     }
 
@@ -252,6 +264,7 @@ impl Inner {
             .is_some_and(|(pending, _)| *pending == id)
     }
 
+    /// Takes one parsed line of the live session, received at `now`.
     fn commit(&mut self, outcome: Result<NativeMotionFrame, RejectReason>, now: Instant) {
         match outcome {
             Ok(frame)
@@ -261,6 +274,10 @@ impl Inner {
             {
                 self.last_timestamp_ms = Some(frame.timestamp_ms);
                 self.latest = Some((frame, now));
+                // An anomaly in the body never costs the frame its Face data.
+                if let Some(region) = frame.upper_body() {
+                    self.upper_body.get_or_insert_default().accept(region, now);
+                }
                 self.frames_accepted = bump(self.frames_accepted);
                 if self.phase == Phase::Starting {
                     self.phase = Phase::Running;
@@ -274,7 +291,7 @@ impl Inner {
     /// `own` is the number of pending operations taking this snapshot as
     /// their own result; only the others count as pending.
     fn snapshot(
-        &self,
+        &mut self,
         now: Instant,
         containment: Containment,
         camera_supported: bool,
@@ -297,6 +314,7 @@ impl Inner {
             containment,
             frame,
             frame_age_ms: age,
+            effective_upper_body: self.upper_body.as_mut().map(|body| body.read(now)),
             frames_accepted: self.frames_accepted,
             frames_rejected: self.frames_rejected,
             no_frame_warning: self.phase == Phase::Starting
@@ -320,6 +338,8 @@ struct Shared {
     launcher: Arc<dyn Launcher>,
     camera_supported: bool,
     plan_source: PlanSource,
+    /// [`NativeRoute::motion_frame_version`], except in tests.
+    frame_version: fn(NativeRoute) -> MotionFrameVersion,
     clock: Clock,
     timeouts: Timeouts,
     operations: Mutex<()>,
@@ -357,9 +377,12 @@ fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
 impl Shared {
     /// State and pending operations are read in one critical section.
     fn observe(&self, own: usize) -> NativeRuntimeSnapshot {
-        let now = (self.clock)();
         let containment = self.launcher.containment();
-        lock(&self.state).snapshot(now, containment, self.camera_supported, own)
+        let mut state = lock(&self.state);
+        // Read under the lock: never earlier than the receipt of a frame that
+        // this snapshot includes.
+        let now = (self.clock)();
+        state.snapshot(now, containment, self.camera_supported, own)
     }
 
     fn snapshot(&self) -> NativeRuntimeSnapshot {
@@ -418,6 +441,7 @@ impl Shared {
 fn read_stdout(
     shared: Arc<Shared>,
     id: u64,
+    version: MotionFrameVersion,
     retired: Arc<AtomicBool>,
     mut stdout: Box<dyn Read + Send>,
 ) {
@@ -453,8 +477,8 @@ fn read_stdout(
             continue; // Drain and discard a retired session's output.
         }
         framer.push(&buffer[..count], |line| {
-            let outcome = parse_native_v1_line(line);
             let now = (shared.clock)();
+            let outcome = parse_native_line(line, version);
             let mut state = lock(&shared.state);
             if !retired.load(Ordering::Acquire) && state.is_live(id) {
                 state.commit(outcome, now);
@@ -544,6 +568,7 @@ impl NativeRuntime {
                 launcher,
                 camera_supported,
                 plan_source,
+                frame_version: NativeRoute::motion_frame_version,
                 clock,
                 timeouts,
                 operations: Mutex::new(()),
@@ -571,6 +596,15 @@ impl NativeRuntime {
             Arc::new(Instant::now),
             Timeouts::default(),
         )
+    }
+
+    /// Makes the sessions of a test expect a v2 producer. This is the only
+    /// way to v2, and it does not exist outside tests.
+    #[cfg(test)]
+    fn expecting_v2(mut self) -> Self {
+        let shared = Arc::get_mut(&mut self.shared).expect("not started yet");
+        shared.frame_version = |_| MotionFrameVersion::V2;
+        self
     }
 
     pub fn snapshot(&self) -> NativeRuntimeSnapshot {
@@ -684,13 +718,13 @@ impl NativeRuntime {
                 }
             }
             Err(LaunchError::Spawn(_)) => lock(&shared.state).fail(RuntimeErrorCode::SpawnFailed),
-            Ok(launched) => self.observe(id, launched),
+            Ok(launched) => self.observe(id, (shared.frame_version)(route), launched),
         }
         shared.operation_result()
     }
 
     /// Makes a launched tracker the live session and starts its observers.
-    fn observe(&self, id: u64, launched: LaunchedTracker) {
+    fn observe(&self, id: u64, version: MotionFrameVersion, launched: LaunchedTracker) {
         let shared = &self.shared;
         let retired = Arc::new(AtomicBool::new(false));
         lock(&shared.state).live = Some(Session {
@@ -709,7 +743,7 @@ impl NativeRuntime {
             let retired = retired.clone();
             std::thread::Builder::new()
                 .name("lvk-native-stdout".into())
-                .spawn(move || read_stdout(shared, id, retired, stdout))
+                .spawn(move || read_stdout(shared, id, version, retired, stdout))
         };
         let observed = reader.is_ok()
             && std::thread::Builder::new()
@@ -796,6 +830,7 @@ mod tests {
     use super::*;
     use crate::native_runtime::camera::test_files::Fixture;
     use crate::native_runtime::executable::ResolvedTracker;
+    use crate::native_runtime::frame::{tests::same_json, UpperBodyRegion};
     use crate::native_runtime::process::ExitInfo;
     use std::collections::VecDeque;
     use std::io;
@@ -1769,6 +1804,7 @@ mod tests {
                 "containment": "windowsJobObject",
                 "frame": null,
                 "frameAgeMs": null,
+                "effectiveUpperBody": null,
                 "framesAccepted": 0,
                 "framesRejected": 0,
                 "noFrameWarning": false,
@@ -1796,6 +1832,248 @@ mod tests {
             (RuntimeErrorCode::MediapipeUnverified, "mediapipeUnverified"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(wire));
+        }
+    }
+
+    // ---- upper body (v2 producers exist only in these tests) ----------------
+
+    fn v2_harness() -> Harness {
+        let h = harness();
+        Harness {
+            runtime: h.runtime.expecting_v2(),
+            ..h
+        }
+    }
+
+    fn v2_frame(timestamp_ms: u64, upper_body: &str) -> String {
+        let v1 = frame(timestamp_ms).replace("\"schemaVersion\":1", "\"schemaVersion\":2");
+        let open = v1.strip_suffix('}').unwrap();
+        format!("{open},\"upperBody\":{upper_body}}}")
+    }
+
+    fn partial_body(id: u64, age_ms: u64) -> String {
+        format!(
+            r#"{{"state":"partial","observationId":{id},"ageMs":{age_ms},"parts":{{"leftUpperArm":{{"x":0,"y":-1,"z":0}}}}}}"#
+        )
+    }
+
+    /// Sends frames and returns the snapshot after all of them were handled.
+    fn send(h: &Harness, session: usize, lines: &[String]) -> NativeRuntimeSnapshot {
+        let handled = |s: &NativeRuntimeSnapshot| s.frames_accepted + s.frames_rejected;
+        let before = handled(&h.runtime.snapshot());
+        for line in lines {
+            h.launcher.process(session).line(line);
+        }
+        let expected = before + lines.len() as u64;
+        wait_for(&h.runtime, "handled frames", |s| handled(s) == expected)
+    }
+
+    /// State of the effective body and how long it stays usable.
+    fn body_of(snapshot: &NativeRuntimeSnapshot) -> (String, Option<u64>) {
+        let body = snapshot.effective_upper_body.expect("a v2 session");
+        let value = serde_json::to_value(body.region).unwrap();
+        (value["state"].as_str().unwrap().into(), body.remaining_ms)
+    }
+
+    fn state(state: &str, remaining_ms: Option<u64>) -> (String, Option<u64>) {
+        (state.into(), remaining_ms)
+    }
+
+    #[test]
+    fn startable_routes_reject_v2_frames_and_have_no_body() {
+        for route in [NativeRoute::Dummy, NativeRoute::Camera] {
+            let h = harness();
+            h.runtime.start_route(route);
+            let snapshot = send(&h, 0, &[frame(1), v2_frame(2, &partial_body(1, 0))]);
+            assert_eq!((snapshot.frames_accepted, snapshot.frames_rejected), (1, 1));
+            assert_eq!(snapshot.frame.unwrap().timestamp_ms, 1.0);
+            assert_eq!(snapshot.effective_upper_body, None);
+            h.runtime.stop();
+        }
+    }
+
+    /// The steps that `src/avatar/character.test.ts` replays through
+    /// the webview: both sides use the same snapshots.
+    #[test]
+    fn shared_v2_session_produces_the_expected_snapshots() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/motion-frames/native-v2-session.json"
+        )))
+        .unwrap();
+        let h = v2_harness();
+        h.runtime.start();
+        let steps = fixture["steps"].as_array().unwrap();
+        assert!(!steps.is_empty());
+        for step in steps {
+            h.clock.advance(step["advanceMs"].as_u64().unwrap());
+            let frames = step["frames"].as_array().unwrap();
+            let lines: Vec<_> = frames.iter().map(ToString::to_string).collect();
+            let actual = serde_json::to_value(send(&h, 0, &lines)).unwrap();
+            assert!(
+                same_json(&actual, &step["snapshot"]),
+                "{}: {actual}",
+                step["name"]
+            );
+        }
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_body_expires_without_new_input_and_snapshots_do_not_extend_it() {
+        let h = v2_harness();
+        h.runtime.start();
+        let first = send(&h, 0, &[v2_frame(1, &partial_body(1, 100))]);
+        assert_eq!(body_of(&first), state("partial", Some(300)));
+        for elapsed in 1..=300 {
+            h.clock.advance(1);
+            let snapshot = h.runtime.snapshot();
+            assert_eq!(body_of(&snapshot), state("partial", Some(300 - elapsed)));
+        }
+        h.clock.advance(1);
+        let expired = h.runtime.snapshot();
+        assert_eq!(body_of(&expired), state("unobserved", None));
+        // The Face has its own, longer freshness.
+        assert!(expired.frame.is_some());
+        assert_eq!(expired.phase, Phase::Running);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn repeats_at_the_frame_rate_do_not_extend_a_body() {
+        let h = v2_harness();
+        h.runtime.start();
+        send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+        for (index, age_ms) in [33, 66, 66, 66].into_iter().enumerate() {
+            h.clock.advance(100);
+            let elapsed = 100 * (index as u64 + 1);
+            let repeated = send(&h, 0, &[v2_frame(1 + elapsed, &partial_body(1, age_ms))]);
+            assert_eq!(body_of(&repeated), state("partial", Some(400 - elapsed)));
+        }
+        h.clock.advance(1);
+        let expired = send(&h, 0, &[v2_frame(900, &partial_body(1, 66))]);
+        assert_eq!(body_of(&expired), state("unobserved", None));
+        let next = send(&h, 0, &[v2_frame(901, &partial_body(2, 0))]);
+        assert_eq!(body_of(&next), state("partial", Some(400)));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_failure_between_two_snapshots_stays_visible() {
+        let h = v2_harness();
+        h.runtime.start();
+        // Only the last of these frames is ever served.
+        let snapshot = send(
+            &h,
+            0,
+            &[
+                v2_frame(1, &partial_body(1, 0)),
+                v2_frame(2, r#"{"state":"failed"}"#),
+                v2_frame(3, &partial_body(2, 0)),
+                v2_frame(4, r#"{"state":"unavailable"}"#),
+                v2_frame(5, &partial_body(3, 0)),
+            ],
+        );
+        assert_eq!(snapshot.frames_accepted, 5);
+        assert!(matches!(
+            snapshot.frame.unwrap().upper_body(),
+            Some(UpperBodyRegion::Partial { .. })
+        ));
+        assert_eq!(body_of(&snapshot), state("failed", None));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn an_anomaly_between_two_snapshots_is_not_lost() {
+        let h = v2_harness();
+        h.runtime.start();
+        // Id 2 was seen, so the final frame is out of order for the consumer
+        // even though no snapshot ever showed id 2.
+        let snapshot = send(
+            &h,
+            0,
+            &[
+                v2_frame(1, &partial_body(1, 0)),
+                v2_frame(2, &partial_body(2, 0)),
+                v2_frame(3, &partial_body(1, 10)),
+            ],
+        );
+        assert_eq!(snapshot.frames_accepted, 3, "the Face of each frame counts");
+        assert_eq!(body_of(&snapshot), state("unobserved", None));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn rejected_frames_change_no_body_state() {
+        let h = v2_harness();
+        h.runtime.start();
+        let accepted = send(&h, 0, &[v2_frame(10, &partial_body(5, 0))]);
+        let failed = r#"{"state":"failed"}"#;
+        let rejected = send(
+            &h,
+            0,
+            &[
+                // Another version, a repeated and an older timestamp, a frame
+                // that is not native, and an invalid body.
+                frame(11),
+                v2_frame(10, failed),
+                v2_frame(9, failed),
+                v2_frame(12, failed).replace("\"native\"", "\"dummy\""),
+                v2_frame(13, r#"{"state":"failed","observationId":6}"#),
+                v2_frame(14, &partial_body(6, 401)),
+                format!("{}{}", v2_frame(15, failed), " ".repeat(2048)),
+            ],
+        );
+        assert_eq!(rejected.frames_rejected, 7);
+        assert_eq!(rejected.frame, accepted.frame);
+        assert_eq!(rejected.effective_upper_body, accepted.effective_upper_body);
+        assert_eq!(body_of(&rejected), state("partial", Some(400)));
+        // The rejected timestamps did not advance the accepted one either.
+        let next = send(&h, 0, &[v2_frame(11, &partial_body(5, 10))]);
+        assert_eq!(next.frames_accepted, 2);
+        assert_eq!(body_of(&next), state("partial", Some(390)));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_body_never_crosses_into_another_session() {
+        let h = v2_harness();
+        *lock(&h.launcher.behavior) = Behavior {
+            keep_stdout_after_exit: true,
+            ..Behavior::default()
+        };
+        h.runtime.start_route(NativeRoute::Dummy);
+        send(&h, 0, &[v2_frame(1, r#"{"state":"failed"}"#)]);
+        assert_eq!(h.runtime.stop().effective_upper_body, None);
+
+        // Stop, restart and a change of route: high-water mark and failure
+        // are the session's own.
+        let started = h.runtime.start_route(NativeRoute::Camera);
+        assert_eq!(started.effective_upper_body, None);
+        let retired = h.launcher.process(0);
+        retired.line(&v2_frame(100, &partial_body(90, 0)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.runtime.snapshot().effective_upper_body, None);
+        let second = send(&h, 1, &[v2_frame(1, &partial_body(1, 0))]);
+        assert_eq!(second.session_id, Some(2));
+        assert_eq!(body_of(&second), state("partial", Some(400)));
+
+        // An unexpected exit retires the body with the session.
+        let process = h.launcher.process(1);
+        process.exit(Some(3));
+        let ended = wait_for(&h.runtime, "exit", |s| s.phase == Phase::Error);
+        assert_eq!(ended.effective_upper_body, None);
+        assert_eq!(ended.frame, None);
+        process.line(&v2_frame(2, &partial_body(2, 0)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.runtime.snapshot().effective_upper_body, None);
+
+        let third = h.runtime.start();
+        assert_eq!(third.session_id, Some(3));
+        assert_eq!(third.effective_upper_body, None);
+        h.runtime.stop();
+        for index in 0..3 {
+            lock(&h.launcher.process(index).stdout).take();
         }
     }
 

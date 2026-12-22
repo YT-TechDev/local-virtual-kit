@@ -100,6 +100,7 @@ describe("native pose mapping", () => {
       containment: "windowsJobObject" as const,
       frame,
       frameAgeMs: 10,
+      effectiveUpperBody: null,
       framesAccepted: 1,
       framesRejected: 0,
       noFrameWarning: false,

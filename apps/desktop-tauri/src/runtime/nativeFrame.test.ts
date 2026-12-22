@@ -1,6 +1,7 @@
 import { parsePublicMotionFrameText } from "@lvk/motion-protocol";
 import { describe, expect, it } from "vitest";
-import corpus from "../../fixtures/motion-frames/native-v1-vectors.json";
+import corpusV1 from "../../fixtures/motion-frames/native-v1-vectors.json";
+import corpusV2 from "../../fixtures/motion-frames/native-v2-vectors.json";
 import type { InvokeFn } from "../settings/tauriAdapter";
 import {
   NATIVE_RUNTIME_COMMANDS,
@@ -14,7 +15,10 @@ type Vector =
   | { name: string; line: string; accept: unknown }
   | { name: string; line: string; reject: string };
 
-const vectors = corpus.vectors as Vector[];
+const CORPORA = [
+  { version: 1 as const, vectors: corpusV1.vectors as Vector[] },
+  { version: 2 as const, vectors: corpusV2.vectors as Vector[] },
+];
 
 const REASONS = {
   too_large: "tooLarge",
@@ -24,11 +28,11 @@ const REASONS = {
   not_string: "invalidFrame",
 } as const;
 
-/** The native route: the shared parser, then version 1 and source native. */
-function routeOutcome(line: string) {
+/** One session: the shared parser, then its version and source native. */
+function sessionOutcome(line: string, version: 1 | 2) {
   const parsed = parsePublicMotionFrameText(line);
   if (!parsed.ok) return { reject: REASONS[parsed.reason] };
-  if (parsed.version !== 1) return { reject: "unsupportedVersion" };
+  if (parsed.version !== version) return { reject: "unsupportedVersion" };
   if (parsed.frame.source !== "native") return { reject: "nonNativeSource" };
   return { accept: parsed.frame };
 }
@@ -54,6 +58,7 @@ const SNAPSHOT = {
   containment: "windowsJobObject",
   frame: NATIVE_FRAME,
   frameAgeMs: 12,
+  effectiveUpperBody: null,
   framesAccepted: 40,
   framesRejected: 1,
   noFrameWarning: false,
@@ -64,25 +69,52 @@ const SNAPSHOT = {
   operationPending: false,
 } as const;
 
-describe("shared native v1 vectors", () => {
-  it("covers accepted and rejected lines", () => {
-    expect(vectors.filter((v) => "accept" in v).length).toBeGreaterThan(5);
-    expect(vectors.filter((v) => "reject" in v).length).toBeGreaterThan(10);
-  });
+const PARTIAL = {
+  state: "partial",
+  observationId: 7,
+  ageMs: 20,
+  parts: { leftUpperArm: { x: 0, y: -1, z: 0 } },
+} as const;
 
-  // The Rust projection is checked against the same file, so the webview
-  // and the backend agree with the shared MotionFrame contract.
-  it.each(vectors)("$name", (vector) => {
-    const outcome = routeOutcome(vector.line);
-    if ("accept" in vector) {
-      expect(outcome).toEqual({ accept: vector.accept });
-      // What the backend serves is accepted again, unchanged.
-      expect(parseNativeFrame(vector.accept)).toEqual(vector.accept);
-    } else {
-      expect(outcome).toEqual({ reject: vector.reject });
-    }
-  });
-});
+const NATIVE_FRAME_V2 = {
+  ...NATIVE_FRAME,
+  schemaVersion: 2,
+  upperBody: PARTIAL,
+} as const;
+
+const SNAPSHOT_V2 = {
+  ...SNAPSHOT,
+  frame: NATIVE_FRAME_V2,
+  effectiveUpperBody: { region: PARTIAL, remainingMs: 370 },
+} as const;
+
+describe.each(CORPORA)(
+  "shared native v$version vectors",
+  ({ version, vectors }) => {
+    it("covers accepted and rejected lines", () => {
+      expect(vectors.filter((v) => "accept" in v).length).toBeGreaterThan(5);
+      expect(vectors.filter((v) => "reject" in v).length).toBeGreaterThan(10);
+    });
+
+    // The Rust projection is checked against the same file, so the webview
+    // and the backend agree with the shared MotionFrame contract.
+    it.each(vectors)("$name", (vector) => {
+      const outcome = sessionOutcome(vector.line, version);
+      if ("accept" in vector) {
+        // Compared as JSON, which has no negative zero.
+        const json = (value: unknown) => JSON.parse(JSON.stringify(value));
+        expect(json(outcome)).toEqual({ accept: json(vector.accept) });
+        // What the backend serves is accepted again, unchanged; only the
+        // Face lane of a v2 frame is exposed.
+        const face = { ...(json(vector.accept) as Record<string, unknown>) };
+        delete face.upperBody;
+        expect(json(parseNativeFrame(vector.accept))).toEqual(face);
+      } else {
+        expect(outcome).toEqual({ reject: vector.reject });
+      }
+    });
+  },
+);
 
 describe("native frame validation", () => {
   it("returns a fresh canonical projection", () => {
@@ -105,15 +137,30 @@ describe("native frame validation", () => {
     ]);
   });
 
-  it("rejects dummy, v2 and malformed frames", () => {
+  it("keeps the raw upper body of a v2 frame out of the result", () => {
+    const { upperBody, ...face } = NATIVE_FRAME_V2;
+    expect(upperBody.state).toBe("partial");
+    expect(parseNativeFrame(NATIVE_FRAME_V2)).toEqual(face);
+    expect(parseNativeFrame(NATIVE_FRAME)).not.toHaveProperty("upperBody");
+  });
+
+  it.each([
+    ["a dummy source", { source: "dummy" }],
+    ["no upperBody", { upperBody: undefined }],
+    ["an unknown key", { debug: 1 }],
+    ["an unknown body state", { upperBody: { state: "tracking" } }],
+    [
+      "a failed body with parts",
+      { upperBody: { ...PARTIAL, state: "failed" } },
+    ],
+    ["version 1", { schemaVersion: 1 as number, source: "dummy" }],
+    ["version 3", { schemaVersion: 3 }],
+  ])("rejects a v2 frame with %s", (_, patch) => {
+    expect(parseNativeFrame({ ...NATIVE_FRAME_V2, ...patch })).toBeNull();
+  });
+
+  it("rejects dummy and malformed frames", () => {
     expect(parseNativeFrame({ ...NATIVE_FRAME, source: "dummy" })).toBeNull();
-    expect(
-      parseNativeFrame({
-        ...NATIVE_FRAME,
-        schemaVersion: 2,
-        upperBody: { state: "unavailable" },
-      }),
-    ).toBeNull();
     expect(
       parseNativeFrame({ ...NATIVE_FRAME, mouth: { open: "0.3", smile: 0 } }),
     ).toBeNull();
@@ -180,7 +227,7 @@ describe("runtime snapshot validation", () => {
     ["string pending flag", { operationPending: "true" }],
     ["fractional exit code", { exitCode: 0.5 }],
     ["non-native frame", { frame: { ...NATIVE_FRAME, source: "dummy" } }],
-    ["v2 frame", { frame: { ...NATIVE_FRAME, schemaVersion: 2 } }],
+    ["invalid v2 frame", { frame: { ...NATIVE_FRAME, schemaVersion: 2 } }],
     ["frame without a session", { sessionId: null }],
     ["frame without an age", { frameAgeMs: null }],
   ])("rejects a snapshot with %s", (_, patch) => {
@@ -193,6 +240,46 @@ describe("runtime snapshot validation", () => {
     expect(parseNativeRuntimeSnapshot(missing)).toBeNull();
     expect(parseNativeRuntimeSnapshot(null)).toBeNull();
     expect(parseNativeRuntimeSnapshot([SNAPSHOT])).toBeNull();
+  });
+});
+
+describe("effective upper body of a snapshot", () => {
+  const parse = (patch: object) =>
+    parseNativeRuntimeSnapshot({ ...SNAPSHOT_V2, ...patch });
+  const body = (region: unknown, remainingMs: unknown) => ({
+    effectiveUpperBody: { region, remainingMs },
+  });
+
+  it("accepts it next to the Face lane of a v2 frame", () => {
+    const { upperBody, ...face } = NATIVE_FRAME_V2;
+    expect(upperBody).toEqual(PARTIAL);
+    expect(parse({})).toEqual({ ...SNAPSHOT_V2, frame: face });
+    // It outlives the frame: a failure stays visible without fresh frames.
+    const failed = {
+      frame: null,
+      frameAgeMs: 1801,
+      ...body({ state: "failed" }, null),
+    };
+    expect(parse(failed)).toEqual({ ...SNAPSHOT_V2, ...failed });
+  });
+
+  it.each([
+    ["missing", { effectiveUpperBody: undefined }],
+    ["not an object", { effectiveUpperBody: "failed" }],
+    ["missing next to a v2 frame", { effectiveUpperBody: null }],
+    ["present next to a v1 frame", { frame: NATIVE_FRAME }],
+    ["without a session", { frame: null, sessionId: null }],
+    ["without a frame age", { frame: null, frameAgeMs: null }],
+    ["an invalid region", body({ ...PARTIAL, parts: {} }, 370)],
+    ["an unknown state", body({ state: "tracking" }, null)],
+    ["an unknown region key", body({ state: "failed", reason: "x" }, null)],
+    ["an observation without time", body(PARTIAL, null)],
+    ["negative time", body(PARTIAL, -1)],
+    ["fractional time", body(PARTIAL, 0.5)],
+    ["more time than its age leaves", body(PARTIAL, 381)],
+    ["time without an observation", body({ state: "unobserved" }, 10)],
+  ])("rejects a snapshot whose body is %s", (_, patch) => {
+    expect(parse(patch)).toBeNull();
   });
 });
 

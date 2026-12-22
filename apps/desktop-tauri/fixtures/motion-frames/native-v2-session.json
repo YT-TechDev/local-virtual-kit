@@ -1,0 +1,606 @@
+{
+  "description": "One synthetic MotionFrame v2 session: the frames a test producer emits after each clock advance and the snapshot that native_runtime_snapshot then returns. src-tauri/src/native_runtime/supervisor.rs produces these snapshots; src/avatar/character.test.ts replays them through the webview up to the avatar. No route that LVK Studio can start emits v2.",
+  "steps": [
+    {
+      "name": "started, nothing received",
+      "advanceMs": 0,
+      "frames": [],
+      "snapshot": {
+        "phase": "starting",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": null,
+        "frameAgeMs": null,
+        "effectiveUpperBody": null,
+        "framesAccepted": 0,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "all parts observed",
+      "advanceMs": 10,
+      "frames": [
+        {
+          "schemaVersion": 2,
+          "timestampMs": 17,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 20,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        }
+      ],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 17,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 20,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        "frameAgeMs": 0,
+        "effectiveUpperBody": {
+          "region": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 20,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          },
+          "remainingMs": 380
+        },
+        "framesAccepted": 1,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "the same observation repeated",
+      "advanceMs": 107,
+      "frames": [
+        {
+          "schemaVersion": 2,
+          "timestampMs": 124,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 127,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        }
+      ],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 124,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 127,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        "frameAgeMs": 0,
+        "effectiveUpperBody": {
+          "region": {
+            "state": "observed",
+            "observationId": 1,
+            "ageMs": 127,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          },
+          "remainingMs": 273
+        },
+        "framesAccepted": 2,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "Face lost, one arm observed",
+      "advanceMs": 33,
+      "frames": [
+        {
+          "schemaVersion": 2,
+          "timestampMs": 157,
+          "source": "native",
+          "tracking": { "status": "lost", "confidence": 0 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "partial",
+            "observationId": 2,
+            "ageMs": 10,
+            "parts": { "rightUpperArm": { "x": -0.8, "y": 0.6, "z": 0 } }
+          }
+        }
+      ],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 157,
+          "source": "native",
+          "tracking": { "status": "lost", "confidence": 0 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "partial",
+            "observationId": 2,
+            "ageMs": 10,
+            "parts": { "rightUpperArm": { "x": -0.8, "y": 0.6, "z": 0 } }
+          }
+        },
+        "frameAgeMs": 0,
+        "effectiveUpperBody": {
+          "region": {
+            "state": "partial",
+            "observationId": 2,
+            "ageMs": 10,
+            "parts": { "rightUpperArm": { "x": -0.8, "y": 0.6, "z": 0 } }
+          },
+          "remainingMs": 390
+        },
+        "framesAccepted": 3,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "last usable moment without new input",
+      "advanceMs": 390,
+      "frames": [],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 157,
+          "source": "native",
+          "tracking": { "status": "lost", "confidence": 0 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "partial",
+            "observationId": 2,
+            "ageMs": 10,
+            "parts": { "rightUpperArm": { "x": -0.8, "y": 0.6, "z": 0 } }
+          }
+        },
+        "frameAgeMs": 390,
+        "effectiveUpperBody": {
+          "region": {
+            "state": "partial",
+            "observationId": 2,
+            "ageMs": 10,
+            "parts": { "rightUpperArm": { "x": -0.8, "y": 0.6, "z": 0 } }
+          },
+          "remainingMs": 0
+        },
+        "framesAccepted": 3,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "expired without new input",
+      "advanceMs": 1,
+      "frames": [],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 157,
+          "source": "native",
+          "tracking": { "status": "lost", "confidence": 0 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "partial",
+            "observationId": 2,
+            "ageMs": 10,
+            "parts": { "rightUpperArm": { "x": -0.8, "y": 0.6, "z": 0 } }
+          }
+        },
+        "frameAgeMs": 391,
+        "effectiveUpperBody": {
+          "region": { "state": "unobserved" },
+          "remainingMs": null
+        },
+        "framesAccepted": 3,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "a new observation",
+      "advanceMs": 109,
+      "frames": [
+        {
+          "schemaVersion": 2,
+          "timestampMs": 657,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 3,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        }
+      ],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 657,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 3,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        "frameAgeMs": 0,
+        "effectiveUpperBody": {
+          "region": {
+            "state": "observed",
+            "observationId": 3,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          },
+          "remainingMs": 400
+        },
+        "framesAccepted": 4,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "failure hidden behind a later frame",
+      "advanceMs": 110,
+      "frames": [
+        {
+          "schemaVersion": 2,
+          "timestampMs": 760,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": { "state": "failed" }
+        },
+        {
+          "schemaVersion": 2,
+          "timestampMs": 767,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 4,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        }
+      ],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": {
+          "schemaVersion": 2,
+          "timestampMs": 767,
+          "source": "native",
+          "tracking": { "status": "tracking", "confidence": 0.9 },
+          "face": {
+            "position": { "x": 0.1, "y": -0.05, "z": 0 },
+            "rotation": { "pitch": 0.05, "yaw": 0.2, "roll": -0.02 }
+          },
+          "eyes": {
+            "leftOpen": 1,
+            "rightOpen": 0.8,
+            "gaze": { "x": 0, "y": 0.1 }
+          },
+          "mouth": { "open": 0.25, "smile": 0 },
+          "upperBody": {
+            "state": "observed",
+            "observationId": 4,
+            "ageMs": 0,
+            "parts": {
+              "shoulderLine": { "x": 0.8, "y": 0, "z": -0.6 },
+              "leftUpperArm": { "x": 1, "y": 0, "z": 0 },
+              "leftForearm": { "x": 0, "y": 1, "z": 0 },
+              "rightUpperArm": { "x": 0, "y": 0, "z": 1 },
+              "rightForearm": { "x": 0, "y": -1, "z": 0 }
+            }
+          }
+        },
+        "frameAgeMs": 0,
+        "effectiveUpperBody": {
+          "region": { "state": "failed" },
+          "remainingMs": null
+        },
+        "framesAccepted": 6,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    },
+    {
+      "name": "no frame for longer than the Face threshold",
+      "advanceMs": 1801,
+      "frames": [],
+      "snapshot": {
+        "phase": "running",
+        "route": "dummy",
+        "cameraSupported": true,
+        "sessionId": 1,
+        "containment": "windowsJobObject",
+        "frame": null,
+        "frameAgeMs": 1801,
+        "effectiveUpperBody": {
+          "region": { "state": "failed" },
+          "remainingMs": null
+        },
+        "framesAccepted": 6,
+        "framesRejected": 0,
+        "noFrameWarning": false,
+        "cleanupPending": false,
+        "error": null,
+        "exitCode": null,
+        "shuttingDown": false,
+        "operationPending": false
+      }
+    }
+  ]
+}

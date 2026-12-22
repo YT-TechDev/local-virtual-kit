@@ -150,7 +150,13 @@ export const ja: Record<TranslationKey, string> = {
   containmentChildProcess: "子プロセス",
   nativeFaceOnly: "顔（Native Core v1）",
   nativeSignals: "Native Core 信号",
-  nativeUpperBodyUnavailable: "Native Core v1 では利用不可",
+  nativeUpperBodyUnavailable: "利用不可（顔データのみ）",
+  upperBodyTracked: "上半身を検出中",
+  upperBodyPartial: "一部を検出中",
+  upperBodyNotDetected: "上半身を検出していません",
+  upperBodyNoData: "現在のデータなし",
+  upperBodyNotRunning: "トラッキング停止中",
+  upperBodyFailed: "トラッキング失敗（セッションを再開始してください）",
   amplitudeSimulationOnly: "動きの振幅はシミュレーションにのみ適用されます。",
 
   // Native Core errors (by machine-readable code)

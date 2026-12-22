@@ -21,14 +21,14 @@ apps/desktop-tauri/
   src-tauri/               Rust backend (window lifecycle, settings, Native Core supervision)
   src-tauri/src/native_runtime/  Routes, launch configuration, process containment, frame validation
   fixtures/settings/       Shared settings fixture checked by Rust and TypeScript tests
-  fixtures/motion-frames/  Shared MotionFrame v1 vectors checked by Rust and TypeScript tests
+  fixtures/motion-frames/  Shared MotionFrame v1 and v2 vectors checked by Rust and TypeScript tests
 ```
 
 ## Responsibilities
 
 | Layer       | Owns                                                                                                                                                                                                                                                                              | Does not own                                                                     |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received v1 frames to the avatar                                                                                                                                        | filesystem, processes, camera, tracking, network                                 |
+| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received frames to the avatar                                                                                                                                           | filesystem, processes, camera, tracking, network                                 |
 | Rust        | window creation, navigation, and close policy; typed, versioned, validated settings persistence through `settings_load`, `settings_save`, `settings_reset`; Native Core launch configuration, containment, and session state through `native_runtime_start`, `_stop`, `_snapshot` | tracking, camera access, MotionFrame schema, any other command or plugin surface |
 | Native Core | camera access, tracking, the MediaPipe helper process, MotionFrame output (unchanged by this app)                                                                                                                                                                                 | UI, sessions                                                                     |
 
@@ -131,9 +131,18 @@ To move to another version, repeat both checks above, check the resolved package
 
 ### What the UI tells apart
 
-- **Starting** → process started, no valid MotionFrame yet. **Receiving** → frames arrive. **Face tracked / No face tracked** → the tracking status inside those frames. Without a tracked face, or without fresh frames, the avatar is neutral; nothing is synthesized. The arms stay neutral.
+- **Starting** → process started, no valid MotionFrame yet. **Receiving** → frames arrive. **Face tracked / No face tracked** → the tracking status inside those frames. Without a tracked face, or without fresh frames, the avatar is neutral; nothing is synthesized. The arms stay neutral, because both Native Core sources send face data only.
 - If Native Core cannot start MediaPipe or open the camera, it exits and the session ends with an error. No other source, camera backend, or tracking backend takes its place.
 - If the result of a request is lost, or after a webview reload, the state is unknown until the backend answers. Until then Start and source changes are refused, Stop is available, and the session is not labeled as the dummy or camera route unless that is known.
+
+### Upper body: consumer only
+
+**Real upper-body tracking is not available in LVK Studio.** Both Native Core sources start Face-only MotionFrame v1 routes, and nothing in the app, its IPC, or its settings can select another one. What exists is the receiving side of MotionFrame v2, from Rust to the 3D avatar, exercised only by tests with synthetic frames:
+
+- **Rust, per frame** (`native_runtime/frame.rs`): a session has one MotionFrame version, fixed by its route. Frames of the other version, invalid or oversized frames, and non-increasing timestamps are counted and change nothing else.
+- **Rust, per observation** (`native_runtime/upper_body.rs`): the ordering, repeat, 400 ms, and terminal-failure rules of [`docs/MOTION_PROTOCOL.md`](../../docs/MOTION_PROTOCOL.md) §10.14 run on every accepted frame, not on the frames a poll happens to see. The result is a private addition to the snapshot, `effectiveUpperBody`: the region that may be shown and how many milliseconds it stays usable, or `null` without v2 frames. It is not part of MotionFrame.
+- **Webview** (`runtime/nativeUpperBody.ts`): validates that value with `@lvk/motion-protocol` and counts the remaining time from its own request, so a slow, repeated, or missing response never extends it. The frame's own `upperBody` is never passed on.
+- **Avatar** (`avatar/upperBodyMapping.ts`, `avatar/upperBodyPresentation.ts`): turns the torso, upper arms, and forearms as described in [`docs/MOTION_MAPPING.md`](../../docs/MOTION_MAPPING.md) §8, independent of the Face. The one difference from Web Preview is neutral: arm segments without data point along this avatar's slightly spread rest pose instead of straight down. The 2D fallback shows the Face only.
 
 ### Process containment (Windows)
 
@@ -169,7 +178,7 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Known limitations
 
-- The MotionFrame bridge, OBS output, camera selection, calibration, and upper-body tracking are not implemented.
+- The MotionFrame bridge, OBS output, camera selection, calibration, and real upper-body tracking are not implemented. For the upper body only the [consumer](#upper-body-consumer-only) exists.
 - Only the built-in dummy avatar is available.
 - The camera source has not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the camera only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
 - If the MediaPipe helper stops working during a session, Native Core may keep sending frames without a tracked face. Stop and start again. (Long sessions losing tracking are a known finding of the route itself, see `docs/reports/v0.13.0-local-face-landmark-validation-follow-up-2026-07-17.md`.)

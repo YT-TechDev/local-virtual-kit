@@ -230,7 +230,7 @@ describe("runtime source", () => {
     expect(
       sourceSignals("simulation", INITIAL_SIMULATION, live, "face"),
     ).toEqual({ head: false, expression: false, arms: false });
-    // Native v1 never drives the upper body, whatever the tracking mode.
+    // A v1 session never drives the upper body, whatever the tracking mode.
     expect(
       sourceSignals("nativeDummy", simulating, live, "faceUpperBody"),
     ).toEqual({ head: true, expression: true, arms: false });
@@ -266,5 +266,44 @@ describe("runtime source", () => {
     expect(received("lost")).toEqual(none);
     expect(received("not_started")).toEqual(none);
     expect(received(null)).toEqual(none);
+  });
+
+  it("counts the upper body only while it is tracked, whatever the face", () => {
+    const arms = (
+      upperBody: NativeSessionStatus["upperBody"],
+      tracking: NativeSessionStatus["tracking"],
+    ) =>
+      sourceSignals(
+        "nativeCamera",
+        INITIAL_SIMULATION,
+        native({
+          phase: "running",
+          route: "camera",
+          receiving: true,
+          tracking,
+          upperBody,
+        }),
+        "faceUpperBody",
+      );
+    for (const state of ["observed", "partial"] as const) {
+      expect(arms(state, "lost")).toEqual({
+        head: false,
+        expression: false,
+        arms: true,
+      });
+    }
+    for (const state of [
+      null,
+      "no_detection",
+      "unobserved",
+      "unavailable",
+      "failed",
+    ] as const) {
+      expect(arms(state, "tracking")).toEqual({
+        head: true,
+        expression: true,
+        arms: false,
+      });
+    }
   });
 });

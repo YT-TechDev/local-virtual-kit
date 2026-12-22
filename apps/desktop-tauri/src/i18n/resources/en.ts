@@ -148,7 +148,13 @@ export const en = {
   containmentChildProcess: "Child process",
   nativeFaceOnly: "Face (Native Core v1)",
   nativeSignals: "Native Core signals",
-  nativeUpperBodyUnavailable: "Not available in Native Core v1",
+  nativeUpperBodyUnavailable: "Not available: face data only",
+  upperBodyTracked: "Upper body tracked",
+  upperBodyPartial: "Partly tracked",
+  upperBodyNotDetected: "No upper body found",
+  upperBodyNoData: "No current data",
+  upperBodyNotRunning: "Tracking not running",
+  upperBodyFailed: "Tracking failed; restart the session",
   amplitudeSimulationOnly: "Motion amplitude applies to the simulation only.",
 
   // Native Core errors (by machine-readable code)

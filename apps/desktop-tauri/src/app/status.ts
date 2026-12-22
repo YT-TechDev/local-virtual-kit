@@ -4,7 +4,10 @@ import type {
   NativeErrorCode,
   NativePhase,
 } from "../runtime/nativeRuntime";
-import type { NativeSessionStatus } from "../runtime/nativeSession";
+import type {
+  NativeSessionStatus,
+  NativeUpperBodyState,
+} from "../runtime/nativeSession";
 import type { ShownSource } from "../runtime/runtimeSource";
 import type {
   LoadIssueCode,
@@ -145,6 +148,15 @@ const CONTAINMENT_KEYS = {
   childProcess: "containmentChildProcess",
 } as const satisfies Record<NativeContainment, TranslationKey>;
 
+const UPPER_BODY_KEYS = {
+  observed: "upperBodyTracked",
+  partial: "upperBodyPartial",
+  no_detection: "upperBodyNotDetected",
+  unobserved: "upperBodyNoData",
+  unavailable: "upperBodyNotRunning",
+  failed: "upperBodyFailed",
+} as const satisfies Record<NativeUpperBodyState, TranslationKey>;
+
 export function sourceLabelKey(source: ShownSource) {
   return SOURCE_KEYS[source];
 }
@@ -191,6 +203,29 @@ export function faceTrackingKey(status: NativeSessionStatus) {
   return status.tracking === "tracking"
     ? ("faceTracked" as const)
     : ("faceNotTracked" as const);
+}
+
+/**
+ * What the session reports about the upper body, apart from the face. Without
+ * a v2 producer, which no route can start, it is not available at all.
+ */
+export function upperBodyKey(status: NativeSessionStatus) {
+  return status.upperBody === null
+    ? ("nativeUpperBodyUnavailable" as const)
+    : UPPER_BODY_KEYS[status.upperBody];
+}
+
+/** Headline of a receiving native session. */
+export function nativeLiveKey(
+  source: ShownSource,
+  status: NativeSessionStatus,
+  signals: { readonly head: boolean; readonly arms: boolean },
+) {
+  if (source === "nativeDummy") return "nativeLive" as const;
+  // Never "no face" alone while the upper body moves the avatar.
+  return signals.arms && !signals.head
+    ? upperBodyKey(status)
+    : faceTrackingKey(status);
 }
 
 export type NativeIssueKey =

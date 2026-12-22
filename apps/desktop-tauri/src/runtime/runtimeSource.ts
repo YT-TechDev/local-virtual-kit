@@ -131,11 +131,13 @@ export function sourceSignals(
   mode: TrackingMode,
 ): { head: boolean; expression: boolean; arms: boolean } {
   if (source === "simulation") return activeSignals(simulation, mode);
-  // The Native Core v1 routes carry face data only; upper body is never
-  // driven from them. With the camera, receiving a frame does not mean that
-  // a face is tracked.
+  // With the camera, receiving a frame does not mean that a face is tracked.
   const face =
     native.receiving &&
     (source === "nativeDummy" || native.tracking === "tracking");
-  return { head: face, expression: face, arms: false };
+  // Independent of the face, and never true for a route that can be started:
+  // those send face data only.
+  const arms =
+    native.upperBody === "observed" || native.upperBody === "partial";
+  return { head: face, expression: face, arms };
 }

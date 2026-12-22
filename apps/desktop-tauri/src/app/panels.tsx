@@ -38,6 +38,7 @@ import {
   nativeStatusKey,
   sourceInputKey,
   sourceLabelKey,
+  upperBodyKey,
 } from "./status";
 import { useStudio } from "./studioContext";
 
@@ -314,7 +315,11 @@ function NativeSessionPanel() {
             {sourceStatus.uncertain
               ? t("nativeChecking")
               : engaged
-                ? t("nativeFaceOnly")
+                ? t(
+                    sourceStatus.upperBody === null
+                      ? "nativeFaceOnly"
+                      : "faceUpperBody",
+                  )
                 : t("none")}
           </dd>
         </div>
@@ -389,14 +394,13 @@ export function SignalsPanel() {
     <Panel title={t(native ? "nativeSignals" : "signal")} icon={Activity}>
       {(["head", "expression", "arms"] as const).map((key) => {
         const active = signals[key];
-        const unavailable = native && key === "arms";
         return (
           <div className="signal-row" key={key}>
             <span>{t(key)}</span>
             <span className={active ? "signal-on" : "muted"}>
               <span className={"dot " + (active ? "green" : "")} />
-              {unavailable
-                ? t("nativeUpperBodyUnavailable")
+              {native && key === "arms"
+                ? t(upperBodyKey(sourceStatus))
                 : native
                   ? t(
                       !active

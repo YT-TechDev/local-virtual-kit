@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   NativeRuntimeIpcError,
+  type EffectiveUpperBody,
   type NativeMotionFrame,
   type NativeRoute,
   type NativeRuntimeClient,
@@ -14,11 +15,14 @@ import {
   createNativeSession,
   engagedRoute,
   isNativeEngaged,
+  type NativeSession,
 } from "./nativeSession";
+import { upperBodyAt } from "./nativeUpperBody";
 import {
   canChangeSource,
   canStartSimulation,
   effectiveRuntimeSource,
+  sourceSignals,
 } from "./runtimeSource";
 import { INITIAL_SIMULATION } from "../simulation/simulation";
 
@@ -50,6 +54,7 @@ function snapshot(
     containment: "windowsJobObject",
     frame: null,
     frameAgeMs: null,
+    effectiveUpperBody: null,
     framesAccepted: 0,
     framesRejected: 0,
     noFrameWarning: false,
@@ -1153,6 +1158,499 @@ describe("native session routes", () => {
     expect(session.getStatus()).toMatchObject({
       receiving: false,
       tracking: null,
+    });
+  });
+});
+
+describe("native session upper body", () => {
+  const arm = (observationId: number, ageMs = 0) =>
+    ({
+      state: "partial",
+      observationId,
+      ageMs,
+      parts: { leftUpperArm: { x: 0, y: -1, z: 0 } },
+    }) as const;
+  const FRAME_V2: NativeMotionFrame = { ...FRAME, schemaVersion: 2 };
+  const withBody = (
+    id: number,
+    effectiveUpperBody: EffectiveUpperBody,
+    patch: Partial<NativeRuntimeSnapshot> = {},
+  ) => running(id, { frame: FRAME_V2, effectiveUpperBody, ...patch });
+  const shown = (session: NativeSession, atMs: number) => {
+    const body = session.latestUpperBody();
+    return body && upperBodyAt(body, atMs);
+  };
+
+  /** A session 1 that has just been started and reports `arm(4)`. */
+  async function started() {
+    const env = await attachedIdle();
+    void env.session.start("dummy");
+    await env.settle(
+      env.pending("start")[0],
+      withBody(1, { region: arm(4), remainingMs: 300 }),
+    );
+    expect(env.session.getStatus().upperBody).toBe("partial");
+    return env;
+  }
+
+  it("has none in a v1 session", async () => {
+    const { session, pending, settle } = await attachedIdle();
+    void session.start("camera");
+    await settle(pending("start")[0], running(1));
+    expect(session.latestFrame()).not.toBeNull();
+    expect(session.latestUpperBody()).toBeNull();
+    expect(session.getStatus().upperBody).toBeNull();
+  });
+
+  it("is independent of the Face, and the Face of it", async () => {
+    const { session, calls, timers, settle } = await started();
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(
+        1,
+        { region: arm(5), remainingMs: 400 },
+        {
+          frame: {
+            ...FRAME_V2,
+            tracking: { status: "lost", confidence: 0 },
+          },
+        },
+      ),
+    );
+    expect(session.getStatus()).toMatchObject({
+      tracking: "lost",
+      upperBody: "partial",
+    });
+    expect(shown(session, 1400)).toEqual(arm(5));
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: { state: "failed" }, remainingMs: null }),
+    );
+    expect(session.getStatus()).toMatchObject({
+      tracking: "tracking",
+      receiving: true,
+      upperBody: "failed",
+    });
+    expect(shown(session, 1000)).toEqual({ state: "failed" });
+  });
+
+  it("counts the remaining time from the request, not the response", async () => {
+    const { session, calls, timers, settle, setNow } = await started();
+    setNow(2000);
+    timers.fire();
+    setNow(2250);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(5), remainingMs: 300 }),
+    );
+    expect(session.getStatus().upperBody).toBe("partial");
+    expect(shown(session, 2300)).toEqual(arm(5));
+    expect(shown(session, 2301)).toEqual({ state: "unobserved" });
+
+    // A response slower than that brings nothing usable.
+    timers.fire();
+    setNow(2700);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(6), remainingMs: 400 }),
+    );
+    expect(session.getStatus().upperBody).toBe("unobserved");
+    expect(shown(session, 2700)).toEqual({ state: "unobserved" });
+  });
+
+  it("expires while polling stalls and is not revived by a repeat", async () => {
+    const { session, calls, timers, settle, setNow } = await started();
+    timers.fire(); // This poll stays unanswered.
+    expect(shown(session, 1300)).toEqual(arm(4));
+    expect(shown(session, 1301)).toEqual({ state: "unobserved" });
+    setNow(1310);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(4), remainingMs: 400 }),
+    );
+    expect(session.getStatus().upperBody).toBe("unobserved");
+    expect(shown(session, 1310)).toEqual({ state: "unobserved" });
+  });
+
+  it("is dropped at once by an IPC failure", async () => {
+    const { session, calls, timers, settle } = await started();
+    timers.fire();
+    await settle(calls.at(-1), new Error("ipc down"));
+    expect(session.latestUpperBody()).toBeNull();
+    expect(session.getStatus().upperBody).toBeNull();
+  });
+
+  it("does not survive a stop, nor a poll answered after it", async () => {
+    const { session, calls, pending, timers, settle } = await started();
+    timers.fire();
+    const inFlight = calls.at(-1);
+    void session.stop();
+    expect(session.latestUpperBody()).toBeNull();
+    expect(session.getStatus().upperBody).toBeNull();
+    await settle(inFlight, withBody(1, { region: arm(9), remainingMs: 400 }));
+    expect(session.latestUpperBody()).toBeNull();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(session.latestUpperBody()).toBeNull();
+  });
+
+  it("belongs to one session: a newer one starts over", async () => {
+    const { session, calls, pending, timers, settle } = await started();
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    void session.start("camera");
+    await settle(
+      pending("start")[1],
+      withBody(2, { region: arm(1), remainingMs: 400 }, { route: "camera" }),
+    );
+    expect(session.latestUpperBody()).toMatchObject({ sessionId: 2 });
+    expect(shown(session, 1400)).toEqual(arm(1));
+    // A response of the retired session changes nothing.
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: { state: "failed" }, remainingMs: null }),
+    );
+    expect(session.getStatus().upperBody).toBe("partial");
+    expect(session.latestUpperBody()).toMatchObject({ sessionId: 2 });
+  });
+
+  it("is kept while the backend reports a pending operation", async () => {
+    const { session, calls, timers, settle } = await started();
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(
+        1,
+        { region: arm(5), remainingMs: 400 },
+        { operationPending: true },
+      ),
+    );
+    expect(session.getStatus()).toMatchObject({
+      uncertain: true,
+      upperBody: "partial",
+    });
+  });
+
+  describe("expiry in the status", () => {
+    /** Timers that run when the clock reaches them, and no earlier. */
+    function clockedSession(startMs = 1000) {
+      const { client, calls, pending } = controlledClient();
+      type Timer = { callback: () => void; ms: number; at: number };
+      const waiting = new Set<Timer>();
+      const everSet: Timer[] = [];
+      let nowMs = startMs;
+      const session = createNativeSession(client, {
+        now: () => nowMs,
+        setTimer: (callback, ms) => {
+          const timer = { callback, ms, at: nowMs + ms };
+          waiting.add(timer);
+          everSet.push(timer);
+          return timer;
+        },
+        clearTimer: (timer) => waiting.delete(timer as Timer),
+      });
+      const next = () => [...waiting].sort((a, b) => a.at - b.at)[0];
+      return {
+        session,
+        calls,
+        pending,
+        advanceTo(untilMs: number) {
+          let runs = 0;
+          for (let due = next(); due && due.at <= untilMs; due = next()) {
+            // Fail, rather than hang, on a timer that is set for right now.
+            if (++runs > 1000) throw new Error("the clock does not advance");
+            waiting.delete(due);
+            nowMs = Math.max(nowMs, due.at);
+            due.callback();
+          }
+          nowMs = untilMs;
+        },
+        /** Times at which the timers that are still set will run. */
+        waiting: () =>
+          [...waiting].map((timer) => timer.at).sort((a, b) => a - b),
+        /** Runs the timer that is set for `at` before its time. */
+        runEarly(at: number) {
+          const timer = [...waiting].find((candidate) => candidate.at === at);
+          expect(timer).toBeDefined();
+          waiting.delete(timer!);
+          timer!.callback();
+        },
+        /** Runs every expiry timer that is no longer set, as if it were. */
+        runObsoleteExpiries() {
+          const polls = [0, NATIVE_POLL_INTERVAL_MS, NATIVE_POLL_RETRY_MS];
+          const old = everSet.filter(
+            (timer) => !waiting.has(timer) && !polls.includes(timer.ms),
+          );
+          expect(old).not.toEqual([]);
+          old.forEach((timer) => timer.callback());
+        },
+        async settle(call: Call | undefined, value: unknown) {
+          expect(call).toBeDefined();
+          if (value instanceof Error) call!.reject(value);
+          else call!.resolve(value as NativeRuntimeSnapshot);
+          await flush();
+        },
+      };
+    }
+    type Clocked = ReturnType<typeof clockedSession>;
+
+    /** Session 1 at 1000 ms, reporting `arm(4)` as usable up to 1300 ms. */
+    async function observing() {
+      const env = clockedSession();
+      const { session } = env;
+      const detach = session.attach();
+      env.advanceTo(1000);
+      await env.settle(env.calls.at(-1), snapshot());
+      void session.start("dummy");
+      await env.settle(
+        env.pending("start")[0],
+        withBody(1, { region: arm(4), remainingMs: 300 }),
+      );
+      const states: (string | null)[] = [];
+      session.subscribeStatus(() => states.push(session.getStatus().upperBody));
+      return { ...env, detach, states };
+    }
+
+    const signals = (session: NativeSession) =>
+      sourceSignals(
+        "nativeDummy",
+        INITIAL_SIMULATION,
+        session.getStatus(),
+        "face",
+      );
+
+    /** Status, signal and renderer agree on whether the body is usable. */
+    function expectBody({ session }: Clocked, atMs: number, usable: boolean) {
+      const state = usable ? "partial" : "unobserved";
+      expect(session.getStatus().upperBody).toBe(state);
+      expect(shown(session, atMs)?.state).toBe(state);
+      expect(signals(session).arms).toBe(usable);
+    }
+
+    it("follows the deadline while a poll stays unanswered", async () => {
+      const env = await observing();
+      const { session, pending, advanceTo, states } = env;
+      const polls = pending("snapshot").length;
+      const before = session.getStatus();
+      const face = session.latestFrame();
+
+      advanceTo(1300); // The deadline itself is still usable.
+      expect(pending("snapshot")).toHaveLength(polls + 1);
+      expectBody(env, 1300, true);
+      expect(states).toEqual([]);
+
+      advanceTo(1301);
+      expectBody(env, 1301, false);
+      expect(states).toEqual(["unobserved"]);
+
+      // Only the body changed, once, and polling is still single-flight.
+      advanceTo(60_000);
+      expect(states).toEqual(["unobserved"]);
+      expect(pending("snapshot")).toHaveLength(polls + 1);
+      expect(session.getStatus()).toEqual({
+        ...before,
+        upperBody: "unobserved",
+      });
+      expect(session.latestFrame()).toBe(face);
+      expect(signals(session)).toMatchObject({ head: true, expression: true });
+      expect(env.waiting()).toEqual([]);
+    });
+
+    it("keeps to a fractional deadline and to a timer that is early", async () => {
+      const env = clockedSession(1000.25);
+      const { session, pending, advanceTo, settle } = env;
+      session.attach();
+      advanceTo(1000.25);
+      await settle(env.calls.at(-1), snapshot());
+      void session.start("dummy");
+      advanceTo(1010.5);
+      await settle(
+        pending("start")[0],
+        withBody(1, { region: arm(4), remainingMs: 300 }),
+      );
+      const expiry = env.waiting()[1];
+      expect(expiry).toBeGreaterThan(1300.25);
+      expect(expiry).toBeLessThanOrEqual(1301.25);
+      advanceTo(1300.25);
+      expectBody(env, 1300.25, true);
+      // Whenever it runs, it goes by the clock and waits for the rest.
+      env.runEarly(expiry);
+      expectBody(env, 1300.25, true);
+      expect(env.waiting()).toEqual([1301.25]);
+      advanceTo(1301.25);
+      expectBody(env, 1301.25, false);
+    });
+
+    it("is not postponed or undone by repeated snapshots", async () => {
+      const env = await observing();
+      const { calls, advanceTo, settle, states } = env;
+      for (let atMs = 1033; atMs < 1500; atMs += NATIVE_POLL_INTERVAL_MS) {
+        advanceTo(atMs);
+        await settle(
+          calls.at(-1),
+          withBody(1, { region: arm(4), remainingMs: 400 }),
+        );
+        expectBody(env, atMs, atMs <= 1300);
+      }
+      expect(states).toEqual(["unobserved"]);
+    });
+
+    it("leaves a newer observation to its own deadline", async () => {
+      const env = await observing();
+      const { calls, advanceTo, settle, states } = env;
+      advanceTo(1033);
+      await settle(
+        calls.at(-1),
+        withBody(1, { region: arm(5), remainingMs: 400 }),
+      );
+      expect(env.waiting()).toEqual([1066, 1434]);
+      advanceTo(1433); // Past the first deadline; the next poll hangs.
+      env.runObsoleteExpiries();
+      expectBody(env, 1433, true);
+      expect(states).toEqual([]);
+      expect(env.waiting()).toEqual([1434]);
+      advanceTo(1434);
+      expectBody(env, 1434, false);
+      expect(states).toEqual(["unobserved"]);
+    });
+
+    it("leaves a newer session to its own deadline", async () => {
+      const env = await observing();
+      const { session, pending, advanceTo, settle } = env;
+      void session.stop();
+      await settle(
+        pending("stop")[0],
+        snapshot({ phase: "stopped", sessionId: 1 }),
+      );
+      advanceTo(1250);
+      void session.start("dummy");
+      // The same observation id as in the retired session.
+      await settle(
+        pending("start")[1],
+        withBody(2, { region: arm(4), remainingMs: 400 }),
+      );
+      advanceTo(1650);
+      env.runObsoleteExpiries();
+      expect(session.getStatus().sessionId).toBe(2);
+      expectBody(env, 1650, true);
+      advanceTo(1651);
+      expectBody(env, 1651, false);
+    });
+
+    it.each<[string, (env: Awaited<ReturnType<typeof observing>>) => unknown]>([
+      ["a stop begins", ({ session }) => void session.stop()],
+      [
+        "a stop has ended",
+        async ({ session, pending, settle }) => {
+          void session.stop();
+          await settle(
+            pending("stop")[0],
+            snapshot({ phase: "stopped", sessionId: 1 }),
+          );
+        },
+      ],
+      [
+        "a restart begins",
+        async ({ session, pending, settle }) => {
+          void session.stop();
+          await settle(
+            pending("stop")[0],
+            snapshot({ phase: "stopped", sessionId: 1 }),
+          );
+          void session.start("dummy");
+        },
+      ],
+      [
+        "a poll fails",
+        async ({ advanceTo, calls, settle }) => {
+          advanceTo(1033);
+          await settle(calls.at(-1), new Error("ipc down"));
+        },
+      ],
+      [
+        "the session ends by itself",
+        async ({ advanceTo, calls, settle }) => {
+          advanceTo(1033);
+          await settle(
+            calls.at(-1),
+            snapshot({ phase: "error", sessionId: 1, error: "unexpectedExit" }),
+          );
+        },
+      ],
+    ])("is called off when %s", async (_, end) => {
+      const env = await observing();
+      await end(env);
+      expect(env.session.getStatus().upperBody).toBeNull();
+      expect(env.waiting()).not.toContain(1301);
+      const ended = env.session.getStatus();
+      env.states.length = 0;
+      env.advanceTo(1301);
+      env.runObsoleteExpiries();
+      expect(env.session.getStatus()).toBe(ended);
+      expect(env.states).toEqual([]);
+    });
+
+    it("is called off by detach and caught up with by attach", async () => {
+      const env = await observing();
+      const { session, calls, advanceTo, settle, states } = env;
+      advanceTo(1033); // This poll is still unanswered at the detach.
+      env.detach();
+      expect(env.waiting()).toEqual([]);
+      // Attached again in time: the deadline is as before.
+      const detach = session.attach();
+      expect(env.waiting()).toEqual([1301]);
+      detach();
+      expect(env.waiting()).toEqual([]);
+      // A response that arrives while detached sets no timer either.
+      await settle(
+        calls.at(-1),
+        withBody(1, { region: arm(5), remainingMs: 400 }),
+      );
+      expect(env.waiting()).toEqual([]);
+      advanceTo(1434);
+      env.runObsoleteExpiries();
+      expect(states).toEqual([]);
+      // Attached again too late: no snapshot is needed to notice.
+      session.attach();
+      expectBody(env, 1434, false);
+      expect(states).toEqual(["unobserved"]);
+      expect(env.waiting()).toEqual([1434]); // The resync poll only.
+    });
+
+    it("sets no timer for a state without an observation", async () => {
+      const env = await observing();
+      env.advanceTo(1033);
+      await env.settle(
+        env.calls.at(-1),
+        withBody(1, { region: { state: "failed" }, remainingMs: null }),
+      );
+      expect(env.waiting()).toEqual([1066]);
+      env.advanceTo(5000);
+      expect(env.session.getStatus().upperBody).toBe("failed");
+    });
+
+    it("changes nothing in a v1 session", async () => {
+      const env = clockedSession();
+      const { session, calls, pending, advanceTo, settle } = env;
+      session.attach();
+      advanceTo(1000);
+      await settle(calls.at(-1), snapshot());
+      void session.start("camera");
+      await settle(pending("start")[0], running(1, { route: "camera" }));
+      const status = session.getStatus();
+      expect(status).toMatchObject({ receiving: true, upperBody: null });
+      expect(env.waiting()).toEqual([1033]);
+      advanceTo(5000);
+      expect(session.getStatus()).toBe(status);
+      expect(env.waiting()).toEqual([]);
     });
   });
 });
