@@ -169,9 +169,9 @@ export const ja: Record<TranslationKey, string> = {
   nativeErrorHelperUnavailable:
     "このリポジトリの MediaPipe ヘルパースクリプトが見つからないか、そのパスを使用できません。何も起動していません。",
   nativeErrorMediapipeUnverified:
-    "設定された Python が、LVK で検証済みの MediaPipe（0.10.21）を含む仮想環境ではないか、PYTHONPATH または PYTHONHOME が設定されています。LVK Studio の README に従って環境を準備してください。何も起動していません。",
+    "設定された Python が、LVK で検証済みの MediaPipe（0.10.33）を含む Python 3.11 の仮想環境ではないか、PYTHONPATH または PYTHONHOME が設定されています。LVK Studio の README に従って環境を準備してください。何も起動していません。",
   nativeErrorCameraStartupExit:
-    "Native Core が有効な MotionFrame を送信する前に終了しました。OpenCV 対応でビルドされているか、指定の Python パッケージと Visual C++ 再頒布可能パッケージがすべてインストールされているか、モデルファイルが有効か、他のアプリがカメラを使用していないかを確認してください。",
+    "Native Core が有効な MotionFrame を送信する前に終了しました。OpenCV 対応でビルドされているか、指定の Python パッケージがすべてインストールされているか、モデルファイルが有効か、他のアプリがカメラを使用していないかを確認してください。",
   nativeErrorContainmentFailed:
     "プロセスの封じ込めを設定できなかったため、Native Core を起動しませんでした。",
   nativeErrorSpawnFailed: "OS が Native Core を起動できませんでした。",

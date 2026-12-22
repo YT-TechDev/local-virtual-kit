@@ -23,38 +23,25 @@ struct NativeFile {
 }
 
 struct VerifiedPackage {
+    /// Start of the version of the Python that the pinned wheels are for.
+    python: &'static str,
     /// Metadata directory; its name carries the version.
     dist_info: &'static str,
     native_files: &'static [NativeFile],
 }
 
-/// `mediapipe-0.10.21-cp311-cp311-win_amd64.whl` from PyPI. To change the
-/// version, repeat the evaluation described in the README of this app and
-/// update the requirements file together with this constant.
+/// `mediapipe-0.10.33-py3-none-win_amd64.whl` from PyPI. The wheel itself
+/// fits several Python versions, the other pinned packages only 3.11. To
+/// change the version, repeat the evaluation described in the README of this
+/// app and update the requirements file together with this constant.
 const VERIFIED_MEDIAPIPE: VerifiedPackage = VerifiedPackage {
-    dist_info: "mediapipe-0.10.21.dist-info",
-    native_files: &[
-        NativeFile {
-            path: "mediapipe/python/_framework_bindings.cp311-win_amd64.pyd",
-            bytes: 11_513_856,
-            sha256: "9ef779419ef77d6a5a9ec4cb29f8017b4efe01b9d47dd4585a02e4753bf26d5a",
-        },
-        NativeFile {
-            path: "mediapipe/python/opencv_world3410.dll",
-            bytes: 55_907_328,
-            sha256: "b925e1955af1718ed1ae10d1f3f1db57e5ab8c4865729e4748d0ba721edca687",
-        },
-        NativeFile {
-            path: "mediapipe/tasks/cc/metadata/python/_pywrap_metadata_version.cp311-win_amd64.pyd",
-            bytes: 152_064,
-            sha256: "3de1d31d940e2ba92d7ad41cbca8c30045f4f379b0cc9e65f7724456218c4295",
-        },
-        NativeFile {
-            path: "mediapipe/tasks/python/metadata/flatbuffers_lib/_pywrap_flatbuffers.cp311-win_amd64.pyd",
-            bytes: 506_368,
-            sha256: "34ae265dbcb753064fe7edd845e0f32d42846bc07cc55b1469b17df29d003acb",
-        },
-    ],
+    python: "3.11.",
+    dist_info: "mediapipe-0.10.33.dist-info",
+    native_files: &[NativeFile {
+        path: "mediapipe/tasks/c/libmediapipe.dll",
+        bytes: 27_816_960,
+        sha256: "e70b0e69dcdb60d7dc173b1f4d21eb46702ccdfdb8bad2c1faadbc67a8de7a8d",
+    }],
 };
 
 /// Variables that make Python import from places other than its environment.
@@ -80,7 +67,7 @@ fn contains_package(python: &Path, package: &VerifiedPackage, digest: Digest<'_>
     }
     let environment = scripts.parent()?;
     let config = std::fs::read_to_string(environment.join("pyvenv.cfg")).ok()?;
-    if !excludes_system_packages(&config) {
+    if !excludes_system_packages(&config) || !is_for_python(&config, package.python) {
         return None;
     }
 
@@ -124,13 +111,27 @@ fn contains_package(python: &Path, package: &VerifiedPackage, digest: Digest<'_>
 /// Python's own rule for `pyvenv.cfg`: without this line, or with any value
 /// but `false`, packages outside the environment can be imported too.
 fn excludes_system_packages(config: &str) -> bool {
-    let mut values = config.lines().filter_map(|line| {
+    let mut values = config_values(config, "include-system-site-packages");
+    values
+        .next()
+        .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+        && values.next().is_none()
+}
+
+/// The Python version that the environment was created for. `venv` calls it
+/// `version`, other tools `version_info`; every one present has to match.
+fn is_for_python(config: &str, version: &str) -> bool {
+    let mut values = config_values(config, "version")
+        .chain(config_values(config, "version_info"))
+        .peekable();
+    values.peek().is_some() && values.all(|value| value.starts_with(version))
+}
+
+fn config_values<'a>(config: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    config.lines().filter_map(move |line| {
         let (key, value) = line.split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("include-system-site-packages")
-            .then(|| value.trim().eq_ignore_ascii_case("false"))
-    });
-    values.next() == Some(true) && values.next().is_none()
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 /// Every program library below `directory`, with `/` separators. A link
@@ -201,6 +202,7 @@ mod tests {
     }
 
     const PACKAGE: VerifiedPackage = VerifiedPackage {
+        python: "3.11.",
         dist_info: "mediapipe-1.2.3.dist-info",
         native_files: &[
             NativeFile {
@@ -280,7 +282,7 @@ mod tests {
     fn any_other_package_state_is_refused() {
         type Change = fn(&Environment);
         const SITE: &str = "Lib/site-packages";
-        let changes: [(&str, Change); 11] = [
+        let changes: [(&str, Change); 12] = [
             ("changed library of the same size", |e| {
                 e.write("Lib/site-packages/mediapipe/python/library.dll", "C")
             }),
@@ -290,9 +292,9 @@ mod tests {
             ("missing library", |e| {
                 e.remove("Lib/site-packages/mediapipe/python/library.dll")
             }),
-            // Where versions from 0.10.30 on have their native code.
+            // Left over from another version.
             ("additional library", |e| {
-                e.write("Lib/site-packages/mediapipe/tasks/c/libmediapipe.dll", "D")
+                e.write("Lib/site-packages/mediapipe/tasks/other.dll", "D")
             }),
             ("additional library, other case", |e| {
                 e.write("Lib/site-packages/mediapipe/EXTRA.PYD", "D")
@@ -310,6 +312,12 @@ mod tests {
             ("not installed", |e| e.remove("Lib/site-packages/mediapipe")),
             ("no packages", |e| e.remove(SITE)),
             ("not a virtual environment", |e| e.remove("pyvenv.cfg")),
+            ("other Python version", |e| {
+                e.write(
+                    "pyvenv.cfg",
+                    "include-system-site-packages = false\nversion = 3.12.4\n",
+                )
+            }),
         ];
         for (index, (what, change)) in changes.into_iter().enumerate() {
             let environment = Environment::new(&format!("changed {index}"));
@@ -336,8 +344,33 @@ mod tests {
             assert!(!excludes_system_packages(refused), "{refused}");
         }
         let environment = Environment::new("system packages");
-        environment.write("pyvenv.cfg", "include-system-site-packages = true\n");
+        environment.write(
+            "pyvenv.cfg",
+            "include-system-site-packages = true\nversion = 3.11.4\n",
+        );
         assert!(!environment.accepted());
+    }
+
+    #[test]
+    fn the_environment_must_be_for_the_pinned_python_version() {
+        for accepted in [
+            "version = 3.11.4",
+            "Version=3.11.9\r\n",
+            "version_info = 3.11.4.final.0\nversion = 3.11.4",
+        ] {
+            assert!(is_for_python(accepted, "3.11."), "{accepted}");
+        }
+        for refused in [
+            "",
+            "home = C:\\Python311",
+            "version =",
+            "version = 3.1",
+            "version = 3.12.0",
+            "version = 3.110.0",
+            "version = 3.11.4\nversion_info = 3.12.0",
+        ] {
+            assert!(!is_for_python(refused, "3.11."), "{refused}");
+        }
     }
 
     #[test]
@@ -373,7 +406,7 @@ mod tests {
         environment.remove("Lib/site-packages/mediapipe-1.2.3.dist-info");
         environment.remove("Lib/site-packages/mediapipe/python/bindings.pyd");
         environment.remove("Lib/site-packages/mediapipe/python/library.dll");
-        environment.write("Lib/site-packages/mediapipe-0.10.21.dist-info/METADATA", "");
+        environment.write("Lib/site-packages/mediapipe-0.10.33.dist-info/METADATA", "");
         for file in VERIFIED_MEDIAPIPE.native_files {
             environment.write(&format!("Lib/site-packages/{}", file.path), "");
             let path = environment.0.join("Lib/site-packages").join(file.path);

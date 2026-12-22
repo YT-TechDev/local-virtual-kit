@@ -80,7 +80,7 @@ Both Native Core sources use the development build in this repository. The app w
 Windows only. Nothing is downloaded or installed by the app; all of this must exist locally first:
 
 1. **Native Core built with OpenCV**, with its runtime DLLs next to `lvk-tracker-core.exe` (including `lvk-fnv1a32.dll`, which the build puts there). See the Windows runtime DLL adjacency contract in [`docs/LOCAL_RUNTIME_CHECKLIST.md`](../../docs/LOCAL_RUNTIME_CHECKLIST.md). A build without OpenCV can run the dummy source only.
-2. **A virtual environment of its own with the pinned packages** (Windows x64, CPython 3.11), the Microsoft Visual C++ Redistributable (x64), and a **Face Landmarker model** (`.task`). Other MediaPipe versions are refused, see [MediaPipe version](#mediapipe-version). From the repository root, with any local Python 3.11:
+2. **A virtual environment of its own with the pinned packages** (Windows x64, CPython 3.11) and a **Face Landmarker model** (`.task`). Other MediaPipe versions are refused, see [MediaPipe version](#mediapipe-version). From the repository root, with any local Python 3.11:
 
    ```powershell
    python -m venv <new-folder>
@@ -106,27 +106,28 @@ Everything else is fixed: camera index 0, 640x480, nominal 60 FPS. The webview c
 
 ### MediaPipe version
 
-LVK is local-only, but published MediaPipe versions differ in this respect. Before every camera start, Rust therefore requires the verified build, `mediapipe` 0.10.21 for CPython 3.11: an isolated virtual environment (no system packages) with exactly this version, and with exactly the native files of its PyPI wheel, compared by size and SHA-256. Anything else is refused before a process starts.
+LVK is local-only, but published MediaPipe versions differ in this respect. Before every camera start, Rust therefore requires the verified build, `mediapipe` 0.10.33 on Python 3.11: an isolated virtual environment (no system packages) with exactly this version, and with exactly the native library of its PyPI wheel, compared by size and SHA-256. Anything else is refused before a process starts.
 
 What the choice rests on (December 2026):
 
-| `mediapipe`        | Windows wheel: networking libraries linked by its native files | Unmodified helper on Linux without network, 45 s of frames and a normal stop |
-| ------------------ | -------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| 0.10.21            | none                                                           | no socket was ever created                                                   |
-| 0.10.30 to 0.10.33 | none                                                           | 0.10.33: no socket was ever created                                          |
-| 0.10.35            | WinINet, with an uploader for `play.googleapis.com/log`        | tried to resolve a host name when the session ended                          |
-| 1.0.0 to 1.5.0     | WinINet, same uploader                                         | not run                                                                      |
+| `mediapipe`    | Windows wheel: networking libraries linked by its native files | Unmodified helper on Linux without network, 45 s of frames and a normal stop |
+| -------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 0.10.33        | none                                                           | no socket was ever created, also not in 5 minutes                            |
+| 0.10.35        | WinINet, with an uploader for `play.googleapis.com/log`        | tried to resolve a host name when the session ended                          |
+| 1.0.0 to 1.5.0 | WinINet, same uploader                                         | not run                                                                      |
 
-The tracking results of 0.10.21 and 0.10.35 for the same frames were equal. Other packages of the environment could use a network (`jaxlib`, OpenCV's FFmpeg plugin, Python's own `socket` module), but the helper does not import `jaxlib`, opens no video through OpenCV, and created no socket in that run.
+0.10.33 is the newest version without the uploader. Its Python code differs from 0.10.35, the version of this repository's earlier Windows validation reports, only in the CA certificates it passes to the native library and in converter tools that the helper does not use. The tracking results of both for the same frames were identical.
+
+Two other packages of the environment have code that could use a network: OpenCV's FFmpeg plugin, which is loaded only to open videos, and Python's own `socket` module. The helper uses neither, and created no socket in those runs.
 
 Limits of this safeguard:
 
 - It checks files, not traffic. LVK neither observes nor blocks network traffic. Real Windows behavior has to be confirmed there with a network trace.
-- It checks only the MediaPipe package. The other packages are pinned by the requirements file, not checked at start.
+- It checks only the native library and version of the MediaPipe package. The other packages are pinned by the requirements file, not checked at start.
 - It covers this app only. The Electron app and its development routes accept any MediaPipe version.
-- 0.10.21 is from February 2025 and requires `protobuf` 4.x, which has no fix for CVE-2026-0994 (denial of service in `json_format.ParseDict`). Neither the helper nor the MediaPipe package uses that function.
+- 0.10.33 is from March 2026 and will not get fixes. Of the 18 pinned packages, only `pillow` 13.0.0 has a known advisory, CVE-2026-137940 (a crash in `ImageMath`), without a fixed version. No package of the set other than Pillow itself uses `ImageMath`.
 
-To move to another version, repeat both checks above, then change the constant in `src-tauri/src/native_runtime/mediapipe_package.rs` and the requirements file together.
+To move to another version, repeat both checks above, check the resolved packages for known advisories, and then change the constant in `src-tauri/src/native_runtime/mediapipe_package.rs` and the requirements file together.
 
 ### What the UI tells apart
 
