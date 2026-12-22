@@ -50,7 +50,9 @@ import {
  * - The upper body is kept apart from the Face frame and passes the same
  *   fences. It is dropped when a start or stop begins, on an IPC failure, and
  *   with every applied snapshot that carries none; `nativeUpperBody.ts` says
- *   how long the latest one may be shown without a new snapshot.
+ *   how long the latest one may be shown without a new snapshot. While
+ *   attached, one timer moves the status on at that deadline, since a poll
+ *   may stay unanswered.
  */
 
 /** Whether the latest fresh frame carries a tracked face. */
@@ -82,8 +84,9 @@ export interface NativeSessionStatus {
   /** Tracking status of that frame; null while not receiving. */
   readonly tracking: NativeTracking | null;
   /**
-   * Upper-body state of the latest snapshot, independent of the Face; null
-   * when the session has none, as with every route that can be started.
+   * Upper-body state, independent of the Face: that of the latest snapshot
+   * until its observation expires, as in `upperBodyAt`. Null when the session
+   * has none, as with every route that can be started.
    */
   readonly upperBody: NativeUpperBodyState | null;
   readonly noFrameWarning: boolean;
@@ -262,6 +265,8 @@ export function createNativeSession(
   let pollInFlight = false;
   // Poll regardless of phase until a snapshot is applied (after attach).
   let resync = false;
+  // The timer that ends the current body; any other one changes nothing.
+  let expiry: { readonly timer: unknown } | null = null;
 
   const setStatus = (patch: Partial<NativeSessionStatus>) => {
     const next = { ...status, ...patch };
@@ -274,6 +279,39 @@ export function createNativeSession(
     if (shallowEqual(next, counters)) return;
     counters = Object.freeze({ ...next });
     counterListeners.forEach((listener) => listener());
+  };
+
+  const cancelExpiry = () => {
+    if (expiry === null) return;
+    clearTimer(expiry.timer);
+    expiry = null;
+  };
+
+  /** Replaces the expiry timer with one for the body as of `nowMs`. */
+  const watchExpiry = (nowMs: number) => {
+    cancelExpiry();
+    if (attached === 0 || !body || body.deadlineMs === null) return;
+    const leftMs = body.deadlineMs - nowMs;
+    if (leftMs < 0) return;
+    const watch: { readonly timer: unknown } = {
+      // Usable up to and including the deadline; timers drop fractions.
+      timer: setTimer(
+        () => {
+          if (expiry !== watch) return;
+          expiry = null;
+          refreshBody();
+        },
+        Math.floor(leftMs) + 1,
+      ),
+    };
+    expiry = watch;
+  };
+
+  /** Brings the status in line with the body at the current time. */
+  const refreshBody = () => {
+    const nowMs = now();
+    watchExpiry(nowMs);
+    setStatus({ upperBody: body && upperBodyAt(body, nowMs).state });
   };
 
   /**
@@ -305,6 +343,7 @@ export function createNativeSession(
       snapshot.effectiveUpperBody && id !== null
         ? receiver.receive(id, snapshot.effectiveUpperBody, requestedAtMs)
         : null;
+    watchExpiry(receivedAtMs);
     setStatus({
       phase: snapshot.phase,
       route: snapshot.route,
@@ -333,6 +372,7 @@ export function createNativeSession(
   const failIpc = (error: unknown) => {
     sample = null;
     body = null;
+    cancelExpiry();
     setStatus({
       receiving: false,
       tracking: null,
@@ -393,6 +433,7 @@ export function createNativeSession(
     epoch++;
     cancelTimer();
     body = null;
+    cancelExpiry();
     setStatus({ busy, requestedRoute, upperBody: null, ipcError: null });
     try {
       const requestedAtMs = now();
@@ -430,12 +471,15 @@ export function createNativeSession(
       attached++;
       resync = true;
       schedule(0);
+      refreshBody();
       let detached = false;
       return () => {
         if (detached) return;
         detached = true;
         attached--;
-        if (attached === 0) cancelTimer();
+        if (attached > 0) return;
+        cancelTimer();
+        cancelExpiry();
       };
     },
     async start(route) {
