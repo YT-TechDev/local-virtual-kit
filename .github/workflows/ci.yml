@@ -130,8 +130,9 @@ jobs:
 
   # v0.17.0: Tauri desktop foundation (apps/desktop-tauri). The frontend is
   # covered by the pnpm steps of the ci job; this job checks the Rust crate,
-  # runs the Native Core dummy route through the Rust supervisor, and makes a
-  # real `tauri build --no-bundle` (no installer). On windows-latest it runs
+  # runs the Native Core dummy route (and, on Windows, the contained tracker
+  # admission) through the Rust supervisor, and makes a real
+  # `tauri build --no-bundle` (no installer). On windows-latest it runs
   # on a Windows Server runner; that is build and headless process evidence
   # only, not Windows client runtime qualification.
   desktop-tauri:
@@ -165,12 +166,19 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-      # The real Native Core dummy route through the Rust supervisor (Job
-      # Object containment on Windows). Synthetic dummy camera only.
-      - name: Native Core dummy route through the Rust supervisor
+      # The real Native Core through the Rust supervisor (Job Object
+      # containment on Windows): the dummy route with its synthetic camera;
+      # on Windows also the contained tracker admission, with the test-only
+      # qualification target, and the production tracker's rejection of the
+      # upper-body route. No camera, Python, or model.
+      - name: Native Core through the Rust supervisor
         run: |
+          targets="lvk-tracker-core"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            targets="$targets lvk-contained-admission-smoke lvk-synthetic-helper"
+          fi
           cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
-          cmake --build native/tracker-core/build --config Release --parallel 4 --target lvk-tracker-core
+          cmake --build native/tracker-core/build --config Release --parallel 4 --target $targets
           cd apps/desktop-tauri/src-tauri
           cargo test --locked -- --ignored real_native_core
       - run: pnpm --filter @lvk/desktop-tauri tauri:build

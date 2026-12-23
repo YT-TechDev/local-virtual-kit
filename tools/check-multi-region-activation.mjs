@@ -15,8 +15,8 @@
 // production eligibility evidence keeps both apart and evaluates the platform
 // prerequisite; the gate is main()'s first statement after the signal
 // handlers and consults no environment, file, or remote input; the test seam
-// is never defined for lvk-tracker-core; only the opted-in Electron
-// development route passes the dev flag; that native route selects
+// is never defined for lvk-tracker-core; only the opted-in Electron and Tauri
+// development routes pass the dev flag; that native route selects
 // MotionFrame v2 once, and nothing else does; --help does not document the
 // flag. E6-D-R1 (F03):
 // the dev flag is recognized only as an option token; the scanner's table of
@@ -425,7 +425,7 @@ function listFiles(dir, out = []) {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) listFiles(path, out);
     else if (
-      /\.(c|cc|cpp|h|hpp|ts|tsx|js|mjs|cjs|json|ya?ml|toml|bat|cmd|ps1|sh)$/.test(
+      /\.(c|cc|cpp|h|hpp|rs|ts|tsx|js|mjs|cjs|json|ya?ml|toml|bat|cmd|ps1|sh)$/.test(
         entry.name,
       )
     ) {
@@ -540,15 +540,20 @@ function runStatic(root) {
       ),
   );
 
-  // MA-S05: only the opted-in Electron development route passes the dev flag;
-  // no other Electron, Web Preview, package, or packaging file does.
-  const devRouteFile = "apps/desktop/src/main/upperBodyDevelopmentRoute.ts";
+  // MA-S05: only the opted-in development routes of the two desktop apps pass
+  // the dev flag: the Electron main process, and the launch plans of the Tauri
+  // backend. No other Electron, Tauri (its webview included), Web Preview,
+  // package, or packaging file does.
+  const devRouteFiles = new Set([
+    "apps/desktop/src/main/upperBodyDevelopmentRoute.ts",
+    "apps/desktop-tauri/src-tauri/src/native_runtime/process.rs",
+  ]);
   const offenders = [];
   for (const dir of ["apps", "packages", "scripts"]) {
     for (const file of listFiles(join(root, dir))) {
       const rel = relative(root, file).replaceAll("\\", "/");
       if (
-        rel !== devRouteFile &&
+        !devRouteFiles.has(rel) &&
         readFileSync(file, "utf8").includes("dev-multi-region")
       ) {
         offenders.push(rel);

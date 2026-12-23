@@ -9,8 +9,9 @@
 //       [--electron <electron.exe>]
 //
 // Groups:
-//   S  static: the locator and capability stay inside the adapter and Native
-//      Core; no renderer, preload, IPC, or settings caller, and one opt-in
+//   S  static: the locator and capability stay inside the owner adapters
+//      (this one, and the Rust one of apps/desktop-tauri) and Native Core;
+//      no renderer, preload, IPC, or settings caller, and one opt-in
 //      production caller (the upper-body development route).
 //   N  Native Core in-process cases (lvk-contained-admission-smoke --case).
 //   O  (E6-QW-B5) the ambient owner: the production adapter in this process
@@ -319,10 +320,12 @@ const listFiles = (dir, out = []) => {
 const groupS = async () => {
   await runCase(
     "S",
-    "S01 the locator exists only in the adapter and Native Core",
+    "S01 the locator exists only in the owner adapters and Native Core",
     () => {
       const allowed = new Set([
         "apps/desktop/native/windows-job-owner/src/windows_job_owner.cpp",
+        // The Rust-owned outer Job of the Tauri upper-body route.
+        "apps/desktop-tauri/src-tauri/src/native_runtime/windows_admission.rs",
         "native/tracker-core/src/contained_tracker_admission.h",
         // The qualification target's locator vectors (test seam only).
         "native/tracker-core/src/contained_admission_smoke.cpp",
@@ -335,7 +338,9 @@ const groupS = async () => {
         "native/tracker-core/helpers",
       ]) {
         for (const file of listFiles(join(repoRoot, root))) {
-          if (!/\.(c|cc|cpp|h|hpp|py|ts|tsx|js|mjs|cjs|json|html)$/.test(file))
+          if (
+            !/\.(c|cc|cpp|h|hpp|py|rs|ts|tsx|js|mjs|cjs|json|html)$/.test(file)
+          )
             continue;
           const rel = relative(repoRoot, file).replaceAll("\\", "/");
           if (allowed.has(rel)) continue;
@@ -347,7 +352,7 @@ const groupS = async () => {
         }
       }
       assert(offenders.length === 0, `offending-files=${offenders.length}`);
-      return "adapter source, Native Core header, and the qualification target only";
+      return "owner adapters, Native Core header, and the qualification target only";
     },
   );
 
