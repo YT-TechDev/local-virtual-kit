@@ -154,6 +154,9 @@ impl<S: Stream> Connection<S> {
     }
 
     /// Does what is possible now. `may_open` is whether an Open slot is free.
+    ///
+    /// A deadline comes before anything the socket has to offer: from then
+    /// on, the client is neither read nor answered, however late this runs.
     fn service(
         &mut self,
         now: Instant,
@@ -162,12 +165,16 @@ impl<S: Stream> Connection<S> {
         may_open: bool,
     ) -> Step {
         match &mut self.state {
-            State::Handshaking { deadline } => match read_now(&mut self.stream, input)? {
+            State::Handshaking { deadline } | State::Rejecting { deadline, .. }
+                if now >= *deadline =>
+            {
+                Err(Closed)
+            }
+            State::Handshaking { .. } => match read_now(&mut self.stream, input)? {
                 Some(count) => self.answer(&input[..count], now, replay, may_open),
-                None if now >= *deadline => Err(Closed),
                 None => Ok(()),
             },
-            State::Rejecting { rest, deadline } => {
+            State::Rejecting { rest, .. } => {
                 if !rest.is_empty() {
                     *rest = &rest[write_now(&mut self.stream, rest)?..];
                     if rest.is_empty() {
@@ -178,9 +185,6 @@ impl<S: Stream> Connection<S> {
                     if read_now(&mut self.stream, input)?.is_none() {
                         break;
                     }
-                }
-                if now >= *deadline {
-                    return Err(Closed);
                 }
                 Ok(())
             }
@@ -272,8 +276,8 @@ impl<S: Stream> Connections<S> {
         }
     }
 
-    /// One pass over all records: reads, retries unsent output, applies the
-    /// deadlines. A client that is upgraded first gets `replay`, if any.
+    /// One pass over all records: applies the deadlines, reads, retries
+    /// unsent output. A client that is upgraded first gets `replay`, if any.
     pub fn service(&mut self, now: Instant, input: &mut InputBuffer, replay: Option<&[u8]>) {
         let mut open = self.usage().open;
         self.records.retain_mut(|record| {
@@ -457,6 +461,7 @@ mod tests {
     }
 
     const MS: Duration = Duration::from_millis(1);
+    const NS: Duration = Duration::from_nanos(1);
 
     #[test]
     fn an_upgraded_client_gets_the_replay_and_then_live_messages() {
@@ -510,6 +515,69 @@ mod tests {
         assert!(is_closed(&peer));
         assert_eq!(peer.borrow().output, b"");
         assert_eq!(h.usage(), (0, 0, 0));
+    }
+
+    /// A client whose valid request is readable all the time, but is looked
+    /// at only after `wait`. There is a frame to replay.
+    fn request_seen_after(wait: Duration) -> (Harness, Handle) {
+        let mut h = Harness::new();
+        h.replay = Some(b"replay".to_vec());
+        let peer = h.connect();
+        send(&peer, UPGRADE);
+        h.advance(wait);
+        (h, peer)
+    }
+
+    /// The client was closed without an answer; its request was not read.
+    fn assert_expired(peer: &Handle) {
+        assert!(is_closed(peer));
+        assert_eq!(peer.borrow().output, b"");
+        assert_eq!(peer.borrow().input.len(), 1);
+    }
+
+    #[test]
+    fn a_request_just_before_the_handshake_deadline_is_accepted() {
+        let (h, peer) = request_seen_after(HANDSHAKE_TIMEOUT - NS);
+        assert_eq!(messages(&peer), b"replay");
+        assert_eq!(h.usage(), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_readable_request_at_the_handshake_deadline_is_too_late() {
+        let (mut h, peer) = request_seen_after(HANDSHAKE_TIMEOUT);
+        h.connections.broadcast(b"live");
+        assert_expired(&peer);
+        assert_eq!(h.usage(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_readable_request_after_the_handshake_deadline_is_too_late() {
+        for late in [NS, HANDSHAKE_TIMEOUT] {
+            let (mut h, peer) = request_seen_after(HANDSHAKE_TIMEOUT + late);
+            h.connections.broadcast(b"live");
+            assert_expired(&peer);
+            assert_eq!(h.usage(), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn expired_handshakes_free_their_capacity_and_take_no_open_slot() {
+        let mut h = Harness::new();
+        let connect_all = |h: &mut Harness| -> Vec<Handle> {
+            let peers: Vec<_> = (0..MAX_PENDING_HANDSHAKES).map(|_| h.connect()).collect();
+            peers.iter().for_each(|peer| send(peer, UPGRADE));
+            peers
+        };
+        let expired = connect_all(&mut h);
+        assert!(is_closed(&h.connect()));
+        h.advance(HANDSHAKE_TIMEOUT);
+        expired.iter().for_each(assert_expired);
+        assert_eq!(h.usage(), (0, 0, 0));
+
+        let next = connect_all(&mut h);
+        h.service();
+        assert!(!next.iter().any(is_closed));
+        assert_eq!(h.usage(), (0, 0, MAX_OPEN_CLIENTS));
     }
 
     #[test]
@@ -591,6 +659,24 @@ mod tests {
         assert!(!is_closed(&peer));
         h.advance(MS);
         assert!(is_closed(&peer));
+    }
+
+    #[test]
+    fn a_refused_client_is_neither_answered_nor_read_after_the_linger() {
+        let mut h = Harness::new();
+        let peer = h.connect_with_room(50);
+        send(&peer, b"\r\n\r\n");
+        h.service();
+        h.service();
+        // The socket could take the rest only now.
+        peer.borrow_mut().room = usize::MAX;
+        send(&peer, UPGRADE);
+        h.advance(REJECT_LINGER);
+        assert!(is_closed(&peer));
+        assert_eq!(peer.borrow().output.len(), 50);
+        assert!(!peer.borrow().finished);
+        assert_eq!(peer.borrow().input.len(), 1);
+        assert_eq!(h.usage(), (0, 0, 0));
     }
 
     #[test]

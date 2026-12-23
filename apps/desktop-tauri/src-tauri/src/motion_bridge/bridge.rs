@@ -61,6 +61,9 @@ pub enum CleanupOutcome {
     Released,
     /// Listener and connections are closed, but the worker thread has not
     /// ended in time. No session can start until a later call confirms it.
+    ///
+    /// Also the answer to a session of another bridge: nothing was done, so
+    /// nothing is confirmed.
     Unresolved,
 }
 
@@ -280,7 +283,13 @@ impl MotionBridge {
     /// Ends `session`: no further publication, and its listener and all its
     /// connections are closed without waiting for a peer. A later session is
     /// never affected. Can be repeated, also to confirm an unresolved end.
+    ///
+    /// Only sessions of this bridge can be ended here. Generation numbers
+    /// repeat between bridges, so the shared state identifies the owner.
     pub fn end(&self, session: &ProducerSession) -> CleanupOutcome {
+        if !Arc::ptr_eq(&self.shared, &session.shared) {
+            return CleanupOutcome::Unresolved;
+        }
         let mut worker = lock(&self.worker);
         {
             let mut state = lock(&self.shared.state);
@@ -396,6 +405,13 @@ mod tests {
 
         worker.join().unwrap();
         release.send(()).unwrap();
+        // A session of another bridge cannot confirm this one's end.
+        let foreign = ProducerSession {
+            shared: Arc::default(),
+            generation: session.generation,
+        };
+        assert_eq!(bridge.end(&foreign), CleanupOutcome::Unresolved);
+        assert_eq!(bridge.status().phase, BridgePhase::CleanupUnresolved);
         assert_eq!(bridge.end(&session), CleanupOutcome::Released);
         assert_eq!(bridge.status().phase, BridgePhase::Inactive);
         assert!(lock(&bridge.worker).is_none());
@@ -428,6 +444,64 @@ mod tests {
         assert_eq!(bridge.status().generation, Some(2));
         second.publish(&frame(V1, 1.0)).unwrap();
         assert!(client.message().contains(r#""timestampMs":1.0"#));
+    }
+
+    /// Every bridge counts its generations from 1, so the number alone does
+    /// not identify a session.
+    #[test]
+    fn a_session_of_another_bridge_with_the_same_generation_has_no_effect() {
+        let _port = port_lock();
+        let (first, second) = (MotionBridge::new(), MotionBridge::new());
+        let foreign = first.start().unwrap();
+        assert_eq!(first.end(&foreign), CleanupOutcome::Released);
+        let own = second.start().unwrap();
+        assert_eq!(own.generation(), foreign.generation());
+        let mut client = upgraded_client();
+        own.publish(&frame(V1, 1.0)).unwrap();
+        assert!(client.message().contains(r#""timestampMs":1.0"#));
+
+        let before = second.status();
+        let outcomes = [second.end(&foreign), second.end(&foreign)];
+        assert_eq!(second.status(), before);
+        assert_eq!(outcomes, [CleanupOutcome::Unresolved; 2]);
+        assert_eq!(
+            foreign.publish(&frame(V1, 2.0)),
+            Err(PublishError::SessionRetired)
+        );
+
+        // The session goes on, for its client and for a new one.
+        let mut late = upgraded_client();
+        assert!(late.message().contains(r#""timestampMs":1.0"#));
+        own.publish(&frame(V1, 2.0)).unwrap();
+        for client in [&mut client, &mut late] {
+            assert!(client.message().contains(r#""timestampMs":2.0"#));
+        }
+
+        // Its own handle ends it, also repeatedly, and then nothing later.
+        for _ in 0..2 {
+            assert_eq!(second.end(&own), CleanupOutcome::Released);
+        }
+        assert!(client.is_closed() && late.is_closed());
+        assert!(!is_listening());
+        let next = second.start().unwrap();
+        assert_eq!(second.end(&own), CleanupOutcome::Released);
+        assert_eq!(second.status().generation, Some(next.generation()));
+    }
+
+    /// The handle's own bridge is not affected either, and its live session
+    /// is not reported as released.
+    #[test]
+    fn a_live_session_is_not_ended_through_another_bridge() {
+        let _port = port_lock();
+        let (first, second) = (MotionBridge::new(), MotionBridge::new());
+        let session = first.start().unwrap();
+        assert_eq!(second.end(&session), CleanupOutcome::Unresolved);
+        assert_eq!(second.status().phase, BridgePhase::Inactive);
+        assert_eq!(first.status().phase, BridgePhase::Listening);
+        session.publish(&frame(V1, 1.0)).unwrap();
+        assert_eq!(first.end(&session), CleanupOutcome::Released);
+        // The other bridge can still start.
+        assert_eq!(second.start().unwrap().generation(), 1);
     }
 
     /// A panic poisons the lock; the bridge still ends and starts.
