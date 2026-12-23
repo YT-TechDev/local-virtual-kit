@@ -52,12 +52,6 @@ export const SETTINGS_CATEGORIES: readonly (readonly [Category, LucideIcon])[] =
     ["about", Info],
   ];
 
-/** Categories shown but not implemented in this build (no hardware access). */
-export const UNIMPLEMENTED_CATEGORIES: readonly Category[] = [
-  "camera",
-  "calibration",
-];
-
 export const PAGE_DESCRIPTIONS = {
   studio: "studioDesc",
   tracking: "trackingDesc",

@@ -321,6 +321,11 @@ function NativeSessionPanel() {
   const fps = useFps(fpsStore);
   const issue = nativeIssueKey(sourceStatus);
   const engaged = isNativeEngaged(sourceStatus);
+  // Of the session itself: the preferences may differ by now.
+  const capture =
+    engaged && sourceStatus.busy !== "start"
+      ? sourceStatus.requestedCapture
+      : null;
   const camera = isCameraSource(source);
   const tracking = sourceTrackingKey(source);
   const Icon =
@@ -358,6 +363,18 @@ function NativeSessionPanel() {
           <dt>{t("input")}</dt>
           <dd>{t(sourceInputKey(source))}</dd>
         </div>
+        {camera && (
+          <div>
+            <dt>{t("requestedCapture")}</dt>
+            <dd>
+              {sourceStatus.uncertain
+                ? t("nativeChecking")
+                : capture
+                  ? t("requestedCaptureValue", { ...capture })
+                  : "—"}
+            </dd>
+          </div>
+        )}
         <div>
           <dt>{t("nativeFrames")}</dt>
           <dd>{t(nativeFramesKey(sourceStatus))}</dd>

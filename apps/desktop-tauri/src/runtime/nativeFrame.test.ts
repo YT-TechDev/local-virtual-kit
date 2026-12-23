@@ -50,9 +50,12 @@ const NATIVE_FRAME = {
   mouth: { open: 0.3, smile: 0.4 },
 } as const;
 
+const CAPTURE = { index: 1, width: 1280, height: 720, fps: 29.97 };
+
 const SNAPSHOT = {
   phase: "running",
   route: "camera",
+  requestedCapture: CAPTURE,
   cameraSupported: true,
   upperBodyEnabled: false,
   sessionId: 2,
@@ -186,6 +189,7 @@ describe("runtime snapshot validation", () => {
       ...SNAPSHOT,
       phase: "idle",
       route: null,
+      requestedCapture: null,
       cameraSupported: false,
       sessionId: null,
       containment: "childProcess",
@@ -214,6 +218,7 @@ describe("runtime snapshot validation", () => {
     expect(parseNativeRuntimeSnapshot(refused)).toEqual(refused);
     for (const error of [
       "upperBodyNotEnabled",
+      "cameraConfigInvalid",
       "poseModelNotConfigured",
       "poseModelInvalid",
       "poseHelperUnavailable",
@@ -229,13 +234,13 @@ describe("runtime snapshot validation", () => {
 
   it("ties the frame version to the route of the session", () => {
     for (const route of ["dummy", "camera"]) {
-      const snapshot = { ...SNAPSHOT, route };
+      const requestedCapture = route === "camera" ? CAPTURE : null;
+      const snapshot = { ...SNAPSHOT, route, requestedCapture };
       expect(parseNativeRuntimeSnapshot(snapshot)).toEqual(snapshot);
-      expect(parseNativeRuntimeSnapshot({ ...SNAPSHOT_V2, route })).toBeNull();
+      const body = { ...SNAPSHOT_V2, route, requestedCapture };
+      expect(parseNativeRuntimeSnapshot(body)).toBeNull();
       // Nor an upper body without a frame.
-      expect(
-        parseNativeRuntimeSnapshot({ ...SNAPSHOT_V2, route, frame: null }),
-      ).toBeNull();
+      expect(parseNativeRuntimeSnapshot({ ...body, frame: null })).toBeNull();
     }
     expect(
       parseNativeRuntimeSnapshot({ ...SNAPSHOT, route: "cameraUpperBody" }),
@@ -249,6 +254,41 @@ describe("runtime snapshot validation", () => {
       effectiveUpperBody: null,
     };
     expect(parseNativeRuntimeSnapshot(starting)).toEqual(starting);
+  });
+
+  it("ties a requested capture to the session of a camera route", () => {
+    const parse = (patch: object) =>
+      parseNativeRuntimeSnapshot({ ...SNAPSHOT, ...patch });
+    expect(parse({})?.requestedCapture).toEqual(CAPTURE);
+    expect(parseNativeRuntimeSnapshot(SNAPSHOT_V2)?.requestedCapture).toEqual(
+      CAPTURE,
+    );
+    // It stays known while the end of the session is not confirmed.
+    const ended = {
+      phase: "error",
+      error: "terminationUnconfirmed",
+      cleanupPending: true,
+      frame: null,
+      frameAgeMs: null,
+    };
+    expect(parse(ended)?.requestedCapture).toEqual(CAPTURE);
+
+    expect(parse({ route: "dummy" })).toBeNull();
+    expect(parse({ ...ended, sessionId: null })).toBeNull();
+    expect(parse({ requestedCapture: null })).toBeNull();
+    expect(parse({ requestedCapture: undefined })).toBeNull();
+    for (const patch of [
+      { index: 17 },
+      { width: 0 },
+      { height: 480.5 },
+      { fps: "60" },
+      { backend: "msmf" },
+    ]) {
+      expect(
+        parse({ requestedCapture: { ...CAPTURE, ...patch } }),
+        JSON.stringify(patch),
+      ).toBeNull();
+    }
   });
 
   it("serves only the canonical frame projection", () => {
@@ -407,7 +447,7 @@ describe("effective upper body of a snapshot", () => {
 });
 
 describe("native runtime client", () => {
-  it("calls the fixed commands with only the route and the output choice", async () => {
+  it("calls the fixed commands with only the bounded choices", async () => {
     const calls: { command: string; args?: Record<string, unknown> }[] = [];
     const invoke: InvokeFn = async (command, args) => {
       calls.push({ command, args });
@@ -415,10 +455,16 @@ describe("native runtime client", () => {
     };
     const client = createNativeRuntimeClient(invoke);
     await client.start({ route: "dummy", obsOutput: false });
-    await client.start({ route: "camera", obsOutput: true });
+    await client.start({ route: "camera", obsOutput: true, camera: CAPTURE });
     // Nothing else is passed on, whatever a caller adds.
-    const more = { obsOutput: true, port: 80 };
+    const more = {
+      obsOutput: true,
+      port: 80,
+      args: ["--source", "x"],
+      camera: { ...CAPTURE, backend: "msmf" },
+    };
     await client.start({ route: "cameraUpperBody", ...more });
+    await client.start({ route: "dummy", ...more });
     await client.snapshot();
     await client.stop();
     expect(calls).toEqual([
@@ -428,11 +474,15 @@ describe("native runtime client", () => {
       },
       {
         command: NATIVE_RUNTIME_COMMANDS.start,
-        args: { route: "camera", obsOutput: true },
+        args: { route: "camera", obsOutput: true, camera: CAPTURE },
       },
       {
         command: NATIVE_RUNTIME_COMMANDS.start,
-        args: { route: "cameraUpperBody", obsOutput: true },
+        args: { route: "cameraUpperBody", obsOutput: true, camera: CAPTURE },
+      },
+      {
+        command: NATIVE_RUNTIME_COMMANDS.start,
+        args: { route: "dummy", obsOutput: true },
       },
       { command: NATIVE_RUNTIME_COMMANDS.snapshot, args: undefined },
       { command: NATIVE_RUNTIME_COMMANDS.stop, args: undefined },
@@ -444,7 +494,7 @@ describe("native runtime client", () => {
       throw new Error("native_runtime_start not allowed by ACL");
     });
     const error = await failing
-      .start({ route: "camera", obsOutput: false })
+      .start({ route: "camera", obsOutput: false, camera: CAPTURE })
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(NativeRuntimeIpcError);
     expect((error as NativeRuntimeIpcError).code).toBe("ipcFailed");

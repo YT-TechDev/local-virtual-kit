@@ -116,6 +116,7 @@ export function nativeStatusForSource(
     ...native,
     phase: "idle",
     route: null,
+    requestedCapture: null,
     sessionId: null,
     // Not engaged, so nothing listens: at most a refused start is left out.
     obsPhase: "disabled",

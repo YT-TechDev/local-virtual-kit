@@ -5,6 +5,7 @@ import {
   Settings2,
   Shield,
   Square,
+  TriangleAlert,
 } from "lucide-react";
 import {
   useCallback,
@@ -37,7 +38,15 @@ import {
 } from "../runtime/runtimeSource";
 import { useNativeStatus } from "../runtime/useNativeSession";
 import type { SettingsAdapter, SettingsErrorCode } from "../settings/adapter";
+import {
+  NO_CAMERA_DRAFT,
+  cameraWithText,
+  draftAfterLeaving,
+  draftWithText,
+  isCameraDraftValid,
+} from "../settings/cameraInput";
 import type { InitialSettings } from "../settings/persistence";
+import type { CameraField } from "../settings/types";
 import { useSettings } from "../settings/useSettings";
 import { createFpsStore } from "../simulation/fpsStore";
 import {
@@ -266,6 +275,7 @@ export function App({
   );
   // For the next session only; Rust decides and reports what really happens.
   const [obsOutput, setObsOutput] = useState(DEFAULT_OBS_OUTPUT);
+  const [cameraDraft, setCameraDraft] = useState(NO_CAMERA_DRAFT);
   const [view, setView] = useState<ViewState>({ angle: 0, zoom: DEFAULT_ZOOM });
   const [fpsStore] = useState(createFpsStore);
   const [mobileNav, setMobileNav] = useState(false);
@@ -298,11 +308,28 @@ export function App({
       ),
     [source, nativeStatus],
   );
+  const editCamera = useCallback(
+    (field: CameraField, text: string) => {
+      // The state now, which may be newer than the one on the screen.
+      if (isNativeEngaged(native.getStatus())) return;
+      update((s) => {
+        const camera = cameraWithText(s.camera, field, text);
+        return camera === s.camera ? s : { ...s, camera };
+      });
+      setCameraDraft((draft) => draftWithText(draft, field, text));
+    },
+    [native, update],
+  );
+  const leaveCameraField = useCallback(
+    (field: CameraField) =>
+      setCameraDraft((draft) => draftAfterLeaving(draft, field)),
+    [],
+  );
   const requestReset = useCallback(() => setResetOpen(true), []);
   const closeReset = useCallback(() => setResetOpen(false), []);
   const confirmReset = useCallback(async () => {
     setResetting(true);
-    await reset();
+    if (await reset()) setCameraDraft(NO_CAMERA_DRAFT);
     setResetting(false);
     setResetOpen(false);
   }, [reset]);
@@ -315,6 +342,9 @@ export function App({
       loadIssue: initial.loadIssue,
       adapterKind: adapter.kind,
       settingsWritable: initial.writable,
+      cameraDraft,
+      editCamera,
+      leaveCameraField,
       simulation,
       dispatchSimulation,
       source,
@@ -336,6 +366,9 @@ export function App({
       persistence,
       initial,
       adapter.kind,
+      cameraDraft,
+      editCamera,
+      leaveCameraField,
       simulation,
       source,
       selectSource,
@@ -359,6 +392,11 @@ export function App({
   // new session.
   const nativeStopAction =
     canStopNative(nativeStatus) || nativeStatus.busy === "stop";
+  // A camera is never started with values other than the ones on the screen.
+  const cameraInputInvalid =
+    isCameraSource(source) &&
+    !nativeStopAction &&
+    !isCameraDraftValid(cameraDraft);
   const sourceKey = sourceLabelKey(source);
   const status = persistenceStatus(persistence, adapter.kind);
   // Until something is saved, an unusable settings file stays visible here.
@@ -471,12 +509,13 @@ export function App({
                       nativeStatus.busy !== null ||
                       (!nativeStopAction &&
                         (route === null ||
+                          cameraInputInvalid ||
                           !canStartNative(nativeStatus, route)))
                     }
                     onClick={() => {
                       if (nativeStopAction) void native.stop();
                       else if (route !== null) {
-                        void native.start(route, obsOutput);
+                        void native.start(route, obsOutput, settings.camera);
                       }
                     }}
                   >
@@ -520,6 +559,21 @@ export function App({
               )}
             </div>
           </header>
+          {cameraInputInvalid && (
+            <div className="notice warning start-blocked" role="status">
+              <TriangleAlert size={16} />
+              <span>{t("cameraInputBlocksStart")}</span>
+              {!(page === "settings" && category === "camera") && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigate("settings", "camera")}
+                >
+                  {t("cameraOpenSettings")}
+                </Button>
+              )}
+            </div>
+          )}
           <div className="main-scroll">
             <div className="page-heading">
               <div>

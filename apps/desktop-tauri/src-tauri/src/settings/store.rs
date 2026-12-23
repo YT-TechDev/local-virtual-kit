@@ -12,8 +12,13 @@
 //! a valid settings document, or that cannot be read. Such a file is only
 //! there if moving it aside failed (or it changed outside the app), so it is
 //! left byte-for-byte unchanged until it is preserved or removed.
+//!
+//! A valid document of schema version 1 is migrated in memory when it is
+//! loaded. Loading never writes: the file keeps its version 1 contents until
+//! the next save or reset replaces it atomically with a version 2 document, so
+//! a migration that fails at any point leaves the original as it was.
 
-use super::model::{Settings, SettingsDocument, SCHEMA_VERSION};
+use super::model::{Settings, SettingsDocument, SCHEMA_VERSION, SCHEMA_VERSION_1};
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
@@ -33,7 +38,7 @@ const PRESERVE_ATTEMPTS: u32 = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LoadSource {
-    /// Settings were read from the settings file.
+    /// Settings were read from the settings file, migrated if necessary.
     File,
     /// Defaults are in use (no file yet, or the file could not be used).
     Defaults,
@@ -61,7 +66,7 @@ pub struct LoadIssue {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadOutcome {
     pub settings: Settings,
@@ -139,6 +144,7 @@ enum ParseFailure {
     Invalid(String),
 }
 
+/// Parses a document of any supported version into the current settings.
 fn parse_document(bytes: &[u8]) -> Result<Settings, ParseFailure> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|e| ParseFailure::Malformed(e.to_string()))?;
@@ -150,11 +156,16 @@ fn parse_document(bytes: &[u8]) -> Result<Settings, ParseFailure> {
         _ => None,
     }
     .ok_or_else(|| ParseFailure::Malformed("missing or invalid schemaVersion".into()))?;
-    if version != u64::from(SCHEMA_VERSION) {
-        return Err(ParseFailure::UnsupportedVersion(format!(
-            "schemaVersion {version} is not supported (expected {SCHEMA_VERSION})"
-        )));
-    }
+    let parse_settings = match u32::try_from(version) {
+        Ok(SCHEMA_VERSION) => Settings::from_value,
+        Ok(SCHEMA_VERSION_1) => Settings::from_v1_value,
+        _ => {
+            return Err(ParseFailure::UnsupportedVersion(format!(
+                "schemaVersion {version} is not supported \
+                 (expected {SCHEMA_VERSION_1} or {SCHEMA_VERSION})"
+            )));
+        }
+    };
     object.remove("schemaVersion");
     let settings = object
         .remove("settings")
@@ -162,7 +173,7 @@ fn parse_document(bytes: &[u8]) -> Result<Settings, ParseFailure> {
     if let Some(extra) = object.keys().next() {
         return Err(ParseFailure::Malformed(format!("unknown field `{extra}`")));
     }
-    Settings::from_value(settings).map_err(|e| ParseFailure::Invalid(e.message().to_owned()))
+    parse_settings(settings).map_err(|e| ParseFailure::Invalid(e.message().to_owned()))
 }
 
 impl SettingsStore {
@@ -356,7 +367,10 @@ fn sync_dir(_dir: &Path) {}
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{AvatarSettings, ThemePreference, TrackingMode, TrackingSettings};
+    use super::super::model::{
+        AvatarSettings, AxisValues, CalibrationSettings, CameraSettings, ThemePreference,
+        TrackingMode, TrackingSettings,
+    };
     use super::*;
 
     /// A unique, self-cleaning directory under the system temp directory.
@@ -403,6 +417,20 @@ mod tests {
                 mode: TrackingMode::FaceUpperBody,
                 smoothing: 10,
                 ..defaults.tracking
+            },
+            camera: CameraSettings {
+                index: 3,
+                width: 1280,
+                height: 720,
+                fps: 29.97,
+            },
+            calibration: CalibrationSettings {
+                center: AxisValues {
+                    x: -0.123456,
+                    y: 0.30000000000000004,
+                    z: 1.0,
+                },
+                ..defaults.calibration
             },
             avatar: AvatarSettings {
                 color: "#112233".into(),
@@ -518,8 +546,12 @@ mod tests {
     fn preservation_failure_blocks_save_and_reset_and_keeps_the_file() {
         assert_unpreserved_file_is_protected(b"{ not json \xff", LoadIssueCode::Malformed);
         assert_unpreserved_file_is_protected(
-            br#"{"schemaVersion":2,"settings":{}}"#,
+            br#"{"schemaVersion":3,"settings":{}}"#,
             LoadIssueCode::UnsupportedVersion,
+        );
+        assert_unpreserved_file_is_protected(
+            br#"{"schemaVersion":1,"settings":{}}"#,
+            LoadIssueCode::Invalid,
         );
         let mut value = serde_json::to_value(SettingsDocument::new(Settings::default())).unwrap();
         value["settings"]["tracking"]["smoothing"] = serde_json::json!(500);
@@ -642,20 +674,137 @@ mod tests {
 
     #[test]
     fn unsupported_versions_are_preserved_and_defaults_used() {
+        // 4294967297 is 1 in the low 32 bits.
+        for version in ["3", "0", "4294967297"] {
+            assert_rejected(
+                &format!(r#"{{"schemaVersion":{version},"settings":{{}}}}"#),
+                LoadIssueCode::UnsupportedVersion,
+            );
+        }
+        // A future document is not read, however familiar its contents look.
+        let mut value = serde_json::to_value(SettingsDocument::new(customized())).unwrap();
+        value["schemaVersion"] = serde_json::json!(SCHEMA_VERSION + 1);
+        assert_rejected(&value.to_string(), LoadIssueCode::UnsupportedVersion);
+    }
+
+    /// What [`customized_v1`] migrates to.
+    fn migrated_v1() -> Settings {
+        let defaults = Settings::default();
+        Settings {
+            camera: defaults.camera,
+            calibration: defaults.calibration,
+            ..customized()
+        }
+    }
+
+    /// The settings file of a version 1 installation, with the version 1
+    /// preferences of [`customized`].
+    fn customized_v1() -> String {
+        let mut value: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/settings/default-settings.v1.json"
+        )))
+        .unwrap();
+        let settings = &mut value["settings"];
+        settings["theme"] = serde_json::json!("light");
+        settings["tracking"]["mode"] = serde_json::json!("faceUpperBody");
+        settings["tracking"]["smoothing"] = serde_json::json!(10);
+        settings["avatar"]["color"] = serde_json::json!("#112233");
+        value.to_string()
+    }
+
+    #[test]
+    fn a_version_1_file_is_migrated_on_load_and_replaced_only_by_a_save() {
+        let dir = TestDir::create("migrate");
+        let store = SettingsStore::new(&dir.0);
+        let original = customized_v1();
+        fs::write(store.path(), &original).unwrap();
+
+        // Loading keeps every preference, reports no issue and writes nothing.
+        for _ in 0..2 {
+            let outcome = store.load();
+            assert_eq!(outcome.settings, migrated_v1());
+            assert_eq!(outcome.source, LoadSource::File);
+            assert_eq!(outcome.issue, None);
+            assert!(outcome.writable);
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), original);
+            assert_eq!(dir.entries(), vec![SETTINGS_FILE_NAME.to_owned()]);
+        }
+
+        // The next save writes a version 2 document, which a restart reads.
+        store.save(customized()).unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(value["schemaVersion"], 2);
+        let outcome = SettingsStore::new(&dir.0).load();
+        assert_eq!(outcome.settings, customized());
+        assert_eq!(outcome.source, LoadSource::File);
+        assert_eq!(dir.entries(), vec![SETTINGS_FILE_NAME.to_owned()]);
+    }
+
+    #[test]
+    fn a_version_1_file_can_be_reset() {
+        let dir = TestDir::create("migrate-reset");
+        let store = SettingsStore::new(&dir.0);
+        fs::write(store.path(), customized_v1()).unwrap();
+        assert_eq!(store.reset().unwrap(), Settings::default());
+        let outcome = store.load();
+        assert_eq!(outcome.source, LoadSource::File);
+        assert_eq!(outcome.settings, Settings::default());
+    }
+
+    #[test]
+    fn a_failed_write_after_a_migration_keeps_the_version_1_file() {
+        let dir = TestDir::create("migrate-failed-write");
+        let store = SettingsStore::new(&dir.0);
+        let original = customized_v1();
+        fs::write(store.path(), &original).unwrap();
+        let migrated = store.load().settings;
+
+        // An invalid edit is refused before the file is touched.
+        let mut invalid = migrated.clone();
+        invalid.camera.width = 0;
+        assert!(store.save(invalid).is_err());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), original);
+
+        // The temporary file cannot be created: its next names are taken. The
+        // counter is shared with concurrent tests, so a wide range is taken.
+        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        for n in next..next + 2_000 {
+            let name = format!("{SETTINGS_FILE_NAME}.{}.{n}.tmp", std::process::id());
+            fs::create_dir(dir.0.join(name)).unwrap();
+        }
+        let error = store.save(migrated.clone()).unwrap_err();
+        assert_eq!(error.kind(), WriteErrorKind::Failed);
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), original);
+        assert_eq!(store.load().settings, migrated);
+    }
+
+    #[test]
+    fn invalid_version_1_files_are_preserved_and_defaults_used() {
+        let mut value: Value = serde_json::from_str(&customized_v1()).unwrap();
+        value["settings"]["tracking"]["smoothing"] = serde_json::json!(500);
+        assert_rejected(&value.to_string(), LoadIssueCode::Invalid);
         assert_rejected(
-            r#"{"schemaVersion":2,"settings":{}}"#,
-            LoadIssueCode::UnsupportedVersion,
+            r#"{"schemaVersion":1,"settings":{}}"#,
+            LoadIssueCode::Invalid,
         );
-        assert_rejected(
-            r#"{"schemaVersion":0,"settings":{}}"#,
-            LoadIssueCode::UnsupportedVersion,
-        );
+        // Version 1 never had the sections of version 2.
+        let mut value = serde_json::to_value(SettingsDocument::new(Settings::default())).unwrap();
+        value["schemaVersion"] = serde_json::json!(1);
+        assert_rejected(&value.to_string(), LoadIssueCode::Invalid);
     }
 
     #[test]
     fn invalid_values_are_preserved_and_defaults_used() {
         let mut value = serde_json::to_value(SettingsDocument::new(Settings::default())).unwrap();
         value["settings"]["tracking"]["smoothing"] = serde_json::json!(500);
+        assert_rejected(&value.to_string(), LoadIssueCode::Invalid);
+        assert_rejected(
+            r#"{"schemaVersion":2,"settings":{}}"#,
+            LoadIssueCode::Invalid,
+        );
+        let mut value = serde_json::to_value(SettingsDocument::new(Settings::default())).unwrap();
+        value["settings"]["camera"]["index"] = serde_json::json!(17);
         assert_rejected(&value.to_string(), LoadIssueCode::Invalid);
 
         let mut value = serde_json::to_value(SettingsDocument::new(Settings::default())).unwrap();

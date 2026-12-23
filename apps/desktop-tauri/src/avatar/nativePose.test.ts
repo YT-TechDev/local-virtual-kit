@@ -7,6 +7,7 @@ import {
   createNativeSession,
   type NativeFrameSample,
 } from "../runtime/nativeSession";
+import { DEFAULT_SETTINGS } from "../settings/types";
 import {
   NEUTRAL_FACE_POSE,
   eyeScale,
@@ -95,6 +96,7 @@ describe("native pose mapping", () => {
     const respond = async () => ({
       phase: "running" as const,
       route: "camera" as const,
+      requestedCapture: DEFAULT_SETTINGS.camera,
       cameraSupported: true,
       upperBodyEnabled: false,
       sessionId: 1,

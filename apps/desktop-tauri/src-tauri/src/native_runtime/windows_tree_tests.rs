@@ -22,6 +22,7 @@
 //! (`windows_admission_tests.rs`).
 
 use super::camera::test_files::Fixture;
+use super::capture::RouteLaunch;
 use super::executable::ResolvedTracker;
 use super::process::{
     Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
@@ -372,7 +373,7 @@ pub(super) fn tree_runtime() -> (NativeRuntime, Arc<WitnessLauncher>) {
     let runtime = NativeRuntime::new(
         launcher.clone(),
         EVERY_ROUTE,
-        Box::new(|route| Ok(tree_plan(route))),
+        Box::new(|launch| Ok(tree_plan(launch.route()))),
         Arc::new(Instant::now),
         Timeouts::default(),
     );
@@ -499,7 +500,7 @@ fn camera_arguments_arrive_unchanged() {
         repo_root: fixture.root.clone(),
     };
     let mut expected = LaunchPlan::for_route(
-        NativeRoute::Camera,
+        RouteLaunch::with_defaults(NativeRoute::Camera),
         &tracker,
         &fixture.env(),
         &Fixture::verified,

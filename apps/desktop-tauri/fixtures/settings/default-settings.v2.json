@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 2,
+  "settings": {
+    "language": "system",
+    "theme": "dark",
+    "tracking": {
+      "mode": "face",
+      "smoothing": 65,
+      "amplitude": 75
+    },
+    "camera": {
+      "index": 0,
+      "width": 640,
+      "height": 480,
+      "fps": 60.0
+    },
+    "calibration": {
+      "center": { "x": 0.0, "y": 0.0, "z": 0.0 },
+      "sensitivity": { "x": 3.2, "y": 2.4, "z": 0.9 },
+      "deadzone": { "x": 0.0, "y": 0.0, "z": 0.0 }
+    },
+    "avatar": {
+      "color": "#7774e8",
+      "grid": true,
+      "stage": "slate"
+    },
+    "output": {
+      "resolution": "1920x1080",
+      "background": "transparent"
+    },
+    "performance": {
+      "previewFps": 60
+    }
+  }
+}

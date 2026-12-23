@@ -1,4 +1,7 @@
 import {
+  AXES,
+  CALIBRATION_BOUNDS,
+  CAMERA_BOUNDS,
   LANGUAGE_PREFERENCES,
   OUTPUT_BACKGROUNDS,
   OUTPUT_RESOLUTIONS,
@@ -8,6 +11,10 @@ import {
   STAGE_BACKGROUNDS,
   THEME_PREFERENCES,
   TRACKING_MODES,
+  type AxisValues,
+  type CalibrationSettings,
+  type CameraSettings,
+  type NumberBounds,
   type Settings,
 } from "./types";
 
@@ -40,6 +47,64 @@ function isPercent(value: unknown): value is number {
   );
 }
 
+/** True for a finite number in range; nothing is rounded or clamped. */
+export function isWithinBounds(
+  value: unknown,
+  { min, max, integer }: NumberBounds,
+): value is number {
+  return (
+    typeof value === "number" &&
+    value >= min &&
+    value <= max &&
+    (!integer || Number.isInteger(value))
+  );
+}
+
+/** Returns the validated capture request, or null. */
+export function parseCameraSettings(value: unknown): CameraSettings | null {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["index", "width", "height", "fps"])
+  ) {
+    return null;
+  }
+  const { index, width, height, fps } = value;
+  return isWithinBounds(index, CAMERA_BOUNDS.index) &&
+    isWithinBounds(width, CAMERA_BOUNDS.width) &&
+    isWithinBounds(height, CAMERA_BOUNDS.height) &&
+    isWithinBounds(fps, CAMERA_BOUNDS.fps)
+    ? { index, width, height, fps }
+    : null;
+}
+
+function parseAxes(value: unknown, bounds: NumberBounds): AxisValues | null {
+  if (!isRecord(value) || !hasExactKeys(value, AXES)) return null;
+  const { x, y, z } = value;
+  return isWithinBounds(x, bounds) &&
+    isWithinBounds(y, bounds) &&
+    isWithinBounds(z, bounds)
+    ? { x, y, z }
+    : null;
+}
+
+function parseCalibrationSettings(value: unknown): CalibrationSettings | null {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["center", "sensitivity", "deadzone"])
+  ) {
+    return null;
+  }
+  const center = parseAxes(value.center, CALIBRATION_BOUNDS.center);
+  const sensitivity = parseAxes(
+    value.sensitivity,
+    CALIBRATION_BOUNDS.sensitivity,
+  );
+  const deadzone = parseAxes(value.deadzone, CALIBRATION_BOUNDS.deadzone);
+  return center && sensitivity && deadzone
+    ? { center, sensitivity, deadzone }
+    : null;
+}
+
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
 /** Returns validated settings (color normalized to lowercase), or null. */
@@ -50,6 +115,8 @@ export function parseSettings(value: unknown): Settings | null {
       "language",
       "theme",
       "tracking",
+      "camera",
+      "calibration",
       "avatar",
       "output",
       "performance",
@@ -73,6 +140,9 @@ export function parseSettings(value: unknown): Settings | null {
   ) {
     return null;
   }
+  const camera = parseCameraSettings(value.camera);
+  const calibration = parseCalibrationSettings(value.calibration);
+  if (!camera || !calibration) return null;
   if (
     !isRecord(avatar) ||
     !hasExactKeys(avatar, ["color", "grid", "stage"]) ||
@@ -106,6 +176,8 @@ export function parseSettings(value: unknown): Settings | null {
       smoothing: tracking.smoothing,
       amplitude: tracking.amplitude,
     },
+    camera,
+    calibration,
     avatar: {
       color: avatar.color.toLowerCase(),
       grid: avatar.grid,

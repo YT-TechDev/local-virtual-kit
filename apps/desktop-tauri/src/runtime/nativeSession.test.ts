@@ -6,6 +6,7 @@ import {
   type NativeRoute,
   type NativeRuntimeClient,
   type NativeRuntimeSnapshot,
+  type NativeStartRequest,
   type ObsOutputSnapshot,
 } from "./nativeRuntime";
 import {
@@ -24,8 +25,10 @@ import {
   canChangeSource,
   canStartSimulation,
   effectiveRuntimeSource,
+  nativeStatusForSource,
   sourceSignals,
 } from "./runtimeSource";
+import { DEFAULT_SETTINGS, type CameraSettings } from "../settings/types";
 import { INITIAL_SIMULATION } from "../simulation/simulation";
 
 const FRAME: NativeMotionFrame = {
@@ -40,6 +43,8 @@ const FRAME: NativeMotionFrame = {
   eyes: { leftOpen: 0.9, rightOpen: 0.8, gaze: { x: 0, y: 0 } },
   mouth: { open: 0.3, smile: 0.4 },
 };
+
+const CAMERA = DEFAULT_SETTINGS.camera;
 
 const OBS_OFF: ObsOutputSnapshot = {
   phase: "disabled",
@@ -59,6 +64,7 @@ function snapshot(
       (patch.phase ?? "idle") !== "idle" || patch.sessionId != null
         ? "dummy"
         : null,
+    requestedCapture: null,
     cameraSupported: true,
     upperBodyEnabled: true,
     sessionId: null,
@@ -93,6 +99,7 @@ type Call = {
   command: "start" | "stop" | "snapshot";
   route?: NativeRoute;
   obsOutput?: boolean;
+  camera?: CameraSettings;
   resolve: (value: NativeRuntimeSnapshot) => void;
   reject: (error: unknown) => void;
 };
@@ -100,10 +107,7 @@ type Call = {
 /** A client whose calls settle only when the test says so. */
 function controlledClient() {
   const calls: Call[] = [];
-  const call = (
-    command: Call["command"],
-    request?: { route: NativeRoute; obsOutput: boolean },
-  ) =>
+  const call = (command: Call["command"], request?: NativeStartRequest) =>
     new Promise<NativeRuntimeSnapshot>((resolve, reject) => {
       calls.push({ command, ...request, resolve, reject });
     });
@@ -919,7 +923,7 @@ const shown = (session: ReturnType<typeof createNativeSession>) =>
 describe("native session routes", () => {
   it("requests the given route and shows it before the backend answers", async () => {
     const { session, pending, settle } = await attachedIdle();
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     expect(pending("start").map((call) => call.route)).toEqual(["camera"]);
     expect(session.getStatus()).toMatchObject({
       busy: "start",
@@ -941,7 +945,7 @@ describe("native session routes", () => {
 
   it("keeps the camera route through reception, stop and unconfirmed cleanup", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     await settle(pending("start")[0], cameraRunning(1));
     expect(shown(session)).toBe("nativeCamera");
     void session.stop();
@@ -993,7 +997,7 @@ describe("native session routes", () => {
     });
     expect(shown(session)).toBe("nativeCamera");
     await session.start("dummy");
-    await session.start("camera");
+    await session.start("camera", false, CAMERA);
     expect(pending("start")).toHaveLength(0);
   });
 
@@ -1023,7 +1027,7 @@ describe("native session routes", () => {
       pending("stop")[0],
       snapshot({ phase: "stopped", sessionId: 1 }),
     );
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     await settle(pending("start")[1], new Error("lost"));
     // The backend last reported the dummy route; a camera may be open now.
     expect(session.getStatus()).toMatchObject({
@@ -1083,7 +1087,7 @@ describe("native session routes", () => {
       pending("stop")[0],
       snapshot({ phase: "stopped", sessionId: 1 }),
     );
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     await settle(
       pending("start")[1],
       camera({ phase: "starting", sessionId: 2 }),
@@ -1106,7 +1110,7 @@ describe("native session routes", () => {
 
   it("reports a refused camera start and never starts anything else", async () => {
     const { session, calls, pending, timers, settle } = await attachedIdle();
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     await settle(
       pending("start")[0],
       camera({ phase: "error", error: "pythonNotConfigured" }),
@@ -1132,13 +1136,13 @@ describe("native session routes", () => {
     await settle(pending("snapshot")[0], snapshot({ cameraSupported: false }));
     expect(canStartNative(session.getStatus(), "camera")).toBe(false);
     expect(canStartNative(session.getStatus(), "dummy")).toBe(true);
-    await session.start("camera");
+    await session.start("camera", false, CAMERA);
     expect(pending("start")).toHaveLength(0);
   });
 
   it("separates frame reception from face tracking", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     await settle(pending("start")[0], cameraRunning(1));
     expect(session.getStatus()).toMatchObject({
       receiving: true,
@@ -1207,7 +1211,7 @@ describe("native session upper body", () => {
   /** A session 1 that has just been started and reports `arm(4)`. */
   async function started() {
     const env = await attachedIdle();
-    void env.session.start("cameraUpperBody");
+    void env.session.start("cameraUpperBody", false, CAMERA);
     await env.settle(
       env.pending("start")[0],
       withBody(1, { region: arm(4), remainingMs: 300 }),
@@ -1218,7 +1222,7 @@ describe("native session upper body", () => {
 
   it("has none in a v1 session", async () => {
     const { session, pending, settle } = await attachedIdle();
-    void session.start("camera");
+    void session.start("camera", false, CAMERA);
     await settle(pending("start")[0], running(1));
     expect(session.latestFrame()).not.toBeNull();
     expect(session.latestUpperBody()).toBeNull();
@@ -1328,7 +1332,7 @@ describe("native session upper body", () => {
       pending("stop")[0],
       snapshot({ phase: "stopped", sessionId: 1 }),
     );
-    void session.start("cameraUpperBody");
+    void session.start("cameraUpperBody", false, CAMERA);
     await settle(
       pending("start")[1],
       withBody(2, { region: arm(1), remainingMs: 400 }),
@@ -1666,7 +1670,7 @@ describe("native session upper body", () => {
       session.attach();
       advanceTo(1000);
       await settle(calls.at(-1), snapshot());
-      void session.start("camera");
+      void session.start("camera", false, CAMERA);
       await settle(pending("start")[0], running(1, { route: "camera" }));
       const status = session.getStatus();
       expect(status).toMatchObject({ receiving: true, upperBody: null });
@@ -1674,6 +1678,90 @@ describe("native session upper body", () => {
       advanceTo(5000);
       expect(session.getStatus()).toBe(status);
       expect(env.waiting()).toEqual([]);
+    });
+  });
+});
+
+describe("requested capture of a camera session", () => {
+  const CAPTURE = { index: 2, width: 1280, height: 720, fps: 30 };
+
+  it("sends the values of this start, and none for the dummy camera", async () => {
+    for (const route of ["camera", "cameraUpperBody"] as const) {
+      const { session, pending } = await attachedIdle();
+      void session.start(route, false, CAPTURE);
+      expect(pending("start")[0]).toMatchObject({ route, camera: CAPTURE });
+    }
+    const { session, pending } = await attachedIdle();
+    void session.start("dummy", false, CAPTURE);
+    expect(pending("start")[0]).not.toHaveProperty("camera");
+  });
+
+  it("asks for nothing without them", async () => {
+    const { session, pending } = await attachedIdle();
+    const start = session.start as (route: NativeRoute) => Promise<void>;
+    await start("camera");
+    await start("cameraUpperBody");
+    expect(pending("start")).toEqual([]);
+    expect(session.getStatus().busy).toBeNull();
+  });
+
+  it("shows what the backend reports, whatever was asked for here", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    void session.start("camera", false, CAPTURE);
+    // Not known until the backend says that the session exists.
+    expect(session.getStatus().requestedCapture).toBeNull();
+    const admitted = { ...CAPTURE, index: 3 };
+    await settle(
+      pending("start")[0],
+      cameraRunning(1, { requestedCapture: admitted }),
+    );
+    const shownCapture = session.getStatus().requestedCapture;
+    expect(shownCapture).toEqual(admitted);
+
+    // The same values in the next snapshots do not change the status.
+    const status = session.getStatus();
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      cameraRunning(1, { requestedCapture: { ...admitted } }),
+    );
+    expect(session.getStatus()).toBe(status);
+
+    // It belongs to its session: kept until the end is confirmed.
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      camera({
+        phase: "error",
+        sessionId: 1,
+        requestedCapture: { ...admitted },
+        error: "terminationUnconfirmed",
+        cleanupPending: true,
+      }),
+    );
+    expect(session.getStatus().requestedCapture).toBe(shownCapture);
+    void session.stop();
+    await settle(pending("stop")[1], snapshot({ phase: "stopped" }));
+  });
+
+  it("is not shown for another source", async () => {
+    const { session, pending, settle } = await attachedIdle();
+    void session.start("camera", false, CAPTURE);
+    await settle(
+      pending("start")[0],
+      camera({
+        phase: "error",
+        sessionId: 1,
+        requestedCapture: CAPTURE,
+        error: "unexpectedExit",
+      }),
+    );
+    const status = session.getStatus();
+    expect(nativeStatusForSource("nativeCamera", status)).toMatchObject({
+      requestedCapture: CAPTURE,
+    });
+    expect(nativeStatusForSource("nativeDummy", status)).toMatchObject({
+      requestedCapture: null,
     });
   });
 });
@@ -1699,7 +1787,7 @@ describe("OBS output of a session", () => {
     await settle(pending("start")[0], new Error("lost"));
     void session.stop();
     await settle(pending("stop")[0], snapshot());
-    void session.start("camera", true);
+    void session.start("camera", true, CAMERA);
     expect(pending("start")[1]).toMatchObject({
       route: "camera",
       obsOutput: true,

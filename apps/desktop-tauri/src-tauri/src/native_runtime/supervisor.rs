@@ -43,6 +43,7 @@
 //! status; opening and ending it, publishing, and every wait come after it.
 
 use super::camera::upper_body_opt_in;
+use super::capture::{CameraCapture, RouteLaunch};
 use super::executable::resolve_for_current_exe;
 use super::frame::{parse_native_line, MotionFrameVersion, NativeMotionFrame, RejectReason};
 use super::framer::LineFramer;
@@ -92,7 +93,7 @@ impl Default for Timeouts {
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 /// Builds the plan of a route, or names what is missing. Never launches.
 pub type PlanSource =
-    Box<dyn Fn(NativeRoute) -> Result<LaunchPlan, RuntimeErrorCode> + Send + Sync>;
+    Box<dyn Fn(RouteLaunch) -> Result<LaunchPlan, RuntimeErrorCode> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +117,9 @@ pub enum RuntimeErrorCode {
     CameraUnsupported,
     /// LVK Studio was started without the upper-body opt-in.
     UpperBodyNotEnabled,
+    /// Start refused: the requested camera capture is missing or not within
+    /// its bounds. Nothing was opened or launched.
+    CameraConfigInvalid,
     /// `LVK_MEDIAPIPE_SMOKE_PYTHON` is not set.
     PythonNotConfigured,
     /// It is set, but does not name a usable local program file.
@@ -168,6 +172,10 @@ pub struct NativeRuntimeSnapshot {
     /// The route of the latest admitted start attempt. While a session is
     /// live, or its end is unconfirmed, this is that session's route.
     pub route: Option<NativeRoute>,
+    /// What the session of `route` was started to request from the camera. It
+    /// is not a measurement of what the camera delivers. `None` for the dummy
+    /// route, and if the start attempt did not become a session.
+    pub requested_capture: Option<CameraCapture>,
     /// Whether this build can start the camera routes at all. It says nothing
     /// about a camera, Python or MediaPipe.
     pub camera_supported: bool,
@@ -236,6 +244,8 @@ struct Inner {
     /// Set only when a start attempt is admitted: a refused start (live or
     /// unresolved session, shutdown) must not relabel the session it found.
     route: Option<NativeRoute>,
+    /// Set together with `route`.
+    requested_capture: Option<CameraCapture>,
     last_session_id: u64,
     shown_session_id: Option<u64>,
     live: Option<Session>,
@@ -277,6 +287,7 @@ impl Inner {
         Self {
             phase: Phase::Idle,
             route: None,
+            requested_capture: None,
             last_session_id: 0,
             shown_session_id: None,
             live: None,
@@ -417,6 +428,7 @@ impl Inner {
         NativeRuntimeSnapshot {
             phase: self.phase,
             route: self.route,
+            requested_capture: self.requested_capture,
             camera_supported: support.camera,
             upper_body_enabled: support.upper_body(),
             session_id: self.shown_session_id,
@@ -567,8 +579,13 @@ impl Shared {
         self.observe(1)
     }
 
-    /// The launch plan of a route, or the reason it cannot start here.
-    fn plan(&self, route: NativeRoute) -> Result<LaunchPlan, RuntimeErrorCode> {
+    /// The launch plan of a route with its configuration, or the reason it
+    /// cannot start here.
+    fn plan(
+        &self,
+        route: NativeRoute,
+        capture: Option<CameraCapture>,
+    ) -> Result<(RouteLaunch, LaunchPlan), RuntimeErrorCode> {
         let missing = match route {
             NativeRoute::Dummy => None,
             NativeRoute::Camera | NativeRoute::CameraUpperBody if !self.support.camera => {
@@ -579,10 +596,12 @@ impl Shared {
             }
             NativeRoute::Camera | NativeRoute::CameraUpperBody => None,
         };
-        match missing {
-            Some(error) => Err(error),
-            None => (self.plan_source)(route),
+        if let Some(error) = missing {
+            return Err(error);
         }
+        let launch =
+            RouteLaunch::new(route, capture).ok_or(RuntimeErrorCode::CameraConfigInvalid)?;
+        (self.plan_source)(launch).map(|plan| (launch, plan))
     }
 
     /// Terminates a retired process and confirms its end (bounded).
@@ -935,11 +954,11 @@ impl NativeRuntime {
                 camera: CAMERA_ROUTE_SUPPORTED,
                 upper_body_opt_in: upper_body_opt_in(&|name| std::env::var_os(name)),
             },
-            Box::new(|route| {
+            Box::new(|launch| {
                 let tracker =
                     resolve_for_current_exe().ok_or(RuntimeErrorCode::ExecutableNotFound)?;
                 LaunchPlan::for_route(
-                    route,
+                    launch,
                     &tracker,
                     &|name| std::env::var_os(name),
                     &has_verified_mediapipe,
@@ -987,17 +1006,18 @@ impl NativeRuntime {
         self.start_route(NativeRoute::Dummy)
     }
 
+    /// A start of a route with the default camera settings.
     #[cfg(test)]
     pub fn start_route(&self, route: NativeRoute) -> NativeRuntimeSnapshot {
         let pending = self.register_operation();
-        self.start_registered(&pending, route, false)
+        self.start_registered(&pending, route, Some(CameraCapture::defaults()), false)
     }
 
     /// [`Self::start_route`] with the OBS output.
     #[cfg(test)]
     pub fn start_with_output(&self, route: NativeRoute) -> NativeRuntimeSnapshot {
         let pending = self.register_operation();
-        self.start_registered(&pending, route, true)
+        self.start_registered(&pending, route, Some(CameraCapture::defaults()), true)
     }
 
     /// [`Self::stop_registered`] with its own registration (tests).
@@ -1017,6 +1037,10 @@ impl NativeRuntime {
     /// Starts a session of `route` unless one is live or shutdown has begun
     /// (then nothing changes, whichever route is live).
     ///
+    /// `capture` is what a camera route requests from the camera, `None` if
+    /// the request had no valid one: that start fails before anything is
+    /// opened or launched. The session keeps the value it was started with.
+    ///
     /// `obs_output` opens the OBS output for exactly this session; it cannot
     /// be changed later. If it cannot be opened, or has ended again before
     /// [`Shared::open_output`] admits the start, the start fails, and Native
@@ -1033,6 +1057,7 @@ impl NativeRuntime {
         &self,
         pending: &PendingOperation,
         route: NativeRoute,
+        capture: Option<CameraCapture>,
         obs_output: bool,
     ) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
@@ -1055,12 +1080,13 @@ impl NativeRuntime {
             drop(state);
             return shared.operation_result();
         }
-        let plan = match shared.plan(route) {
-            Ok(plan) => plan,
+        let (launch, plan) = match shared.plan(route, capture) {
+            Ok(planned) => planned,
             Err(error) => {
                 let mut state = lock(&shared.state);
                 state.clear_session_data();
                 state.route = Some(route);
+                state.requested_capture = None;
                 state.output = OutputState::Disabled;
                 state.fail(error);
                 drop(state);
@@ -1080,6 +1106,7 @@ impl NativeRuntime {
             let id = state.last_session_id;
             state.clear_session_data();
             state.route = Some(route);
+            state.requested_capture = launch.capture();
             state.output = if obs_output {
                 OutputState::Starting
             } else {
@@ -1243,6 +1270,7 @@ impl NativeRuntime {
 
 #[cfg(test)]
 mod tests {
+    mod camera_capture;
     mod obs_output;
 
     use super::*;
@@ -1400,6 +1428,8 @@ mod tests {
         /// Launches and preparations.
         launches: AtomicUsize,
         prepared: AtomicUsize,
+        /// The plan of each of them.
+        plans: Mutex<Vec<LaunchPlan>>,
         /// Final admissions that passed: signaled and resumed.
         resumed: Arc<AtomicUsize>,
         verify_probe: Mutex<Option<GateProbe>>,
@@ -1545,7 +1575,8 @@ mod tests {
             }
         }
 
-        fn next_step(&self) -> Step {
+        fn next_step(&self, plan: &LaunchPlan) -> Step {
+            lock(&self.plans).push(plan.clone());
             self.launches.fetch_add(1, Ordering::SeqCst);
             lock(&self.script).pop_front().unwrap_or(Step::Spawn)
         }
@@ -1556,12 +1587,12 @@ mod tests {
             Containment::WindowsJobObject
         }
 
-        fn launch(&self, _plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
-            self.create(self.next_step())
+        fn launch(&self, plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
+            self.create(self.next_step(plan))
         }
 
-        fn prepare(&self, _plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError> {
-            let step = self.next_step();
+        fn prepare(&self, plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError> {
+            let step = self.next_step(plan);
             if matches!(
                 step,
                 Step::ContainmentFailure { .. } | Step::SpawnFailure | Step::GatedSpawn(_)
@@ -2368,6 +2399,7 @@ mod tests {
             serde_json::json!({
                 "phase": "idle",
                 "route": null,
+                "requestedCapture": null,
                 "cameraSupported": true,
                 "upperBodyEnabled": true,
                 "sessionId": null,
@@ -2398,6 +2430,10 @@ mod tests {
         );
         let started = serde_json::to_value(h.runtime.start_route(NativeRoute::Camera)).unwrap();
         assert_eq!(started["route"], "camera");
+        assert_eq!(
+            started["requestedCapture"],
+            serde_json::json!({ "index": 0, "width": 640, "height": 480, "fps": 60.0 })
+        );
         h.runtime.stop();
         for (code, wire) in [
             (RuntimeErrorCode::CameraUnsupported, "cameraUnsupported"),
@@ -2408,6 +2444,7 @@ mod tests {
             (RuntimeErrorCode::HelperUnavailable, "helperUnavailable"),
             (RuntimeErrorCode::MediapipeUnverified, "mediapipeUnverified"),
             (RuntimeErrorCode::UpperBodyNotEnabled, "upperBodyNotEnabled"),
+            (RuntimeErrorCode::CameraConfigInvalid, "cameraConfigInvalid"),
             (
                 RuntimeErrorCode::PoseModelNotConfigured,
                 "poseModelNotConfigured",
@@ -2693,8 +2730,8 @@ mod tests {
         let tracker = fixture.tracker();
         harness_with(
             EVERY_ROUTE,
-            Box::new(move |route| {
-                LaunchPlan::for_route(route, &tracker, &env, &has_verified_mediapipe)
+            Box::new(move |launch| {
+                LaunchPlan::for_route(launch, &tracker, &env, &has_verified_mediapipe)
             }),
         )
     }
@@ -2818,8 +2855,8 @@ mod tests {
         ] {
             let h = harness_with(
                 support,
-                Box::new(|route| {
-                    assert_eq!(route, NativeRoute::Dummy, "configuration was read");
+                Box::new(|launch| {
+                    assert_eq!(launch, RouteLaunch::Dummy, "configuration was read");
                     Ok(test_plan())
                 }),
             );
@@ -3497,7 +3534,9 @@ mod tests {
         let runtime = NativeRuntime::new(
             os_launcher(),
             EVERY_ROUTE,
-            Box::new(move |route| LaunchPlan::for_route(route, &tracker, &env, &Fixture::verified)),
+            Box::new(move |launch| {
+                LaunchPlan::for_route(launch, &tracker, &env, &Fixture::verified)
+            }),
             Arc::new(Instant::now),
             Timeouts::default(),
         );

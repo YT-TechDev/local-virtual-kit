@@ -18,15 +18,16 @@
 //!
 //! The plan is built here for one of the closed native routes, from the
 //! resolved executable, constant arguments and (camera routes) the checked
-//! local files of `camera.rs`; the renderer never supplies a path, argument
-//! or environment value.
+//! local files of `camera.rs` and the validated capture numbers of
+//! `capture.rs`; the renderer never supplies a path, argument or environment
+//! value.
 
 use super::camera::{
     resolve_camera_files, resolve_upper_body_files, CameraFiles, EnvReader, UpperBodyFiles,
 };
+use super::capture::{CameraCapture, RouteLaunch};
 use super::executable::ResolvedTracker;
 use super::mediapipe_package::PackageCheck;
-use super::route::NativeRoute;
 use super::supervisor::RuntimeErrorCode;
 use serde::Serialize;
 use std::ffi::OsString;
@@ -49,21 +50,12 @@ pub const NATIVE_DUMMY_ARGS: [&str; 8] = [
     "--realtime",
 ];
 
-/// The camera route's constant arguments: the default webcam through OpenCV
-/// and Native Core's existing MediaPipe Face Landmarker helper backend, with
-/// the capture defaults of the Electron route (640x480, nominal 60 FPS).
-/// The three local files are appended by [`LaunchPlan::native_camera`].
-pub const NATIVE_CAMERA_ARGS: [&str; 16] = [
-    "--camera-source",
-    "opencv",
-    "--camera-index",
-    "0",
-    "--camera-width",
-    "640",
-    "--camera-height",
-    "480",
-    "--camera-fps",
-    "60",
+/// The camera route's constant arguments: a local webcam through OpenCV and
+/// Native Core's existing MediaPipe Face Landmarker helper backend.
+/// [`LaunchPlan::native_camera`] puts the requested capture between them and
+/// appends the three local files.
+pub const NATIVE_CAMERA_SOURCE_ARGS: [&str; 2] = ["--camera-source", "opencv"];
+pub const NATIVE_CAMERA_TRACKING_ARGS: [&str; 6] = [
     "--face-detector",
     "noop",
     "--tracking-backend",
@@ -95,20 +87,20 @@ impl LaunchPlan {
     /// The plan of a route, or the fixed code of what is missing. Nothing is
     /// started and no other route is ever substituted.
     pub fn for_route(
-        route: NativeRoute,
+        launch: RouteLaunch,
         tracker: &ResolvedTracker,
         env: EnvReader<'_>,
         has_verified_mediapipe: PackageCheck<'_>,
     ) -> Result<Self, RuntimeErrorCode> {
-        match route {
-            NativeRoute::Dummy => Ok(Self::native_dummy(tracker)),
-            NativeRoute::Camera => {
+        match launch {
+            RouteLaunch::Dummy => Ok(Self::native_dummy(tracker)),
+            RouteLaunch::Camera(capture) => {
                 resolve_camera_files(&tracker.repo_root, env, has_verified_mediapipe)
-                    .map(|files| Self::native_camera(tracker, &files))
+                    .map(|files| Self::native_camera(tracker, capture, &files))
             }
-            NativeRoute::CameraUpperBody => {
+            RouteLaunch::CameraUpperBody(capture) => {
                 resolve_upper_body_files(tracker, env, has_verified_mediapipe)
-                    .map(|files| Self::native_camera_upper_body(tracker, &files))
+                    .map(|files| Self::native_camera_upper_body(tracker, capture, &files))
             }
         }
     }
@@ -121,8 +113,17 @@ impl LaunchPlan {
         }
     }
 
-    fn native_camera(tracker: &ResolvedTracker, files: &CameraFiles) -> Self {
-        let mut args: Vec<_> = NATIVE_CAMERA_ARGS.iter().map(OsString::from).collect();
+    fn native_camera(
+        tracker: &ResolvedTracker,
+        capture: CameraCapture,
+        files: &CameraFiles,
+    ) -> Self {
+        let mut args: Vec<_> = NATIVE_CAMERA_SOURCE_ARGS.map(OsString::from).into();
+        for (option, value) in capture.args() {
+            args.push(option.into());
+            args.push(value.into());
+        }
+        args.extend(NATIVE_CAMERA_TRACKING_ARGS.map(OsString::from));
         for (option, path) in [
             ("--mediapipe-python", &files.python),
             ("--mediapipe-helper-script", &files.helper_script),
@@ -141,8 +142,12 @@ impl LaunchPlan {
     /// The camera route's arguments followed by those of the multi-region
     /// pipeline. The admission locator is not part of a plan: the launcher
     /// adds it for one launch.
-    fn native_camera_upper_body(tracker: &ResolvedTracker, files: &UpperBodyFiles) -> Self {
-        let mut plan = Self::native_camera(tracker, &files.face);
+    fn native_camera_upper_body(
+        tracker: &ResolvedTracker,
+        capture: CameraCapture,
+        files: &UpperBodyFiles,
+    ) -> Self {
+        let mut plan = Self::native_camera(tracker, capture, &files.face);
         plan.args.extend([
             NATIVE_UPPER_BODY_ARG.into(),
             "--dev-pose-helper-script".into(),
@@ -267,13 +272,15 @@ mod tests {
     use super::*;
     use crate::native_runtime::camera::test_files::Fixture;
     use crate::native_runtime::camera::POSE_MODEL_ENV;
+    use crate::native_runtime::route::NativeRoute;
+    use serde_json::json;
 
     #[test]
     fn the_camera_plans_have_exactly_the_approved_arguments() {
         let fixture = Fixture::new("plan");
         let tracker = fixture.tracker();
         let plan = LaunchPlan::for_route(
-            NativeRoute::Camera,
+            RouteLaunch::with_defaults(NativeRoute::Camera),
             &tracker,
             &fixture.env(),
             &Fixture::verified,
@@ -304,7 +311,7 @@ mod tests {
 
         // The upper-body route is the same camera route plus five arguments.
         let plan = LaunchPlan::for_route(
-            NativeRoute::CameraUpperBody,
+            RouteLaunch::with_defaults(NativeRoute::CameraUpperBody),
             &tracker,
             &fixture.upper_body_env(),
             &Fixture::verified,
@@ -326,11 +333,47 @@ mod tests {
     }
 
     #[test]
+    fn a_requested_capture_changes_exactly_its_four_values_on_both_camera_routes() {
+        let fixture = Fixture::new("custom capture");
+        let tracker = fixture.tracker();
+        let env = fixture.upper_body_env();
+        let args = |launch| {
+            LaunchPlan::for_route(launch, &tracker, &env, &Fixture::verified)
+                .unwrap()
+                .args
+        };
+        let requested = json!({ "index": 2, "width": 1280, "height": 720, "fps": 29.97 });
+        for route in [NativeRoute::Camera, NativeRoute::CameraUpperBody] {
+            let mut expected = args(RouteLaunch::with_defaults(route));
+            for (position, option, value) in [
+                (2, "--camera-index", "2"),
+                (4, "--camera-width", "1280"),
+                (6, "--camera-height", "720"),
+                (8, "--camera-fps", "29.97"),
+            ] {
+                assert_eq!(expected[position], option);
+                expected[position + 1] = value.into();
+            }
+            let capture = CameraCapture::parse(requested.clone());
+            let launch = RouteLaunch::new(route, capture).unwrap();
+            assert_eq!(args(launch), expected, "{route:?}");
+            // Every option that takes the capture occurs once.
+            let options = |a: &&OsString| a.to_string_lossy().starts_with("--camera-");
+            assert_eq!(expected.iter().filter(options).count(), 5);
+        }
+    }
+
+    #[test]
     fn a_camera_plan_is_refused_rather_than_replaced() {
         let fixture = Fixture::new("refused plan");
         let tracker = fixture.tracker();
         assert_eq!(
-            LaunchPlan::for_route(NativeRoute::Camera, &tracker, &|_| None, &Fixture::verified),
+            LaunchPlan::for_route(
+                RouteLaunch::with_defaults(NativeRoute::Camera),
+                &tracker,
+                &|_| None,
+                &Fixture::verified
+            ),
             Err(RuntimeErrorCode::PythonNotConfigured)
         );
         // A missing Pose model does not turn into a Face-only camera start,
@@ -341,7 +384,7 @@ mod tests {
         };
         assert_eq!(
             LaunchPlan::for_route(
-                NativeRoute::CameraUpperBody,
+                RouteLaunch::with_defaults(NativeRoute::CameraUpperBody),
                 &tracker,
                 &without_pose,
                 &Fixture::verified
@@ -351,14 +394,19 @@ mod tests {
         // Neither camera route accepts an unverified MediaPipe.
         for route in [NativeRoute::Camera, NativeRoute::CameraUpperBody] {
             assert_eq!(
-                LaunchPlan::for_route(route, &tracker, &fixture.upper_body_env(), &|_| false),
+                LaunchPlan::for_route(
+                    RouteLaunch::with_defaults(route),
+                    &tracker,
+                    &fixture.upper_body_env(),
+                    &|_| false
+                ),
                 Err(RuntimeErrorCode::MediapipeUnverified),
                 "{route:?}"
             );
         }
         // The dummy route never reads the camera configuration.
         let dummy = LaunchPlan::for_route(
-            NativeRoute::Dummy,
+            RouteLaunch::Dummy,
             &tracker,
             &|name| panic!("dummy route read {name}"),
             &|_| panic!("dummy route checked MediaPipe"),
@@ -371,7 +419,7 @@ mod tests {
         let fixture = Fixture::new("debug");
         let tracker = fixture.tracker();
         let plan = LaunchPlan::for_route(
-            NativeRoute::Camera,
+            RouteLaunch::with_defaults(NativeRoute::Camera),
             &tracker,
             &fixture.env(),
             &Fixture::verified,
