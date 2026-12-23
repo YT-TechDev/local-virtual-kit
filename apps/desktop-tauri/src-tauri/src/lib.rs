@@ -5,14 +5,13 @@
 //! development-only native routes: Native Core under Rust process
 //! supervision, started only by an explicit user action, either with its
 //! dummy camera or (experimental, Windows only) with the local webcam and
-//! its MediaPipe face tracking helper. This process itself opens no camera
-//! and no network endpoint. Simulation remains the default and is
-//! independent of it.
+//! its MediaPipe face tracking helper. This process itself opens no camera.
+//! It opens one network endpoint, on the loopback address only, and only for
+//! a native session that the user started with the OBS output. Simulation
+//! remains the default and is independent of it.
 
 mod commands;
 mod lifecycle;
-// Not connected to the application yet, so nothing outside its tests uses it.
-#[cfg_attr(not(test), expect(dead_code, reason = "inactive until connected"))]
 mod motion_bridge;
 mod native_runtime;
 mod navigation;
@@ -54,11 +53,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building LVK Studio");
     app.run(|handle, event| {
-        // The main window closes only after Native Core confirmed its end
-        // (see `lifecycle`). Any other exit path still raises the shutdown
-        // fence and makes a bounded attempt here. The outcome cannot be
-        // reported any more because the process is exiting; on Windows the
-        // Job's kill-on-close is the kernel backstop for an unconfirmed end.
+        // The main window closes only after the end of Native Core and of the
+        // OBS output is confirmed (see `lifecycle`). Any other exit path still
+        // raises the shutdown fence and makes a bounded attempt here. The
+        // outcome cannot be reported any more because the process is exiting;
+        // on Windows the Job's kill-on-close is the kernel backstop for an
+        // unconfirmed end. The sockets of the output end with this process.
         if let tauri::RunEvent::Exit = event {
             if let Some(runtime) = handle.try_state::<native_runtime::NativeRuntime>() {
                 let _outcome = runtime.shutdown();

@@ -10,16 +10,16 @@
 //! - `close`: settings are written (or the user chose to close without
 //!   saving). The close is now committed: Native Core shutdown begins, which
 //!   refuses every later start and waits, bounded, for the end of its
-//!   process. The window is destroyed only once that end is confirmed.
+//!   process and of the OBS output. The window is destroyed only once both
+//!   ends are confirmed.
 //! - `cancel`: the user kept the app open after a failed write, or after
 //!   Native Core cleanup could not be confirmed.
 //!
-//! If Native Core cannot confirm that its process ended, the window stays
-//! open and `close` is answered with `nativeCleanupUnconfirmed`; the close
-//! request stays pending so the frontend can let the user try again
-//! (`close`) or keep the app open (`cancel`). The Windows Job Object
-//! (kill-on-close) remains the kernel backstop when Studio exits, but it is
-//! not treated as confirmation.
+//! If either end cannot be confirmed, the window stays open and `close` is
+//! answered with `nativeCleanupUnconfirmed`; the close request stays pending
+//! so the frontend can let the user try again (`close`) or keep the app open
+//! (`cancel`). The Windows Job Object (kill-on-close) remains the kernel
+//! backstop when Studio exits, but it is not treated as confirmation.
 //!
 //! If the frontend never acknowledges (it is not running or not responding),
 //! a repeated close request after [`UNACKNOWLEDGED_CLOSE_GRACE`] closes the
@@ -30,6 +30,7 @@
 //! The state machine is independent of Tauri; only the glue at the bottom
 //! touches windows.
 
+use crate::native_runtime::{commands, NativeRuntime, ShutdownOutcome};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -69,7 +70,8 @@ pub enum ResponseAction {
     CleanUpAndClose,
 }
 
-/// Whether Native Core confirmed the end of its process during a close.
+/// Whether the end of the Native Core process and that of the OBS output were
+/// both confirmed during a close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupOutcome {
     Confirmed,
@@ -89,8 +91,8 @@ pub enum LifecycleErrorCode {
     NoCloseRequest,
     /// The window could not be closed.
     CloseFailed,
-    /// Native Core did not confirm the end of its process; the window stays
-    /// open and the close request stays pending.
+    /// The end of the Native Core process, or of the OBS output, is not
+    /// confirmed; the window stays open and the close request stays pending.
     NativeCleanupUnconfirmed,
 }
 
@@ -252,15 +254,18 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent, main_label: &st
     }
 }
 
-/// Begins Native Core shutdown (no session is admitted afterwards) and waits,
-/// bounded, for the end of its process.
 async fn native_cleanup<M: Manager<tauri::Wry>>(manager: &M) -> CleanupOutcome {
-    use crate::native_runtime::{commands, NativeRuntime, ShutdownOutcome};
-    // Without a runtime, no Native Core process exists.
-    let Some(runtime) = manager.try_state::<NativeRuntime>() else {
-        return CleanupOutcome::Confirmed;
-    };
-    match commands::shutdown(&runtime).await {
+    match manager.try_state::<NativeRuntime>() {
+        Some(runtime) => end_native(&runtime).await,
+        // Without a runtime, neither a process nor an OBS output exists.
+        None => CleanupOutcome::Confirmed,
+    }
+}
+
+/// Begins Native Core shutdown (no session is admitted afterwards) and waits,
+/// bounded, for the end of its process and of its OBS output.
+pub async fn end_native(runtime: &NativeRuntime) -> CleanupOutcome {
+    match commands::shutdown(runtime).await {
         ShutdownOutcome::Released => CleanupOutcome::Confirmed,
         ShutdownOutcome::Unconfirmed => CleanupOutcome::Unconfirmed,
     }
@@ -283,7 +288,7 @@ pub async fn app_close_response(
         }),
         CleanupAction::KeepOpen => Err(LifecycleError {
             code: LifecycleErrorCode::NativeCleanupUnconfirmed,
-            detail: "Native Core did not confirm the end of its process".into(),
+            detail: "the end of Native Core or of its OBS output is not confirmed".into(),
         }),
     }
 }

@@ -16,8 +16,13 @@
 //! canonical MotionFrame with `source: "native"` and projected field by
 //! field, and only the latest projected frame and bounded status cross the
 //! IPC boundary through three narrowly scoped commands. Camera frames, raw
-//! helper output, local paths and anything about the admission never do, and
-//! no network endpoint is created.
+//! helper output, local paths and anything about the admission never do.
+//!
+//! A start may ask for the OBS output (`obs_output.rs`). Only then, and only
+//! for that session, the runtime opens its [`motion_bridge`], which offers the
+//! accepted projected frames to local clients at one fixed loopback address.
+//!
+//! [`motion_bridge`]: crate::motion_bridge
 //!
 //! A route fixes the MotionFrame version of its sessions: v2 for the upper
 //! body, whose observations `upper_body.rs` decides on, and v1 for the others.
@@ -30,6 +35,7 @@ mod executable;
 mod frame;
 mod framer;
 mod mediapipe_package;
+mod obs_output;
 mod process;
 mod route;
 mod supervisor;

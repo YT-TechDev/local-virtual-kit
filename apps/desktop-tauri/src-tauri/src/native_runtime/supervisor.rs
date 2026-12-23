@@ -25,18 +25,34 @@
 //! - Only the latest accepted projected frame, one upper-body observation
 //!   (v2 only) and bounded counters are kept. Raw stdout, stderr, paths and
 //!   helper diagnostics never leave this module.
+//! - The runtime owns the application's one [`MotionBridge`]. A start that
+//!   asks for the OBS output opens it after every other check and before
+//!   anything is launched; without it, nothing is launched. The stdout reader
+//!   publishes exactly the frames it has just accepted, through the producer
+//!   session it was started with, so a delayed one can never reach a later
+//!   session. Whatever ends the session ends that producer session too, before
+//!   any wait for the process. It never starts again on its own.
+//! - A session's end is confirmed only when both the process and the output
+//!   are released. Each unconfirmed part is retained separately, and either of
+//!   them blocks every start.
+//!
+//! Locks are taken in this order: the operation lock, the state lock, the
+//! bridge's own lock. Under the state lock the bridge is only asked for its
+//! status; opening and ending it, publishing, and every wait come after it.
 
 use super::camera::upper_body_opt_in;
 use super::executable::resolve_for_current_exe;
 use super::frame::{parse_native_line, MotionFrameVersion, NativeMotionFrame, RejectReason};
 use super::framer::LineFramer;
 use super::mediapipe_package::has_verified_mediapipe;
+use super::obs_output::{refusal, ObsOutputSnapshot, OutputState};
 use super::process::TrackerProcess;
 use super::process::{
     os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
 };
 use super::route::{NativeRoute, RouteSupport, StartProtocol, CAMERA_ROUTE_SUPPORTED};
 use super::upper_body::{EffectiveUpperBody, UpperBodyFreshness};
+use crate::motion_bridge::{CleanupOutcome, MotionBridge, ProducerSession};
 use serde::Serialize;
 use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -47,7 +63,7 @@ use std::time::{Duration, Instant};
 /// §10.14): an older frame is not served.
 pub const STALE_FRAME_MS: u64 = 1800;
 
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const READ_CHUNK_BYTES: usize = 4096;
 const CONFIRM_POLL: Duration = Duration::from_millis(10);
 const EXIT_WATCH_SLICE: Duration = Duration::from_millis(500);
@@ -131,6 +147,15 @@ pub enum RuntimeErrorCode {
     TerminationUnconfirmed,
     /// Start refused: an earlier session's end is still unconfirmed.
     PreviousSessionUnresolved,
+    /// Start refused: another socket uses the port of the OBS output. Nothing
+    /// was launched.
+    ObsPortInUse,
+    /// Start refused: the OBS output could not be opened for another reason.
+    /// Nothing was launched.
+    ObsOutputFailed,
+    /// The process has ended, but the end of the session's OBS output is not
+    /// confirmed.
+    ObsCleanupUnresolved,
 }
 
 /// Everything the renderer may learn about the native runtime.
@@ -162,15 +187,19 @@ pub struct NativeRuntimeSnapshot {
     pub frames_accepted: u64,
     pub frames_rejected: u64,
     pub no_frame_warning: bool,
-    /// An ended session's cleanup is unconfirmed; restart is blocked.
+    /// The OBS output of the same session.
+    pub obs_output: ObsOutputSnapshot,
+    /// An ended session's cleanup (its process, its OBS output, or both) is
+    /// unconfirmed; restart is blocked.
     pub cleanup_pending: bool,
     pub error: Option<RuntimeErrorCode>,
     pub exit_code: Option<i64>,
     /// Application shutdown has begun: no session is admitted any more.
     pub shutting_down: bool,
     /// A start, stop or shutdown accepted by the backend has not returned
-    /// yet (it may still be waiting to run), so this snapshot may not show
-    /// its effect. Observed together with the rest of the snapshot. It says
+    /// yet (it may still be waiting to run), or the cleanup after an
+    /// unexpected exit has not finished, so this snapshot may not show its
+    /// effect. Observed together with the rest of the snapshot. It says
     /// nothing about requests the backend has not received.
     pub operation_pending: bool,
 }
@@ -178,9 +207,10 @@ pub struct NativeRuntimeSnapshot {
 /// Result of [`NativeRuntime::shutdown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
-    /// No Native Core process of this runtime is left: its end is confirmed.
+    /// Neither a Native Core process nor an OBS output of this runtime is
+    /// left: the end of both is confirmed.
     Released,
-    /// A process was asked to end but its end is not confirmed (yet).
+    /// The end of a process or of an OBS output is not confirmed (yet).
     Unconfirmed,
 }
 
@@ -192,6 +222,13 @@ struct Session {
 
 type Retained = (u64, Arc<dyn TrackerProcess>);
 
+/// The parts of a session that is out of service. Each still has to be ended
+/// and confirmed.
+struct Retired {
+    process: Option<Retained>,
+    output: Option<ProducerSession>,
+}
+
 struct Inner {
     phase: Phase,
     /// Set only when a start attempt is admitted: a refused start (live or
@@ -200,7 +237,10 @@ struct Inner {
     last_session_id: u64,
     shown_session_id: Option<u64>,
     live: Option<Session>,
+    /// The process whose end is not confirmed.
     unresolved: Option<Retained>,
+    /// The OBS output, including one whose end is not confirmed.
+    output: OutputState,
     started_at: Option<Instant>,
     latest: Option<(NativeMotionFrame, Instant)>,
     last_timestamp_ms: Option<f64>,
@@ -239,6 +279,7 @@ impl Inner {
             shown_session_id: None,
             live: None,
             unresolved: None,
+            output: OutputState::Disabled,
             started_at: None,
             latest: None,
             last_timestamp_ms: None,
@@ -267,18 +308,22 @@ impl Inner {
         self.error = Some(error);
     }
 
-    /// Takes the live session out of service: its output is fenced at once.
-    fn retire_live(&mut self) -> Option<Retained> {
-        let session = self.live.take()?;
-        session.retired.store(true, Ordering::Release);
-        self.latest = None;
-        self.upper_body = None;
-        Some((session.id, session.process))
+    /// Takes the session that is starting or live out of service, with its
+    /// OBS output: no later line of it is accepted.
+    fn retire(&mut self) -> Option<Retired> {
+        let process = self.live.take().map(|session| {
+            session.retired.store(true, Ordering::Release);
+            self.latest = None;
+            self.upper_body = None;
+            (session.id, session.process)
+        });
+        let output = self.output.retire();
+        (process.is_some() || output.is_some()).then_some(Retired { process, output })
     }
 
-    /// Retires the live session because it is asked to end, not as a failure.
-    fn begin_stop(&mut self) -> Option<Retained> {
-        let retired = self.retire_live()?;
+    /// Retires the session because it is asked to end, not as a failure.
+    fn begin_stop(&mut self) -> Option<Retired> {
+        let retired = self.retire()?;
         self.phase = Phase::Stopping;
         Some(retired)
     }
@@ -299,8 +344,29 @@ impl Inner {
             .is_some_and(|(pending, _)| *pending == id)
     }
 
-    /// Takes one parsed line of the live session, received at `now`.
-    fn commit(&mut self, outcome: Result<NativeMotionFrame, RejectReason>, now: Instant) {
+    fn cleanup_pending(&self) -> bool {
+        self.unresolved.is_some() || self.output.is_unresolved()
+    }
+
+    /// The error of an unconfirmed end: `process` if that of the process is
+    /// unconfirmed, whatever the state of the output.
+    fn unresolved_error(&self, process: RuntimeErrorCode) -> Option<RuntimeErrorCode> {
+        if self.unresolved.is_some() {
+            Some(process)
+        } else if self.output.is_unresolved() {
+            Some(RuntimeErrorCode::ObsCleanupUnresolved)
+        } else {
+            None
+        }
+    }
+
+    /// Takes one parsed line of the live session, received at `now`. Returns
+    /// the frame if it was accepted.
+    fn commit(
+        &mut self,
+        outcome: Result<NativeMotionFrame, RejectReason>,
+        now: Instant,
+    ) -> Option<NativeMotionFrame> {
         match outcome {
             Ok(frame)
                 if self
@@ -317,9 +383,13 @@ impl Inner {
                 if self.phase == Phase::Starting {
                     self.phase = Phase::Running;
                 }
+                Some(frame)
             }
             // Rejected input changes nothing but a private counter.
-            _ => self.frames_rejected = bump(self.frames_rejected),
+            _ => {
+                self.frames_rejected = bump(self.frames_rejected);
+                None
+            }
         }
     }
 
@@ -330,6 +400,7 @@ impl Inner {
         now: Instant,
         containment: Containment,
         support: RouteSupport,
+        bridge: &MotionBridge,
         own: usize,
     ) -> NativeRuntimeSnapshot {
         let latest = self.latest.filter(|_| self.live.is_some());
@@ -361,7 +432,8 @@ impl Inner {
                     .is_some_and(|(route, started)| {
                         now.saturating_duration_since(started) >= route.no_frame_warning_after()
                     }),
-            cleanup_pending: self.unresolved.is_some(),
+            obs_output: self.output.snapshot(bridge),
+            cleanup_pending: self.cleanup_pending(),
             error: self.error,
             exit_code: self.exit_code,
             shutting_down: self.shutting_down,
@@ -376,15 +448,48 @@ struct Shared {
     plan_source: PlanSource,
     clock: Clock,
     timeouts: Timeouts,
+    /// The only owner of the transport. It listens only between the start and
+    /// the end of a session's output.
+    bridge: MotionBridge,
     operations: Mutex<()>,
     state: Mutex<Inner>,
+    #[cfg(test)]
+    test_hook: std::sync::OnceLock<TestHook>,
 }
+
+/// Where a test can hold the runtime, or make it fail.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestPoint {
+    /// The OBS output is open; the shutdown fence is read next.
+    OutputOpened,
+    /// A frame was accepted; it is published next.
+    FrameAccepted { session: u64 },
+    /// An observer thread is about to be created.
+    ObserverStart(&'static str),
+}
+
+/// Returns false to make the step that follows the point fail.
+#[cfg(test)]
+type TestHook = Box<dyn Fn(TestPoint) -> bool + Send + Sync>;
 
 /// One start, stop or shutdown registered as pending: from when the backend
 /// accepts it, before it may wait for a blocking thread or the operation
-/// lock, until it has returned (dropped).
+/// lock, until it has returned (dropped). The cleanup after an unexpected
+/// exit registers itself in the same way.
 pub struct PendingOperation {
     shared: Arc<Shared>,
+}
+
+impl PendingOperation {
+    /// `state` is that of `shared`, so the registration becomes visible
+    /// together with whatever else changes under the same lock.
+    fn register(shared: &Arc<Shared>, state: &mut Inner) -> Self {
+        state.pending_operations += 1;
+        Self {
+            shared: shared.clone(),
+        }
+    }
 }
 
 impl Drop for PendingOperation {
@@ -442,7 +547,12 @@ impl Shared {
         // Read under the lock: never earlier than the receipt of a frame that
         // this snapshot includes.
         let now = (self.clock)();
-        state.snapshot(now, containment, self.support, own)
+        state.snapshot(now, containment, self.support, &self.bridge, own)
+    }
+
+    #[cfg(test)]
+    fn passes(&self, point: TestPoint) -> bool {
+        self.test_hook.get().is_none_or(|hook| hook(point))
     }
 
     fn snapshot(&self) -> NativeRuntimeSnapshot {
@@ -480,66 +590,143 @@ impl Shared {
             && confirm_within(process, self.timeouts.release_confirm)
     }
 
-    /// Retries the retained unconfirmed end, if any. True when nothing of an
-    /// earlier session is left unconfirmed.
-    fn resolve_unresolved(&self) -> bool {
-        let Some((id, process)) = lock(&self.state).unresolved.clone() else {
-            return true;
-        };
-        if !self.end_process(&*process) {
-            return false;
-        }
+    /// Opens the OBS output of the start that has just been admitted, before
+    /// anything is launched. `None`: the start is over, and nothing of it is
+    /// left open or its end is retained.
+    fn open_output(&self) -> Option<ProducerSession> {
+        let opened = self.bridge.start();
+        #[cfg(test)]
+        self.passes(TestPoint::OutputOpened);
         let mut state = lock(&self.state);
-        if state.is_unresolved(id) {
-            state.unresolved = None;
+        let session = match opened {
+            Ok(session) => session,
+            Err(error) => {
+                state.output = OutputState::Refused;
+                state.fail(refusal(error));
+                return None;
+            }
+        };
+        state.output = OutputState::Open(session.clone());
+        if !state.shutting_down {
+            return Some(session);
         }
-        true
+        // Shutdown began after the admission. It would end the session as
+        // soon as it exists, so nothing is launched any more.
+        let retired = state.begin_stop();
+        drop(state);
+        if let Some(retired) = retired {
+            self.stop_retired(retired);
+        }
+        None
     }
 
-    /// Ends a session that is already retired, recording the outcome.
-    fn finish_retired(&self, (id, process): Retained, on_released: impl FnOnce(&mut Inner)) {
-        let released = self.end_process(&*process);
+    /// Closes the listener and all connections of a retired output at once,
+    /// then waits, bounded, for its worker and records the outcome.
+    fn end_output(&self, session: &ProducerSession) {
+        let released = self.bridge.end(session) == CleanupOutcome::Released;
+        lock(&self.state).output.ended(session, released);
+    }
+
+    /// Retries each retained unconfirmed end. True when nothing of an earlier
+    /// session is left unconfirmed.
+    fn resolve_unresolved(&self) -> bool {
+        let (output, process) = {
+            let state = lock(&self.state);
+            let output = state.output.unresolved().cloned();
+            (output, state.unresolved.clone())
+        };
+        if let Some(session) = output {
+            self.end_output(&session);
+        }
+        if let Some((id, process)) = process {
+            if self.end_process(&*process) {
+                let mut state = lock(&self.state);
+                if state.is_unresolved(id) {
+                    state.unresolved = None;
+                }
+            }
+        }
+        !lock(&self.state).cleanup_pending()
+    }
+
+    /// Ends what is left of a retired session, recording the outcome of each
+    /// part. `on_released` runs only if nothing is left unconfirmed.
+    fn finish_retired(&self, retired: Retired, on_released: impl FnOnce(&mut Inner)) {
+        // The output comes first: its clients are disconnected at once, while
+        // the end of a process can take seconds.
+        if let Some(session) = &retired.output {
+            self.end_output(session);
+        }
+        let unconfirmed = retired
+            .process
+            .filter(|(_, process)| !self.end_process(&**process));
         let mut state = lock(&self.state);
-        if released {
+        if unconfirmed.is_some() {
+            state.unresolved = unconfirmed;
+        }
+        if !state.cleanup_pending() {
             on_released(&mut state);
-        } else {
-            state.unresolved = Some((id, process));
         }
     }
 
     /// Ends a session retired by [`Inner::begin_stop`].
-    fn stop_retired(&self, retired: Retained) {
+    fn stop_retired(&self, retired: Retired) {
         self.finish_retired(retired, Inner::stopped);
         let mut state = lock(&self.state);
-        if state.phase == Phase::Stopping {
-            state.fail(RuntimeErrorCode::TerminationUnconfirmed);
+        if let Some(error) = state.unresolved_error(RuntimeErrorCode::TerminationUnconfirmed) {
+            state.fail(error);
         }
     }
 
     /// A launch that did not become a session.
     fn launch_refused(&self, id: u64, error: LaunchError) {
-        let mut state = lock(&self.state);
-        match error {
-            LaunchError::Containment { retained, .. } => {
-                state.fail(RuntimeErrorCode::ContainmentFailed);
-                if let Some(process) = retained {
-                    state.unresolved = Some((id, process));
+        let retired = {
+            let mut state = lock(&self.state);
+            match error {
+                LaunchError::Containment { retained, .. } => {
+                    state.fail(RuntimeErrorCode::ContainmentFailed);
+                    if let Some(process) = retained {
+                        state.unresolved = Some((id, process));
+                    }
                 }
+                LaunchError::Spawn(_) => state.fail(RuntimeErrorCode::SpawnFailed),
             }
-            LaunchError::Spawn(_) => state.fail(RuntimeErrorCode::SpawnFailed),
+            state.retire()
+        };
+        if let Some(retired) = retired {
+            self.finish_retired(retired, |_| {});
         }
     }
 
     /// Ends the live session because it failed to start.
     fn abort_start(&self, error: RuntimeErrorCode) {
-        let retained = {
+        let retired = {
             let mut state = lock(&self.state);
             state.fail(error);
-            state.retire_live()
+            state.retire()
         };
-        if let Some(retained) = retained {
-            self.finish_retired(retained, |_| {});
+        if let Some(retired) = retired {
+            self.finish_retired(retired, |_| {});
         }
+    }
+
+    /// Starts one observer thread, which observes until `observe` drops what
+    /// it is given. False: the system refused the thread.
+    fn spawn_observer(
+        &self,
+        name: &'static str,
+        observers: &Observers,
+        observe: impl FnOnce(Observing) + Send + 'static,
+    ) -> bool {
+        #[cfg(test)]
+        if !self.passes(TestPoint::ObserverStart(name)) {
+            return false;
+        }
+        let observing = observers.begin();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || observe(observing))
+            .is_ok()
     }
 }
 
@@ -548,6 +735,7 @@ fn read_stdout(
     id: u64,
     version: MotionFrameVersion,
     retired: Arc<AtomicBool>,
+    output: Option<ProducerSession>,
     mut stdout: Box<dyn Read + Send>,
 ) {
     let mut framer = LineFramer::new();
@@ -584,9 +772,25 @@ fn read_stdout(
         framer.push(&buffer[..count], |line| {
             let now = (shared.clock)();
             let outcome = parse_native_line(line, version);
-            let mut state = lock(&shared.state);
-            if !retired.load(Ordering::Acquire) && state.is_live(id) {
-                state.commit(outcome, now);
+            let accepted = {
+                let mut state = lock(&shared.state);
+                if !retired.load(Ordering::Acquire) && state.is_live(id) {
+                    state.commit(outcome, now)
+                } else {
+                    None
+                }
+            };
+            let Some(frame) = accepted else {
+                return;
+            };
+            #[cfg(test)]
+            shared.passes(TestPoint::FrameAccepted { session: id });
+            if let Some(output) = &output {
+                // Never waits for a client. This is the only publisher of the
+                // session, so the order is that of acceptance, and the bridge
+                // applies the same version and timestamp rules. What it can
+                // refuse is a frame of an output that has ended meanwhile.
+                let _ = output.publish(&frame);
             }
         });
         report_dropped(&framer);
@@ -630,17 +834,21 @@ fn watch_exit(
     if state.is_live(id) {
         // Not requested: a stop retires the session before terminating it.
         let received = state.frames_accepted > 0;
-        let retained = state.retire_live();
+        let retired = state.retire();
         state.fail(if received {
             RuntimeErrorCode::UnexpectedExit
         } else {
             RuntimeErrorCode::StartupExit
         });
         state.exit_code = exit.code;
+        // Nobody asked for this cleanup, so it is reported as pending:
+        // otherwise the failure would look like the final state before an
+        // unconfirmed end is known.
+        let _pending = PendingOperation::register(&shared, &mut state);
         drop(state);
-        if let Some(retained) = retained {
-            // End anything left in the session's containment.
-            shared.finish_retired(retained, |_| {});
+        if let Some(retired) = retired {
+            // End the OBS output and anything left in the containment.
+            shared.finish_retired(retired, |_| {});
         }
         return;
     }
@@ -653,8 +861,12 @@ fn watch_exit(
             state.unresolved = None;
             if state.live.is_none() && state.error == Some(RuntimeErrorCode::TerminationUnconfirmed)
             {
-                state.phase = Phase::Stopped;
-                state.error = None;
+                if state.output.is_unresolved() {
+                    state.fail(RuntimeErrorCode::ObsCleanupUnresolved);
+                } else {
+                    state.phase = Phase::Stopped;
+                    state.error = None;
+                }
             }
         }
     }
@@ -667,6 +879,7 @@ pub struct NativeRuntime {
 }
 
 impl NativeRuntime {
+    /// Opens nothing and starts nothing.
     pub fn new(
         launcher: Arc<dyn Launcher>,
         support: RouteSupport,
@@ -681,8 +894,11 @@ impl NativeRuntime {
                 plan_source,
                 clock,
                 timeouts,
+                bridge: MotionBridge::new(),
                 operations: Mutex::new(()),
                 state: Mutex::new(Inner::new()),
+                #[cfg(test)]
+                test_hook: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -740,10 +956,7 @@ impl NativeRuntime {
     /// soon as they are accepted, before waiting for a blocking thread, and
     /// pass the registration to the matching `*_registered` operation.
     pub fn register_operation(&self) -> PendingOperation {
-        lock(&self.shared.state).pending_operations += 1;
-        PendingOperation {
-            shared: self.shared.clone(),
-        }
+        PendingOperation::register(&self.shared, &mut lock(&self.shared.state))
     }
 
     /// [`Self::start_registered`] with its own registration (tests).
@@ -755,7 +968,14 @@ impl NativeRuntime {
     #[cfg(test)]
     pub fn start_route(&self, route: NativeRoute) -> NativeRuntimeSnapshot {
         let pending = self.register_operation();
-        self.start_registered(&pending, route)
+        self.start_registered(&pending, route, false)
+    }
+
+    /// [`Self::start_route`] with the OBS output.
+    #[cfg(test)]
+    pub fn start_with_output(&self, route: NativeRoute) -> NativeRuntimeSnapshot {
+        let pending = self.register_operation();
+        self.start_registered(&pending, route, true)
     }
 
     /// [`Self::stop_registered`] with its own registration (tests).
@@ -775,16 +995,22 @@ impl NativeRuntime {
     /// Starts a session of `route` unless one is live or shutdown has begun
     /// (then nothing changes, whichever route is live).
     ///
+    /// `obs_output` opens the OBS output for exactly this session; it cannot
+    /// be changed later. If it cannot be opened the start fails, and Native
+    /// Core is not launched without it.
+    ///
     /// Admission is decided while holding the operation lock. A shutdown
     /// raises its fence first and then waits for that lock, so a start that
     /// is queued behind it, or arrives later, is refused before it can
     /// launch; a start that was already admitted finishes first and its
-    /// process is then ended by the shutdown. A prepared tracker is looked at
-    /// once more: see [`Self::admit`].
+    /// process is then ended by the shutdown. The fence is looked at once
+    /// more after the OBS output was opened, and for a prepared tracker: see
+    /// [`Self::admit`].
     pub fn start_registered(
         &self,
         pending: &PendingOperation,
         route: NativeRoute,
+        obs_output: bool,
     ) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
         debug_assert!(Arc::ptr_eq(&pending.shared, shared));
@@ -800,7 +1026,9 @@ impl NativeRuntime {
             let mut state = lock(&shared.state);
             state.clear_session_data();
             // The route stays that of the unresolved session.
-            state.fail(RuntimeErrorCode::PreviousSessionUnresolved);
+            let unresolved = RuntimeErrorCode::PreviousSessionUnresolved;
+            let error = state.unresolved_error(unresolved).unwrap_or(unresolved);
+            state.fail(error);
             drop(state);
             return shared.operation_result();
         }
@@ -810,6 +1038,7 @@ impl NativeRuntime {
                 let mut state = lock(&shared.state);
                 state.clear_session_data();
                 state.route = Some(route);
+                state.output = OutputState::Disabled;
                 state.fail(error);
                 drop(state);
                 return shared.operation_result();
@@ -828,6 +1057,11 @@ impl NativeRuntime {
             let id = state.last_session_id;
             state.clear_session_data();
             state.route = Some(route);
+            state.output = if obs_output {
+                OutputState::Starting
+            } else {
+                OutputState::Disabled
+            };
             state.phase = Phase::Starting;
             state.error = None;
             state.shown_session_id = Some(id);
@@ -835,15 +1069,24 @@ impl NativeRuntime {
             id
         };
 
+        let output = if obs_output {
+            let Some(session) = shared.open_output() else {
+                return shared.operation_result();
+            };
+            Some(session)
+        } else {
+            None
+        };
+
         match route.start_protocol() {
             StartProtocol::Direct => match shared.launcher.launch(&plan) {
                 Ok(launched) => {
-                    self.observe(id, route, launched);
+                    self.observe(id, route, launched, output);
                 }
                 Err(error) => shared.launch_refused(id, error),
             },
             StartProtocol::Admitted => match shared.launcher.prepare(&plan) {
-                Ok(prepared) => self.admit(id, route, prepared),
+                Ok(prepared) => self.admit(id, route, prepared, output),
                 Err(error) => shared.launch_refused(id, error),
             },
         }
@@ -861,10 +1104,16 @@ impl NativeRuntime {
     /// - fence first: the tracker is neither signaled nor resumed, and ended;
     /// - admission first: it is complete before the fence exists, and the
     ///   shutdown, waiting for the operation lock, then ends the session.
-    fn admit(&self, id: u64, route: NativeRoute, prepared: PreparedTracker) {
+    fn admit(
+        &self,
+        id: u64,
+        route: NativeRoute,
+        prepared: PreparedTracker,
+        output: Option<ProducerSession>,
+    ) {
         let shared = &self.shared;
         let PreparedTracker { tracker, gate } = prepared;
-        let Some(observers) = self.observe(id, route, tracker) else {
+        let Some(observers) = self.observe(id, route, tracker, output) else {
             return;
         };
         let verified = gate.verify(&|| lock(&shared.state).is_live(id) && observers.all_active());
@@ -888,8 +1137,15 @@ impl NativeRuntime {
     }
 
     /// Makes a launched or prepared tracker the live session and starts its
-    /// observers. `None`: it could not be observed and has been ended.
-    fn observe(&self, id: u64, route: NativeRoute, launched: LaunchedTracker) -> Option<Observers> {
+    /// observers. The stdout reader publishes to `output`, which is already
+    /// open. `None`: it could not be observed and has been ended.
+    fn observe(
+        &self,
+        id: u64,
+        route: NativeRoute,
+        launched: LaunchedTracker,
+        output: Option<ProducerSession>,
+    ) -> Option<Observers> {
         let shared = &self.shared;
         let version = route.motion_frame_version();
         let observers = Observers::default();
@@ -907,35 +1163,15 @@ impl NativeRuntime {
         } = launched;
         let reader = {
             let shared = shared.clone();
-            let retired = retired.clone();
-            let observing = observers.begin();
-            std::thread::Builder::new()
-                .name("lvk-native-stdout".into())
-                .spawn(move || {
-                    let _observing = observing;
-                    read_stdout(shared, id, version, retired, stdout);
-                })
+            move |_observing| read_stdout(shared, id, version, retired, output, stdout)
         };
-        let observed = reader.is_ok()
-            && {
-                let observing = observers.begin();
-                std::thread::Builder::new()
-                    .name("lvk-native-stderr".into())
-                    .spawn(move || {
-                        let _observing = observing;
-                        drain(stderr);
-                    })
-                    .is_ok()
-            }
-            && {
-                let shared = Arc::downgrade(shared);
-                let process = process.clone();
-                let observing = observers.begin();
-                std::thread::Builder::new()
-                    .name("lvk-native-exit".into())
-                    .spawn(move || watch_exit(shared, id, process, observing))
-                    .is_ok()
-            };
+        let watcher = {
+            let shared = Arc::downgrade(shared);
+            move |observing| watch_exit(shared, id, process, observing)
+        };
+        let observed = shared.spawn_observer("lvk-native-stdout", &observers, reader)
+            && shared.spawn_observer("lvk-native-stderr", &observers, |_observing| drain(stderr))
+            && shared.spawn_observer("lvk-native-exit", &observers, watcher);
         if !observed {
             // A tracker that cannot be observed is ended immediately.
             shared.abort_start(RuntimeErrorCode::SpawnFailed);
@@ -944,7 +1180,7 @@ impl NativeRuntime {
         Some(observers)
     }
 
-    /// Stops the live session (or retries an unconfirmed end) and waits,
+    /// Stops the live session (or retries each unconfirmed end) and waits,
     /// bounded, for confirmation.
     pub fn stop_registered(&self, pending: &PendingOperation) -> NativeRuntimeSnapshot {
         let shared = &self.shared;
@@ -953,20 +1189,20 @@ impl NativeRuntime {
         let retired = lock(&shared.state).begin_stop();
         if let Some(retired) = retired {
             shared.stop_retired(retired);
-        } else if lock(&shared.state).unresolved.is_some() {
-            let resolved = shared.resolve_unresolved();
+        } else if lock(&shared.state).cleanup_pending() {
+            shared.resolve_unresolved();
             let mut state = lock(&shared.state);
-            if resolved {
-                state.stopped();
-            } else {
-                state.fail(RuntimeErrorCode::TerminationUnconfirmed);
+            match state.unresolved_error(RuntimeErrorCode::TerminationUnconfirmed) {
+                Some(error) => state.fail(error),
+                None => state.stopped(),
             }
         }
         shared.operation_result()
     }
 
     /// Application shutdown: refuses every later start, then performs the
-    /// bounded, confirmed stop and reports whether the end is confirmed.
+    /// bounded, confirmed stop and reports whether the end of both the
+    /// process and the OBS output is confirmed.
     ///
     /// Idempotent: a repeated call keeps the fence and retries confirming an
     /// earlier unconfirmed end. Unlike [`Self::stop`], the fence is never
@@ -984,6 +1220,8 @@ impl NativeRuntime {
 
 #[cfg(test)]
 mod tests {
+    mod obs_output;
+
     use super::*;
     use crate::native_runtime::camera::test_files::Fixture;
     use crate::native_runtime::frame::{tests::same_json, UpperBodyRegion};
@@ -1666,6 +1904,7 @@ mod tests {
     fn a_snapshot_reads_state_and_pending_operations_together() {
         let containment = Containment::WindowsJobObject;
         let now = Instant::now();
+        let bridge = MotionBridge::new();
         let mut inner = Inner::new();
         inner.phase = Phase::Stopping;
         inner.pending_operations = 1;
@@ -1673,7 +1912,7 @@ mod tests {
         // reported as settled, and its own result does not count itself.
         let pending = |inner: &mut Inner, own| {
             inner
-                .snapshot(now, containment, EVERY_ROUTE, own)
+                .snapshot(now, containment, EVERY_ROUTE, &bridge, own)
                 .operation_pending
         };
         assert!(pending(&mut inner, 0));
@@ -1902,7 +2141,10 @@ mod tests {
         process.line(&frame(1));
         wait_for(&h.runtime, "running", |s| s.phase == Phase::Running);
         process.exit(Some(2));
-        let snapshot = wait_for(&h.runtime, "unexpected exit", |s| s.phase == Phase::Error);
+        // The cleanup counts as a pending operation until it has finished.
+        let snapshot = wait_for(&h.runtime, "unexpected exit", |s| {
+            s.phase == Phase::Error && !s.operation_pending
+        });
         assert_eq!(snapshot.error, Some(RuntimeErrorCode::UnexpectedExit));
         assert_eq!(snapshot.exit_code, Some(2));
         assert_eq!(snapshot.frame, None, "no frame after the session ended");
@@ -2113,6 +2355,13 @@ mod tests {
                 "framesAccepted": 0,
                 "framesRejected": 0,
                 "noFrameWarning": false,
+                "obsOutput": {
+                    "phase": "disabled",
+                    "generation": null,
+                    "clients": 0,
+                    "framesPublished": 0,
+                    "acceptFailing": false
+                },
                 "cleanupPending": false,
                 "error": null,
                 "exitCode": null,
@@ -2148,6 +2397,12 @@ mod tests {
             (
                 RuntimeErrorCode::ChecksumLibraryUnavailable,
                 "checksumLibraryUnavailable",
+            ),
+            (RuntimeErrorCode::ObsPortInUse, "obsPortInUse"),
+            (RuntimeErrorCode::ObsOutputFailed, "obsOutputFailed"),
+            (
+                RuntimeErrorCode::ObsCleanupUnresolved,
+                "obsCleanupUnresolved",
             ),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(wire));

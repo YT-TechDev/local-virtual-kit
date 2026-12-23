@@ -25,6 +25,7 @@ import {
   createNativeSession,
   isNativeEngaged,
 } from "../runtime/nativeSession";
+import { DEFAULT_OBS_OUTPUT, selectObsOutput } from "../runtime/obsOutput";
 import {
   DEFAULT_RUNTIME_SOURCE,
   canStartSimulation,
@@ -172,8 +173,8 @@ function CloseFailedDialog({
 }
 
 /**
- * Shown when Native Core could not confirm that its process ended while
- * closing. The window stays open; it is never reported as closed.
+ * Shown when the backend could not confirm while closing that Native Core or
+ * the OBS output ended. The window stays open; it is never reported as closed.
  */
 function NativeCleanupDialog({
   busy,
@@ -263,6 +264,8 @@ export function App({
     () => nativeStatusForSource(source, nativeStatus),
     [source, nativeStatus],
   );
+  // For the next session only; Rust decides and reports what really happens.
+  const [obsOutput, setObsOutput] = useState(DEFAULT_OBS_OUTPUT);
   const [view, setView] = useState<ViewState>({ angle: 0, zoom: DEFAULT_ZOOM });
   const [fpsStore] = useState(createFpsStore);
   const [mobileNav, setMobileNav] = useState(false);
@@ -288,6 +291,13 @@ export function App({
       ),
     [simulation, nativeStatus],
   );
+  const changeObsOutput = useCallback(
+    (next: boolean) =>
+      setObsOutput((current) =>
+        selectObsOutput(current, next, source, nativeStatus),
+      ),
+    [source, nativeStatus],
+  );
   const requestReset = useCallback(() => setResetOpen(true), []);
   const closeReset = useCallback(() => setResetOpen(false), []);
   const confirmReset = useCallback(async () => {
@@ -312,6 +322,8 @@ export function App({
       native,
       nativeStatus,
       sourceStatus,
+      obsOutput,
+      selectObsOutput: changeObsOutput,
       fpsStore,
       view,
       setView,
@@ -330,6 +342,8 @@ export function App({
       native,
       nativeStatus,
       sourceStatus,
+      obsOutput,
+      changeObsOutput,
       fpsStore,
       view,
       navigate,
@@ -461,7 +475,9 @@ export function App({
                     }
                     onClick={() => {
                       if (nativeStopAction) void native.stop();
-                      else if (route !== null) void native.start(route);
+                      else if (route !== null) {
+                        void native.start(route, obsOutput);
+                      }
                     }}
                   >
                     {nativeStopAction ? (

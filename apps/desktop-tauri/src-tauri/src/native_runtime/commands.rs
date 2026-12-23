@@ -1,9 +1,10 @@
 //! Tauri commands of the native runtime.
 //!
 //! Each command is callable only through its explicit capability permission
-//! (see `build.rs` and `capabilities/main-window.json`). The only argument
-//! is the closed [`NativeRoute`] of a start: the executable, its arguments,
-//! working directory, environment and local files are decided in Rust, never
+//! (see `build.rs` and `capabilities/main-window.json`). The only arguments
+//! are the closed [`NativeRoute`] of a start and whether it opens the OBS
+//! output: the executable, its arguments, working directory, environment and
+//! local files, and the address of the output, are decided in Rust, never
 //! supplied by the renderer. Start and stop wait (bounded) on a blocking
 //! thread; the snapshot never waits.
 
@@ -44,9 +45,10 @@ async fn blocking<T: Send + 'static>(
 pub async fn native_runtime_start(
     runtime: State<'_, NativeRuntime>,
     route: NativeRoute,
+    obs_output: bool,
 ) -> Result<NativeRuntimeSnapshot, NativeRuntimeCommandError> {
     blocking(&runtime, move |runtime, pending| {
-        runtime.start_registered(pending, route)
+        runtime.start_registered(pending, route, obs_output)
     })
     .await
 }
@@ -64,8 +66,8 @@ pub fn native_runtime_snapshot(runtime: State<'_, NativeRuntime>) -> NativeRunti
 }
 
 /// Application shutdown for the close lifecycle: refuses later starts and
-/// waits, bounded, for the end of the process. A failed blocking task proves
-/// nothing, so it is reported as unconfirmed.
+/// waits, bounded, for the end of the process and of the OBS output. A failed
+/// blocking task proves nothing, so it is reported as unconfirmed.
 pub async fn shutdown(runtime: &NativeRuntime) -> ShutdownOutcome {
     blocking(runtime, NativeRuntime::shutdown_registered)
         .await

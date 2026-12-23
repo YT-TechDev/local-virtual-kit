@@ -4,6 +4,7 @@ import {
   NATIVE_CONTAINMENTS,
   NATIVE_ERROR_CODES,
   NATIVE_PHASES,
+  OBS_OUTPUT_PHASES,
 } from "../runtime/nativeRuntime";
 import {
   createNativeSession,
@@ -17,12 +18,15 @@ import {
   faceTrackingKey,
   isCameraSource,
   loadIssueMessageKey,
+  nativeCleanupHintKey,
   nativeErrorKey,
   nativeFramesKey,
   nativeIssueKey,
   nativeLiveKey,
   nativeStatusKey,
   nativeTone,
+  obsOutputKey,
+  obsOutputTone,
   persistenceStatus,
   sourceInputKey,
   sourceLabelKey,
@@ -50,6 +54,9 @@ describe("native runtime status", () => {
     for (const containment of NATIVE_CONTAINMENTS) {
       expect(en[containmentKey(containment)]).toBeTruthy();
     }
+    const outputs = [...OBS_OUTPUT_PHASES, "confirming"] as const;
+    const labelsOfOutput = outputs.map((state) => en[obsOutputKey(state)]);
+    expect(new Set(labelsOfOutput).size).toBe(outputs.length);
     for (const source of [...RUNTIME_SOURCES, "nativeUnknown"] as const) {
       expect(en[sourceLabelKey(source)]).toBeTruthy();
       expect(en[sourceInputKey(source)]).toBeTruthy();
@@ -215,6 +222,43 @@ describe("native runtime status", () => {
     expect(nativeIssueKey(nativeStatus({ shuttingDown: true }))).toBe(
       "nativeShuttingDown",
     );
+  });
+
+  it("reports an output that ended or refuses clients in a live session", () => {
+    const live = { phase: "running", receiving: true } as const;
+    const ended = nativeStatus({ ...live, obsPhase: "failed" });
+    expect(nativeIssueKey(ended)).toBe("obsEnded");
+    expect(nativeTone(ended)).toBe("warning");
+    const refusing = nativeStatus({
+      ...live,
+      obsPhase: "listening",
+      obsAcceptFailing: true,
+    });
+    expect(nativeIssueKey(refusing)).toBe("obsAcceptFailing");
+    // A refused start names its own reason.
+    expect(
+      nativeIssueKey(
+        nativeStatus({ error: "obsPortInUse", obsPhase: "failed" }),
+      ),
+    ).toBe("nativeErrorObsPortInUse");
+    expect(obsOutputTone("listening")).toBe("ok");
+    expect(obsOutputTone("confirming")).toBe("neutral");
+    expect(obsOutputTone("failed")).toBe("warning");
+    expect(obsOutputTone("cleanupUnresolved")).toBe("warning");
+  });
+
+  it("mentions an unconfirmed end next to an error that does not", () => {
+    const hint = (patch: Partial<NativeSessionStatus>) =>
+      nativeCleanupHintKey(nativeStatus({ cleanupPending: true, ...patch }));
+    expect(hint({ error: "unexpectedExit" })).toBe("nativeCleanupPending");
+    expect(hint({ error: "spawnFailed" })).toBe("nativeCleanupPending");
+    // These say so themselves, and so does the issue without an error.
+    expect(hint({ error: "terminationUnconfirmed" })).toBeNull();
+    expect(hint({ error: "previousSessionUnresolved" })).toBeNull();
+    expect(hint({ error: "obsCleanupUnresolved" })).toBeNull();
+    expect(hint({ error: null })).toBeNull();
+    expect(hint({ error: "unexpectedExit", uncertain: true })).toBeNull();
+    expect(hint({ error: "unexpectedExit", cleanupPending: false })).toBeNull();
   });
 
   it("never presents an uncertain state as stopped or not started", () => {

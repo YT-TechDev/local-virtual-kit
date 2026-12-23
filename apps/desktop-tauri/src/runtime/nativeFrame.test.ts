@@ -63,6 +63,13 @@ const SNAPSHOT = {
   framesAccepted: 40,
   framesRejected: 1,
   noFrameWarning: false,
+  obsOutput: {
+    phase: "disabled",
+    generation: null,
+    clients: 0,
+    framesPublished: 0,
+    acceptFailing: false,
+  },
   cleanupPending: false,
   error: null,
   exitCode: null,
@@ -211,6 +218,9 @@ describe("runtime snapshot validation", () => {
       "poseModelInvalid",
       "poseHelperUnavailable",
       "checksumLibraryUnavailable",
+      "obsPortInUse",
+      "obsOutputFailed",
+      "obsCleanupUnresolved",
     ]) {
       const body = { ...refused, route: "cameraUpperBody", error };
       expect(parseNativeRuntimeSnapshot(body)).toEqual(body);
@@ -282,6 +292,80 @@ describe("runtime snapshot validation", () => {
   });
 });
 
+describe("OBS output of a snapshot", () => {
+  const OFF = SNAPSHOT.obsOutput;
+  const LISTENING = {
+    phase: "listening",
+    generation: 3,
+    clients: 2,
+    framesPublished: 39,
+    acceptFailing: true,
+  } as const;
+  const stopping = { ...OFF, phase: "stopping", generation: 3 };
+  const failed = { ...OFF, phase: "failed" };
+  const unresolved = { ...OFF, phase: "cleanupUnresolved", generation: 3 };
+  const quiet = { frame: null, frameAgeMs: null, framesAccepted: 0 };
+  const parse = (obsOutput: unknown, patch: object = {}) =>
+    parseNativeRuntimeSnapshot({ ...SNAPSHOT, ...patch, obsOutput });
+
+  it("accepts every state that the backend can report", () => {
+    const starting = { ...quiet, phase: "starting" };
+    const error = { ...quiet, phase: "error" };
+    const cases: [object, object][] = [
+      [OFF, {}],
+      [LISTENING, {}],
+      [{ ...LISTENING, clients: 0, framesPublished: 0 }, starting],
+      [{ ...OFF, phase: "starting" }, starting],
+      [stopping, { ...quiet, phase: "stopping" }],
+      // The cleanup after an unexpected exit.
+      [stopping, { ...error, error: "unexpectedExit" }],
+      // A refused start, and an output that ended while the session goes on.
+      [failed, { ...error, error: "obsPortInUse" }],
+      [{ ...failed, generation: 3 }, {}],
+      [unresolved, { ...error, cleanupPending: true }],
+    ];
+    for (const [obsOutput, patch] of cases) {
+      const parsed = parse(obsOutput, patch);
+      expect(parsed, JSON.stringify(obsOutput)).not.toBeNull();
+      expect(parsed?.obsOutput).toEqual(obsOutput);
+    }
+  });
+
+  it("keeps only the known fields", () => {
+    const more = { ...LISTENING, peers: ["127.0.0.1:50000"] };
+    expect(parse(more)?.obsOutput).toEqual(LISTENING);
+  });
+
+  it.each([
+    ["missing", undefined, {}],
+    ["a flag", true, {}],
+    ["in an unknown phase", { ...OFF, phase: "open" }, {}],
+    ["without a client count", { ...LISTENING, clients: undefined }, {}],
+    ["with a negative count", { ...LISTENING, clients: -1 }, {}],
+    ["with a fractional count", { ...LISTENING, framesPublished: 0.5 }, {}],
+    ["with a string flag", { ...LISTENING, acceptFailing: "false" }, {}],
+    ["listening without a generation", { ...LISTENING, generation: null }, {}],
+    ["off with a generation", { ...OFF, generation: 3 }, {}],
+    ["off with clients", { ...OFF, clients: 1 }, {}],
+    ["failed with frames", { ...failed, framesPublished: 1 }, {}],
+    ["starting in a running session", { ...OFF, phase: "starting" }, {}],
+    ["listening after its session", LISTENING, { ...quiet, phase: "stopped" }],
+    ["listening in a failed session", LISTENING, { ...quiet, phase: "error" }],
+    [
+      "failed without a session",
+      failed,
+      { ...quiet, phase: "error", sessionId: null },
+    ],
+    [
+      "unconfirmed without a pending cleanup",
+      unresolved,
+      { ...quiet, phase: "error" },
+    ],
+  ])("rejects a snapshot whose output is %s", (_, obsOutput, patch) => {
+    expect(parse(obsOutput, patch)).toBeNull();
+  });
+});
+
 describe("effective upper body of a snapshot", () => {
   const parse = (patch: object) =>
     parseNativeRuntimeSnapshot({ ...SNAPSHOT_V2, ...patch });
@@ -323,24 +407,32 @@ describe("effective upper body of a snapshot", () => {
 });
 
 describe("native runtime client", () => {
-  it("calls the fixed commands with nothing but the closed route", async () => {
+  it("calls the fixed commands with only the route and the output choice", async () => {
     const calls: { command: string; args?: Record<string, unknown> }[] = [];
     const invoke: InvokeFn = async (command, args) => {
       calls.push({ command, args });
       return SNAPSHOT;
     };
     const client = createNativeRuntimeClient(invoke);
-    await client.start("dummy");
-    await client.start("camera");
-    await client.start("cameraUpperBody");
+    await client.start({ route: "dummy", obsOutput: false });
+    await client.start({ route: "camera", obsOutput: true });
+    // Nothing else is passed on, whatever a caller adds.
+    const more = { obsOutput: true, port: 80 };
+    await client.start({ route: "cameraUpperBody", ...more });
     await client.snapshot();
     await client.stop();
     expect(calls).toEqual([
-      { command: NATIVE_RUNTIME_COMMANDS.start, args: { route: "dummy" } },
-      { command: NATIVE_RUNTIME_COMMANDS.start, args: { route: "camera" } },
       {
         command: NATIVE_RUNTIME_COMMANDS.start,
-        args: { route: "cameraUpperBody" },
+        args: { route: "dummy", obsOutput: false },
+      },
+      {
+        command: NATIVE_RUNTIME_COMMANDS.start,
+        args: { route: "camera", obsOutput: true },
+      },
+      {
+        command: NATIVE_RUNTIME_COMMANDS.start,
+        args: { route: "cameraUpperBody", obsOutput: true },
       },
       { command: NATIVE_RUNTIME_COMMANDS.snapshot, args: undefined },
       { command: NATIVE_RUNTIME_COMMANDS.stop, args: undefined },
@@ -351,7 +443,9 @@ describe("native runtime client", () => {
     const failing = createNativeRuntimeClient(async () => {
       throw new Error("native_runtime_start not allowed by ACL");
     });
-    const error = await failing.start("camera").catch((e: unknown) => e);
+    const error = await failing
+      .start({ route: "camera", obsOutput: false })
+      .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(NativeRuntimeIpcError);
     expect((error as NativeRuntimeIpcError).code).toBe("ipcFailed");
     expect((error as Error).message).not.toContain("ACL");

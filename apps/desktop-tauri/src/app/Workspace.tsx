@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
 import { Panel } from "./controls";
 import type { WorkspacePage } from "./navigation";
+import { ObsOutputPanel } from "./ObsOutputPanel";
 import {
   AvatarControls,
   ModeCards,
@@ -27,7 +28,7 @@ export function Workspace({ page }: { page: WorkspacePage }) {
   const { t } = useTranslation();
   const { navigate, source } = useStudio();
   const showSession = page === "studio" || page === "tracking";
-  const notice = page === "obs" ? "obsStatus" : sourceNoticeKey(source);
+  const notice = page === "obs" ? "obsPreviewNotice" : sourceNoticeKey(source);
 
   return (
     <div className="studio-layout">
@@ -97,9 +98,12 @@ export function Workspace({ page }: { page: WorkspacePage }) {
           </>
         )}
         {page === "obs" && (
-          <Panel title={t("output")}>
-            <OutputControls />
-          </Panel>
+          <>
+            <ObsOutputPanel />
+            <Panel title={t("output")}>
+              <OutputControls />
+            </Panel>
+          </>
         )}
       </aside>
     </div>

@@ -2,6 +2,7 @@ import { Camera, Globe, Info, SunMoon, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
 import { engagedRoute, isNativeEngaged } from "../runtime/nativeSession";
+import { obsOutputState } from "../runtime/obsOutput";
 import { routeSource } from "../runtime/runtimeSource";
 import { PREVIEW_FPS_VALUES, THEME_PREFERENCES } from "../settings/types";
 import { Field, Panel, Select } from "./controls";
@@ -17,6 +18,7 @@ import {
   loadIssueMessageKey,
   nativeIssueKey,
   nativeStatusKey,
+  obsOutputKey,
   persistenceStatus,
   sourceLabelKey,
 } from "./status";
@@ -211,8 +213,8 @@ function CategoryContent({ category }: { category: Category }) {
           <Field label="Native Core">
             <NativeCoreSummary />
           </Field>
-          <Field label="OBS">
-            <span className="muted">{t("notConnected")}</span>
+          <Field label={t("obs")}>
+            <span>{t(obsOutputKey(obsOutputState(nativeStatus)))}</span>
           </Field>
           <Field label={t("settingsStorage")}>
             <span>

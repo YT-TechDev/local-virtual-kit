@@ -1,12 +1,15 @@
-//! The bridge over real loopback sockets at its real endpoint, and the check
-//! that the application does not use it yet.
+//! The bridge over real loopback sockets at its real endpoint, and the checks
+//! of who may use it in the application. Its use by the native runtime is
+//! tested in `native_runtime/supervisor/tests/obs_output.rs`.
 //!
 //! Everything timing-dependent (partial writes, capacity races, deadlines) is
 //! covered with fake streams in `connections`. Waiting here is always for an
 //! observed condition with a generous limit, never for a fixed time.
 
-use super::connections::{HANDSHAKE_TIMEOUT, MAX_OPEN_CLIENTS, REJECT_LINGER};
+use super::bridge::{BridgePhase, ENDPOINT};
+use super::connections::{ConnectionUsage, HANDSHAKE_TIMEOUT, MAX_OPEN_CLIENTS, REJECT_LINGER};
 use super::handshake::Rejection;
+use super::publication::PublishError;
 use super::*;
 use crate::native_runtime::MotionFrameVersion::{self, V1, V2};
 use crate::native_runtime::{parse_native_line, NativeMotionFrame, NativeRuntime};
@@ -109,6 +112,11 @@ impl Client {
 
     pub fn is_closed(&mut self) -> bool {
         self.rest().is_empty()
+    }
+
+    /// Waits for the end of the connection, whatever was sent before it.
+    pub fn closed_after_any_messages(&mut self) {
+        self.rest();
     }
 }
 
@@ -467,48 +475,74 @@ fn source_files(directory: &std::path::Path, files: &mut Vec<(String, String)>) 
     }
 }
 
-/// Phase 5A: the application neither creates a bridge nor opens a socket, and
-/// the bridge itself has no outbound connection and no output of its own.
-/// Connecting the bridge to the application has to change this test.
+/// Production code without comments. Test modules are the last item of a file.
+fn production_code(text: &str) -> String {
+    let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+    code.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// The production code of LVK Studio creates one bridge, in the native
+/// runtime, which starts it in one place; the application creates one native
+/// runtime. Nothing else listens, and nothing at all connects to anywhere.
 #[test]
-fn the_application_does_not_use_the_bridge_yet() {
+fn the_native_runtime_is_the_only_owner_and_user_of_the_bridge() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     source_files(&source, &mut files);
+    files.sort();
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.rsplit_once("/src/").unwrap().1, production_code(text)))
+        .filter(|(path, _)| !path.contains("/tests") && !path.ends_with("_tests.rs"))
+        .collect();
     assert!(files.len() > 20);
-    let mut bridge_files = 0;
-    for (path, text) in files {
-        if path.contains("/motion_bridge/") {
-            if path.ends_with("/tests.rs") {
-                continue;
-            }
-            let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
-            bridge_files += 1;
-            for forbidden in [
-                "TcpStream::connect",
-                "UdpSocket",
-                "println!",
-                "eprint",
-                "dbg!",
-            ] {
-                assert!(!code.contains(forbidden), "{path}: {forbidden}");
-            }
-            continue;
-        }
-        let uses = text.matches("motion_bridge").count() + text.matches("MotionBridge").count();
-        let expected = usize::from(path.ends_with("/src/lib.rs"));
-        assert_eq!(uses, expected, "{path}");
-        assert!(!text.contains("TcpListener"), "{path}");
+    let uses = |pattern: &str| -> Vec<(&str, usize)> {
+        files
+            .iter()
+            .map(|(path, code)| (*path, code.matches(pattern).count()))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    };
+    let supervisor = "native_runtime/supervisor.rs";
+    assert_eq!(uses("MotionBridge::new()"), [(supervisor, 1)]);
+    assert_eq!(uses("MotionBridge::default()"), []);
+    assert_eq!(uses("bridge.start("), [(supervisor, 1)]);
+    assert_eq!(uses("bridge.end("), [(supervisor, 1)]);
+    assert_eq!(
+        uses(".publish("),
+        [("motion_bridge/bridge.rs", 1), (supervisor, 1)]
+    );
+    assert_eq!(uses("NativeRuntime::production()"), [("lib.rs", 1)]);
+    assert_eq!(uses("TcpListener::bind("), [("motion_bridge/bridge.rs", 1)]);
+    for forbidden in [
+        "TcpStream::connect",
+        "UdpSocket",
+        "UnixStream",
+        "UnixListener",
+    ] {
+        assert_eq!(uses(forbidden), [], "{forbidden}");
     }
-    assert_eq!(bridge_files, 5);
+    for (path, code) in &files {
+        let in_bridge = path.starts_with("motion_bridge/");
+        assert!(in_bridge || !code.contains("std::net"), "{path}");
+        for output in ["println!", "eprint", "dbg!"] {
+            assert!(!in_bridge || !code.contains(output), "{path}: {output}");
+        }
+    }
 }
 
-/// The state that LVK Studio creates at startup opens no port.
+/// The state that LVK Studio creates at startup opens no port, and ending it
+/// does not either.
 #[test]
 fn application_startup_state_opens_no_port() {
     let _port = port_lock();
     let runtime = NativeRuntime::production();
     let _snapshot = runtime.snapshot();
+    assert!(!is_listening());
+    runtime.stop();
     assert!(!is_listening());
     assert_eq!(
         runtime.shutdown(),
@@ -516,7 +550,7 @@ fn application_startup_state_opens_no_port() {
     );
 }
 
-/// Ordinary tracking with the real Native Core opens no port either.
+/// Tracking with the real Native Core opens no port without the OBS output.
 #[test]
 #[ignore = "needs a native/tracker-core build"]
 fn real_native_core_tracking_opens_no_port() {

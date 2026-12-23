@@ -33,7 +33,7 @@ export const ja: Record<TranslationKey, string> = {
   avatarDesc:
     "内蔵のプロシージャルモデルを確認できます。モデル読込とリグ設定は未実装です。",
   obsDesc:
-    "出力レイアウトを設定できます。OBS ソース・サーバー・配信は作成しません。",
+    "Native Core セッションのモーションを、この PC の OBS で表示する Web Preview へ送ります。",
   settingsDesc: "設定はこの端末内に保存されます。",
   settingsDescBrowser:
     "ブラウザプレビュー: 設定はメモリ上のみで、保存されません。",
@@ -144,7 +144,7 @@ export const ja: Record<TranslationKey, string> = {
   nativeShuttingDown:
     "LVK Studio を終了中のため、Native Core の新しいセッションは開始できません。",
   nativeCleanupPending:
-    "以前の Native Core プロセスの終了を確認できていません。新しいセッションを開始する前に、もう一度停止してください。",
+    "以前の Native Core セッションの終了を確認できていません。新しいセッションを開始する前に、もう一度停止してください。",
   faceTracking: "顔トラッキング",
   faceTracked: "顔を検出中",
   faceNotTracked: "顔を検出していません",
@@ -211,6 +211,12 @@ export const ja: Record<TranslationKey, string> = {
     "Native Core に停止を要求しましたが、終了を確認できませんでした。",
   nativeErrorPreviousSessionUnresolved:
     "以前の Native Core セッションがまだ終了していないため、新しいセッションを開始しませんでした。",
+  nativeErrorObsPortInUse:
+    "別のプログラムが 127.0.0.1:45731 を使用しているため、OBS 出力を開けませんでした。Native Core もカメラも起動していません。そのプログラム（Electron 版の LVK など）を終了するか、OBS 出力をオフにしてから、もう一度開始してください。",
+  nativeErrorObsOutputFailed:
+    "OBS 出力を開けませんでした。Native Core もカメラも起動していません。もう一度開始するか、先に OBS 出力をオフにしてください。",
+  nativeErrorObsCleanupUnresolved:
+    "Native Core は終了しましたが、OBS 出力が閉じたことを確認できませんでした。確認できるまで新しいセッションは開始できません。もう一度停止してください。",
 
   // Avatar controls
   color: "アバターの色",
@@ -224,9 +230,43 @@ export const ja: Record<TranslationKey, string> = {
   background: "背景",
   transparent: "透明",
   solid: "不透明",
-  noObs:
-    "OBS 接続は未実装です。これらの設定はローカルの出力プレビューにのみ反映されます。",
-  obsStatus: "OBS ブリッジ未接続",
+  outputPreviewOnly:
+    "これらの設定は LVK Studio 内のプレビューにのみ反映され、OBS には送られません。",
+
+  // OBS output
+  obsEnable: "次のセッションの OBS 出力",
+  obsEnableDesc:
+    "既定ではオフで、保存されません。Native Core を開始したときにだけ開きます。",
+  obsNeedsNative:
+    "シミュレーションには OBS 出力がありません。先にスタジオ画面で Native Core のソースを選んでください。",
+  obsLocked: "この設定を変更するには、セッションを停止してください。",
+  obsState: "現在の出力",
+  obsOff: "オフ",
+  obsOpening: "開いています…",
+  obsListening: "オン",
+  obsClosing: "閉じています…",
+  obsFailed: "失敗",
+  obsUnconfirmed: "終了を確認できていません",
+  obsClients: "接続中のクライアント",
+  obsFramesPublished: "送信したフレーム",
+  obsEnded:
+    "OBS 出力が予期せず終了しました。自動では再開しません。LVK Studio 内のトラッキングは続いています。OBS で再び使うには、セッションを停止してから開始し直してください。",
+  obsAcceptFailing:
+    "現在、OBS からの新しい接続を受け付けられません。LVK Studio は再試行を続けています。接続済みのものには影響しません。",
+  obsSetup: "OBS での使い方",
+  obsStepStart:
+    "OBS 出力をオンにしてから、画面上部のボタンで Native Core を開始します。",
+  obsStepPreview:
+    "LVK のリポジトリで Web Preview を起動します。LVK Studio は自動では起動しません。",
+  obsStepSetup:
+    "アバターを選ぶ場合は、OBS のブラウザソースでこのアドレスを開き、「対話」で操作します。",
+  obsStepSource:
+    "その後、OBS のブラウザソースの URL にこのアドレスを設定します。",
+  obsEndpoint: "モーションデータの固定アドレス",
+  obsPrivacy:
+    "送るのはモーションデータだけで、カメラ画像は送りません。このアドレスにはこの PC からしか接続できませんが、パスワードはありません。出力が開いている間は、この PC の他のプログラムも接続してモーションデータを読み取れます。",
+  obsPreviewNotice:
+    "このプレビューは LVK Studio が描画しています。OBS では Web Preview が独自にアバターを描画し、ここで選んだアバター・背景・キャンバスサイズは送られません。",
 
   // Settings categories
   general: "一般",
@@ -251,9 +291,9 @@ export const ja: Record<TranslationKey, string> = {
     "最新の設定を保存できませんでした。LVK Studio を開いたままにして再試行するか、保存せずに閉じてください。",
   keepOpen: "開いたままにする",
   closeWithoutSaving: "保存せずに閉じる",
-  nativeCleanupTitle: "Native Core が停止していません",
+  nativeCleanupTitle: "セッションが終了していません",
   nativeCleanupBody:
-    "Native Core の停止を確認できなかったため、ウィンドウを開いたままにしています。もう一度試すか、LVK Studio を開いたままにしてください。",
+    "Native Core の停止と OBS 出力の終了を確認できなかったため、ウィンドウを開いたままにしています。もう一度試すか、LVK Studio を開いたままにしてください。",
   tryAgain: "再試行",
 
   // Appearance
@@ -287,7 +327,7 @@ export const ja: Record<TranslationKey, string> = {
   runtimeBrowser: "ブラウザプレビュー",
   privacy: "プライバシー",
   privacyDesc:
-    "LVK が Web カメラを開くのは、Native Core のカメラソースのセッション中だけです。顔と上半身のトラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。MediaPipe は Google の別パッケージで、利用統計の送信機能を含むバージョンがあります。そのため LVK は、通信コードが見つからなかった検証済みの 1 つのバージョンだけを起動し、それ以外は拒否します。LVK は通信の監視は行いません。",
+    "LVK が Web カメラを開くのは、Native Core のカメラソースのセッション中だけです。顔と上半身のトラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。OBS 出力をオンにした場合は、セッション中だけ、画像を含まないモーションデータをこの PC のプログラムに提供します。MediaPipe は Google の別パッケージで、利用統計の送信機能を含むバージョンがあります。そのため LVK は、通信コードが見つからなかった検証済みの 1 つのバージョンだけを起動し、それ以外は拒否します。LVK は通信の監視は行いません。",
 
   // Persistence status
   saved: "この端末に保存済み",
