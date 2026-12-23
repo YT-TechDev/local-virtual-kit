@@ -651,7 +651,9 @@ fn real_native_core_gate_admits_only_a_signaled_capability() {
         let line = line.unwrap();
         // Process ids for Native Core's own checker.
         if !line.starts_with("[admission-internal]") {
-            lines.push(line);
+            // The tracker forwards the report of its probe together with the
+            // `\r` of the probe's own line end.
+            lines.push(line.trim_end_matches('\r').to_owned());
         }
         if lines.last().is_some_and(|line| line == "[admission] ready") {
             break;
