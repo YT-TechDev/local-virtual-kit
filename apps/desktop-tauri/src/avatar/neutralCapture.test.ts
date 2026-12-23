@@ -68,6 +68,20 @@ async function studio(first: Answer | null) {
   );
   session.attach();
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  /** Answers what `request` asks the backend, `delayMs` later. */
+  const answered = async (
+    request: () => void,
+    patch: Answer,
+    delayMs: number,
+  ) => {
+    let respond: ((value: unknown) => void) | null = null;
+    answer = () => new Promise((resolve) => (respond = resolve));
+    request();
+    nowMs += delayMs;
+    expect(respond).not.toBeNull();
+    respond!({ ...RUNNING, ...patch });
+    await settle();
+  };
   const env = {
     session,
     take: () => takeNeutral(session.getStatus(), session.latestFrame(), nowMs),
@@ -75,11 +89,18 @@ async function studio(first: Answer | null) {
     block: () => neutralCaptureBlock(session.getStatus()),
     pose: () => nativePoseAt(session.latestFrame(), nowMs),
     advance: (ms: number) => void (nowMs += ms),
-    async poll(patch: Answer) {
-      answer = async () => ({ ...RUNNING, ...patch });
-      timers.splice(0).forEach((timer) => timer());
-      await settle();
-    },
+    poll: (patch: Answer, delayMs = 0) =>
+      answered(
+        () => timers.splice(0).forEach((timer) => timer()),
+        patch,
+        delayMs,
+      ),
+    start: (patch: Answer, delayMs = 0) =>
+      answered(
+        () => void session.start("camera", false, DEFAULT_SETTINGS.camera),
+        patch,
+        delayMs,
+      ),
     /** Polls whose answer does not arrive, or fails. */
     async pollWith(respond: () => Promise<unknown>) {
       answer = respond;
@@ -95,6 +116,14 @@ async function studio(first: Answer | null) {
   if (first) await env.poll(first);
   return env;
 }
+
+const IDLE = {
+  ...DUMMY,
+  phase: "idle",
+  sessionId: null,
+  frame: null,
+  frameAgeMs: null,
+};
 
 const refused = (block: string) => ({ ok: false, block });
 
@@ -135,13 +164,7 @@ describe("taking the neutral position", () => {
   });
 
   it("refuses without a session, and outside the desktop app", async () => {
-    const idle = await studio({
-      ...DUMMY,
-      phase: "idle",
-      sessionId: null,
-      frame: null,
-      frameAgeMs: null,
-    });
+    const idle = await studio(IDLE);
     expect(idle.take()).toEqual(refused("noCameraSession"));
     const browser = createNativeSession(null);
     expect(takeNeutral(browser.getStatus(), null, 0)).toEqual(
@@ -232,5 +255,96 @@ describe("taking the neutral position", () => {
     expect(session.latestFrame()).toEqual(before);
     expect(Object.keys(taken)).toEqual(["ok", "center"]);
     expect(DEFAULT_CALIBRATION.center).toEqual({ x: 0, y: 0, z: 0 });
+  });
+});
+
+/**
+ * The backend states the age of a frame when it builds the answer. How long
+ * that takes to arrive is not known, only how long the request took in all.
+ */
+describe("a frame in a delayed answer", () => {
+  type Env = Awaited<ReturnType<typeof studio>>;
+  /** Rendering and the neutral position always agree on a frame. */
+  const expectUsable = (env: Env, center: object = POSITION) => {
+    expect(env.pose()).not.toBeNull();
+    expect(env.take()).toEqual({ ok: true, center });
+  };
+  const expectStale = (env: Env) => {
+    // Neither the lack of a frame nor the state of the session decides.
+    expect(env.session.latestFrame()).not.toBeNull();
+    expect(env.block()).toBeNull();
+    expect(env.pose()).toBeNull();
+    expect(env.take()).toEqual(refused("noFrame"));
+  };
+
+  it("is neither shown nor taken if it may be stale on arrival", async () => {
+    const env = await studio({});
+    expectUsable(env);
+    await env.poll({ frameAgeMs: 100 }, 2000);
+    expectStale(env);
+  });
+
+  it.each([
+    [NATIVE_FRAME_STALE_MS - 1, true],
+    [NATIVE_FRAME_STALE_MS, true],
+    [NATIVE_FRAME_STALE_MS + 1, false],
+  ])("counts as %i ms old on arrival", async (ageMs, usable) => {
+    const env = await studio({});
+    await env.poll({ frameAgeMs: 100 }, ageMs - 100);
+    if (usable) expectUsable(env);
+    else expectStale(env);
+  });
+
+  it("has the time after its arrival added once", async () => {
+    const env = await studio({});
+    await env.poll({ frameAgeMs: 100 }, 500);
+    env.advance(NATIVE_FRAME_STALE_MS - 600);
+    // Reading changes nothing.
+    expectUsable(env);
+    expectUsable(env);
+    env.advance(1);
+    expectStale(env);
+  });
+
+  it("is not made usable by more such answers", async () => {
+    const env = await studio({});
+    for (let i = 0; i < 3; i++) {
+      await env.poll({ frameAgeMs: 100 }, 2000);
+      expectStale(env);
+    }
+    // Nor by a prompt one with its real age.
+    await env.poll({ frameAgeMs: 2100 });
+    expectStale(env);
+  });
+
+  it("gives way to a fresh frame of the same session", async () => {
+    const env = await studio({});
+    await env.poll({ frameAgeMs: 100 }, 2000);
+    expectStale(env);
+    const position = { x: -0.1, y: 0.2, z: 0.3 };
+    const next = frame({ face: { ...frame().face, position } });
+    await env.poll({ frame: next, frameAgeMs: 20 }, 30);
+    expect(env.session.latestFrame()).toMatchObject({ sessionId: 1 });
+    expectUsable(env, position);
+  });
+
+  it("is treated the same in the answer to a start", async () => {
+    const slow = await studio(IDLE);
+    await slow.start({ frameAgeMs: 100 }, 2000);
+    expect(slow.session.getStatus()).toMatchObject({
+      busy: null,
+      phase: "running",
+      sessionId: 1,
+    });
+    expectStale(slow);
+    await slow.poll({ frameAgeMs: 20 });
+    expectUsable(slow);
+
+    const env = await studio(IDLE);
+    await env.start({ frameAgeMs: 100 }, 500);
+    env.advance(NATIVE_FRAME_STALE_MS - 600);
+    expectUsable(env);
+    env.advance(1);
+    expectStale(env);
   });
 });

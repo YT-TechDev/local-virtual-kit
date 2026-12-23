@@ -142,7 +142,11 @@ export interface NativeCounters {
 export interface NativeFrameSample {
   readonly frame: NativeMotionFrame;
   readonly sessionId: number;
-  /** Frame age reported by the backend when the snapshot was taken. */
+  /**
+   * The most that the frame can have aged until `receivedAtMs`: its age when
+   * the backend took the snapshot, and the whole duration of the request,
+   * because it is not known when during the request that was.
+   */
   readonly ageMs: number;
   /** Local monotonic time (ms) at which that snapshot was received. */
   readonly receivedAtMs: number;
@@ -411,7 +415,8 @@ export function createNativeSession(
         ? {
             frame: snapshot.frame,
             sessionId: id,
-            ageMs: snapshot.frameAgeMs,
+            ageMs:
+              snapshot.frameAgeMs + Math.max(0, receivedAtMs - requestedAtMs),
             receivedAtMs,
           }
         : null;

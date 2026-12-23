@@ -468,6 +468,91 @@ const controls = (session: ReturnType<typeof createNativeSession>) => {
   };
 };
 
+describe("age of a received frame", () => {
+  /** A running session 1 whose frame was answered at once, at 1000. */
+  async function receiving() {
+    const env = await attachedIdle();
+    void env.session.start("dummy");
+    await env.settle(env.pending("start")[0], running(1));
+    return env;
+  }
+  const DELAYED = { frame: FRAME, frameAgeMs: 100 };
+
+  it("is the reported one if the answer took no time", async () => {
+    const { session, calls, timers, setNow, settle } = await receiving();
+    expect(session.latestFrame()).toMatchObject({
+      ageMs: 5,
+      receivedAtMs: 1000,
+    });
+    setNow(1500);
+    timers.fire();
+    await settle(calls.at(-1), running(1, DELAYED));
+    expect(session.latestFrame()).toMatchObject({
+      ageMs: 100,
+      receivedAtMs: 1500,
+    });
+  });
+
+  it("includes the whole duration of the request, for every command", async () => {
+    const delayed = { sessionId: 1, ageMs: 2100, receivedAtMs: 3000 };
+
+    const polled = await receiving();
+    polled.timers.fire();
+    polled.setNow(3000);
+    await polled.settle(polled.calls.at(-1), running(1, DELAYED));
+    expect(polled.session.latestFrame()).toMatchObject(delayed);
+
+    const started = await attachedIdle();
+    void started.session.start("dummy");
+    started.setNow(3000);
+    await started.settle(started.pending("start")[0], running(1, DELAYED));
+    expect(started.session.latestFrame()).toMatchObject(delayed);
+
+    // The stop is still pending in the backend, which serves the last frame.
+    const stopped = await receiving();
+    void stopped.session.stop();
+    stopped.setNow(3000);
+    await stopped.settle(
+      stopped.pending("stop")[0],
+      running(1, { ...DELAYED, phase: "stopping", operationPending: true }),
+    );
+    expect(stopped.session.latestFrame()).toMatchObject(delayed);
+  });
+
+  it("is never less than the reported one", async () => {
+    const { session, calls, timers, setNow, settle } = await receiving();
+    timers.fire();
+    setNow(900);
+    await settle(calls.at(-1), running(1, DELAYED));
+    expect(session.latestFrame()).toMatchObject({ ageMs: 100 });
+  });
+
+  it("does not matter for a response that is fenced out", async () => {
+    const { session, calls, pending, timers, setNow, settle } =
+      await receiving();
+    timers.fire();
+    const oldPoll = calls.at(-1);
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    void session.start("dummy");
+    await settle(pending("start")[1], running(2));
+    const current = session.latestFrame();
+    expect(current).toMatchObject({ sessionId: 2, ageMs: 5 });
+
+    // Requested before the stop, and answered with the frame of its time.
+    setNow(1200);
+    await settle(oldPoll, running(1, { frameAgeMs: 0 }));
+    expect(session.latestFrame()).toBe(current);
+    // A current request that is answered for the earlier session.
+    timers.fire();
+    await settle(calls.at(-1), running(1, { frameAgeMs: 0 }));
+    expect(session.latestFrame()).toBe(current);
+  });
+});
+
 describe("native session with uncertain backend state", () => {
   it("does not assume that a start whose result was lost did nothing", async () => {
     const { session, pending, timers, settle } = await attachedIdle();
