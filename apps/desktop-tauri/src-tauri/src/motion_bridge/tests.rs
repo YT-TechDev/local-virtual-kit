@@ -521,10 +521,12 @@ fn application_startup_state_opens_no_port() {
 #[ignore = "needs a native/tracker-core build"]
 fn real_native_core_tracking_opens_no_port() {
     let _port = port_lock();
-    let runtime = NativeRuntime::production();
+    let runtime = NativeRuntime::repository_dummy();
     runtime.start();
     wait_until("frames of the real Native Core", || {
-        runtime.snapshot().frames_accepted > 10
+        let snapshot = runtime.snapshot();
+        assert!(snapshot.error.is_none(), "{snapshot:?}");
+        snapshot.frames_accepted > 10
     });
     assert!(!is_listening());
     assert_eq!(

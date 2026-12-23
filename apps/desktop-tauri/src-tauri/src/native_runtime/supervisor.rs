@@ -712,6 +712,26 @@ impl NativeRuntime {
         )
     }
 
+    /// The dummy route with the repository's real Native Core. It is found
+    /// from the crate, because where Cargo puts test executables varies.
+    #[cfg(test)]
+    pub fn repository_dummy() -> Self {
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tracker =
+            super::executable::resolve_from(crate_dir).expect("build native/tracker-core first");
+        let plan = LaunchPlan::native_dummy(&tracker);
+        Self::new(
+            os_launcher(),
+            RouteSupport {
+                camera: false,
+                upper_body_opt_in: false,
+            },
+            Box::new(move |_| Ok(plan.clone())),
+            Arc::new(Instant::now),
+            Timeouts::default(),
+        )
+    }
+
     pub fn snapshot(&self) -> NativeRuntimeSnapshot {
         self.shared.snapshot()
     }
