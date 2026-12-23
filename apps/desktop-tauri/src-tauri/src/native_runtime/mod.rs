@@ -43,4 +43,7 @@ mod windows_job;
 #[cfg(all(test, windows))]
 mod windows_tree_tests;
 
+#[cfg(test)]
+pub use frame::parse_native_line;
+pub use frame::{MotionFrameVersion, NativeMotionFrame};
 pub use supervisor::{NativeRuntime, ShutdownOutcome};
