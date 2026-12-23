@@ -107,6 +107,68 @@ fn hold_worker(h: &Harness) -> Sender<()> {
     h.runtime.shared.bridge.hold_worker()
 }
 
+/// What was there when the output of a start ended again before the start was
+/// admitted.
+struct EarlyEnd {
+    /// Connected while the output was open.
+    client: Client,
+    /// Keeps the end of the worker unconfirmed until it is used.
+    worker: Option<Sender<()>>,
+}
+
+/// Ends the first output that `h` opens as a failed worker does: after
+/// `MotionBridge::start` has returned it, and before the start is admitted.
+fn end_first_output_early(h: &Harness, hold_worker: bool) -> Receiver<EarlyEnd> {
+    let (sender, ended) = channel();
+    let sender = Mutex::new(Some(sender));
+    let shared = Arc::downgrade(&h.runtime.shared);
+    hook(h, move |point| {
+        if point == TestPoint::OutputOpened {
+            if let Some(sender) = lock(&sender).take() {
+                let shared = shared.upgrade().unwrap();
+                let client = upgraded_client();
+                let worker = hold_worker.then(|| shared.bridge.hold_worker());
+                shared.bridge.fail_worker();
+                sender.send(EarlyEnd { client, worker }).unwrap();
+            }
+        }
+        true
+    });
+    ended
+}
+
+/// No tracker was launched, prepared, signaled, or resumed.
+fn assert_nothing_launched(h: &Harness) {
+    // `launches` counts preparations too.
+    assert_eq!((h.launcher.launches(), h.launcher.prepared()), (0, 0));
+    assert_eq!((h.launcher.resumed(), h.launcher.running()), (0, 0));
+}
+
+/// The start was refused because its output had ended. `unconfirmed`: the end
+/// of the output's worker is not confirmed, and its session is retained.
+fn assert_output_refused(h: &Harness, snapshot: &NativeRuntimeSnapshot, unconfirmed: bool) {
+    assert_coherent(snapshot);
+    assert_eq!(snapshot.phase, Phase::Error);
+    assert_eq!(snapshot.error, Some(RuntimeErrorCode::ObsOutputFailed));
+    assert_eq!(snapshot.cleanup_pending, unconfirmed);
+    let (phase, generation) = if unconfirmed {
+        (ObsOutputPhase::CleanupUnresolved, Some(1))
+    } else {
+        (ObsOutputPhase::Failed, None)
+    };
+    assert_eq!(snapshot.obs_output.phase, phase);
+    assert_eq!(snapshot.obs_output.generation, generation);
+    assert_eq!(retained_generation(h), generation);
+    assert!(!snapshot.operation_pending && !is_listening());
+    assert_nothing_launched(h);
+}
+
+/// The generation of the producer session whose end is retained.
+fn retained_generation(h: &Harness) -> Option<u64> {
+    let state = lock(&h.runtime.shared.state);
+    state.output.unresolved().map(ProducerSession::generation)
+}
+
 // ---- activation ------------------------------------------------------------
 
 #[test]
@@ -413,6 +475,75 @@ fn every_refusal_of_the_bridge_has_a_fixed_code() {
         ),
     ] {
         assert_eq!(refusal(error), code);
+    }
+}
+
+/// The bridge was opened, but does not listen any more when the start is
+/// admitted: nothing is launched without the output that was asked for.
+#[test]
+fn an_output_that_ends_before_the_admission_refuses_the_start() {
+    let _port = port_lock();
+    for route in ROUTES {
+        let h = harness();
+        let ended = end_first_output_early(&h, false);
+        let refused = h.runtime.start_with_output(route);
+        assert_output_refused(&h, &refused, false);
+        assert_eq!((refused.session_id, refused.route), (Some(1), Some(route)));
+        assert_eq!(refused.frames_accepted, 0);
+        assert!(ended.recv().unwrap().client.is_closed());
+
+        // Nothing is tried again on its own. An explicit start begins anew.
+        assert_output_refused(&h, &h.runtime.snapshot(), false);
+        assert_listening(&h.runtime.start_with_output(route), 2);
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(send(&h, 0, &[line_of(route, 1)]).phase, Phase::Running);
+        assert_released(&h, &h.runtime.stop());
+    }
+}
+
+/// The other side of the admission: the session was started with an open
+/// output, so it goes on without it. The upper-body tracker is not even
+/// prepared yet; its later resume is a matter of the shutdown fence only.
+#[test]
+fn an_output_that_ends_right_after_the_admission_does_not_end_the_session() {
+    let _port = port_lock();
+    for route in ROUTES {
+        let h = Arc::new(harness());
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        let start = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start_with_output(route))
+        };
+        wait_until("launch in progress", || h.launcher.launches() == 1);
+        let mut client = upgraded_client();
+        h.runtime.shared.bridge.fail_worker();
+        assert!(client.is_closed());
+        release.send(()).unwrap();
+
+        let assert_failed = |snapshot: &NativeRuntimeSnapshot| {
+            assert_coherent(snapshot);
+            assert_eq!(snapshot.error, None);
+            assert_eq!(snapshot.obs_output.phase, ObsOutputPhase::Failed);
+            assert_eq!(snapshot.obs_output.generation, Some(1));
+            assert!(!snapshot.cleanup_pending && !is_listening());
+            assert_eq!((h.launcher.launches(), h.launcher.running()), (1, 1));
+        };
+        let started = start.join().unwrap();
+        assert_eq!(started.phase, Phase::Starting);
+        assert_failed(&started);
+        let running = send(&h, 0, &[line_of(route, 1), line_of(route, 2)]);
+        assert_eq!(
+            (running.phase, running.frames_accepted),
+            (Phase::Running, 2)
+        );
+        assert_failed(&running);
+
+        let stopped = h.runtime.stop();
+        assert_eq!((stopped.phase, stopped.error), (Phase::Stopped, None));
+        assert_released(&h, &stopped);
+        assert_listening(&h.runtime.start_with_output(route), 2);
+        assert_released(&h, &h.runtime.stop());
     }
 }
 
@@ -738,6 +869,92 @@ fn a_shutdown_while_the_output_opens_prevents_the_launch() {
     }
 }
 
+/// Shutdown begins and the output ends, in either order, before the start is
+/// admitted. The fence decides: the start is stopped, not failed.
+#[test]
+fn a_shutdown_and_an_early_end_of_the_output_admit_nothing() {
+    let _port = port_lock();
+    for (hold, routes) in [(false, &ROUTES[..]), (true, &ROUTES[2..])] {
+        for (route, fence_first) in routes
+            .iter()
+            .flat_map(|route| [(*route, true), (*route, false)])
+        {
+            let h = Arc::new(harness());
+            let (held, release) = hold_at(&h, TestPoint::OutputOpened);
+            let start = {
+                let h = h.clone();
+                std::thread::spawn(move || h.runtime.start_with_output(route))
+            };
+            held.recv().unwrap();
+            let mut client = upgraded_client();
+            let bridge = &h.runtime.shared.bridge;
+            let worker = hold.then(|| bridge.hold_worker());
+            if !fence_first {
+                bridge.fail_worker();
+            }
+            let shutdown = {
+                let h = h.clone();
+                std::thread::spawn(move || h.runtime.shutdown())
+            };
+            wait_for(&h.runtime, "fence", |s| s.shutting_down);
+            if fence_first {
+                bridge.fail_worker();
+            }
+            release.send(()).unwrap();
+            let ended = start.join().unwrap();
+            let outcome = shutdown.join().unwrap();
+            assert!(client.is_closed());
+            assert_nothing_launched(&h);
+
+            if let Some(worker) = worker {
+                // Neither the refused start nor the shutdown loses the owner.
+                assert_eq!(ended.error, Some(RuntimeErrorCode::ObsCleanupUnresolved));
+                assert_eq!(outcome, ShutdownOutcome::Unconfirmed);
+                assert_eq!(retained_generation(&h), Some(1));
+                worker.send(()).unwrap();
+                assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+            } else {
+                assert_eq!((ended.phase, ended.error), (Phase::Stopped, None));
+                assert_eq!(outcome, ShutdownOutcome::Released);
+            }
+            // The fence stays, whatever a later start asks for.
+            for late in [h.runtime.start(), h.runtime.start_with_output(route)] {
+                assert!(late.shutting_down);
+                assert_released(&h, &late);
+            }
+            assert_nothing_launched(&h);
+        }
+    }
+}
+
+/// Shutdown begins while the output of a refused start is still being ended.
+#[test]
+fn a_shutdown_during_the_cleanup_of_a_refused_start_waits_for_it() {
+    let _port = port_lock();
+    let h = Arc::new(harness());
+    let ended = end_first_output_early(&h, true);
+    let start = {
+        let h = h.clone();
+        std::thread::spawn(move || h.runtime.start_with_output(NativeRoute::Dummy))
+    };
+    let worker = ended.recv().unwrap().worker.unwrap();
+    let ending = wait_for(&h.runtime, "the refusal", |s| s.phase == Phase::Error);
+    assert_coherent(&ending);
+    assert_eq!(ending.error, Some(RuntimeErrorCode::ObsOutputFailed));
+    let shutdown = {
+        let h = h.clone();
+        std::thread::spawn(move || h.runtime.shutdown())
+    };
+    wait_for(&h.runtime, "fence", |s| s.shutting_down);
+    worker.send(()).unwrap();
+    let refused = start.join().unwrap();
+    assert_eq!(refused.error, Some(RuntimeErrorCode::ObsOutputFailed));
+    assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+    let late = h.runtime.start();
+    assert!(late.shutting_down && !late.cleanup_pending && !is_listening());
+    assert_nothing_launched(&h);
+}
+
 /// Shutdown begins after the launch: the admitted start completes, and the
 /// shutdown then ends both parts of it.
 #[test]
@@ -915,6 +1132,73 @@ fn failures_retain_an_output_whose_end_is_unconfirmed() {
     assert!(ended.cleanup_pending);
     worker.send(()).unwrap();
     assert_released(&h, &h.runtime.stop());
+}
+
+/// A start whose output ended before the admission, and whose worker's end is
+/// not confirmed: nothing starts, with or without the output.
+fn assert_refused_output_blocks(h: &Harness, snapshot: &NativeRuntimeSnapshot) {
+    assert_coherent(snapshot);
+    let error = RuntimeErrorCode::ObsCleanupUnresolved;
+    assert_eq!(snapshot.phase, Phase::Error);
+    assert_eq!(snapshot.error, Some(error));
+    let phase = ObsOutputPhase::CleanupUnresolved;
+    assert_eq!(snapshot.obs_output.phase, phase);
+    assert!(snapshot.cleanup_pending && !is_listening());
+    assert_eq!(retained_generation(h), Some(1));
+    assert_nothing_launched(h);
+}
+
+#[test]
+fn a_refused_start_retains_its_output_until_a_stop_confirms_the_end() {
+    let _port = port_lock();
+    let route = NativeRoute::CameraUpperBody;
+    let h = harness();
+    let ended = end_first_output_early(&h, true);
+    let refused = h.runtime.start_with_output(route);
+    assert_output_refused(&h, &refused, true);
+    let EarlyEnd { mut client, worker } = ended.recv().unwrap();
+    assert!(client.is_closed());
+    let plain = h.runtime.start_route(NativeRoute::Dummy);
+    assert_refused_output_blocks(&h, &plain);
+    let with_output = h.runtime.start_with_output(NativeRoute::Camera);
+    assert_refused_output_blocks(&h, &with_output);
+    assert_refused_output_blocks(&h, &h.runtime.stop());
+
+    worker.unwrap().send(()).unwrap();
+    let stopped = h.runtime.stop();
+    assert_eq!((stopped.phase, stopped.error), (Phase::Stopped, None));
+    assert_released(&h, &stopped);
+    assert_nothing_launched(&h);
+    assert_listening(&h.runtime.start_with_output(route), 2);
+    assert_eq!((h.launcher.launches(), h.launcher.resumed()), (1, 1));
+    assert_released(&h, &h.runtime.stop());
+}
+
+#[test]
+fn a_refused_start_with_an_unconfirmed_output_keeps_the_window_open() {
+    let _port = port_lock();
+    let h = harness();
+    let ended = end_first_output_early(&h, true);
+    let refused = h.runtime.start_with_output(NativeRoute::Dummy);
+    assert_output_refused(&h, &refused, true);
+    let mut close = CloseCoordinator::default();
+    let requested = close.on_close_requested(Instant::now());
+    assert_eq!(requested, CloseRequestDecision::PreventAndNotify);
+    let mut try_close = || {
+        close.on_response(CloseResponse::Close).unwrap();
+        let outcome = tauri::async_runtime::block_on(end_native(&h.runtime));
+        close.on_cleanup_finished(outcome, Instant::now())
+    };
+    assert_eq!(try_close(), CleanupAction::KeepOpen);
+    assert_refused_output_blocks(&h, &h.runtime.snapshot());
+    let worker = ended.recv().unwrap().worker.unwrap();
+    worker.send(()).unwrap();
+    assert_eq!(try_close(), CleanupAction::DestroyWindow);
+    // The shutdown is final, also once the cleanup is confirmed.
+    let late = h.runtime.start();
+    assert!(late.shutting_down);
+    assert_released(&h, &late);
+    assert_nothing_launched(&h);
 }
 
 /// A close of the application, as `app_close_response` runs it.

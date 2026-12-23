@@ -27,7 +27,9 @@
 //!   helper diagnostics never leave this module.
 //! - The runtime owns the application's one [`MotionBridge`]. A start that
 //!   asks for the OBS output opens it after every other check and before
-//!   anything is launched; without it, nothing is launched. The stdout reader
+//!   anything is launched. Unless that output still listens when the start is
+//!   admitted (see [`Shared::open_output`]), nothing is launched. An output
+//!   that ends later leaves the session running. The stdout reader
 //!   publishes exactly the frames it has just accepted, through the producer
 //!   session it was started with, so a delayed one can never reach a later
 //!   session. Whatever ends the session ends that producer session too, before
@@ -590,9 +592,17 @@ impl Shared {
             && confirm_within(process, self.timeouts.release_confirm)
     }
 
-    /// Opens the OBS output of the start that has just been admitted, before
+    /// Opens the OBS output of a start and then admits the start, before
     /// anything is launched. `None`: the start is over, and nothing of it is
     /// left open or its end is retained.
+    ///
+    /// The bridge can end at any time, also right after it was opened. What
+    /// counts is one point: the read of the bridge's status below. The state
+    /// lock is held, so no shutdown can raise its fence at that point. If the
+    /// fence is down and the bridge listens for exactly this producer session
+    /// there, the start is admitted. Otherwise nothing is launched or
+    /// prepared. An end of the bridge after that point is one of a running
+    /// session, which goes on without its output.
     fn open_output(&self) -> Option<ProducerSession> {
         let opened = self.bridge.start();
         #[cfg(test)]
@@ -607,15 +617,27 @@ impl Shared {
             }
         };
         state.output = OutputState::Open(session.clone());
-        if !state.shutting_down {
+        if state.shutting_down {
+            // It would end the session as soon as it exists.
+            let retired = state.begin_stop();
+            drop(state);
+            if let Some(retired) = retired {
+                self.stop_retired(retired);
+            }
+            return None;
+        }
+        // Another generation than this session's cannot be active, but only
+        // its own proves that it listens.
+        if self.bridge.status().generation == Some(session.generation()) {
             return Some(session);
         }
-        // Shutdown began after the admission. It would end the session as
-        // soon as it exists, so nothing is launched any more.
-        let retired = state.begin_stop();
+        state.fail(RuntimeErrorCode::ObsOutputFailed);
+        let retired = state.retire();
         drop(state);
         if let Some(retired) = retired {
-            self.stop_retired(retired);
+            // As for a listener that could not be opened, once the end of
+            // this one is confirmed.
+            self.finish_retired(retired, |state| state.output = OutputState::Refused);
         }
         None
     }
@@ -996,7 +1018,8 @@ impl NativeRuntime {
     /// (then nothing changes, whichever route is live).
     ///
     /// `obs_output` opens the OBS output for exactly this session; it cannot
-    /// be changed later. If it cannot be opened the start fails, and Native
+    /// be changed later. If it cannot be opened, or has ended again before
+    /// [`Shared::open_output`] admits the start, the start fails, and Native
     /// Core is not launched without it.
     ///
     /// Admission is decided while holding the operation lock. A shutdown

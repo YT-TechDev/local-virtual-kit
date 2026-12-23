@@ -25,8 +25,9 @@ pub enum ObsOutputPhase {
     /// confirmed.
     Stopping,
     /// Nothing listens although the output was requested: the listener could
-    /// not be opened and the start was refused (see the runtime's error), or
-    /// it ended on its own while the session goes on.
+    /// not be opened, or ended before anything was launched, and the start was
+    /// refused (see the runtime's error), or it ended on its own while the
+    /// session goes on.
     Failed,
     /// The listener and all connections are closed, but the end of the
     /// bridge's worker is not confirmed. No session can start.
@@ -57,7 +58,8 @@ pub enum OutputState {
     Ending(ProducerSession),
     /// The latest attempt to confirm the end failed.
     Unresolved(ProducerSession),
-    /// The listener could not be opened. Nothing is left of the attempt.
+    /// The start was refused, because the listener could not be opened or
+    /// ended before anything was launched. Nothing is left of the attempt.
     Refused,
 }
 
