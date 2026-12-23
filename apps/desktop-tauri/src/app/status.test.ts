@@ -15,6 +15,7 @@ import {
   containmentKey,
   errorMessageKey,
   faceTrackingKey,
+  isCameraSource,
   loadIssueMessageKey,
   nativeErrorKey,
   nativeFramesKey,
@@ -26,6 +27,7 @@ import {
   sourceInputKey,
   sourceLabelKey,
   sourceNoticeKey,
+  sourceTrackingKey,
   upperBodyKey,
 } from "./status";
 
@@ -58,6 +60,19 @@ describe("native runtime status", () => {
       (source) => en[sourceLabelKey(source)],
     );
     expect(new Set(labels).size).toBe(labels.length);
+  });
+
+  it("names what the route tracks, not what the settings say", () => {
+    expect(sourceTrackingKey("nativeDummy")).toBe("nativeFaceOnly");
+    expect(sourceTrackingKey("nativeCamera")).toBe("nativeFaceOnly");
+    expect(sourceTrackingKey("nativeCameraUpperBody")).toBe(
+      "nativeFaceAndUpperBody",
+    );
+    // An unknown route claims nothing.
+    expect(sourceTrackingKey("nativeUnknown")).toBe("nativeChecking");
+    expect(
+      [...RUNTIME_SOURCES, "nativeUnknown" as const].filter(isCameraSource),
+    ).toEqual(["nativeCamera", "nativeCameraUpperBody"]);
   });
 
   it("shows pending start and stop before the backend answers", () => {
@@ -113,13 +128,18 @@ describe("native runtime status", () => {
       "failed",
     ] as const;
     const texts = states.map(
-      (upperBody) => en[upperBodyKey(nativeStatus({ upperBody }))],
+      (upperBody) =>
+        en[upperBodyKey("nativeCamera", nativeStatus({ upperBody }))],
     );
     expect(new Set(texts).size).toBe(states.length);
-    // Every session that can be started has none.
-    expect(upperBodyKey(nativeStatus({ receiving: true }))).toBe(
-      "nativeUpperBodyUnavailable",
-    );
+    // Only the face routes can never have one; the others have none yet.
+    const without = nativeStatus({ receiving: true });
+    for (const source of ["nativeDummy", "nativeCamera"] as const) {
+      expect(upperBodyKey(source, without)).toBe("nativeUpperBodyUnavailable");
+    }
+    for (const source of ["nativeCameraUpperBody", "nativeUnknown"] as const) {
+      expect(upperBodyKey(source, without)).toBe("upperBodyNoData");
+    }
     // The headline names what moves the avatar.
     const status = nativeStatus({
       receiving: true,
@@ -127,12 +147,34 @@ describe("native runtime status", () => {
       upperBody: "partial",
     });
     const key = (head: boolean, arms: boolean) =>
-      nativeLiveKey("nativeCamera", status, { head, arms });
+      nativeLiveKey("nativeCameraUpperBody", status, { head, arms });
     expect(key(false, true)).toBe("upperBodyPartial");
     expect(key(false, false)).toBe("faceNotTracked");
     expect(
       nativeLiveKey("nativeDummy", status, { head: true, arms: true }),
     ).toBe("nativeLive");
+  });
+
+  it("rates an upper-body session by whatever is tracked", () => {
+    const tone = (
+      tracking: NativeSessionStatus["tracking"],
+      upperBody: NativeSessionStatus["upperBody"],
+    ) =>
+      nativeTone(
+        nativeStatus({
+          phase: "running",
+          route: "cameraUpperBody",
+          receiving: true,
+          tracking,
+          upperBody,
+        }),
+      );
+    expect(tone("tracking", "no_detection")).toBe("ok");
+    expect(tone("lost", "partial")).toBe("ok");
+    expect(tone("lost", "no_detection")).toBe("neutral");
+    expect(tone("lost", null)).toBe("neutral");
+    // Permanent for the session, so never shown as fine.
+    expect(tone("tracking", "failed")).toBe("warning");
   });
 
   it("explains a camera start that failed in Native Core", () => {
@@ -142,6 +184,11 @@ describe("native runtime status", () => {
     expect(
       nativeIssueKey(nativeStatus({ error: "startupExit", route: "dummy" })),
     ).toBe("nativeErrorStartupExit");
+    expect(
+      nativeIssueKey(
+        nativeStatus({ error: "startupExit", route: "cameraUpperBody" }),
+      ),
+    ).toBe("nativeErrorUpperBodyStartupExit");
     // The dummy route has no such requirements, so its texts name none.
     expect(en.nativeErrorStartupExit).not.toMatch(/camera|MediaPipe|OpenCV/);
   });

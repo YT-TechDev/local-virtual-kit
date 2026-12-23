@@ -91,6 +91,7 @@ export const ja: Record<TranslationKey, string> = {
   sourceSimulation: "シミュレーション",
   sourceNativeDummy: "Native Core（ダミー）",
   sourceNativeCamera: "Native Core（カメラ・実験的）",
+  sourceNativeCameraUpperBody: "Native Core（カメラ + 上半身・実験的）",
   sourceNativeUnknown: "Native Core（確認中…）",
   sourceSimulationDesc:
     "アプリ内で生成する合成モーション。カメラもプロセスも使いません。",
@@ -98,11 +99,15 @@ export const ja: Record<TranslationKey, string> = {
     "ローカルの Native Core を内蔵ダミーカメラで実行します。実際のカメラトラッキングではありません。",
   sourceNativeCameraDesc:
     "既定の Web カメラとローカルの MediaPipe 環境で顔をトラッキングします。カメラは開始を押したときだけ開きます。",
+  sourceNativeCameraUpperBodyDesc:
+    "顔に加えて肩と腕もトラッキングします。Pose モデルと対応する Windows 11 が必要です。カメラは開始を押したときだけ開きます。",
   sourceLocked:
     "実行ソースを変更するには、実行中のセッションを停止してください。",
   sourceDesktopOnly: "Native Core はデスクトップアプリからのみ起動できます。",
   sourceCameraWindowsOnly:
-    "Native Core（カメラ・実験的）は Windows でのみ利用できます。",
+    "Native Core のカメラソースは Windows でのみ利用できます。",
+  sourceUpperBodyOptIn:
+    "上半身トラッキングは開発用機能です。有効にするには LVK_DEV_UPPER_BODY_TRACKING=1 を設定し、LVK Studio を再起動してください。",
 
   // Native Core session
   nativeStart: "Native Core 開始",
@@ -120,6 +125,8 @@ export const ja: Record<TranslationKey, string> = {
     "Native Core ダミーパイプライン — Native Core が生成する合成テストデータです。カメラは開かず、トラッキングも行いません。",
   nativeCameraNotice:
     "実験的な顔トラッキングです。セッション中は Native Core が Web カメラを読み取り、MediaPipe がこの PC 上で顔をトラッキングします。LVK はカメラ画像を保存も送信もしません。",
+  nativeUpperBodyNotice:
+    "実験的な顔・上半身トラッキングです。セッション中は Native Core が Web カメラを読み取り、MediaPipe がこの PC 上で顔・肩・腕をトラッキングします。LVK はカメラ画像を保存も送信もしません。",
   nativeUnknownNotice:
     "Native Core セッションが実行中かどうかを確認しています。確認できるまではカメラを使用中の可能性があります。停止で終了できます。",
   nativeInput: "Native Core ダミーカメラ",
@@ -149,14 +156,18 @@ export const ja: Record<TranslationKey, string> = {
   containmentWindowsJobObject: "Windows ジョブオブジェクト（アプリと共に終了）",
   containmentChildProcess: "子プロセス",
   nativeFaceOnly: "顔（Native Core v1）",
+  nativeFaceAndUpperBody: "顔 + 上半身（Native Core v2）",
   nativeSignals: "Native Core 信号",
   nativeUpperBodyUnavailable: "利用不可（顔データのみ）",
+  upperBodyTracking: "上半身トラッキング",
   upperBodyTracked: "上半身を検出中",
   upperBodyPartial: "一部を検出中",
   upperBodyNotDetected: "上半身を検出していません",
   upperBodyNoData: "現在のデータなし",
   upperBodyNotRunning: "トラッキング停止中",
   upperBodyFailed: "トラッキング失敗（セッションを再開始してください）",
+  modeSimulationOnly:
+    "このモードはシミュレーションにのみ適用されます。Native Core では、トラッキングの対象は実行ソースで決まります。",
   amplitudeSimulationOnly: "動きの振幅はシミュレーションにのみ適用されます。",
 
   // Native Core errors (by machine-readable code)
@@ -176,10 +187,22 @@ export const ja: Record<TranslationKey, string> = {
     "このリポジトリの MediaPipe ヘルパースクリプトが見つからないか、そのパスを使用できません。何も起動していません。",
   nativeErrorMediapipeUnverified:
     "設定された Python が、LVK で検証済みの MediaPipe（0.10.33）を含む Python 3.11 の仮想環境ではないか、PYTHONPATH または PYTHONHOME が設定されています。LVK Studio の README に従って環境を準備してください。何も起動していません。",
+  nativeErrorUpperBodyNotEnabled:
+    "上半身トラッキングが有効になっていません。LVK_DEV_UPPER_BODY_TRACKING=1 を設定し、LVK Studio を再起動してください。何も起動していません。",
+  nativeErrorPoseModelNotConfigured:
+    "Pose モデルが設定されていません。LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH にローカルの Pose Landmarker モデルファイルを設定し、LVK Studio を再起動してください。何も起動していません。",
+  nativeErrorPoseModelInvalid:
+    "LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH が、ローカルドライブ上の使用可能なファイルを指していません。何も起動していません。",
+  nativeErrorPoseHelperUnavailable:
+    "このリポジトリの MediaPipe Pose ヘルパースクリプトが見つからないか、そのパスを使用できません。何も起動していません。",
+  nativeErrorChecksumLibraryUnavailable:
+    "Native Core のプログラムと同じ場所に lvk-fnv1a32.dll が見つかりません。Native Core をビルドし直してください。何も起動していません。",
+  nativeErrorUpperBodyStartupExit:
+    "Native Core が有効な MotionFrame を送信する前に終了しました。上半身トラッキングには、x64 版 Windows 11 ワークステーション（ビルド 26200 以降）、OpenCV 対応でビルドした Native Core、指定の Python パッケージすべて、有効な顔モデルと Pose モデル、他のアプリが使用していないカメラが必要です。",
   nativeErrorCameraStartupExit:
     "Native Core が有効な MotionFrame を送信する前に終了しました。OpenCV 対応でビルドされているか、指定の Python パッケージがすべてインストールされているか、モデルファイルが有効か、他のアプリがカメラを使用していないかを確認してください。",
   nativeErrorContainmentFailed:
-    "プロセスの封じ込めを設定できなかったため、Native Core を起動しませんでした。",
+    "プロセスの封じ込めを設定できなかったため、Native Core を実行しませんでした。",
   nativeErrorSpawnFailed: "OS が Native Core を起動できませんでした。",
   nativeErrorStartupExit:
     "Native Core が有効な MotionFrame を送信する前に終了しました。",
@@ -245,14 +268,14 @@ export const ja: Record<TranslationKey, string> = {
 
   // Not implemented categories
   notImplementedDesc:
-    "カメラの選択とキャリブレーションは未実装です。Native Core（カメラ・実験的）は既定の Web カメラを固定設定で使用します。",
+    "カメラの選択とキャリブレーションは未実装です。Native Core のカメラソースは既定の Web カメラを固定設定で使用します。",
   device: "物理デバイス",
   deviceDefault: "既定の Web カメラ（カメラセッション中のみ）",
   notConnected: "未接続",
 
   // Diagnostics
   diagnosticDesc:
-    "Native Core は、そのいずれかのソースを選んで開始したときだけ起動し、停止するか LVK Studio を閉じると終了します。カメラを開くのはカメラのソースだけです。この画面の情報は現在のセッションとローカル設定のみを示します。",
+    "Native Core は、そのいずれかのソースを選んで開始したときだけ起動し、停止するか LVK Studio を閉じると終了します。カメラを開くのはカメラソースだけです。この画面の情報は現在のセッションとローカル設定のみを示します。",
   settingsStorage: "設定の保存先",
   storageTauri: "ローカルファイル（デスクトップアプリ）",
   storageBrowser: "メモリのみ（ブラウザプレビュー）",
@@ -264,7 +287,7 @@ export const ja: Record<TranslationKey, string> = {
   runtimeBrowser: "ブラウザプレビュー",
   privacy: "プライバシー",
   privacyDesc:
-    "LVK が Web カメラを開くのは「Native Core（カメラ・実験的）」のセッション中だけです。顔トラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。MediaPipe は Google の別パッケージで、利用統計の送信機能を含むバージョンがあります。そのため LVK は、通信コードが見つからなかった検証済みの 1 つのバージョンだけを起動し、それ以外は拒否します。LVK は通信の監視は行いません。",
+    "LVK が Web カメラを開くのは、Native Core のカメラソースのセッション中だけです。顔と上半身のトラッキングはこの PC 上で行い、LVK はカメラ画像を保存もアップロードもせず、テレメトリーや外部 API 呼び出しもありません。MediaPipe は Google の別パッケージで、利用統計の送信機能を含むバージョンがあります。そのため LVK は、通信コードが見つからなかった検証済みの 1 つのバージョンだけを起動し、それ以外は拒否します。LVK は通信の監視は行いません。",
 
   // Persistence status
   saved: "この端末に保存済み",

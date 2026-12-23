@@ -96,6 +96,7 @@ describe("native pose mapping", () => {
       phase: "running" as const,
       route: "camera" as const,
       cameraSupported: true,
+      upperBodyEnabled: false,
       sessionId: 1,
       containment: "windowsJobObject" as const,
       frame,

@@ -44,13 +44,6 @@ const DIRECTION_NORM_TOLERANCE: f64 = 1e-3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionFrameVersion {
     V1,
-    /// Consumer support only. No production route selects it, which this
-    /// expectation makes the compiler check: constructing it outside tests
-    /// is reported as an unfulfilled lint expectation.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no production route emits MotionFrame v2")
-    )]
     V2,
 }
 

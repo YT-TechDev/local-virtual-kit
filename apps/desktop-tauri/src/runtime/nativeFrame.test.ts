@@ -54,6 +54,7 @@ const SNAPSHOT = {
   phase: "running",
   route: "camera",
   cameraSupported: true,
+  upperBodyEnabled: false,
   sessionId: 2,
   containment: "windowsJobObject",
   frame: NATIVE_FRAME,
@@ -84,6 +85,8 @@ const NATIVE_FRAME_V2 = {
 
 const SNAPSHOT_V2 = {
   ...SNAPSHOT,
+  route: "cameraUpperBody",
+  upperBodyEnabled: true,
   frame: NATIVE_FRAME_V2,
   effectiveUpperBody: { region: PARTIAL, remainingMs: 370 },
 } as const;
@@ -202,6 +205,40 @@ describe("runtime snapshot validation", () => {
       error: "modelNotConfigured",
     };
     expect(parseNativeRuntimeSnapshot(refused)).toEqual(refused);
+    for (const error of [
+      "upperBodyNotEnabled",
+      "poseModelNotConfigured",
+      "poseModelInvalid",
+      "poseHelperUnavailable",
+      "checksumLibraryUnavailable",
+    ]) {
+      const body = { ...refused, route: "cameraUpperBody", error };
+      expect(parseNativeRuntimeSnapshot(body)).toEqual(body);
+    }
+  });
+
+  it("ties the frame version to the route of the session", () => {
+    for (const route of ["dummy", "camera"]) {
+      const snapshot = { ...SNAPSHOT, route };
+      expect(parseNativeRuntimeSnapshot(snapshot)).toEqual(snapshot);
+      expect(parseNativeRuntimeSnapshot({ ...SNAPSHOT_V2, route })).toBeNull();
+      // Nor an upper body without a frame.
+      expect(
+        parseNativeRuntimeSnapshot({ ...SNAPSHOT_V2, route, frame: null }),
+      ).toBeNull();
+    }
+    expect(
+      parseNativeRuntimeSnapshot({ ...SNAPSHOT, route: "cameraUpperBody" }),
+    ).toBeNull();
+    // Before its first frame the upper-body session has neither.
+    const starting = {
+      ...SNAPSHOT_V2,
+      phase: "starting",
+      frame: null,
+      frameAgeMs: null,
+      effectiveUpperBody: null,
+    };
+    expect(parseNativeRuntimeSnapshot(starting)).toEqual(starting);
   });
 
   it("serves only the canonical frame projection", () => {
@@ -218,6 +255,8 @@ describe("runtime snapshot validation", () => {
     ["session without a route", { route: null }],
     ["missing route", { route: undefined }],
     ["string camera support", { cameraSupported: "true" }],
+    ["missing upper-body flag", { upperBodyEnabled: undefined }],
+    ["string upper-body flag", { upperBodyEnabled: "1" }],
     ["unknown error code", { error: "crashed" }],
     ["unknown containment", { containment: "none" }],
     ["negative counter", { framesAccepted: -1 }],
@@ -293,11 +332,16 @@ describe("native runtime client", () => {
     const client = createNativeRuntimeClient(invoke);
     await client.start("dummy");
     await client.start("camera");
+    await client.start("cameraUpperBody");
     await client.snapshot();
     await client.stop();
     expect(calls).toEqual([
       { command: NATIVE_RUNTIME_COMMANDS.start, args: { route: "dummy" } },
       { command: NATIVE_RUNTIME_COMMANDS.start, args: { route: "camera" } },
+      {
+        command: NATIVE_RUNTIME_COMMANDS.start,
+        args: { route: "cameraUpperBody" },
+      },
       { command: NATIVE_RUNTIME_COMMANDS.snapshot, args: undefined },
       { command: NATIVE_RUNTIME_COMMANDS.stop, args: undefined },
     ]);

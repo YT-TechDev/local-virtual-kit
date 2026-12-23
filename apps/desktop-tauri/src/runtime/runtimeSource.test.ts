@@ -3,7 +3,12 @@ import {
   INITIAL_SIMULATION,
   simulationReducer,
 } from "../simulation/simulation";
-import { createNativeSession, type NativeSessionStatus } from "./nativeSession";
+import { NATIVE_ROUTES } from "./nativeRuntime";
+import {
+  canStartNative,
+  createNativeSession,
+  type NativeSessionStatus,
+} from "./nativeSession";
 import {
   DEFAULT_RUNTIME_SOURCE,
   RUNTIME_SOURCES,
@@ -11,7 +16,9 @@ import {
   canStartSimulation,
   effectiveRuntimeSource,
   isSessionActive,
+  isSourceAvailable,
   nativeStatusForSource,
+  routeSource,
   selectRuntimeSource,
   sourceRoute,
   sourceSignals,
@@ -81,6 +88,7 @@ describe("runtime source", () => {
     for (const [route, expected] of [
       ["dummy", "nativeDummy"],
       ["camera", "nativeCamera"],
+      ["cameraUpperBody", "nativeCameraUpperBody"],
     ] as const) {
       for (const patch of [
         { uncertain: true, requestedRoute: route },
@@ -149,6 +157,10 @@ describe("runtime source", () => {
     expect(sourceRoute("simulation")).toBeNull();
     expect(sourceRoute("nativeDummy")).toBe("dummy");
     expect(sourceRoute("nativeCamera")).toBe("camera");
+    expect(sourceRoute("nativeCameraUpperBody")).toBe("cameraUpperBody");
+    for (const route of NATIVE_ROUTES) {
+      expect(sourceRoute(routeSource(route))).toBe(route);
+    }
   });
 
   it("selects the camera only where the backend supports it", () => {
@@ -180,6 +192,40 @@ describe("runtime source", () => {
     ).toBe("simulation");
   });
 
+  it("offers the upper body only after the development opt-in", () => {
+    const supported = { cameraSupported: true, upperBodyEnabled: true };
+    const cases: [Partial<NativeSessionStatus>, boolean][] = [
+      [supported, true],
+      [{ ...supported, upperBodyEnabled: false }, false],
+      [{ ...supported, upperBodyEnabled: null }, false],
+      [{ ...supported, cameraSupported: false }, false],
+      [{ ...supported, available: false }, false],
+    ];
+    for (const [patch, offered] of cases) {
+      const status = native(patch);
+      expect(isSourceAvailable("nativeCameraUpperBody", status)).toBe(offered);
+      expect(canStartNative(status, "cameraUpperBody")).toBe(offered);
+      // It is selected only when asked for, and nothing takes its place.
+      expect(
+        selectRuntimeSource(
+          "nativeDummy",
+          "nativeCameraUpperBody",
+          INITIAL_SIMULATION,
+          status,
+        ),
+      ).toBe(offered ? "nativeCameraUpperBody" : "nativeDummy");
+      expect(effectiveRuntimeSource(DEFAULT_RUNTIME_SOURCE, status)).toBe(
+        "simulation",
+      );
+    }
+    // The opt-in changes nothing for the other sources.
+    for (const upperBodyEnabled of [true, false]) {
+      const status = native({ cameraSupported: true, upperBodyEnabled });
+      expect(isSourceAvailable("nativeCamera", status)).toBe(true);
+      expect(isSourceAvailable("nativeDummy", status)).toBe(true);
+    }
+  });
+
   it("shows a source only the outcome of its own session", () => {
     const failed = native({
       phase: "error",
@@ -196,6 +242,22 @@ describe("runtime source", () => {
       exitCode: null,
       sessionId: null,
     });
+    // A refused upper-body start stays with its source: no other one takes
+    // over, and none of them shows it as its own.
+    const refused = native({
+      phase: "error",
+      route: "cameraUpperBody",
+      error: "poseModelInvalid",
+    });
+    expect(effectiveRuntimeSource("nativeCameraUpperBody", refused)).toBe(
+      "nativeCameraUpperBody",
+    );
+    expect(nativeStatusForSource("nativeCameraUpperBody", refused)).toBe(
+      refused,
+    );
+    for (const other of ["nativeDummy", "nativeCamera"] as const) {
+      expect(nativeStatusForSource(other, refused).error).toBeNull();
+    }
     // Whatever may still run is never hidden.
     const unresolved = { ...failed, cleanupPending: true };
     expect(nativeStatusForSource("nativeDummy", unresolved)).toBe(unresolved);
@@ -273,17 +335,18 @@ describe("runtime source", () => {
       upperBody: NativeSessionStatus["upperBody"],
       tracking: NativeSessionStatus["tracking"],
     ) =>
+      // Decided by the session, not by the tracking mode of the simulation.
       sourceSignals(
-        "nativeCamera",
+        "nativeCameraUpperBody",
         INITIAL_SIMULATION,
         native({
           phase: "running",
-          route: "camera",
+          route: "cameraUpperBody",
           receiving: true,
           tracking,
           upperBody,
         }),
-        "faceUpperBody",
+        "face",
       );
     for (const state of ["observed", "partial"] as const) {
       expect(arms(state, "lost")).toEqual({

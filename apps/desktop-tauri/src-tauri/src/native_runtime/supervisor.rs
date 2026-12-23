@@ -9,6 +9,10 @@
 //!   tracker never blocks on a full pipe.
 //! - Process startup (`starting`) is distinct from MotionFrame reception
 //!   (`running`, after the first accepted frame).
+//! - The tracker of an admitted route (`StartProtocol::Admitted`) is created
+//!   suspended. It runs only after the session is committed as the live one
+//!   and all three observers are active, and only if no shutdown has begun.
+//!   A refusal at any point ends it like every other session.
 //! - A session ends only with confirmation (`TrackerProcess::confirm_released`).
 //!   An unconfirmed end is retained and blocks every restart until it is
 //!   confirmed later.
@@ -22,19 +26,20 @@
 //!   (v2 only) and bounded counters are kept. Raw stdout, stderr, paths and
 //!   helper diagnostics never leave this module.
 
+use super::camera::upper_body_opt_in;
 use super::executable::resolve_for_current_exe;
 use super::frame::{parse_native_line, MotionFrameVersion, NativeMotionFrame, RejectReason};
 use super::framer::LineFramer;
 use super::mediapipe_package::has_verified_mediapipe;
 use super::process::TrackerProcess;
 use super::process::{
-    os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher,
+    os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
 };
-use super::route::{NativeRoute, CAMERA_ROUTE_SUPPORTED};
+use super::route::{NativeRoute, RouteSupport, StartProtocol, CAMERA_ROUTE_SUPPORTED};
 use super::upper_body::{EffectiveUpperBody, UpperBodyFreshness};
 use serde::Serialize;
 use std::io::{ErrorKind, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -46,6 +51,8 @@ const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const READ_CHUNK_BYTES: usize = 4096;
 const CONFIRM_POLL: Duration = Duration::from_millis(10);
 const EXIT_WATCH_SLICE: Duration = Duration::from_millis(500);
+/// The stdout reader, the stderr drain and the exit watcher.
+const OBSERVERS_PER_SESSION: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
@@ -87,8 +94,10 @@ pub enum Phase {
 pub enum RuntimeErrorCode {
     /// No repository-owned Native Core build was found.
     ExecutableNotFound,
-    /// The camera route is not available on this platform.
+    /// The camera routes are not available on this platform.
     CameraUnsupported,
+    /// LVK Studio was started without the upper-body opt-in.
+    UpperBodyNotEnabled,
     /// `LVK_MEDIAPIPE_SMOKE_PYTHON` is not set.
     PythonNotConfigured,
     /// It is set, but does not name a usable local program file.
@@ -101,7 +110,16 @@ pub enum RuntimeErrorCode {
     HelperUnavailable,
     /// Python would not load exactly the MediaPipe build that LVK verified.
     MediapipeUnverified,
-    /// Containment could not be established; the tracker never ran.
+    /// `LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH` is not set.
+    PoseModelNotConfigured,
+    /// It is set, but does not name a usable local file.
+    PoseModelInvalid,
+    /// The repository-owned Pose helper script is missing or unusable.
+    PoseHelperUnavailable,
+    /// The checksum library is not next to the Native Core executable.
+    ChecksumLibraryUnavailable,
+    /// Containment, or the admission of a prepared tracker, could not be
+    /// established. No tracker was left running unless `cleanup_pending`.
     ContainmentFailed,
     /// The operating system refused to start the tracker.
     SpawnFailed,
@@ -123,9 +141,13 @@ pub struct NativeRuntimeSnapshot {
     /// The route of the latest admitted start attempt. While a session is
     /// live, or its end is unconfirmed, this is that session's route.
     pub route: Option<NativeRoute>,
-    /// Whether this build can start the camera route at all. It says nothing
+    /// Whether this build can start the camera routes at all. It says nothing
     /// about a camera, Python or MediaPipe.
     pub camera_supported: bool,
+    /// Whether the upper-body route can be started: the camera routes are
+    /// supported and LVK Studio was started with the explicit opt-in. It says
+    /// nothing about its files or about Native Core's own requirements.
+    pub upper_body_enabled: bool,
     /// The current, or most recent, session.
     pub session_id: Option<u64>,
     pub containment: Containment,
@@ -135,7 +157,7 @@ pub struct NativeRuntimeSnapshot {
     pub frame_age_ms: Option<u64>,
     /// What may be shown of the live session's upper body, decided from every
     /// accepted frame and not only from `frame`. `None` without a v2 frame,
-    /// so for every route that can be started.
+    /// so always for the Face-only routes.
     pub effective_upper_body: Option<EffectiveUpperBody>,
     pub frames_accepted: u64,
     pub frames_rejected: u64,
@@ -254,6 +276,19 @@ impl Inner {
         Some((session.id, session.process))
     }
 
+    /// Retires the live session because it is asked to end, not as a failure.
+    fn begin_stop(&mut self) -> Option<Retained> {
+        let retired = self.retire_live()?;
+        self.phase = Phase::Stopping;
+        Some(retired)
+    }
+
+    fn stopped(&mut self) {
+        self.phase = Phase::Stopped;
+        self.error = None;
+        self.exit_code = None;
+    }
+
     fn is_live(&self, id: u64) -> bool {
         self.live.as_ref().is_some_and(|live| live.id == id)
     }
@@ -294,7 +329,7 @@ impl Inner {
         &mut self,
         now: Instant,
         containment: Containment,
-        camera_supported: bool,
+        support: RouteSupport,
         own: usize,
     ) -> NativeRuntimeSnapshot {
         let latest = self.latest.filter(|_| self.live.is_some());
@@ -309,7 +344,8 @@ impl Inner {
         NativeRuntimeSnapshot {
             phase: self.phase,
             route: self.route,
-            camera_supported,
+            camera_supported: support.camera,
+            upper_body_enabled: support.upper_body(),
             session_id: self.shown_session_id,
             containment,
             frame,
@@ -336,10 +372,8 @@ impl Inner {
 
 struct Shared {
     launcher: Arc<dyn Launcher>,
-    camera_supported: bool,
+    support: RouteSupport,
     plan_source: PlanSource,
-    /// [`NativeRoute::motion_frame_version`], except in tests.
-    frame_version: fn(NativeRoute) -> MotionFrameVersion,
     clock: Clock,
     timeouts: Timeouts,
     operations: Mutex<()>,
@@ -357,6 +391,32 @@ impl Drop for PendingOperation {
     fn drop(&mut self) {
         let mut state = lock(&self.shared.state);
         state.pending_operations = state.pending_operations.saturating_sub(1);
+    }
+}
+
+/// The observers of one session that are still observing.
+#[derive(Clone, Default)]
+struct Observers(Arc<AtomicUsize>);
+
+/// Held by one observer for as long as it observes.
+struct Observing(Arc<AtomicUsize>);
+
+impl Observers {
+    /// Called before the observer's thread is started. If the thread cannot
+    /// be started, its closure, and this with it, is dropped.
+    fn begin(&self) -> Observing {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Observing(self.0.clone())
+    }
+
+    fn all_active(&self) -> bool {
+        self.0.load(Ordering::Acquire) == OBSERVERS_PER_SESSION
+    }
+}
+
+impl Drop for Observing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -382,7 +442,7 @@ impl Shared {
         // Read under the lock: never earlier than the receipt of a frame that
         // this snapshot includes.
         let now = (self.clock)();
-        state.snapshot(now, containment, self.camera_supported, own)
+        state.snapshot(now, containment, self.support, own)
     }
 
     fn snapshot(&self) -> NativeRuntimeSnapshot {
@@ -397,10 +457,20 @@ impl Shared {
 
     /// The launch plan of a route, or the reason it cannot start here.
     fn plan(&self, route: NativeRoute) -> Result<LaunchPlan, RuntimeErrorCode> {
-        if route == NativeRoute::Camera && !self.camera_supported {
-            return Err(RuntimeErrorCode::CameraUnsupported);
+        let missing = match route {
+            NativeRoute::Dummy => None,
+            NativeRoute::Camera | NativeRoute::CameraUpperBody if !self.support.camera => {
+                Some(RuntimeErrorCode::CameraUnsupported)
+            }
+            NativeRoute::CameraUpperBody if !self.support.upper_body() => {
+                Some(RuntimeErrorCode::UpperBodyNotEnabled)
+            }
+            NativeRoute::Camera | NativeRoute::CameraUpperBody => None,
+        };
+        match missing {
+            Some(error) => Err(error),
+            None => (self.plan_source)(route),
         }
-        (self.plan_source)(route)
     }
 
     /// Terminates a retired process and confirms its end (bounded).
@@ -434,6 +504,41 @@ impl Shared {
             on_released(&mut state);
         } else {
             state.unresolved = Some((id, process));
+        }
+    }
+
+    /// Ends a session retired by [`Inner::begin_stop`].
+    fn stop_retired(&self, retired: Retained) {
+        self.finish_retired(retired, Inner::stopped);
+        let mut state = lock(&self.state);
+        if state.phase == Phase::Stopping {
+            state.fail(RuntimeErrorCode::TerminationUnconfirmed);
+        }
+    }
+
+    /// A launch that did not become a session.
+    fn launch_refused(&self, id: u64, error: LaunchError) {
+        let mut state = lock(&self.state);
+        match error {
+            LaunchError::Containment { retained, .. } => {
+                state.fail(RuntimeErrorCode::ContainmentFailed);
+                if let Some(process) = retained {
+                    state.unresolved = Some((id, process));
+                }
+            }
+            LaunchError::Spawn(_) => state.fail(RuntimeErrorCode::SpawnFailed),
+        }
+    }
+
+    /// Ends the live session because it failed to start.
+    fn abort_start(&self, error: RuntimeErrorCode) {
+        let retained = {
+            let mut state = lock(&self.state);
+            state.fail(error);
+            state.retire_live()
+        };
+        if let Some(retained) = retained {
+            self.finish_retired(retained, |_| {});
         }
     }
 }
@@ -502,7 +607,12 @@ fn drain(mut stream: Box<dyn Read + Send>) {
     }
 }
 
-fn watch_exit(shared: Weak<Shared>, id: u64, process: Arc<dyn TrackerProcess>) {
+fn watch_exit(
+    shared: Weak<Shared>,
+    id: u64,
+    process: Arc<dyn TrackerProcess>,
+    observing: Observing,
+) {
     let exit = loop {
         if let Some(exit) = process.wait_exit(EXIT_WATCH_SLICE) {
             break exit;
@@ -511,6 +621,7 @@ fn watch_exit(shared: Weak<Shared>, id: u64, process: Arc<dyn TrackerProcess>) {
             return;
         }
     };
+    drop(observing);
     let Some(shared) = shared.upgrade() else {
         return;
     };
@@ -558,7 +669,7 @@ pub struct NativeRuntime {
 impl NativeRuntime {
     pub fn new(
         launcher: Arc<dyn Launcher>,
-        camera_supported: bool,
+        support: RouteSupport,
         plan_source: PlanSource,
         clock: Clock,
         timeouts: Timeouts,
@@ -566,9 +677,8 @@ impl NativeRuntime {
         Self {
             shared: Arc::new(Shared {
                 launcher,
-                camera_supported,
+                support,
                 plan_source,
-                frame_version: NativeRoute::motion_frame_version,
                 clock,
                 timeouts,
                 operations: Mutex::new(()),
@@ -578,11 +688,15 @@ impl NativeRuntime {
     }
 
     /// The native routes of the repository's development build. This process'
-    /// environment is read again at every camera start.
+    /// environment is read again at every camera start; only the upper-body
+    /// opt-in is decided once, here.
     pub fn production() -> Self {
         Self::new(
             os_launcher(),
-            CAMERA_ROUTE_SUPPORTED,
+            RouteSupport {
+                camera: CAMERA_ROUTE_SUPPORTED,
+                upper_body_opt_in: upper_body_opt_in(&|name| std::env::var_os(name)),
+            },
             Box::new(|route| {
                 let tracker =
                     resolve_for_current_exe().ok_or(RuntimeErrorCode::ExecutableNotFound)?;
@@ -596,15 +710,6 @@ impl NativeRuntime {
             Arc::new(Instant::now),
             Timeouts::default(),
         )
-    }
-
-    /// Makes the sessions of a test expect a v2 producer. This is the only
-    /// way to v2, and it does not exist outside tests.
-    #[cfg(test)]
-    fn expecting_v2(mut self) -> Self {
-        let shared = Arc::get_mut(&mut self.shared).expect("not started yet");
-        shared.frame_version = |_| MotionFrameVersion::V2;
-        self
     }
 
     pub fn snapshot(&self) -> NativeRuntimeSnapshot {
@@ -654,7 +759,8 @@ impl NativeRuntime {
     /// raises its fence first and then waits for that lock, so a start that
     /// is queued behind it, or arrives later, is refused before it can
     /// launch; a start that was already admitted finishes first and its
-    /// process is then ended by the shutdown.
+    /// process is then ended by the shutdown. A prepared tracker is looked at
+    /// once more: see [`Self::admit`].
     pub fn start_registered(
         &self,
         pending: &PendingOperation,
@@ -709,23 +815,64 @@ impl NativeRuntime {
             id
         };
 
-        match shared.launcher.launch(&plan) {
-            Err(LaunchError::Containment { retained, .. }) => {
-                let mut state = lock(&shared.state);
-                state.fail(RuntimeErrorCode::ContainmentFailed);
-                if let Some(process) = retained {
-                    state.unresolved = Some((id, process));
+        match route.start_protocol() {
+            StartProtocol::Direct => match shared.launcher.launch(&plan) {
+                Ok(launched) => {
+                    self.observe(id, route, launched);
                 }
-            }
-            Err(LaunchError::Spawn(_)) => lock(&shared.state).fail(RuntimeErrorCode::SpawnFailed),
-            Ok(launched) => self.observe(id, (shared.frame_version)(route), launched),
+                Err(error) => shared.launch_refused(id, error),
+            },
+            StartProtocol::Admitted => match shared.launcher.prepare(&plan) {
+                Ok(prepared) => self.admit(id, route, prepared),
+                Err(error) => shared.launch_refused(id, error),
+            },
         }
         shared.operation_result()
     }
 
-    /// Makes a launched tracker the live session and starts its observers.
-    fn observe(&self, id: u64, version: MotionFrameVersion, launched: LaunchedTracker) {
+    /// Makes a prepared tracker the live session, starts its observers, and
+    /// only then lets it run. The operation lock is held throughout, so no
+    /// stop or exit cleanup can come between the commitment and the resume.
+    ///
+    /// A shutdown raises its fence without waiting for that lock, so the state
+    /// lock orders the two. The fence is raised under it, and it is held here
+    /// from reading the fence until the tracker is signaled and resumed:
+    ///
+    /// - fence first: the tracker is neither signaled nor resumed, and ended;
+    /// - admission first: it is complete before the fence exists, and the
+    ///   shutdown, waiting for the operation lock, then ends the session.
+    fn admit(&self, id: u64, route: NativeRoute, prepared: PreparedTracker) {
         let shared = &self.shared;
+        let PreparedTracker { tracker, gate } = prepared;
+        let Some(observers) = self.observe(id, route, tracker) else {
+            return;
+        };
+        let verified = gate.verify(&|| lock(&shared.state).is_live(id) && observers.all_active());
+        let mut fenced = None;
+        let admitted = {
+            // Nothing in this block waits, and `gate` takes no lock.
+            let mut state = lock(&shared.state);
+            if state.shutting_down {
+                fenced = state.begin_stop();
+                false
+            } else {
+                verified.is_ok() && gate.admit().is_ok()
+            }
+        };
+        // Ending a tracker waits, so it comes after the state lock.
+        if let Some(retired) = fenced {
+            shared.stop_retired(retired);
+        } else if !admitted {
+            shared.abort_start(RuntimeErrorCode::ContainmentFailed);
+        }
+    }
+
+    /// Makes a launched or prepared tracker the live session and starts its
+    /// observers. `None`: it could not be observed and has been ended.
+    fn observe(&self, id: u64, route: NativeRoute, launched: LaunchedTracker) -> Option<Observers> {
+        let shared = &self.shared;
+        let version = route.motion_frame_version();
+        let observers = Observers::default();
         let retired = Arc::new(AtomicBool::new(false));
         lock(&shared.state).live = Some(Session {
             id,
@@ -741,34 +888,40 @@ impl NativeRuntime {
         let reader = {
             let shared = shared.clone();
             let retired = retired.clone();
+            let observing = observers.begin();
             std::thread::Builder::new()
                 .name("lvk-native-stdout".into())
-                .spawn(move || read_stdout(shared, id, version, retired, stdout))
+                .spawn(move || {
+                    let _observing = observing;
+                    read_stdout(shared, id, version, retired, stdout);
+                })
         };
         let observed = reader.is_ok()
-            && std::thread::Builder::new()
-                .name("lvk-native-stderr".into())
-                .spawn(move || drain(stderr))
-                .is_ok()
+            && {
+                let observing = observers.begin();
+                std::thread::Builder::new()
+                    .name("lvk-native-stderr".into())
+                    .spawn(move || {
+                        let _observing = observing;
+                        drain(stderr);
+                    })
+                    .is_ok()
+            }
             && {
                 let shared = Arc::downgrade(shared);
                 let process = process.clone();
+                let observing = observers.begin();
                 std::thread::Builder::new()
                     .name("lvk-native-exit".into())
-                    .spawn(move || watch_exit(shared, id, process))
+                    .spawn(move || watch_exit(shared, id, process, observing))
                     .is_ok()
             };
         if !observed {
             // A tracker that cannot be observed is ended immediately.
-            let retained = {
-                let mut state = lock(&shared.state);
-                state.fail(RuntimeErrorCode::SpawnFailed);
-                state.retire_live()
-            };
-            if let Some(retained) = retained {
-                shared.finish_retired(retained, |_| {});
-            }
+            shared.abort_start(RuntimeErrorCode::SpawnFailed);
+            return None;
         }
+        Some(observers)
     }
 
     /// Stops the live session (or retries an unconfirmed end) and waits,
@@ -777,30 +930,14 @@ impl NativeRuntime {
         let shared = &self.shared;
         debug_assert!(Arc::ptr_eq(&pending.shared, shared));
         let _operation = lock(&shared.operations);
-        let retired = {
-            let mut state = lock(&shared.state);
-            let retired = state.retire_live();
-            if retired.is_some() {
-                state.phase = Phase::Stopping;
-            }
-            retired
-        };
-        let stopped = |state: &mut Inner| {
-            state.phase = Phase::Stopped;
-            state.error = None;
-            state.exit_code = None;
-        };
+        let retired = lock(&shared.state).begin_stop();
         if let Some(retired) = retired {
-            shared.finish_retired(retired, stopped);
-            let mut state = lock(&shared.state);
-            if state.phase == Phase::Stopping {
-                state.fail(RuntimeErrorCode::TerminationUnconfirmed);
-            }
+            shared.stop_retired(retired);
         } else if lock(&shared.state).unresolved.is_some() {
             let resolved = shared.resolve_unresolved();
             let mut state = lock(&shared.state);
             if resolved {
-                stopped(&mut state);
+                state.stopped();
             } else {
                 state.fail(RuntimeErrorCode::TerminationUnconfirmed);
             }
@@ -829,15 +966,14 @@ impl NativeRuntime {
 mod tests {
     use super::*;
     use crate::native_runtime::camera::test_files::Fixture;
-    use crate::native_runtime::executable::ResolvedTracker;
     use crate::native_runtime::frame::{tests::same_json, UpperBodyRegion};
-    use crate::native_runtime::process::ExitInfo;
+    use crate::native_runtime::process::{ExitInfo, ResumeGate};
     use std::collections::VecDeque;
     use std::io;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::{channel, Receiver, Sender};
-    use std::sync::Condvar;
+    use std::sync::{Barrier, Condvar, TryLockError};
 
     // ---- fakes -------------------------------------------------------------
 
@@ -941,6 +1077,17 @@ mod tests {
         }
     }
 
+    /// The rest of a stream that stays open, and silent, until the process
+    /// exits.
+    struct OpenUntilExit(Arc<FakeProcess>);
+
+    impl Read for OpenUntilExit {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            while self.0.wait_exit(EXIT_WATCH_SLICE).is_none() {}
+            Ok(0)
+        }
+    }
+
     enum Step {
         Spawn,
         /// Blocks inside the launcher until released, then spawns.
@@ -949,14 +1096,88 @@ mod tests {
             retain: bool,
         },
         SpawnFailure,
+        /// Prepares a tracker whose verification waits for a signal and then
+        /// passes.
+        GatedVerification(Receiver<()>),
+        /// Prepares a tracker that the final barrier refuses, before or during
+        /// the final admission.
+        VerificationRefusal,
+        AdmissionRefusal,
+        /// Prepares a tracker that is gone, or whose output ends, before the
+        /// resume.
+        ExitBeforeResume,
+        OutputEndsBeforeResume,
     }
+
+    /// Called by a fake gate at the start of one of its steps.
+    type GateProbe = Box<dyn Fn() + Send>;
 
     #[derive(Default)]
     struct FakeLauncher {
         script: Mutex<VecDeque<Step>>,
         behavior: Mutex<Behavior>,
+        /// Launches and preparations.
         launches: AtomicUsize,
+        prepared: AtomicUsize,
+        /// Final admissions that passed: signaled and resumed.
+        resumed: Arc<AtomicUsize>,
+        verify_probe: Mutex<Option<GateProbe>>,
+        /// Runs with the supervisor's state locked.
+        admit_probe: Mutex<Option<GateProbe>>,
         processes: Mutex<Vec<Arc<FakeProcess>>>,
+    }
+
+    /// Like the real gate it asks for the observers first and ends the
+    /// tracker if it refuses.
+    struct FakeGate {
+        process: Arc<FakeProcess>,
+        step: Step,
+        verify_probe: Option<GateProbe>,
+        admit_probe: Option<GateProbe>,
+        resumed: Arc<AtomicUsize>,
+    }
+
+    impl FakeGate {
+        fn refuse(&self, stage: &'static str) -> Result<(), &'static str> {
+            self.process.terminate();
+            Err(stage)
+        }
+    }
+
+    impl ResumeGate for FakeGate {
+        fn verify(&self, observers_active: &dyn Fn() -> bool) -> Result<(), &'static str> {
+            if let Some(probe) = &self.verify_probe {
+                probe();
+            }
+            match &self.step {
+                Step::GatedVerification(gate) => {
+                    let _ = gate.recv();
+                }
+                // The observer notices the loss on its own thread.
+                Step::ExitBeforeResume | Step::OutputEndsBeforeResume => {
+                    wait_until("lost observer", || !observers_active());
+                }
+                _ => {}
+            }
+            if !observers_active() {
+                return self.refuse("observer-failed");
+            }
+            if matches!(self.step, Step::VerificationRefusal) {
+                return self.refuse("test");
+            }
+            Ok(())
+        }
+
+        fn admit(self: Box<Self>) -> Result<(), &'static str> {
+            if let Some(probe) = &self.admit_probe {
+                probe();
+            }
+            if matches!(self.step, Step::AdmissionRefusal) {
+                return self.refuse("test");
+            }
+            self.resumed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     impl FakeLauncher {
@@ -972,42 +1193,22 @@ mod tests {
             self.launches.load(Ordering::SeqCst)
         }
 
+        fn prepared(&self) -> usize {
+            self.prepared.load(Ordering::SeqCst)
+        }
+
+        fn resumed(&self) -> usize {
+            self.resumed.load(Ordering::SeqCst)
+        }
+
         fn running(&self) -> usize {
             lock(&self.processes).iter().filter(|p| p.running()).count()
         }
-    }
 
-    impl Launcher for FakeLauncher {
-        fn containment(&self) -> Containment {
-            Containment::WindowsJobObject
-        }
-
-        fn launch(&self, _plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
-            self.launches.fetch_add(1, Ordering::SeqCst);
+        /// A launched process, or the outcome of a failure step.
+        fn create(&self, step: Step) -> Result<LaunchedTracker, LaunchError> {
             let behavior = *lock(&self.behavior);
-            let step = lock(&self.script).pop_front().unwrap_or(Step::Spawn);
-            let step = match step {
-                Step::GatedSpawn(gate) => {
-                    let _ = gate.recv();
-                    Step::Spawn
-                }
-                step => step,
-            };
             match step {
-                Step::Spawn => {
-                    let (sender, receiver) = channel();
-                    let process = Arc::new(FakeProcess::new(Some(sender), behavior));
-                    lock(&self.processes).push(process.clone());
-                    Ok(LaunchedTracker {
-                        process,
-                        stdout: Box::new(ChannelReader {
-                            receiver,
-                            pending: Vec::new(),
-                            offset: 0,
-                        }),
-                        stderr: Box::new(io::repeat(b'e').take(100_000)),
-                    })
-                }
                 Step::ContainmentFailure { retain } => Err(LaunchError::Containment {
                     stage: "test",
                     retained: retain.then(|| {
@@ -1021,8 +1222,75 @@ mod tests {
                     }),
                 }),
                 Step::SpawnFailure => Err(LaunchError::Spawn(ErrorKind::NotFound)),
-                Step::GatedSpawn(_) => unreachable!("released above"),
+                step => {
+                    if let Step::GatedSpawn(gate) = step {
+                        let _ = gate.recv();
+                    }
+                    let (sender, receiver) = channel();
+                    let process = Arc::new(FakeProcess::new(Some(sender), behavior));
+                    lock(&self.processes).push(process.clone());
+                    Ok(LaunchedTracker {
+                        process: process.clone(),
+                        stdout: Box::new(ChannelReader {
+                            receiver,
+                            pending: Vec::new(),
+                            offset: 0,
+                        }),
+                        stderr: Box::new(
+                            io::repeat(b'e').take(100_000).chain(OpenUntilExit(process)),
+                        ),
+                    })
+                }
             }
+        }
+
+        fn gated(&self, tracker: LaunchedTracker, step: Step) -> PreparedTracker {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            let process = lock(&self.processes).last().unwrap().clone();
+            match step {
+                Step::ExitBeforeResume => process.exit(Some(5)),
+                Step::OutputEndsBeforeResume => drop(lock(&process.stdout).take()),
+                _ => {}
+            }
+            PreparedTracker {
+                tracker,
+                gate: Box::new(FakeGate {
+                    process,
+                    step,
+                    verify_probe: lock(&self.verify_probe).take(),
+                    admit_probe: lock(&self.admit_probe).take(),
+                    resumed: self.resumed.clone(),
+                }),
+            }
+        }
+
+        fn next_step(&self) -> Step {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            lock(&self.script).pop_front().unwrap_or(Step::Spawn)
+        }
+    }
+
+    impl Launcher for FakeLauncher {
+        fn containment(&self) -> Containment {
+            Containment::WindowsJobObject
+        }
+
+        fn launch(&self, _plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
+            self.create(self.next_step())
+        }
+
+        fn prepare(&self, _plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError> {
+            let step = self.next_step();
+            if matches!(
+                step,
+                Step::ContainmentFailure { .. } | Step::SpawnFailure | Step::GatedSpawn(_)
+            ) {
+                return self
+                    .create(step)
+                    .map(|tracker| self.gated(tracker, Step::Spawn));
+            }
+            self.create(Step::Spawn)
+                .map(|tracker| self.gated(tracker, step))
         }
     }
 
@@ -1051,7 +1319,18 @@ mod tests {
         }
     }
 
-    fn harness_with(camera_supported: bool, plan_source: PlanSource) -> Harness {
+    const EVERY_ROUTE: RouteSupport = RouteSupport {
+        camera: true,
+        upper_body_opt_in: true,
+    };
+
+    const ROUTES: [NativeRoute; 3] = [
+        NativeRoute::Dummy,
+        NativeRoute::Camera,
+        NativeRoute::CameraUpperBody,
+    ];
+
+    fn harness_with(support: RouteSupport, plan_source: PlanSource) -> Harness {
         let launcher = Arc::new(FakeLauncher::default());
         let clock = Arc::new(ManualClock {
             base: Instant::now(),
@@ -1060,7 +1339,7 @@ mod tests {
         let tick = clock.clone();
         let runtime = NativeRuntime::new(
             launcher.clone(),
-            camera_supported,
+            support,
             plan_source,
             Arc::new(move || {
                 tick.base + Duration::from_millis(tick.offset_ms.load(Ordering::SeqCst))
@@ -1078,7 +1357,7 @@ mod tests {
     }
 
     fn harness() -> Harness {
-        harness_with(true, Box::new(|_| Ok(test_plan())))
+        harness_with(EVERY_ROUTE, Box::new(|_| Ok(test_plan())))
     }
 
     fn wait_for(
@@ -1372,11 +1651,16 @@ mod tests {
         inner.pending_operations = 1;
         // One observation of one locked state: a stop in progress is never
         // reported as settled, and its own result does not count itself.
-        assert!(inner.snapshot(now, containment, true, 0).operation_pending);
-        assert!(!inner.snapshot(now, containment, true, 1).operation_pending);
+        let pending = |inner: &mut Inner, own| {
+            inner
+                .snapshot(now, containment, EVERY_ROUTE, own)
+                .operation_pending
+        };
+        assert!(pending(&mut inner, 0));
+        assert!(!pending(&mut inner, 1));
         inner.phase = Phase::Stopped;
         inner.pending_operations = 0;
-        assert!(!inner.snapshot(now, containment, true, 0).operation_pending);
+        assert!(!pending(&mut inner, 0));
     }
 
     #[test]
@@ -1518,7 +1802,7 @@ mod tests {
     #[test]
     fn missing_executable_is_reported_without_launching() {
         let h = harness_with(
-            true,
+            EVERY_ROUTE,
             Box::new(|_| Err(RuntimeErrorCode::ExecutableNotFound)),
         );
         let snapshot = h.runtime.start();
@@ -1800,6 +2084,7 @@ mod tests {
                 "phase": "idle",
                 "route": null,
                 "cameraSupported": true,
+                "upperBodyEnabled": true,
                 "sessionId": null,
                 "containment": "windowsJobObject",
                 "frame": null,
@@ -1830,19 +2115,34 @@ mod tests {
             (RuntimeErrorCode::ModelInvalid, "modelInvalid"),
             (RuntimeErrorCode::HelperUnavailable, "helperUnavailable"),
             (RuntimeErrorCode::MediapipeUnverified, "mediapipeUnverified"),
+            (RuntimeErrorCode::UpperBodyNotEnabled, "upperBodyNotEnabled"),
+            (
+                RuntimeErrorCode::PoseModelNotConfigured,
+                "poseModelNotConfigured",
+            ),
+            (RuntimeErrorCode::PoseModelInvalid, "poseModelInvalid"),
+            (
+                RuntimeErrorCode::PoseHelperUnavailable,
+                "poseHelperUnavailable",
+            ),
+            (
+                RuntimeErrorCode::ChecksumLibraryUnavailable,
+                "checksumLibraryUnavailable",
+            ),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(wire));
         }
     }
 
-    // ---- upper body (v2 producers exist only in these tests) ----------------
+    // ---- upper body --------------------------------------------------------
 
-    fn v2_harness() -> Harness {
+    /// A started session of the upper-body route.
+    fn upper_body_session() -> Harness {
         let h = harness();
-        Harness {
-            runtime: h.runtime.expecting_v2(),
-            ..h
-        }
+        let started = h.runtime.start_route(NativeRoute::CameraUpperBody);
+        assert_eq!(started.phase, Phase::Starting);
+        assert_eq!(started.route, Some(NativeRoute::CameraUpperBody));
+        h
     }
 
     fn v2_frame(timestamp_ms: u64, upper_body: &str) -> String {
@@ -1880,16 +2180,28 @@ mod tests {
     }
 
     #[test]
-    fn startable_routes_reject_v2_frames_and_have_no_body() {
+    fn every_route_accepts_only_its_own_version() {
+        let v2 = |timestamp_ms| v2_frame(timestamp_ms, &partial_body(timestamp_ms, 0));
         for route in [NativeRoute::Dummy, NativeRoute::Camera] {
             let h = harness();
             h.runtime.start_route(route);
-            let snapshot = send(&h, 0, &[frame(1), v2_frame(2, &partial_body(1, 0))]);
+            let snapshot = send(&h, 0, &[frame(1), v2(2)]);
             assert_eq!((snapshot.frames_accepted, snapshot.frames_rejected), (1, 1));
             assert_eq!(snapshot.frame.unwrap().timestamp_ms, 1.0);
             assert_eq!(snapshot.effective_upper_body, None);
             h.runtime.stop();
         }
+        // The version is fixed before the first frame, so a Face-only frame
+        // neither starts nor continues an upper-body session.
+        let h = upper_body_session();
+        let first = send(&h, 0, &[frame(1)]);
+        assert_eq!(first.phase, Phase::Starting);
+        assert_eq!((first.frames_accepted, first.frames_rejected), (0, 1));
+        let snapshot = send(&h, 0, &[v2(2), frame(3)]);
+        assert_eq!((snapshot.frames_accepted, snapshot.frames_rejected), (1, 2));
+        assert_eq!(snapshot.frame.unwrap().timestamp_ms, 2.0);
+        assert_eq!(body_of(&snapshot), state("partial", Some(400)));
+        h.runtime.stop();
     }
 
     /// The steps that `src/avatar/character.test.ts` replays through
@@ -1901,8 +2213,7 @@ mod tests {
             "/../fixtures/motion-frames/native-v2-session.json"
         )))
         .unwrap();
-        let h = v2_harness();
-        h.runtime.start();
+        let h = upper_body_session();
         let steps = fixture["steps"].as_array().unwrap();
         assert!(!steps.is_empty());
         for step in steps {
@@ -1921,8 +2232,7 @@ mod tests {
 
     #[test]
     fn a_body_expires_without_new_input_and_snapshots_do_not_extend_it() {
-        let h = v2_harness();
-        h.runtime.start();
+        let h = upper_body_session();
         let first = send(&h, 0, &[v2_frame(1, &partial_body(1, 100))]);
         assert_eq!(body_of(&first), state("partial", Some(300)));
         for elapsed in 1..=300 {
@@ -1941,8 +2251,7 @@ mod tests {
 
     #[test]
     fn repeats_at_the_frame_rate_do_not_extend_a_body() {
-        let h = v2_harness();
-        h.runtime.start();
+        let h = upper_body_session();
         send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
         for (index, age_ms) in [33, 66, 66, 66].into_iter().enumerate() {
             h.clock.advance(100);
@@ -1960,8 +2269,7 @@ mod tests {
 
     #[test]
     fn a_failure_between_two_snapshots_stays_visible() {
-        let h = v2_harness();
-        h.runtime.start();
+        let h = upper_body_session();
         // Only the last of these frames is ever served.
         let snapshot = send(
             &h,
@@ -1985,8 +2293,7 @@ mod tests {
 
     #[test]
     fn an_anomaly_between_two_snapshots_is_not_lost() {
-        let h = v2_harness();
-        h.runtime.start();
+        let h = upper_body_session();
         // Id 2 was seen, so the final frame is out of order for the consumer
         // even though no snapshot ever showed id 2.
         let snapshot = send(
@@ -2005,8 +2312,7 @@ mod tests {
 
     #[test]
     fn rejected_frames_change_no_body_state() {
-        let h = v2_harness();
-        h.runtime.start();
+        let h = upper_body_session();
         let accepted = send(&h, 0, &[v2_frame(10, &partial_body(5, 0))]);
         let failed = r#"{"state":"failed"}"#;
         let rejected = send(
@@ -2037,18 +2343,18 @@ mod tests {
 
     #[test]
     fn a_body_never_crosses_into_another_session() {
-        let h = v2_harness();
+        let h = harness();
         *lock(&h.launcher.behavior) = Behavior {
             keep_stdout_after_exit: true,
             ..Behavior::default()
         };
-        h.runtime.start_route(NativeRoute::Dummy);
+        let route = NativeRoute::CameraUpperBody;
+        h.runtime.start_route(route);
         send(&h, 0, &[v2_frame(1, r#"{"state":"failed"}"#)]);
         assert_eq!(h.runtime.stop().effective_upper_body, None);
 
-        // Stop, restart and a change of route: high-water mark and failure
-        // are the session's own.
-        let started = h.runtime.start_route(NativeRoute::Camera);
+        // Stop and restart: high-water mark and failure are the session's own.
+        let started = h.runtime.start_route(route);
         assert_eq!(started.effective_upper_body, None);
         let retired = h.launcher.process(0);
         retired.line(&v2_frame(100, &partial_body(90, 0)));
@@ -2068,6 +2374,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(h.runtime.snapshot().effective_upper_body, None);
 
+        // Neither does it reach a session of a Face-only route.
         let third = h.runtime.start();
         assert_eq!(third.session_id, Some(3));
         assert_eq!(third.effective_upper_body, None);
@@ -2085,12 +2392,9 @@ mod tests {
         env: impl Fn(&str) -> Option<std::ffi::OsString> + Send + Sync + 'static,
         has_verified_mediapipe: fn(&std::path::Path) -> bool,
     ) -> Harness {
-        let tracker = ResolvedTracker {
-            executable: fixture.root.join("lvk-tracker-core"),
-            repo_root: fixture.root.clone(),
-        };
+        let tracker = fixture.tracker();
         harness_with(
-            true,
+            EVERY_ROUTE,
             Box::new(move |route| {
                 LaunchPlan::for_route(route, &tracker, &env, &has_verified_mediapipe)
             }),
@@ -2116,25 +2420,26 @@ mod tests {
         assert_eq!(h.launcher.launches(), 1);
 
         assert_eq!(h.runtime.stop().route, Some(NativeRoute::Camera));
+        let upper_body = NativeRoute::CameraUpperBody;
+        assert_eq!(h.runtime.start_route(upper_body).route, Some(upper_body));
+        assert_eq!(
+            h.runtime.start_route(NativeRoute::Camera).route,
+            Some(upper_body)
+        );
+        assert_eq!(h.runtime.stop().route, Some(upper_body));
         assert_eq!(h.runtime.start().route, Some(NativeRoute::Dummy));
-        h.launcher.process(1).exit(Some(1));
+        h.launcher.process(2).exit(Some(1));
         let ended = wait_for(&h.runtime, "exit", |s| s.phase == Phase::Error);
         assert_eq!(ended.route, Some(NativeRoute::Dummy));
     }
 
     #[test]
-    fn concurrent_starts_of_both_routes_create_one_session_of_one_route() {
+    fn concurrent_starts_of_all_routes_create_one_session_of_one_route() {
         let h = Arc::new(harness());
-        let threads: Vec<_> = (0..8)
+        let threads: Vec<_> = (0..9)
             .map(|i| {
                 let h = h.clone();
-                std::thread::spawn(move || {
-                    h.runtime.start_route(if i % 2 == 0 {
-                        NativeRoute::Camera
-                    } else {
-                        NativeRoute::Dummy
-                    })
-                })
+                std::thread::spawn(move || h.runtime.start_route(ROUTES[i % ROUTES.len()]))
             })
             .collect();
         let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
@@ -2148,29 +2453,31 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolved_camera_session_keeps_its_route_and_blocks_both_routes() {
-        let h = harness();
-        lock(&h.launcher.behavior).ignore_terminate = true;
-        h.runtime.start_route(NativeRoute::Camera);
-        let stopped = h.runtime.stop();
-        assert!(stopped.cleanup_pending);
-        assert_eq!(stopped.route, Some(NativeRoute::Camera));
-        for route in [NativeRoute::Dummy, NativeRoute::Camera] {
-            let refused = h.runtime.start_route(route);
-            assert_eq!(
-                refused.error,
-                Some(RuntimeErrorCode::PreviousSessionUnresolved)
-            );
-            // The camera session may still run: it is not relabelled.
-            assert_eq!(refused.route, Some(NativeRoute::Camera));
-        }
-        assert_eq!(h.launcher.launches(), 1);
+    fn an_unresolved_camera_session_keeps_its_route_and_blocks_every_route() {
+        for camera in [NativeRoute::Camera, NativeRoute::CameraUpperBody] {
+            let h = harness();
+            lock(&h.launcher.behavior).ignore_terminate = true;
+            h.runtime.start_route(camera);
+            let stopped = h.runtime.stop();
+            assert!(stopped.cleanup_pending);
+            assert_eq!(stopped.route, Some(camera));
+            for route in ROUTES {
+                let refused = h.runtime.start_route(route);
+                assert_eq!(
+                    refused.error,
+                    Some(RuntimeErrorCode::PreviousSessionUnresolved)
+                );
+                // The camera session may still run: it is not relabelled.
+                assert_eq!(refused.route, Some(camera));
+            }
+            assert_eq!(h.launcher.launches(), 1);
 
-        lock(&h.launcher.behavior).ignore_terminate = false;
-        h.launcher.process(0).exit(Some(0));
-        wait_for(&h.runtime, "confirmed end", |s| !s.cleanup_pending);
-        assert_eq!(h.runtime.start().route, Some(NativeRoute::Dummy));
-        h.runtime.stop();
+            lock(&h.launcher.behavior).ignore_terminate = false;
+            h.launcher.process(0).exit(Some(0));
+            wait_for(&h.runtime, "confirmed end", |s| !s.cleanup_pending);
+            assert_eq!(h.runtime.start().route, Some(NativeRoute::Dummy));
+            h.runtime.stop();
+        }
     }
 
     #[test]
@@ -2185,23 +2492,124 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_camera_route_is_refused_without_a_fallback() {
-        let h = harness_with(
-            false,
-            Box::new(|route| {
-                assert_eq!(route, NativeRoute::Dummy, "configuration was read");
-                Ok(test_plan())
-            }),
-        );
-        assert!(!h.runtime.snapshot().camera_supported);
-        let refused = h.runtime.start_route(NativeRoute::Camera);
-        assert_eq!(refused.phase, Phase::Error);
-        assert_eq!(refused.error, Some(RuntimeErrorCode::CameraUnsupported));
-        assert_eq!(refused.route, Some(NativeRoute::Camera));
+    fn an_unavailable_route_is_refused_without_a_fallback() {
+        let unsupported = RouteSupport {
+            camera: false,
+            upper_body_opt_in: true,
+        };
+        let not_opted_in = RouteSupport {
+            camera: true,
+            upper_body_opt_in: false,
+        };
+        for (support, route, error) in [
+            (
+                unsupported,
+                NativeRoute::Camera,
+                RuntimeErrorCode::CameraUnsupported,
+            ),
+            (
+                unsupported,
+                NativeRoute::CameraUpperBody,
+                RuntimeErrorCode::CameraUnsupported,
+            ),
+            (
+                not_opted_in,
+                NativeRoute::CameraUpperBody,
+                RuntimeErrorCode::UpperBodyNotEnabled,
+            ),
+        ] {
+            let h = harness_with(
+                support,
+                Box::new(|route| {
+                    assert_eq!(route, NativeRoute::Dummy, "configuration was read");
+                    Ok(test_plan())
+                }),
+            );
+            let idle = h.runtime.snapshot();
+            assert_eq!(idle.camera_supported, support.camera);
+            assert!(!idle.upper_body_enabled);
+            let refused = h.runtime.start_route(route);
+            assert_eq!(refused.phase, Phase::Error);
+            assert_eq!(refused.error, Some(error));
+            assert_eq!(refused.route, Some(route));
+            assert_eq!(h.launcher.launches(), 0);
+            // The dummy route is unaffected, and starts only when asked to.
+            assert_eq!(h.runtime.start().phase, Phase::Starting);
+            h.runtime.stop();
+        }
+    }
+
+    #[test]
+    fn the_opt_in_starts_nothing_by_itself() {
+        let h = harness();
+        let snapshot = h.runtime.snapshot();
+        assert!(snapshot.upper_body_enabled);
+        assert_eq!((snapshot.phase, snapshot.route), (Phase::Idle, None));
         assert_eq!(h.launcher.launches(), 0);
-        // The dummy route is unaffected, and starts only when asked to.
-        assert_eq!(h.runtime.start().phase, Phase::Starting);
+        // Nor does it change what another route starts.
+        assert_eq!(
+            h.runtime.start_route(NativeRoute::Camera).route,
+            Some(NativeRoute::Camera)
+        );
+        assert_eq!(h.launcher.prepared(), 0);
         h.runtime.stop();
+    }
+
+    #[test]
+    fn invalid_pose_configuration_refuses_the_start_without_launching() {
+        use crate::native_runtime::camera::POSE_MODEL_ENV;
+        type Break = fn(&Fixture) -> Option<std::ffi::OsString>;
+        let cases: [(Break, RuntimeErrorCode); 4] = [
+            (|_| None, RuntimeErrorCode::PoseModelNotConfigured),
+            (
+                |f| Some(f.pose_model.with_extension("gone").into()),
+                RuntimeErrorCode::PoseModelInvalid,
+            ),
+            (
+                |f| {
+                    let _ = std::fs::remove_file(f.pose_helper_script());
+                    Some(f.pose_model.clone().into())
+                },
+                RuntimeErrorCode::PoseHelperUnavailable,
+            ),
+            (
+                |f| {
+                    let _ = std::fs::remove_file(f.checksum_library());
+                    Some(f.pose_model.clone().into())
+                },
+                RuntimeErrorCode::ChecksumLibraryUnavailable,
+            ),
+        ];
+        for (index, (pose_model, expected)) in cases.into_iter().enumerate() {
+            let fixture = Arc::new(Fixture::new(&format!("pose start {index}")));
+            let h = {
+                let files = fixture.clone();
+                camera_harness(
+                    &fixture,
+                    move |name| match name {
+                        POSE_MODEL_ENV => pose_model(&files),
+                        name => files.env()(name),
+                    },
+                    Fixture::verified,
+                )
+            };
+            let refused = h.runtime.start_route(NativeRoute::CameraUpperBody);
+            assert_eq!(refused.phase, Phase::Error);
+            assert_eq!(refused.error, Some(expected));
+            assert_eq!(refused.route, Some(NativeRoute::CameraUpperBody));
+            assert_eq!(refused.session_id, None);
+            assert_eq!(h.launcher.launches(), 0, "{expected:?}");
+            let text = format!("{refused:?}{}", serde_json::to_string(&refused).unwrap());
+            for private in ["private files", "repo root", "landmarker", "lvk"] {
+                assert!(!text.contains(private), "{private} in {text}");
+            }
+            // The same configuration still starts the Face-only route.
+            assert_eq!(
+                h.runtime.start_route(NativeRoute::Camera).phase,
+                Phase::Starting
+            );
+            h.runtime.stop();
+        }
     }
 
     #[test]
@@ -2296,29 +2704,371 @@ mod tests {
 
     #[test]
     fn a_failed_camera_start_is_never_replaced_by_another_session() {
-        let h = harness();
-        h.runtime.start_route(NativeRoute::Camera);
-        // Native Core exits when MediaPipe or the camera cannot start.
-        h.launcher.process(0).exit(Some(1));
-        let failed = wait_for(&h.runtime, "startup exit", |s| s.phase == Phase::Error);
-        assert_eq!(failed.error, Some(RuntimeErrorCode::StartupExit));
-        assert_eq!(failed.route, Some(NativeRoute::Camera));
-        assert_eq!(failed.frame, None);
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(h.launcher.launches(), 1);
-        assert_eq!(h.launcher.running(), 0);
+        for route in [NativeRoute::Camera, NativeRoute::CameraUpperBody] {
+            let h = harness();
+            h.runtime.start_route(route);
+            // Native Core exits when it refuses to run, or when MediaPipe or
+            // the camera cannot start.
+            h.launcher.process(0).exit(Some(1));
+            let failed = wait_for(&h.runtime, "startup exit", |s| s.phase == Phase::Error);
+            assert_eq!(failed.error, Some(RuntimeErrorCode::StartupExit));
+            assert_eq!(failed.exit_code, Some(1));
+            assert_eq!(failed.route, Some(route));
+            assert_eq!(failed.frame, None);
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.launcher.running(), 0);
+        }
     }
 
     #[test]
     fn a_camera_cold_start_is_not_reported_as_a_problem_too_early() {
+        for route in [NativeRoute::Camera, NativeRoute::CameraUpperBody] {
+            let h = harness();
+            h.runtime.start_route(route);
+            h.clock
+                .advance(NativeRoute::Dummy.no_frame_warning_after().as_millis() as u64);
+            assert!(!h.runtime.snapshot().no_frame_warning);
+            h.clock.advance(10_000);
+            assert!(h.runtime.snapshot().no_frame_warning);
+            h.runtime.stop();
+        }
+    }
+
+    // ---- admission (prepare, commit, resume) ---------------------------------
+
+    #[test]
+    fn an_admitted_tracker_runs_only_after_its_session_is_committed() {
         let h = harness();
-        h.runtime.start_route(NativeRoute::Camera);
-        h.clock
-            .advance(NativeRoute::Dummy.no_frame_warning_after().as_millis() as u64);
-        assert!(!h.runtime.snapshot().no_frame_warning);
-        h.clock.advance(10_000);
-        assert!(h.runtime.snapshot().no_frame_warning);
-        h.runtime.stop();
+        let (seen, at_resume) = channel();
+        let (runtime, launcher) = (h.runtime.clone(), h.launcher.clone());
+        *lock(&h.launcher.verify_probe) = Some(Box::new(move || {
+            // Reads the committed state without waiting for the start, which
+            // still holds the operation lock.
+            let live = lock(&runtime.shared.state).is_live(1);
+            seen.send((
+                runtime.snapshot(),
+                live,
+                launcher.prepared(),
+                launcher.resumed(),
+            ))
+            .unwrap();
+        }));
+        let started = h.runtime.start_route(NativeRoute::CameraUpperBody);
+        assert_eq!(started.phase, Phase::Starting);
+        assert_eq!(started.error, None);
+        let (snapshot, live, prepared, resumed) = at_resume.try_recv().expect("one resume");
+        assert!(live, "the session is live before the tracker runs");
+        assert_eq!(snapshot.phase, Phase::Starting);
+        assert_eq!(snapshot.route, Some(NativeRoute::CameraUpperBody));
+        assert_eq!(snapshot.session_id, Some(1));
+        assert!(snapshot.operation_pending);
+        // That the observers were active is what the gate itself requires.
+        assert_eq!((prepared, resumed), (1, 0));
+        assert_eq!(h.launcher.resumed(), 1);
+
+        let running = send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+        assert_eq!(running.phase, Phase::Running);
+        assert_eq!(h.runtime.stop().phase, Phase::Stopped);
+        assert_eq!(h.launcher.running(), 0);
+    }
+
+    #[test]
+    fn only_the_upper_body_route_is_prepared() {
+        for (route, prepared) in [
+            (NativeRoute::Dummy, 0),
+            (NativeRoute::Camera, 0),
+            (NativeRoute::CameraUpperBody, 1),
+        ] {
+            let h = harness();
+            h.runtime.start_route(route);
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.launcher.prepared(), prepared, "{route:?}");
+            assert_eq!(h.launcher.resumed(), prepared, "{route:?}");
+            h.runtime.stop();
+        }
+    }
+
+    #[test]
+    fn a_refused_resume_ends_the_tracker_and_starts_nothing_else() {
+        for step in [
+            Step::VerificationRefusal,
+            Step::AdmissionRefusal,
+            Step::ExitBeforeResume,
+            Step::OutputEndsBeforeResume,
+        ] {
+            let h = harness();
+            h.launcher.then(step);
+            let refused = h.runtime.start_route(NativeRoute::CameraUpperBody);
+            assert_eq!(refused.phase, Phase::Error);
+            assert_eq!(refused.error, Some(RuntimeErrorCode::ContainmentFailed));
+            assert_eq!(refused.route, Some(NativeRoute::CameraUpperBody));
+            assert_eq!(refused.exit_code, None);
+            assert!(!refused.cleanup_pending, "the end is confirmed");
+            assert_eq!(h.launcher.resumed(), 0);
+            assert_eq!(h.launcher.running(), 0);
+            // The exit watcher adds nothing to a refusal, and nothing starts
+            // in its place.
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.runtime.snapshot(), refused);
+
+            // The refusal is over: the next start is a new session.
+            let again = h.runtime.start_route(NativeRoute::CameraUpperBody);
+            assert_eq!(again.session_id, Some(2));
+            assert_eq!(again.error, None);
+            assert_eq!(h.runtime.stop().phase, Phase::Stopped);
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_refusal_is_retained_and_blocks_every_route() {
+        for step in [
+            Step::VerificationRefusal,
+            Step::AdmissionRefusal,
+            Step::ContainmentFailure { retain: true },
+        ] {
+            let h = harness();
+            lock(&h.launcher.behavior).ignore_terminate = true;
+            h.launcher.then(step);
+            let refused = h.runtime.start_route(NativeRoute::CameraUpperBody);
+            assert_eq!(refused.error, Some(RuntimeErrorCode::ContainmentFailed));
+            assert!(refused.cleanup_pending);
+            for route in ROUTES {
+                let blocked = h.runtime.start_route(route);
+                assert_eq!(
+                    blocked.error,
+                    Some(RuntimeErrorCode::PreviousSessionUnresolved)
+                );
+                assert_eq!(blocked.route, Some(NativeRoute::CameraUpperBody));
+                assert!(blocked.cleanup_pending);
+            }
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+
+            h.launcher.process(0).exit(Some(1));
+            assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+            assert!(!h.runtime.snapshot().cleanup_pending);
+        }
+    }
+
+    #[test]
+    fn a_failed_preparation_never_becomes_a_direct_launch() {
+        for (step, error) in [
+            (
+                Step::ContainmentFailure { retain: false },
+                RuntimeErrorCode::ContainmentFailed,
+            ),
+            (Step::SpawnFailure, RuntimeErrorCode::SpawnFailed),
+        ] {
+            let h = harness();
+            h.launcher.then(step);
+            let refused = h.runtime.start_route(NativeRoute::CameraUpperBody);
+            assert_eq!(refused.error, Some(error));
+            assert!(!refused.cleanup_pending);
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.launcher.running(), 0);
+        }
+    }
+
+    #[test]
+    fn a_shutdown_during_the_preparation_prevents_the_resume() {
+        let h = Arc::new(harness());
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedSpawn(gate));
+        let start = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start_route(NativeRoute::CameraUpperBody))
+        };
+        wait_until("preparation in progress", || h.launcher.launches() == 1);
+        let shutdown = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.shutdown())
+        };
+        wait_for(&h.runtime, "fence", |s| s.shutting_down);
+        release.send(()).unwrap();
+        let started = start.join().unwrap();
+        assert_eq!(started.phase, Phase::Stopped);
+        assert_eq!(started.error, None);
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        // Prepared, but it never ran.
+        assert_eq!((h.launcher.prepared(), h.launcher.resumed()), (1, 0));
+        assert_eq!(h.launcher.running(), 0);
+        h.runtime.start_route(NativeRoute::CameraUpperBody);
+        assert_eq!(h.launcher.launches(), 1);
+    }
+
+    /// Starts the upper-body route and shuts down twice, and starts another
+    /// route, after the session is committed and before its final admission.
+    /// Returns the result of the start.
+    fn start_overtaken_by_shutdown(h: &Arc<Harness>) -> NativeRuntimeSnapshot {
+        let (release, gate) = channel();
+        h.launcher.then(Step::GatedVerification(gate));
+        let start = {
+            let h = h.clone();
+            std::thread::spawn(move || h.runtime.start_route(NativeRoute::CameraUpperBody))
+        };
+        wait_until("commitment", || lock(&h.runtime.shared.state).is_live(1));
+        let others: Vec<_> = [true, true, false]
+            .map(|shutdown| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    if shutdown {
+                        h.runtime.shutdown();
+                    } else {
+                        h.runtime.start();
+                    }
+                })
+            })
+            .into();
+        wait_for(&h.runtime, "fence", |s| s.shutting_down);
+        // Nothing can come between the commitment and the final admission: the
+        // tracker is still there, suspended.
+        assert_eq!((h.launcher.running(), h.launcher.resumed()), (1, 0));
+        release.send(()).unwrap();
+        let started = start.join().unwrap();
+        for other in others {
+            other.join().unwrap();
+        }
+        started
+    }
+
+    /// This used to expect that the start completes and that the shutdown then
+    /// ends the running tracker. That was the race itself: the fence was
+    /// already raised when the tracker was resumed.
+    #[test]
+    fn a_shutdown_after_the_commitment_prevents_the_final_admission() {
+        let h = Arc::new(harness());
+        let started = start_overtaken_by_shutdown(&h);
+        assert_eq!(h.launcher.resumed(), 0, "the tracker ran after the fence");
+        assert_eq!(started.session_id, Some(1));
+        assert_eq!(started.phase, Phase::Stopped);
+        assert_eq!(started.error, None);
+        for _ in 0..2 {
+            assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        }
+        assert_eq!(h.launcher.launches(), 1);
+        assert_eq!(h.launcher.running(), 0);
+        assert_eq!(h.runtime.snapshot().phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn a_shutdown_during_the_final_admission_comes_after_it() {
+        let h = harness();
+        let (seen, during) = channel();
+        let runtime = h.runtime.clone();
+        *lock(&h.launcher.admit_probe) = Some(Box::new(move || {
+            // Raising the fence takes this lock.
+            let ordered = matches!(
+                runtime.shared.state.try_lock(),
+                Err(TryLockError::WouldBlock)
+            );
+            let runtime = runtime.clone();
+            let shutdown = std::thread::spawn(move || runtime.shutdown());
+            seen.send((ordered, shutdown)).unwrap();
+        }));
+        let started = h.runtime.start_route(NativeRoute::CameraUpperBody);
+        let (ordered, shutdown) = during.try_recv().expect("one final admission");
+        assert!(
+            ordered,
+            "a fence could be raised during the final admission"
+        );
+        assert_eq!(started.phase, Phase::Starting);
+        assert_eq!(h.launcher.resumed(), 1);
+        // The session exists, so the shutdown ends it and confirms its end.
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        let ended = h.runtime.snapshot();
+        assert_eq!(ended.phase, Phase::Stopped);
+        assert!(!ended.cleanup_pending);
+        assert_eq!(h.launcher.launches(), 1);
+    }
+
+    #[test]
+    fn a_shutdown_racing_the_final_admission_has_only_two_outcomes() {
+        for _ in 0..200 {
+            let h = Arc::new(harness());
+            let ready = Arc::new(Barrier::new(3));
+            let fence_seen = Arc::new(AtomicBool::new(false));
+            let admitted_after_fence = Arc::new(AtomicBool::new(false));
+            let verified = ready.clone();
+            *lock(&h.launcher.verify_probe) = Some(Box::new(move || {
+                verified.wait();
+            }));
+            let (seen, late) = (fence_seen.clone(), admitted_after_fence.clone());
+            *lock(&h.launcher.admit_probe) = Some(Box::new(move || {
+                late.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            }));
+            let start = {
+                let h = h.clone();
+                std::thread::spawn(move || h.runtime.start_route(NativeRoute::CameraUpperBody))
+            };
+            let shutdown = {
+                let (h, ready) = (h.clone(), ready.clone());
+                std::thread::spawn(move || {
+                    ready.wait();
+                    h.runtime.shutdown()
+                })
+            };
+            ready.wait();
+            while !h.runtime.snapshot().shutting_down {
+                std::hint::spin_loop();
+            }
+            fence_seen.store(true, Ordering::SeqCst);
+
+            let started = start.join().unwrap();
+            assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+            assert!(!admitted_after_fence.load(Ordering::SeqCst));
+            match h.launcher.resumed() {
+                0 => assert_eq!(started.phase, Phase::Stopped),
+                1 => assert_eq!(started.phase, Phase::Starting),
+                resumed => panic!("{resumed} admissions"),
+            }
+            assert_eq!(started.error, None);
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.launcher.running(), 0);
+            assert_eq!(h.runtime.snapshot().phase, Phase::Stopped);
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_end_stays_owned_whichever_came_first() {
+        for fence_first in [true, false] {
+            let h = Arc::new(harness());
+            lock(&h.launcher.behavior).ignore_terminate = true;
+            if fence_first {
+                let started = start_overtaken_by_shutdown(&h);
+                assert_eq!(
+                    started.error,
+                    Some(RuntimeErrorCode::TerminationUnconfirmed)
+                );
+            } else {
+                h.runtime.start_route(NativeRoute::CameraUpperBody);
+            }
+            assert_eq!(h.launcher.resumed(), usize::from(!fence_first));
+            for _ in 0..2 {
+                assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+                assert!(h.runtime.start().cleanup_pending);
+            }
+            assert!(lock(&h.runtime.shared.state).is_unresolved(1));
+            assert_eq!(h.launcher.launches(), 1);
+
+            h.launcher.process(0).exit(Some(1));
+            assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+            assert!(!h.runtime.snapshot().cleanup_pending);
+            assert_eq!(h.launcher.launches(), 1);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_platform_without_admission_refuses_the_route() {
+        let runtime = shell_runtime("exec sleep 30".into());
+        let refused = runtime.start_route(NativeRoute::CameraUpperBody);
+        assert_eq!(refused.phase, Phase::Error);
+        assert_eq!(refused.error, Some(RuntimeErrorCode::ContainmentFailed));
+        assert!(!refused.cleanup_pending);
+        assert_eq!(runtime.shutdown(), ShutdownOutcome::Released);
     }
 
     #[test]
@@ -2349,7 +3099,7 @@ mod tests {
         };
         NativeRuntime::new(
             os_launcher(),
-            true,
+            EVERY_ROUTE,
             Box::new(move |_| Ok(plan.clone())),
             Arc::new(Instant::now),
             Timeouts::default(),
@@ -2401,7 +3151,7 @@ mod tests {
         let plan = LaunchPlan::native_dummy(&tracker);
         let runtime = NativeRuntime::new(
             os_launcher(),
-            true,
+            EVERY_ROUTE,
             Box::new(move |_| Ok(plan.clone())),
             Arc::new(Instant::now),
             Timeouts::default(),
@@ -2448,7 +3198,7 @@ mod tests {
         let env = fixture.env();
         let runtime = NativeRuntime::new(
             os_launcher(),
-            true,
+            EVERY_ROUTE,
             Box::new(move |route| LaunchPlan::for_route(route, &tracker, &env, &Fixture::verified)),
             Arc::new(Instant::now),
             Timeouts::default(),

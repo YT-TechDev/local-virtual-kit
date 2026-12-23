@@ -350,7 +350,7 @@ describe("avatar without an upper body", () => {
     const { avatar, elapse, poll } = await studio("faceUpperBody");
     const frame = { ...(ALL.frame as object), schemaVersion: 1 };
     delete (frame as { upperBody?: unknown }).upperBody;
-    await poll({ ...ALL, frame, effectiveUpperBody: null });
+    await poll({ ...ALL, route: "camera", frame, effectiveUpperBody: null });
     elapse(1000);
     // The Face moves the root by its offset (0.1, -0.05) and turns the head.
     const root = [0.1 * 3.2, -0.05 * 2.4];

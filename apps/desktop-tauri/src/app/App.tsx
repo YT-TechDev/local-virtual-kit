@@ -53,6 +53,7 @@ import {
 import { SettingsPage } from "./SettingsPage";
 import {
   errorMessageKey,
+  isCameraSource,
   loadIssueMessageKey,
   nativeStatusKey,
   nativeTone,
@@ -471,7 +472,7 @@ export function App({
                     {nativeStopAction
                       ? t("nativeStop")
                       : t(
-                          source === "nativeCamera"
+                          isCameraSource(source)
                             ? "nativeCameraStart"
                             : "nativeStart",
                         )}

@@ -1,23 +1,26 @@
 //! Native Core integration: development-only native routes.
 //!
 //! Native Core (`lvk-tracker-core`, from the repository's own CMake build)
-//! runs one of two closed routes under Rust process supervision, each only
+//! runs one of three closed routes under Rust process supervision, each only
 //! after an explicit start:
 //!
 //! - dummy: synthetic camera, no helper;
 //! - camera (experimental, Windows only): the local webcam through OpenCV
-//!   and Native Core's existing MediaPipe Face Landmarker helper, face only.
+//!   and Native Core's existing MediaPipe Face Landmarker helper, face only;
+//! - upper body (experimental, Windows only, explicit local opt-in): the same
+//!   webcam through Native Core's multi-region pipeline with its existing
+//!   Face and Pose helpers. Native Core runs it only for an owner that proves
+//!   contained ownership (`windows_admission.rs`).
 //!
 //! Its stdout is framed with bounded rules, each line is validated as a
-//! canonical MotionFrame v1 with `source: "native"` and projected field by
+//! canonical MotionFrame with `source: "native"` and projected field by
 //! field, and only the latest projected frame and bounded status cross the
 //! IPC boundary through three narrowly scoped commands. Camera frames, raw
-//! helper output and local paths never do, and no network endpoint is
-//! created.
+//! helper output, local paths and anything about the admission never do, and
+//! no network endpoint is created.
 //!
-//! The consumer also accepts MotionFrame v2 and decides which upper-body
-//! observation may be shown (`upper_body.rs`), but no route emits v2: only
-//! the tests of this module inject such a producer.
+//! A route fixes the MotionFrame version of its sessions: v2 for the upper
+//! body, whose observations `upper_body.rs` decides on, and v1 for the others.
 
 mod camera;
 #[cfg(not(windows))]
@@ -31,6 +34,10 @@ mod process;
 mod route;
 mod supervisor;
 mod upper_body;
+#[cfg(windows)]
+mod windows_admission;
+#[cfg(all(test, windows))]
+mod windows_admission_tests;
 #[cfg(windows)]
 mod windows_job;
 #[cfg(all(test, windows))]

@@ -2,13 +2,14 @@
 
 `@lvk/desktop-tauri` is the v0.17.0 foundation for a Tauri v2 desktop app that can later replace the Electron shell in `apps/desktop` without changing Native Core, the MotionFrame contract, or Web Preview behavior.
 
-**Current scope:** the app shows a built-in dummy avatar driven by one of three runtime sources. Electron remains the working desktop app; there is no MotionFrame WebSocket bridge, OBS endpoint, or installer here.
+**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. Electron remains the working desktop app; there is no MotionFrame WebSocket bridge, OBS endpoint, or installer here.
 
-| Source                             | What runs after Start                                                                                     | Where                            |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| Simulation (default)               | synthetic motion in the webview; no process, no camera                                                    | everywhere                       |
-| Native Core (Dummy)                | the local Native Core build with its synthetic dummy camera                                               | desktop app (Windows, Linux dev) |
-| Native Core (Camera, experimental) | Native Core with the default webcam (OpenCV) and its MediaPipe Face Landmarker helper; face tracking only | desktop app on Windows           |
+| Source                                          | What runs after Start                                                                                     | Where                                                                                                      |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Simulation (default)                            | synthetic motion in the webview; no process, no camera                                                    | everywhere                                                                                                 |
+| Native Core (Dummy)                             | the local Native Core build with its synthetic dummy camera                                               | desktop app (Windows, Linux dev)                                                                           |
+| Native Core (Camera, experimental)              | Native Core with the default webcam (OpenCV) and its MediaPipe Face Landmarker helper; face tracking only | desktop app on Windows                                                                                     |
+| Native Core (Camera + Upper Body, experimental) | the same with the MediaPipe Pose Landmarker helper as well; face, shoulders, and arms                     | desktop app on Windows 11, only after a [development opt-in](#native-core-camera--upper-body-experimental) |
 
 Nothing starts by itself. Selecting a source starts no process and opens no camera; that takes a separate Start. The source and session are never saved, so every launch begins with Simulation stopped. Only one source runs at a time.
 
@@ -73,7 +74,7 @@ Prerequisites: Rust 1.92 or newer. Windows needs the Microsoft C++ Build Tools a
 
 ## Native Core sources
 
-Both Native Core sources use the development build in this repository. The app walks up from its own executable to the repository root and starts the first existing file of `native/tracker-core/build/` + (none, `Debug/`, `Release/`, `RelWithDebInfo/`, `MinSizeRel/`) + `lvk-tracker-core(.exe)`. A binary copied out of the repository finds no Native Core.
+All Native Core sources use the development build in this repository. The app walks up from its own executable to the repository root and starts the first existing file of `native/tracker-core/build/` + (none, `Debug/`, `Release/`, `RelWithDebInfo/`, `MinSizeRel/`) + `lvk-tracker-core(.exe)`. A binary copied out of the repository finds no Native Core.
 
 ### Native Core (Camera, experimental): prerequisites
 
@@ -102,7 +103,28 @@ Windows only. Nothing is downloaded or installed by the app; all of this must ex
 
 Rust checks both files and the repository's helper script before it starts anything: absolute path on a local drive (no network share, also not behind a link or a mapped drive), existing file, an `.exe` as Python, no quotes or control characters, and only characters of the system's ANSI code page, because Native Core receives its arguments in it. A failed check refuses the start with a message that names the variable but never its value. Last, it checks the MediaPipe package. Passing all of this is no proof of function: whether Python, MediaPipe, the model, and the camera work shows when frames arrive.
 
-Everything else is fixed: camera index 0, 640x480, nominal 60 FPS. The webview can name only the route (`dummy` or `camera`), never a path, argument, or environment value.
+Everything else is fixed: camera index 0, 640x480, nominal 60 FPS. The webview can name only the route (`dummy`, `camera`, or `cameraUpperBody`), never a path, argument, or environment value.
+
+### Native Core (Camera + Upper Body, experimental)
+
+A development feature, not a qualified platform or a supported release feature (`docs/TRACKING_SPEC.md` §20.12). It has not been run with a real webcam and Pose model in this app yet.
+
+It needs everything from the previous section, and:
+
+1. **An x64 Windows 11 workstation, build 26200 or later.** Native Core checks this itself and refuses any other host, including Windows Server.
+2. **A local Pose Landmarker model** (`.task`).
+3. Two more environment variables, set before LVK Studio starts:
+
+   | Variable                              | Value                                 |
+   | ------------------------------------- | ------------------------------------- |
+   | `LVK_DEV_UPPER_BODY_TRACKING`         | exactly `1`                           |
+   | `LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH` | absolute path of the local model file |
+
+The opt-in only makes the source selectable; like every source it runs after a separate Start and is not remembered. The Pose model, the repository's Pose helper script, and `lvk-fnv1a32.dll` next to `lvk-tracker-core.exe` are checked by the same rules as the other files, and the same verified MediaPipe build is required.
+
+Face and upper body are tracked independently. If only the Pose helper fails, the face goes on, the upper body is shown as failed, and it stays so until the session is restarted. If the route cannot start, the session ends with an error; the face-only source is never started in its place.
+
+What is tracked depends only on the source. The tracking mode in the settings applies to the simulation.
 
 ### MediaPipe version
 
@@ -131,13 +153,13 @@ To move to another version, repeat both checks above, check the resolved package
 
 ### What the UI tells apart
 
-- **Starting** → process started, no valid MotionFrame yet. **Receiving** → frames arrive. **Face tracked / No face tracked** → the tracking status inside those frames. Without a tracked face, or without fresh frames, the avatar is neutral; nothing is synthesized. The arms stay neutral, because both Native Core sources send face data only.
+- **Starting** → process started, no valid MotionFrame yet. **Receiving** → frames arrive. **Face tracked / No face tracked** → the tracking status inside those frames. Without a tracked face, or without fresh frames, the avatar is neutral; nothing is synthesized. With the dummy and the face-only camera source the arms stay neutral, because these send face data only.
 - If Native Core cannot start MediaPipe or open the camera, it exits and the session ends with an error. No other source, camera backend, or tracking backend takes its place.
-- If the result of a request is lost, or after a webview reload, the state is unknown until the backend answers. Until then Start and source changes are refused, Stop is available, and the session is not labeled as the dummy or camera route unless that is known.
+- If the result of a request is lost, or after a webview reload, the state is unknown until the backend answers. Until then Start and source changes are refused, Stop is available, and the session is not labeled with a route unless that is known.
 
-### Upper body: consumer only
+### Upper-body data
 
-**Real upper-body tracking is not available in LVK Studio.** Both Native Core sources start Face-only MotionFrame v1 routes, and nothing in the app, its IPC, or its settings can select another one. What exists is the receiving side of MotionFrame v2, from Rust to the 3D avatar, exercised only by tests with synthetic frames:
+Only the upper-body source sends MotionFrame v2; the other two send Face-only v1. On the way from Native Core to the 3D avatar:
 
 - **Rust, per frame** (`native_runtime/frame.rs`): a session has one MotionFrame version, fixed by its route. Frames of the other version, invalid or oversized frames, and non-increasing timestamps are counted and change nothing else.
 - **Rust, per observation** (`native_runtime/upper_body.rs`): the ordering, repeat, 400 ms, and terminal-failure rules of [`docs/MOTION_PROTOCOL.md`](../../docs/MOTION_PROTOCOL.md) §10.14 run on every accepted frame, not on the frames a poll happens to see. The result is a private addition to the snapshot, `effectiveUpperBody`: the region that may be shown and how many milliseconds it stays usable, or `null` without v2 frames. It is not part of MotionFrame.
@@ -146,7 +168,9 @@ To move to another version, repeat both checks above, check the resolved package
 
 ### Process containment (Windows)
 
-Native Core is created suspended in a Job Object owned by LVK Studio, its membership is verified, and only then is it resumed; if that fails, nothing runs. The Python helper and everything it starts inherit the Job. Stop, a normal close, and an exit of Native Core end the whole tree and confirm it; an unconfirmed end blocks the next start and keeps the window open. If LVK Studio itself is terminated, Windows closes the Job and ends the tree.
+Native Core is created suspended in a Job Object owned by LVK Studio, its membership is verified, and only then is it resumed; if that fails, it never runs. The Python helper and everything it starts inherit the Job. Stop, a normal close, and an exit of Native Core end the whole tree and confirm it; an unconfirmed end blocks the next start and keeps the window open. If LVK Studio itself is terminated, Windows closes the Job and ends the tree.
+
+The upper-body source needs more: Native Core runs its two helpers only for an owner that proves this containment (contained tracker admission, `docs/TRACKING_SPEC.md` §20.10). For this source, Rust passes a private, inheritable, wait-only event handle to the suspended process, starts the session's observers, repeats every ownership check, signals the event, and only then resumes the process, once. Without a signaled event Native Core refuses to start, so it cannot be launched by hand with the same arguments. If LVK Studio itself runs inside a Job Object with UI restrictions, the source is refused.
 
 ## Settings
 
@@ -169,7 +193,7 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Security
 
-- LVK Studio has no microphone, network, telemetry, remote asset, or runtime download code. The webview has no camera access; only Native Core opens the webcam, and only during a Native Core (Camera, experimental) session.
+- LVK Studio has no microphone, network, telemetry, remote asset, or runtime download code. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
 - Camera images stay in Native Core and its local helper. They are not saved or uploaded, and neither they nor landmarks, raw helper output, or local paths reach the webview.
 - MediaPipe is third-party software from Google, and some versions contain an uploader for usage statistics. The app starts only one verified version without it, see [MediaPipe version](#mediapipe-version).
 - Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), and the three native runtime commands; no core or plugin permissions. `withGlobalTauri` is off.
@@ -178,10 +202,11 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Known limitations
 
-- The MotionFrame bridge, OBS output, camera selection, calibration, and real upper-body tracking are not implemented. For the upper body only the [consumer](#upper-body-consumer-only) exists.
+- The MotionFrame bridge, OBS output, camera selection, and calibration are not implemented.
 - Only the built-in dummy avatar is available.
-- The camera source has not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the camera only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
+- The camera sources have not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the cameras only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
+- For the upper-body source, CI also runs the contained tracker admission with real Windows objects and Native Core's test-only admission fixture. CI hosts are Windows Server, where the production Native Core always refuses this source, so CI has never admitted it.
 - If the MediaPipe helper stops working during a session, Native Core may keep sending frames without a tracked face. Stop and start again. (Long sessions losing tracking are a known finding of the route itself, see `docs/reports/v0.13.0-local-face-landmark-validation-follow-up-2026-07-17.md`.)
-- The MediaPipe helper has 10 seconds to become ready. A slower first import ends the start with an error; try again.
+- A MediaPipe helper has 10 seconds to become ready. A slower first import ends the start with an error; try again.
 - Windows (WebView2) runtime behavior must be checked manually.
 - React Three Fiber 9.6 with three r184 logs a `THREE.Clock` deprecation warning to the WebView console (third-party, harmless).

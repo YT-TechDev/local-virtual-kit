@@ -1,10 +1,13 @@
-//! Local configuration of the camera route.
+//! Local configuration of the two camera routes.
 //!
-//! The route needs three local files that Native Core hands to its existing
+//! Both routes need three local files that Native Core hands to its existing
 //! MediaPipe helper launch: a Python interpreter and a model asset, named by
 //! the two approved environment variables, and the repository-owned helper
-//! script. They are read and checked here, before anything is started, and
-//! never come from the renderer.
+//! script. The upper-body route adds a Pose model (a third variable), the
+//! repository-owned Pose helper script, and the checksum library that Native
+//! Core's build puts next to the tracker for both of its helpers. All of them
+//! are read and checked here by the same rules, before anything is started,
+//! and never come from the renderer.
 //!
 //! Native Core receives its arguments in the ANSI code page and builds the
 //! helper's command line by wrapping each path in quotes without escaping.
@@ -21,6 +24,7 @@
 //! Python, MediaPipe, the model or a camera works; Native Core reports that
 //! by producing frames or by exiting.
 
+use super::executable::ResolvedTracker;
 use super::mediapipe_package::{PackageCheck, REDIRECTING_ENV};
 use super::supervisor::RuntimeErrorCode;
 use std::ffi::OsString;
@@ -30,7 +34,13 @@ use std::path::{Path, PathBuf};
 pub const PYTHON_ENV: &str = "LVK_MEDIAPIPE_SMOKE_PYTHON";
 pub const MODEL_ENV: &str = "LVK_MEDIAPIPE_MODEL_ASSET_PATH";
 
-/// Repository-owned helper script; its location is not configurable.
+pub const POSE_MODEL_ENV: &str = "LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH";
+
+/// The explicit local opt-in of the upper-body route (shared with the
+/// Electron route): exactly `1`, nothing else.
+pub const UPPER_BODY_OPT_IN_ENV: &str = "LVK_DEV_UPPER_BODY_TRACKING";
+
+/// Repository-owned helper scripts; their location is not configurable.
 pub const HELPER_SCRIPT: [&str; 5] = [
     "native",
     "tracker-core",
@@ -38,6 +48,16 @@ pub const HELPER_SCRIPT: [&str; 5] = [
     "mediapipe_face_landmarker",
     "face_landmarker_helper_session.py",
 ];
+pub const POSE_HELPER_SCRIPT: [&str; 5] = [
+    "native",
+    "tracker-core",
+    "helpers",
+    "mediapipe_face_landmarker",
+    "pose_landmarker_helper_session.py",
+];
+
+/// Native Core hands its helpers this library from its own directory.
+pub const CHECKSUM_LIBRARY: &str = "lvk-fnv1a32.dll";
 
 /// Native Core's bound for each helper route path.
 const MAX_PATH_BYTES: usize = 4096;
@@ -49,9 +69,48 @@ pub struct CameraFiles {
     pub model: PathBuf,
 }
 
+/// Checked local files of the upper-body route. Deliberately not `Debug`.
+pub struct UpperBodyFiles {
+    pub face: CameraFiles,
+    pub pose_helper_script: PathBuf,
+    pub pose_model: PathBuf,
+}
+
 /// Reads an environment variable; injected so tests never change the real
 /// process environment.
 pub type EnvReader<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// Whether this process was started with the upper-body opt-in. It makes the
+/// route selectable; it starts nothing and relaxes no check.
+pub fn upper_body_opt_in(env: EnvReader<'_>) -> bool {
+    env(UPPER_BODY_OPT_IN_ENV).is_some_and(|value| value == "1")
+}
+
+/// The files of the camera route plus the Pose files, from the tracker that
+/// will be started.
+pub fn resolve_upper_body_files(
+    tracker: &ResolvedTracker,
+    env: EnvReader<'_>,
+    has_verified_mediapipe: PackageCheck<'_>,
+) -> Result<UpperBodyFiles, RuntimeErrorCode> {
+    let face = resolve_camera_files(&tracker.repo_root, env, has_verified_mediapipe)?;
+    let pose_model = configured(env(POSE_MODEL_ENV))
+        .ok_or(RuntimeErrorCode::PoseModelNotConfigured)?
+        .ok_or(RuntimeErrorCode::PoseModelInvalid)?;
+    let pose_helper_script = repository_file(&tracker.repo_root, &POSE_HELPER_SCRIPT)
+        .ok_or(RuntimeErrorCode::PoseHelperUnavailable)?;
+    tracker
+        .executable
+        .with_file_name(CHECKSUM_LIBRARY)
+        .to_str()
+        .and_then(local_file)
+        .ok_or(RuntimeErrorCode::ChecksumLibraryUnavailable)?;
+    Ok(UpperBodyFiles {
+        face,
+        pose_helper_script,
+        pose_model,
+    })
+}
 
 pub fn resolve_camera_files(
     repo_root: &Path,
@@ -65,13 +124,8 @@ pub fn resolve_camera_files(
     let model = configured(env(MODEL_ENV))
         .ok_or(RuntimeErrorCode::ModelNotConfigured)?
         .ok_or(RuntimeErrorCode::ModelInvalid)?;
-    let helper_script = HELPER_SCRIPT
-        .iter()
-        .fold(repo_root.to_path_buf(), |path, part| path.join(part));
-    let helper_script = helper_script
-        .to_str()
-        .and_then(local_file)
-        .ok_or(RuntimeErrorCode::HelperUnavailable)?;
+    let helper_script =
+        repository_file(repo_root, &HELPER_SCRIPT).ok_or(RuntimeErrorCode::HelperUnavailable)?;
     // Python ignores these variables when they are empty.
     let redirected = REDIRECTING_ENV
         .iter()
@@ -84,6 +138,14 @@ pub fn resolve_camera_files(
         helper_script,
         model,
     })
+}
+
+fn repository_file(repo_root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    parts
+        .iter()
+        .fold(repo_root.to_path_buf(), |path, part| path.join(part))
+        .to_str()
+        .and_then(local_file)
 }
 
 /// `None`: not set (or blank). `Some(None)`: set, but not usable.
@@ -213,12 +275,14 @@ fn survives_ansi_conversion(text: &str) -> bool {
 #[cfg(test)]
 pub mod test_files {
     use super::*;
+    use crate::native_runtime::executable::EXECUTABLE_NAME;
     use std::fs;
 
     pub struct Fixture {
         pub root: PathBuf,
         pub python: PathBuf,
         pub model: PathBuf,
+        pub pose_model: PathBuf,
     }
 
     impl Fixture {
@@ -229,28 +293,50 @@ pub mod test_files {
                 .join(format!("lvk camera route {} {name}", std::process::id()));
             let _ = fs::remove_dir_all(&base);
             let root = base.join("repo root");
-            let script = HELPER_SCRIPT
-                .iter()
-                .fold(root.clone(), |path, part| path.join(part));
-            fs::create_dir_all(script.parent().unwrap()).unwrap();
-            fs::write(&script, b"").unwrap();
+            for script in [HELPER_SCRIPT, POSE_HELPER_SCRIPT] {
+                let script = in_repository(&root, &script);
+                fs::create_dir_all(script.parent().unwrap()).unwrap();
+                fs::write(&script, b"").unwrap();
+            }
+            let build = in_repository(&root, &["native", "tracker-core", "build"]);
+            fs::create_dir_all(&build).unwrap();
+            fs::write(build.join(CHECKSUM_LIBRARY), b"").unwrap();
             let local = base.join("private files");
             fs::create_dir_all(&local).unwrap();
             let python = local.join("python.exe");
             let model = local.join("face landmarker.task");
-            fs::write(&python, b"").unwrap();
-            fs::write(&model, b"").unwrap();
+            let pose_model = local.join("pose landmarker.task");
+            for file in [&python, &model, &pose_model] {
+                fs::write(file, b"").unwrap();
+            }
             Self {
                 root,
                 python,
                 model,
+                pose_model,
             }
         }
 
         pub fn helper_script(&self) -> PathBuf {
-            HELPER_SCRIPT
-                .iter()
-                .fold(self.root.clone(), |path, part| path.join(part))
+            in_repository(&self.root, &HELPER_SCRIPT)
+        }
+
+        pub fn pose_helper_script(&self) -> PathBuf {
+            in_repository(&self.root, &POSE_HELPER_SCRIPT)
+        }
+
+        /// The tracker of the fake repository. The file itself is missing:
+        /// resolving a route never needs it.
+        pub fn tracker(&self) -> ResolvedTracker {
+            let build = ["native", "tracker-core", "build", EXECUTABLE_NAME];
+            ResolvedTracker {
+                executable: in_repository(&self.root, &build),
+                repo_root: self.root.clone(),
+            }
+        }
+
+        pub fn checksum_library(&self) -> PathBuf {
+            self.tracker().executable.with_file_name(CHECKSUM_LIBRARY)
         }
 
         /// The two variables pointing at the fixture files.
@@ -264,11 +350,26 @@ pub mod test_files {
             }
         }
 
+        /// The three variables of the upper-body route.
+        pub fn upper_body_env(&self) -> impl Fn(&str) -> Option<OsString> + Send + Sync + 'static {
+            let (camera, pose_model) = (self.env(), self.pose_model.clone());
+            move |name| match name {
+                POSE_MODEL_ENV => Some(pose_model.clone().into_os_string()),
+                name => camera(name),
+            }
+        }
+
         /// A package check for tests of everything else: the synthetic
         /// Python has no environment that could be checked.
         pub fn verified(_python: &Path) -> bool {
             true
         }
+    }
+
+    fn in_repository(root: &Path, parts: &[&str]) -> PathBuf {
+        parts
+            .iter()
+            .fold(root.to_path_buf(), |path, part| path.join(part))
     }
 
     impl Drop for Fixture {
@@ -341,17 +442,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unusable_values_are_refused() {
-        let fixture = Fixture::new("invalid");
-        let python = Some(OsString::from(&fixture.python));
+    /// Values that no variable may name a file with.
+    fn unusable_values(fixture: &Fixture) -> Vec<OsString> {
         let directory = fixture.python.parent().unwrap().to_path_buf();
         let quoted = directory.join("a\" --frames \"1.exe");
         // Creatable on Unix only; refused by its form everywhere.
         let _ = fs::write(&quoted, b"");
         let mut newline = OsString::from(&fixture.python);
         newline.push("\n--frames");
-        let values: Vec<OsString> = vec![
+        vec![
             directory.join("missing.exe").into(),
             directory.clone().into(),
             quoted.into(),
@@ -365,8 +464,14 @@ mod tests {
             r"\\?\UNC\server\share\python.exe".into(),
             r"\\.\pipe\python.exe".into(),
             format!("{}/{}", directory.display(), "x".repeat(MAX_PATH_BYTES)).into(),
-        ];
-        for value in values {
+        ]
+    }
+
+    #[test]
+    fn unusable_values_are_refused() {
+        let fixture = Fixture::new("invalid");
+        let python = Some(OsString::from(&fixture.python));
+        for value in unusable_values(&fixture) {
             assert_eq!(
                 refusal(resolve_with(&fixture, Some(value.clone()), None)),
                 RuntimeErrorCode::PythonInvalid,
@@ -439,6 +544,135 @@ mod tests {
             );
             assert!(resolve("").is_ok(), "{redirecting}");
         }
+    }
+
+    // ---- upper body --------------------------------------------------------
+
+    fn upper_body_refusal(
+        fixture: &Fixture,
+        env: EnvReader<'_>,
+        check: PackageCheck<'_>,
+    ) -> RuntimeErrorCode {
+        match resolve_upper_body_files(&fixture.tracker(), env, check) {
+            Ok(_) => panic!("configuration was accepted"),
+            Err(code) => code,
+        }
+    }
+
+    #[test]
+    fn the_opt_in_is_exactly_one() {
+        let opted_in = |value: Option<&str>| {
+            upper_body_opt_in(&|name| {
+                assert_eq!(name, "LVK_DEV_UPPER_BODY_TRACKING");
+                value.map(OsString::from)
+            })
+        };
+        assert!(opted_in(Some("1")));
+        for refused in ["", "0", "2", "11", " 1", "1 ", "true", "TRUE", "yes", "on"] {
+            assert!(!opted_in(Some(refused)), "{refused:?}");
+        }
+        assert!(!opted_in(None));
+    }
+
+    #[test]
+    fn upper_body_files_extend_the_camera_files() {
+        let fixture = Fixture::new("pose accepted");
+        let files = resolve_upper_body_files(
+            &fixture.tracker(),
+            &fixture.upper_body_env(),
+            &Fixture::verified,
+        )
+        .unwrap_or_else(|code| panic!("{code:?}"));
+        assert_eq!(files.face.python, fixture.python);
+        assert_eq!(files.face.model, fixture.model);
+        assert_eq!(files.face.helper_script, fixture.helper_script());
+        assert_eq!(files.pose_model, fixture.pose_model);
+        assert_eq!(files.pose_helper_script, fixture.pose_helper_script());
+    }
+
+    #[test]
+    fn the_pose_model_follows_the_same_rules_as_the_face_model() {
+        let fixture = Fixture::new("pose model");
+        let refusal = |pose_model: Option<OsString>| {
+            let camera = fixture.env();
+            let env = move |name: &str| match name {
+                POSE_MODEL_ENV => pose_model.clone(),
+                name => camera(name),
+            };
+            upper_body_refusal(&fixture, &env, &Fixture::verified)
+        };
+        for blank in [None, Some(OsString::new()), Some(OsString::from(" \t "))] {
+            assert_eq!(refusal(blank), RuntimeErrorCode::PoseModelNotConfigured);
+        }
+        for value in unusable_values(&fixture) {
+            assert_eq!(
+                refusal(Some(value.clone())),
+                RuntimeErrorCode::PoseModelInvalid,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_owned_pose_files_must_exist() {
+        for (name, code) in [
+            ("pose helper", RuntimeErrorCode::PoseHelperUnavailable),
+            ("checksum", RuntimeErrorCode::ChecksumLibraryUnavailable),
+        ] {
+            let fixture = Fixture::new(name);
+            let file = match code {
+                RuntimeErrorCode::PoseHelperUnavailable => fixture.pose_helper_script(),
+                _ => fixture.checksum_library(),
+            };
+            let refusal =
+                || upper_body_refusal(&fixture, &fixture.upper_body_env(), &Fixture::verified);
+            fs::remove_file(&file).unwrap();
+            assert_eq!(refusal(), code);
+            // A directory of that name is not the file.
+            fs::create_dir(&file).unwrap();
+            assert_eq!(refusal(), code);
+        }
+    }
+
+    #[test]
+    fn upper_body_keeps_every_camera_prerequisite() {
+        let fixture = Fixture::new("pose camera rules");
+        let configured = fixture.upper_body_env();
+        let without = |missing: &'static str| {
+            let configured = fixture.upper_body_env();
+            move |name: &str| (name != missing).then(|| configured(name)).flatten()
+        };
+        assert_eq!(
+            upper_body_refusal(&fixture, &without(PYTHON_ENV), &Fixture::verified),
+            RuntimeErrorCode::PythonNotConfigured
+        );
+        assert_eq!(
+            upper_body_refusal(&fixture, &without(MODEL_ENV), &Fixture::verified),
+            RuntimeErrorCode::ModelNotConfigured
+        );
+        assert_eq!(
+            upper_body_refusal(&fixture, &configured, &|_| false),
+            RuntimeErrorCode::MediapipeUnverified
+        );
+        for redirecting in REDIRECTING_ENV {
+            let env = |name: &str| {
+                if name == redirecting {
+                    Some(OsString::from("elsewhere"))
+                } else {
+                    configured(name)
+                }
+            };
+            assert_eq!(
+                upper_body_refusal(&fixture, &env, &Fixture::verified),
+                RuntimeErrorCode::MediapipeUnverified,
+                "{redirecting}"
+            );
+        }
+        fs::remove_file(fixture.helper_script()).unwrap();
+        assert_eq!(
+            upper_body_refusal(&fixture, &configured, &Fixture::verified),
+            RuntimeErrorCode::HelperUnavailable
+        );
     }
 
     #[test]

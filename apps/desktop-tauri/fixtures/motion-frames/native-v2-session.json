@@ -1,5 +1,5 @@
 {
-  "description": "One synthetic MotionFrame v2 session: the frames a test producer emits after each clock advance and the snapshot that native_runtime_snapshot then returns. src-tauri/src/native_runtime/supervisor.rs produces these snapshots; src/avatar/character.test.ts replays them through the webview up to the avatar. No route that LVK Studio can start emits v2.",
+  "description": "One synthetic MotionFrame v2 session: the frames a test producer emits after each clock advance and the snapshot that native_runtime_snapshot then returns. src-tauri/src/native_runtime/supervisor.rs produces these snapshots; src/avatar/character.test.ts replays them through the webview up to the avatar. Only the experimental upper-body route emits v2.",
   "steps": [
     {
       "name": "started, nothing received",
@@ -7,8 +7,9 @@
       "frames": [],
       "snapshot": {
         "phase": "starting",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": null,
@@ -59,8 +60,9 @@
       ],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -152,8 +154,9 @@
       ],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -239,8 +242,9 @@
       ],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -291,8 +295,9 @@
       "frames": [],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -343,8 +348,9 @@
       "frames": [],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -419,8 +425,9 @@
       ],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -529,8 +536,9 @@
       ],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": {
@@ -582,8 +590,9 @@
       "frames": [],
       "snapshot": {
         "phase": "running",
-        "route": "dummy",
+        "route": "cameraUpperBody",
         "cameraSupported": true,
+        "upperBodyEnabled": true,
         "sessionId": 1,
         "containment": "windowsJobObject",
         "frame": null,
