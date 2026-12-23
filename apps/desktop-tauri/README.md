@@ -2,7 +2,7 @@
 
 `@lvk/desktop-tauri` is the v0.17.0 foundation for a Tauri v2 desktop app that can later replace the Electron shell in `apps/desktop` without changing Native Core, the MotionFrame contract, or Web Preview behavior.
 
-**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. Electron remains the working desktop app; there is no MotionFrame WebSocket bridge, OBS endpoint, or installer here.
+**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. Electron remains the working desktop app; there is no OBS output or installer here. The Rust code contains a [MotionFrame WebSocket bridge](#motionframe-bridge-inactive), but the app does not use it yet.
 
 | Source                                          | What runs after Start                                                                                     | Where                                                                                                      |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -21,6 +21,7 @@ apps/desktop-tauri/
   src/runtime/             Runtime sources and the typed Native Core session client
   src-tauri/               Rust backend (window lifecycle, settings, Native Core supervision)
   src-tauri/src/native_runtime/  Routes, launch configuration, process containment, frame validation
+  src-tauri/src/motion_bridge/   Localhost MotionFrame WebSocket bridge, not used by the app yet
   fixtures/settings/       Shared settings fixture checked by Rust and TypeScript tests
   fixtures/motion-frames/  Shared MotionFrame v1 and v2 vectors checked by Rust and TypeScript tests
 ```
@@ -66,6 +67,12 @@ cargo test --locked
 
 # Real Native Core through the Rust supervisor (needs a native/tracker-core build; uses no camera)
 cargo test --locked -- --ignored real_native_core
+```
+
+The tests of the MotionFrame bridge use its real port, 127.0.0.1:45731, so the Electron app and the standalone bridge must not run at the same time. Its compatibility check runs from the repository root:
+
+```bash
+pnpm test:tauri-motion-bridge
 ```
 
 The release binary is written to `src-tauri/target/release/lvk-studio` (`lvk-studio.exe` on Windows).
@@ -172,6 +179,12 @@ Native Core is created suspended in a Job Object owned by LVK Studio, its member
 
 The upper-body source needs more: Native Core runs its two helpers only for an owner that proves this containment (contained tracker admission, `docs/TRACKING_SPEC.md` §20.10). For this source, Rust passes a private, inheritable, wait-only event handle to the suspended process, starts the session's observers, repeats every ownership check, signals the event, and only then resumes the process, once. Without a signaled event Native Core refuses to start, so it cannot be launched by hand with the same arguments. If LVK Studio itself runs inside a Job Object with UI restrictions, the source is refused.
 
+## MotionFrame bridge (inactive)
+
+`src-tauri/src/motion_bridge/` is the Rust counterpart of the Electron bridge: it sends the frames of one producer session to browser sources on this machine at `ws://127.0.0.1:45731/motion`, with the same Host and Origin policy, bounds, and replay rules ([`docs/MOTION_PROTOCOL.md`](../../docs/MOTION_PROTOCOL.md) §10.16).
+
+**The app does not use it yet.** Starting LVK Studio or any source opens no port, there is no setting or command for it, and OBS cannot connect. Only its tests start it. The Origin policy keeps other web pages out; it is not authentication against programs on the same computer.
+
 ## Settings
 
 Settings are stored as `settings.json` in the platform config directory under the app identifier `io.github.yt-techdev.lvk-studio`:
@@ -193,7 +206,7 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Security
 
-- LVK Studio has no microphone, network, telemetry, remote asset, or runtime download code. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
+- LVK Studio has no microphone, telemetry, remote asset, or runtime download code, and no outbound network code. Its one listener, the loopback-only [MotionFrame bridge](#motionframe-bridge-inactive), is never started by the app. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
 - Camera images stay in Native Core and its local helper. They are not saved or uploaded, and neither they nor landmarks, raw helper output, or local paths reach the webview.
 - MediaPipe is third-party software from Google, and some versions contain an uploader for usage statistics. The app starts only one verified version without it, see [MediaPipe version](#mediapipe-version).
 - Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), and the three native runtime commands; no core or plugin permissions. `withGlobalTauri` is off.
@@ -202,7 +215,7 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Known limitations
 
-- The MotionFrame bridge, OBS output, camera selection, and calibration are not implemented.
+- The MotionFrame bridge is not connected to the app. OBS output, camera selection, and calibration are not implemented.
 - Only the built-in dummy avatar is available.
 - The camera sources have not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the cameras only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
 - For the upper-body source, CI also runs the contained tracker admission with real Windows objects and Native Core's test-only admission fixture. CI hosts are Windows Server, where the production Native Core always refuses this source, so CI has never admitted it.

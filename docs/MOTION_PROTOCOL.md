@@ -631,3 +631,33 @@ Each frame maps the existing non-blocking Pose snapshot. The first matching row 
 - Directions are written with 17 significant digits, so rounding cannot move a valid direction outside V-DIR or V-HEMI. The near-worst-case frame in the qualification smoke is 966 bytes, within the 2048-byte limit.
 
 `tools/check-native-motion-frame-v2.mjs` parses the native lines with `parsePublicMotionFrameText` and checks the session rules of §10.5. It uses synthetic capture and helpers only. No camera, real Pose model, bridge, or Web Preview was used with native v2 output.
+
+### 10.16 Rust bridge of LVK Studio (transport foundation, inactive)
+
+**Status:** implemented in `apps/desktop-tauri/src-tauri/src/motion_bridge/` and **not used by the application**. LVK Studio neither creates nor starts it, so no port is open at launch or during tracking. The public contract does not change: the endpoint, the message format, the §10.12 policy, and the §10.11 bounds are those of the existing bridges. Connecting it to the native runtime is a later unit.
+
+**Handshake.** The same allowlists, header parsing, precedence, and fixed responses as §10.12. Like the Electron bridge that it is meant to replace, it requires the `Upgrade` value to contain `websocket`, ignores bytes after the header terminator of the first chunk, and does not check the HTTP version, `Sec-WebSocket-Version`, or the form of `Sec-WebSocket-Key`.
+
+**Publication.** It takes only frames that the Rust native runtime has validated (`NativeMotionFrame`), never text. The rules are those of §10.13: the first published frame fixes the version, `timestampMs` strictly increases, the serialized projection is at most 1229 bytes, v1 replays its latest frame to a new client of the same session, and v2 is never cached. A refused frame changes nothing. Each frame is serialized once. The text can differ from the Electron bridge in how a number is written (`5.0` for `5`, `-0.0` for `0`), never in its numeric value, key order, or keys.
+
+**Session and generation.** One start is one producer session and one generation. Listener, connections, and publication state are one value behind one lock, and at most one exists.
+
+- Ending a session drops that value: the listener and every connection are closed, in any state and without waiting for peers, before the call returns. A handle of an ended session can never publish again, also not into a later session.
+- A second start is refused while a session is active. An occupied port fails the start with its own error; no other port is tried, and the other socket is left alone.
+- One worker thread per session accepts connections, reads, and retries unsent output every 5 ms, because the Rust standard library cannot wait for several sockets. Its end is confirmed for at most 1 s. If it is not confirmed, the result says so, and no session starts until it is.
+- There is no automatic restart.
+
+**Bounds.** The table of §10.11 applies unchanged. A record owns its socket and its unsent output and leaves the table only by being dropped, which releases both at once. Capacity is therefore never free while its resources are still held, and since generations never exist side by side, a restart neither multiplies nor loses capacity. The application buffers that can be retained at one time are:
+
+- Unsent output: 8 Open clients × 8192 B. It includes an unsent `101` response and the rest of a partial write.
+- Input: one buffer of 4097 B for all connections. Nothing a client sends is kept.
+- Rejection output: none. The responses are constants.
+- Messages: the v1 frame for replay and the frame being published, at most 1233 B each.
+
+That is 72 099 B, within the adopted budget of 106 240 B. It is **not** a process memory limit: it excludes the records themselves, the worker's stack, and short-lived allocations during a handshake or publication. It also excludes the socket buffers of the operating system, which can be much larger. The system may keep a closed socket's unsent data for a while, and new connections wait in its backlog until the worker accepts them.
+
+A publication writes to the clients on the caller's thread. It never waits for one: a client that would need more than 8192 B is closed.
+
+**Trust limits** are those of §10.12: the policy restricts browser pages and authenticates nobody. Any local process can connect without an `Origin`.
+
+**Qualification.** The Rust tests cover the bounds, partial writes, and deadlines with fake streams and a controlled clock, and the lifecycle over real loopback sockets. `tools/check-tauri-motion-bridge.mjs` runs the actual bridge at its endpoint against the shared vectors of §10.12 in a v1 and a v2 session, the shared MotionFrame vectors, and the unchanged Web Preview connection module with Node.js's WebSocket. Both run on Linux and on Windows Server in CI. No OBS Browser Source, LVK Studio window on Windows, or camera was used.
