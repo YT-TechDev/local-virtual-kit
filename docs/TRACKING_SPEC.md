@@ -1806,11 +1806,11 @@ Owner direction (2026-12-20): enable Windows upper-body tracking as an explicitl
 
 Any failure writes the fixed OD-17(b) line and exits 1 before any helper, camera, or MotionFrame. Launching `--dev-multi-region` directly is therefore still refused. No CLI flag, environment variable, or file changes a predicate. Linux and macOS stay refused.
 
-**Ownership.** OD-D11-B1-WIN applies unchanged: suspended creation, outer Job membership, the final barrier, confirmed release, and restart fencing. The Electron route never falls back to `spawn()`. The remaining limits of section 20.11 still apply.
+**Ownership.** OD-D11-B1-WIN applies unchanged: suspended creation, outer Job membership, the final barrier, confirmed release, and restart fencing. Two desktop owners implement it, each without the other's runtime: the Electron adapter of section 20.9, and since v0.17.0 the Rust launcher of LVK Studio (below). Neither falls back to an uncontained start. The remaining limits of section 20.11 still apply.
 
 **Output.** The route emits MotionFrame v2 for its whole producer session (`MOTION_PROTOCOL.md` section 10.15). Every other route emits v1.
 
-**Development opt-in.** It applies only to an unpackaged desktop app on Windows. Nothing is downloaded.
+**Development opt-in (Electron).** It applies only to an unpackaged desktop app on Windows. Nothing is downloaded.
 
 1. Build `native/tracker-core/build` with OpenCV, then run `pnpm build:electron-windows-job-owner`. The desktop app uses a `Debug` tracker before a `Release` one, so rebuild the configuration that is present.
 2. Set these variables in the shell that starts `pnpm dev:desktop`:
@@ -1826,4 +1826,18 @@ Any failure writes the fixed OD-17(b) line and exits 1 before any helper, camera
 
 Without the opt-in, or with the default `face-pipeline` backend, every start keeps its Face-only route. A missing adapter, Python, model, helper script, or native checksum library gives a fixed error that names the requirement and no configured value. If the tracker exits before its first frame, the status lists the host and runtime requirements.
 
-**Checks.** `tools/check-multi-region-activation.mjs` (MA-S01, S02, S05, S06, S12 and the unadmitted runtime requests), the `gate-experimental-*` cases and P02 of `tools/check-electron-contained-tracker-admission.mjs`, and `tools/check-electron-upper-body-development-route.mjs`.
+**Development opt-in (LVK Studio, Tauri).** The same `LVK_DEV_UPPER_BODY_TRACKING=1` only makes the separate source "Native Core (Camera + Upper Body, experimental)" selectable. It starts nothing: the source must be selected and then started, and neither is saved. The variables are those of the table above, but the Python environment must hold the verified MediaPipe build. Setup and limits: `apps/desktop-tauri/README.md`.
+
+**Rust owner (LVK Studio).** `apps/desktop-tauri/src-tauri/src/native_runtime/windows_admission.rs` applies the checks of sections 20.9 and 20.10 for this route only:
+
+| Check | In the Rust owner                                                                                                                                                                                              |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1    | The owner is Job-free, or in a host Job whose limits are readable and which has no UI restrictions.                                                                                                            |
+| P2    | P1 gives the same result immediately before the creation.                                                                                                                                                      |
+| P3    | `CREATE_SUSPENDED` with the outer Job in the creation attributes. Inherited: the three stdio ends and one duplicate of the unnamed admission event with `SYNCHRONIZE` only. Its locator is the first argument. |
+| P4    | The Job handle is not inheritable, the Job has exactly kill-on-close and no UI restrictions, the owner is outside it, and the live tracker is its only member.                                                 |
+| P5    | The supervisor has committed the session and its stdout, stderr, and exit observers run; P1 and P4 hold again; the event is signaled and read back; `ResumeThread` reports exactly one suspension.             |
+
+A failure at any point ends the exact tracker and the Job and is final for that start. Until the end is confirmed, the session keeps both, and no other session starts.
+
+**Checks.** `tools/check-multi-region-activation.mjs` (MA-S01, S02, S05, S06, S12 and the unadmitted runtime requests), the `gate-experimental-*` cases and P02 of `tools/check-electron-contained-tracker-admission.mjs`, `tools/check-electron-upper-body-development-route.mjs`, and for the Rust owner the tests of `windows_admission_tests.rs` and `windows_tree_tests.rs` with real Windows objects. On a Windows Server runner, the positive admission uses the test-only `lvk-contained-admission-smoke`; the production tracker is only shown to refuse there.
