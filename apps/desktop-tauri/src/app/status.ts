@@ -8,6 +8,7 @@ import type {
   NativeSessionStatus,
   NativeUpperBodyState,
 } from "../runtime/nativeSession";
+import { obsOutputState, type ObsOutputState } from "../runtime/obsOutput";
 import type { ShownSource } from "../runtime/runtimeSource";
 import type {
   LoadIssueCode,
@@ -158,7 +159,20 @@ const NATIVE_ERROR_KEYS = {
   unexpectedExit: "nativeErrorUnexpectedExit",
   terminationUnconfirmed: "nativeErrorTerminationUnconfirmed",
   previousSessionUnresolved: "nativeErrorPreviousSessionUnresolved",
+  obsPortInUse: "nativeErrorObsPortInUse",
+  obsOutputFailed: "nativeErrorObsOutputFailed",
+  obsCleanupUnresolved: "nativeErrorObsCleanupUnresolved",
 } as const satisfies Record<NativeErrorCode, TranslationKey>;
+
+const OBS_OUTPUT_KEYS = {
+  disabled: "obsOff",
+  starting: "obsOpening",
+  listening: "obsListening",
+  stopping: "obsClosing",
+  failed: "obsFailed",
+  cleanupUnresolved: "obsUnconfirmed",
+  confirming: "nativeChecking",
+} as const satisfies Record<ObsOutputState, TranslationKey>;
 
 const CONTAINMENT_KEYS = {
   windowsJobObject: "containmentWindowsJobObject",
@@ -197,6 +211,15 @@ export function isCameraSource(source: ShownSource): boolean {
 
 export function nativeErrorKey(code: NativeErrorCode) {
   return NATIVE_ERROR_KEYS[code];
+}
+
+export function obsOutputKey(state: ObsOutputState) {
+  return OBS_OUTPUT_KEYS[state];
+}
+
+export function obsOutputTone(state: ObsOutputState): StatusTone {
+  if (state === "failed" || state === "cleanupUnresolved") return "warning";
+  return state === "listening" ? "ok" : "neutral";
 }
 
 export function containmentKey(containment: NativeContainment) {
@@ -264,7 +287,9 @@ export type NativeIssueKey =
   | "nativeUncertain"
   | "nativeCleanupPending"
   | "nativeShuttingDown"
-  | "nativeNoFrame";
+  | "obsEnded"
+  | "nativeNoFrame"
+  | "obsAcceptFailing";
 
 /** The most important problem to show, if any. */
 export function nativeIssueKey(
@@ -284,8 +309,34 @@ export function nativeIssueKey(
   if (status.error) return nativeErrorKey(status.error);
   if (status.cleanupPending) return "nativeCleanupPending";
   if (status.shuttingDown) return "nativeShuttingDown";
+  const obs = obsOutputState(status);
+  // Without an error the session goes on, but its output does not.
+  if (obs === "failed") return "obsEnded";
   if (status.noFrameWarning) return "nativeNoFrame";
+  if (obs === "listening" && status.obsAcceptFailing) return "obsAcceptFailing";
   return null;
+}
+
+/** Errors whose message already says that an end is not confirmed. */
+const CLEANUP_ERRORS: ReadonlySet<NativeErrorCode> = new Set([
+  "terminationUnconfirmed",
+  "previousSessionUnresolved",
+  "obsCleanupUnresolved",
+]);
+
+/**
+ * Shown next to an error that does not mention it: the failed session's
+ * process or OBS output has not been confirmed as ended either.
+ */
+export function nativeCleanupHintKey(status: NativeSessionStatus) {
+  const unmentioned =
+    status.error !== null && !CLEANUP_ERRORS.has(status.error);
+  return status.cleanupPending &&
+    unmentioned &&
+    !status.uncertain &&
+    status.ipcError === null
+    ? ("nativeCleanupPending" as const)
+    : null;
 }
 
 export function nativeTone(status: NativeSessionStatus): StatusTone {

@@ -353,6 +353,32 @@ impl Drop for MotionBridge {
     }
 }
 
+/// Failures of the active session's worker, for tests of the bridge's owner.
+#[cfg(test)]
+impl MotionBridge {
+    /// Puts a thread that is stuck in the place of the worker, until the
+    /// returned sender is used or dropped.
+    pub fn hold_worker(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        let mut worker = lock(&self.worker);
+        let real = worker.take().expect("a session is active");
+        *worker = Some(thread::spawn(move || {
+            let _ = held.recv();
+            let _ = real.join();
+        }));
+        release
+    }
+
+    /// Ends the generation as a worker that panics or returns does.
+    pub fn fail_worker(&self) {
+        let generation = self.status().generation.expect("a session is active");
+        drop(WorkerEnd {
+            shared: self.shared.clone(),
+            generation,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{frame, is_listening, port_lock, upgraded_client};

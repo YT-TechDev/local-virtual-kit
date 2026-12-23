@@ -6,6 +6,7 @@ import {
   type NativeRoute,
   type NativeRuntimeClient,
   type NativeRuntimeSnapshot,
+  type ObsOutputSnapshot,
 } from "./nativeRuntime";
 import {
   NATIVE_POLL_INTERVAL_MS,
@@ -18,6 +19,7 @@ import {
   type NativeSession,
 } from "./nativeSession";
 import { upperBodyAt } from "./nativeUpperBody";
+import { obsOutputState } from "./obsOutput";
 import {
   canChangeSource,
   canStartSimulation,
@@ -37,6 +39,14 @@ const FRAME: NativeMotionFrame = {
   },
   eyes: { leftOpen: 0.9, rightOpen: 0.8, gaze: { x: 0, y: 0 } },
   mouth: { open: 0.3, smile: 0.4 },
+};
+
+const OBS_OFF: ObsOutputSnapshot = {
+  phase: "disabled",
+  generation: null,
+  clients: 0,
+  framesPublished: 0,
+  acceptFailing: false,
 };
 
 function snapshot(
@@ -59,6 +69,7 @@ function snapshot(
     framesAccepted: 0,
     framesRejected: 0,
     noFrameWarning: false,
+    obsOutput: OBS_OFF,
     cleanupPending: false,
     error: null,
     exitCode: null,
@@ -81,6 +92,7 @@ const running = (id: number, patch: Partial<NativeRuntimeSnapshot> = {}) =>
 type Call = {
   command: "start" | "stop" | "snapshot";
   route?: NativeRoute;
+  obsOutput?: boolean;
   resolve: (value: NativeRuntimeSnapshot) => void;
   reject: (error: unknown) => void;
 };
@@ -88,12 +100,15 @@ type Call = {
 /** A client whose calls settle only when the test says so. */
 function controlledClient() {
   const calls: Call[] = [];
-  const call = (command: Call["command"], route?: NativeRoute) =>
+  const call = (
+    command: Call["command"],
+    request?: { route: NativeRoute; obsOutput: boolean },
+  ) =>
     new Promise<NativeRuntimeSnapshot>((resolve, reject) => {
-      calls.push({ command, route, resolve, reject });
+      calls.push({ command, ...request, resolve, reject });
     });
   const client: NativeRuntimeClient = {
-    start: (route) => call("start", route),
+    start: (request) => call("start", request),
     stop: () => call("stop"),
     snapshot: () => call("snapshot"),
   };
@@ -240,6 +255,7 @@ describe("native session", () => {
     expect(session.getCounters()).toEqual({
       framesAccepted: 3,
       framesRejected: 0,
+      obsFramesPublished: 0,
     });
     expect(session.latestFrame()).toEqual({
       frame: FRAME,
@@ -1659,5 +1675,212 @@ describe("native session upper body", () => {
       expect(session.getStatus()).toBe(status);
       expect(env.waiting()).toEqual([]);
     });
+  });
+});
+
+describe("OBS output of a session", () => {
+  const listening = (
+    generation: number,
+    patch: Partial<ObsOutputSnapshot> = {},
+  ) => ({
+    obsOutput: {
+      ...OBS_OFF,
+      phase: "listening",
+      generation,
+      ...patch,
+    } as const,
+  });
+  const shown = (session: NativeSession) => obsOutputState(session.getStatus());
+
+  it("asks for it only when the start says so", async () => {
+    const { session, pending, settle } = await attachedIdle();
+    void session.start("dummy");
+    expect(pending("start")[0]).toMatchObject({ obsOutput: false });
+    await settle(pending("start")[0], new Error("lost"));
+    void session.stop();
+    await settle(pending("stop")[0], snapshot());
+    void session.start("camera", true);
+    expect(pending("start")[1]).toMatchObject({
+      route: "camera",
+      obsOutput: true,
+    });
+  });
+
+  it("reports what the backend does, not what was asked for", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    expect(shown(session)).toBe("disabled");
+    void session.start("dummy", true);
+    expect(shown(session)).toBe("confirming");
+    await settle(
+      pending("start")[0],
+      snapshot({ phase: "starting", sessionId: 1, ...listening(1) }),
+    );
+    expect(shown(session)).toBe("listening");
+
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      running(1, listening(1, { clients: 2, framesPublished: 9 })),
+    );
+    expect(session.getStatus()).toMatchObject({ obsClients: 2 });
+    expect(session.getCounters().obsFramesPublished).toBe(9);
+
+    // It ends on its own: the session goes on, and nothing is restarted.
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      running(1, { obsOutput: { ...OBS_OFF, phase: "failed", generation: 1 } }),
+    );
+    expect(shown(session)).toBe("failed");
+    expect(session.getStatus()).toMatchObject({
+      phase: "running",
+      receiving: true,
+      obsClients: 0,
+    });
+    expect(session.getCounters().obsFramesPublished).toBe(0);
+    expect(pending("start")).toHaveLength(1);
+
+    // A second session that was started without it has none.
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    void session.start("dummy");
+    await settle(pending("start")[1], running(2));
+    expect(shown(session)).toBe("disabled");
+  });
+
+  it("never brings back the output of an earlier session or poll", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy", true);
+    await settle(pending("start")[0], running(1, listening(1)));
+    timers.fire();
+    const inFlight = calls.at(-1);
+    void session.stop();
+    await settle(
+      pending("stop")[0],
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    // Requested before the stop.
+    await settle(inFlight, running(1, listening(1, { clients: 1 })));
+    expect(shown(session)).toBe("disabled");
+
+    void session.start("dummy");
+    await settle(pending("start")[1], running(2));
+    timers.fire();
+    // Of the session before.
+    await settle(calls.at(-1), running(1, listening(1, { clients: 1 })));
+    expect(shown(session)).toBe("disabled");
+    expect(session.getStatus()).toMatchObject({ sessionId: 2, obsClients: 0 });
+  });
+
+  it("is unknown after a lost start until the backend settles it", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy", true);
+    await settle(pending("start")[0], new Error("lost"));
+    expect(shown(session)).toBe("confirming");
+    expect(canStopNative(session.getStatus())).toBe(true);
+    // The start is still running in the backend and opens the output.
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({
+        phase: "starting",
+        sessionId: 1,
+        operationPending: true,
+        obsOutput: { ...OBS_OFF, phase: "starting" },
+      }),
+    );
+    expect(shown(session)).toBe("starting");
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({
+        phase: "starting",
+        sessionId: 1,
+        operationPending: true,
+        ...listening(1),
+      }),
+    );
+    // Open, but the outcome of the start is not known yet.
+    expect(shown(session)).toBe("confirming");
+    timers.fire();
+    await settle(pending("snapshot").at(-1), running(1, listening(1)));
+    expect(shown(session)).toBe("listening");
+  });
+
+  it("is unknown after a lost stop or poll, never shown as open", async () => {
+    const { session, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy", true);
+    await settle(pending("start")[0], running(1, listening(1)));
+    timers.fire();
+    await settle(pending("snapshot").at(-1), new Error("lost poll"));
+    expect(shown(session)).toBe("confirming");
+    timers.fire();
+    await settle(pending("snapshot").at(-1), running(1, listening(1)));
+    expect(shown(session)).toBe("listening");
+
+    void session.stop();
+    expect(shown(session)).toBe("confirming");
+    await settle(pending("stop")[0], new Error("lost"));
+    expect(shown(session)).toBe("confirming");
+    expect(canStopNative(session.getStatus())).toBe(true);
+    timers.fire();
+    await settle(
+      pending("snapshot").at(-1),
+      snapshot({ phase: "stopped", sessionId: 1 }),
+    );
+    expect(shown(session)).toBe("disabled");
+  });
+
+  it("is taken from the backend after the webview was reloaded", async () => {
+    const { session, calls, timers, settle } = setup();
+    expect(shown(session)).toBe("confirming");
+    session.attach();
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      running(7, { route: "camera", ...listening(4, { clients: 1 }) }),
+    );
+    expect(shown(session)).toBe("listening");
+    expect(session.getStatus()).toMatchObject({ sessionId: 7, obsClients: 1 });
+  });
+
+  it("keeps asking until the cleanup after an exit is settled", async () => {
+    const { session, calls, pending, timers, settle } = await attachedIdle();
+    void session.start("dummy", true);
+    await settle(pending("start")[0], running(1, listening(1)));
+    const ended = {
+      phase: "error",
+      sessionId: 1,
+      error: "unexpectedExit",
+    } as const;
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      snapshot({
+        ...ended,
+        operationPending: true,
+        obsOutput: { ...OBS_OFF, phase: "stopping", generation: 1 },
+      }),
+    );
+    expect(shown(session)).toBe("stopping");
+    expect(canStartNative(session.getStatus(), "dummy")).toBe(false);
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      snapshot({
+        ...ended,
+        cleanupPending: true,
+        obsOutput: { ...OBS_OFF, phase: "cleanupUnresolved", generation: 1 },
+      }),
+    );
+    expect(shown(session)).toBe("cleanupUnresolved");
+    // Blocks every start, with or without the output; Stop stays reachable.
+    expect(canStartNative(session.getStatus(), "dummy")).toBe(false);
+    expect(canStopNative(session.getStatus())).toBe(true);
+    void session.start("dummy", false);
+    expect(pending("start")).toHaveLength(1);
   });
 });

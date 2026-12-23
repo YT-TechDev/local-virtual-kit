@@ -39,6 +39,12 @@ export interface StudioContextValue {
   readonly nativeStatus: NativeSessionStatus;
   /** The part of it that concerns the shown source, for display. */
   readonly sourceStatus: NativeSessionStatus;
+  /**
+   * Whether the next Native Core session opens the OBS output (in memory
+   * only, never persisted). What the output does is in the native status.
+   */
+  readonly obsOutput: boolean;
+  readonly selectObsOutput: (next: boolean) => void;
   readonly fpsStore: FpsStore;
   readonly view: ViewState;
   readonly setView: (recipe: (current: ViewState) => ViewState) => void;

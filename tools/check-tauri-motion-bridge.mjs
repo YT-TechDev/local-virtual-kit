@@ -1,20 +1,26 @@
 #!/usr/bin/env node
-// Compatibility checker for the Rust MotionFrame bridge of LVK Studio
-// (apps/desktop-tauri/src-tauri/src/motion_bridge, v0.17.0 Phase 5A).
+// Compatibility checker for the Rust MotionFrame bridge of LVK Studio and for
+// the OBS output of its native runtime (apps/desktop-tauri/src-tauri/src/
+// motion_bridge and native_runtime, v0.17.0 Phases 5A and 5B).
 //
-// Runs the actual Rust implementation, as the ignored test
-// `motion_bridge::tests::compatibility_fixture`, at its real endpoint
-// ws://127.0.0.1:45731/motion and checks it from outside against references
-// that it shares no code with:
+// Runs the actual Rust implementation, as two ignored tests, at its real
+// endpoint ws://127.0.0.1:45731/motion and checks it from outside against
+// references that it shares no code with:
 //
-//   - the Host/Origin policy vectors that both existing bridges are checked
-//     with (tools/motion-ws-origin-policy-cases.mjs);
-//   - the shared MotionFrame vectors and the shared public parser;
-//   - the unchanged Web Preview native connection, over a real WebSocket.
+//   - the bridge alone, with frames given by this script: the Host/Origin
+//     policy vectors that both existing bridges are checked with
+//     (tools/motion-ws-origin-policy-cases.mjs), the shared MotionFrame
+//     vectors, and the shared public parser;
+//   - the native runtime as LVK Studio owns it, with the repository's Native
+//     Core (dummy camera) as the producer: OBS output off and on, an occupied
+//     port, stop, restart, and shutdown;
+//   - in both, the unchanged Web Preview native connection as the consumer,
+//     over a real WebSocket.
 //
-// Synthetic frames and loopback only: no LVK Studio window, tracker, camera,
-// browser, or OBS. Resource bounds and lifecycle are covered by the Rust
-// tests. Needs Rust and an installed workspace; nothing else may use the port.
+// Synthetic frames and loopback only: no LVK Studio window, camera, browser,
+// or OBS. Resource bounds and lifecycle are covered by the Rust tests. Needs
+// Rust, an installed workspace, and a Native Core build in
+// native/tracker-core/build; nothing else may use the port.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -37,7 +43,9 @@ import {
 
 const PORT = 45731;
 const URL_MOTION = `ws://127.0.0.1:${PORT}/motion`;
-const FIXTURE = "motion_bridge::tests::compatibility_fixture";
+const BRIDGE_FIXTURE = "motion_bridge::tests::compatibility_fixture";
+const RUNTIME_FIXTURE =
+  "native_runtime::supervisor::tests::obs_output::native_runtime_fixture";
 const MAX_PAYLOAD_BYTES = 1229;
 const LIMIT_MS = 10_000;
 // Below both the 8 pending handshakes and the 8 Open clients.
@@ -50,7 +58,7 @@ const vectorsUrl = new URL(
 );
 const previewUrl = new URL("../apps/web-preview/", import.meta.url);
 
-// ---- the Rust bridge --------------------------------------------------------
+// ---- the Rust fixtures ------------------------------------------------------
 
 function buildFixture() {
   const build = spawnSync(
@@ -78,16 +86,22 @@ function buildFixture() {
   return executable;
 }
 
-class Bridge {
-  constructor(executable) {
+/** One ignored Rust test that answers each command with one `@@` line. */
+class Fixture {
+  constructor(executable, name) {
     this.answers = [];
     this.waiting = [];
     this.child = spawn(
       executable,
-      ["--ignored", "--exact", "--nocapture", FIXTURE],
+      ["--ignored", "--exact", "--nocapture", name],
       { stdio: ["pipe", "pipe", "inherit"] },
     );
+    this.child.stdin.on("error", () => {});
     this.exit = new Promise((resolve) => this.child.on("close", resolve));
+    this.ended = this.exit.then((status) => {
+      throw new Error(`${name} ended with status ${status}`);
+    });
+    this.ended.catch(() => {});
     createInterface({ input: this.child.stdout }).on("line", (line) => {
       if (line.startsWith("@@")) {
         const waiting = this.waiting.shift();
@@ -103,7 +117,10 @@ class Bridge {
       ? Promise.resolve(ready)
       : within(
           "an answer of the fixture",
-          new Promise((resolve) => this.waiting.push(resolve)),
+          Promise.race([
+            new Promise((resolve) => this.waiting.push(resolve)),
+            this.ended,
+          ]),
         );
   }
 
@@ -112,6 +129,15 @@ class Bridge {
     return this.answer();
   }
 
+  /** Lets the test return, which must have passed. */
+  async finish() {
+    this.child.stdin.end();
+    assert.equal(await within("the end of the fixture", this.exit), 0);
+  }
+}
+
+/** The bridge alone; this script is the producer. */
+class Bridge extends Fixture {
   async expect(command, expected) {
     const answer = await this.ask(command);
     assert.match(answer, expected, command.slice(0, 80));
@@ -130,6 +156,24 @@ class Bridge {
     await until("no connection is left", async () =>
       /handshaking=0 rejecting=0 open=0/.test(await this.ask("status")),
     );
+  }
+}
+
+/** The native runtime; every answer is the snapshot of the webview. */
+class Runtime extends Fixture {
+  async ask(command) {
+    return JSON.parse(await super.ask(command));
+  }
+
+  /** Polls, as the webview does, until a snapshot fulfills the condition. */
+  async until(what, condition) {
+    let snapshot;
+    await until(what, async () => {
+      snapshot = await this.ask("snapshot");
+      assert.equal(snapshot.error, null, what);
+      return condition(snapshot);
+    });
+    return snapshot;
   }
 }
 
@@ -192,6 +236,17 @@ class RawClient {
     return text;
   }
 }
+
+/** Whether anything accepts connections at the endpoint. */
+const isListening = () =>
+  new Promise((resolve) => {
+    const socket = net.connect(PORT, "127.0.0.1");
+    socket.on("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.on("error", () => resolve(false));
+  });
 
 const acceptValue = (key) =>
   crypto
@@ -346,35 +401,36 @@ async function loadWebPreviewConnection() {
   }
 }
 
+const { createNativeMotionFrameConnection } = await loadWebPreviewConnection();
+
 /**
  * The unchanged Web Preview connection over a real WebSocket, with the
- * `Origin` that a browser would send: v1 with replay, a version change across
- * a bridge restart, and v2 without replay.
+ * `Origin` that a browser would send, and everything it reports.
  */
+function consumer(origin) {
+  const seen = { statuses: [], frames: [], connection: null };
+  seen.connection = createNativeMotionFrameConnection({
+    runtime: {
+      createWebSocket: (url) =>
+        new WebSocket(url, { headers: { origin: `http://${origin}` } }),
+      now: () => performance.now(),
+      setTimeout,
+      clearTimeout,
+    },
+    callbacks: {
+      setLatestFrame: (frame) => frame && seen.frames.push(frame),
+      setConnectionStatus: (status) => seen.statuses.push(status),
+    },
+    url: URL_MOTION,
+    reconnectDelayMs: 50,
+    staleFrameTimeoutMs: 1800,
+  });
+  seen.connection.start();
+  return seen;
+}
+
+/** v1 with replay, a version change across a restart, v2 without replay. */
 async function checkWebPreviewConsumer(bridge) {
-  const { createNativeMotionFrameConnection } =
-    await loadWebPreviewConnection();
-  const consumer = (origin) => {
-    const seen = { statuses: [], frames: [], connection: null };
-    seen.connection = createNativeMotionFrameConnection({
-      runtime: {
-        createWebSocket: (url) =>
-          new WebSocket(url, { headers: { origin: `http://${origin}` } }),
-        now: () => performance.now(),
-        setTimeout,
-        clearTimeout,
-      },
-      callbacks: {
-        setLatestFrame: (frame) => frame && seen.frames.push(frame),
-        setConnectionStatus: (status) => seen.statuses.push(status),
-      },
-      url: URL_MOTION,
-      reconnectDelayMs: 50,
-      staleFrameTimeoutMs: 1800,
-    });
-    seen.connection.start();
-    return seen;
-  };
   const timestamps = ({ frames }) => frames.map((frame) => frame.timestampMs);
   const saw = (seen, ...expected) =>
     until(`frames ${expected}`, () => {
@@ -442,22 +498,153 @@ async function checkWebPreviewConsumer(bridge) {
   return "v1 with replay, restart, and v2 live only";
 }
 
+const OUTPUT_OFF = {
+  phase: "disabled",
+  generation: null,
+  clients: 0,
+  framesPublished: 0,
+  acceptFailing: false,
+};
+
+/** Without the OBS output, frames arrive in LVK Studio and nowhere else. */
+async function checkRuntimeWithoutOutput(runtime) {
+  assert.deepEqual((await runtime.ask("snapshot")).obsOutput, OUTPUT_OFF);
+  assert.equal(await isListening(), false);
+  await runtime.ask("start");
+  const running = await runtime.until("frames", (s) => s.framesAccepted > 10);
+  assert.equal(running.phase, "running");
+  assert.deepEqual(running.obsOutput, OUTPUT_OFF);
+  assert.equal(await isListening(), false);
+  assert.equal((await runtime.ask("stop")).phase, "stopped");
+  return `${running.framesAccepted} frames, no listener`;
+}
+
+/** Another program at the port: refused, left alone, and usable without OBS. */
+async function checkRuntimeOccupiedPort(runtime) {
+  let connections = 0;
+  const other = net.createServer((socket) => {
+    connections += 1;
+    socket.destroy();
+  });
+  await new Promise((resolve, reject) => {
+    other.once("error", reject);
+    other.listen({ port: PORT, host: "127.0.0.1", exclusive: true }, resolve);
+  });
+  try {
+    const refused = await runtime.ask("start obs");
+    assert.equal(refused.phase, "error");
+    assert.equal(refused.error, "obsPortInUse");
+    assert.deepEqual(refused.obsOutput, { ...OUTPUT_OFF, phase: "failed" });
+    assert.equal(refused.framesAccepted, 0);
+    assert.equal(refused.cleanupPending, false);
+
+    await runtime.ask("start");
+    const running = await runtime.until("frames", (s) => s.framesAccepted > 0);
+    assert.deepEqual(running.obsOutput, OUTPUT_OFF);
+    assert.equal((await runtime.ask("stop")).phase, "stopped");
+    assert.equal(connections, 0, "the other program was not contacted");
+    assert.equal(await isListening(), true, "the other program still listens");
+  } finally {
+    await new Promise((resolve) => other.close(resolve));
+  }
+  return "refused with obsPortInUse, then tracking without OBS";
+}
+
+/** Native Core to the Web Preview: start, stop, restart, and shutdown. */
+async function checkRuntimeWithOutput(runtime) {
+  const preview = consumer("localhost:5173");
+  const generations = [];
+  let received = 0;
+  for (const end of ["stop", "stop", "shutdown"]) {
+    const before = preview.frames.length;
+    const started = await runtime.ask("start obs");
+    assert.equal(started.error, null);
+    assert.equal(started.obsOutput.phase, "listening");
+    generations.push(started.obsOutput.generation);
+    const raw = new RawClient(buildRequest([hostLine(POLICY_HOSTS[0])]));
+    await raw.upgraded();
+
+    // The preview reconnects on its own and follows the new session.
+    await until("frames in the preview", () => {
+      return preview.frames.length >= before + 20;
+    });
+    const frames = preview.frames.slice(before);
+    for (const [index, frame] of frames.entries()) {
+      assert.equal(frame.schemaVersion, 1);
+      assert.equal(frame.source, "native");
+      const earlier = index ? frames[index - 1].timestampMs : -Infinity;
+      assert.ok(frame.timestampMs > earlier, "in order, each one once");
+    }
+    assert.equal(preview.statuses.at(-1), "connected");
+    const text = await raw.message();
+    const reference = parsePublicMotionFrameText(text);
+    assert.ok(reference.ok);
+    assert.equal(
+      JSON.stringify(JSON.parse(text)),
+      JSON.stringify(reference.frame),
+      "nothing but the canonical projection",
+    );
+    const running = await runtime.until(
+      "both clients",
+      (s) => s.obsOutput.clients === 2,
+    );
+    assert.equal(running.phase, "running");
+    assert.equal(running.framesRejected, 0);
+    assert.ok(running.obsOutput.framesPublished >= 20);
+
+    const ended = await runtime.ask(end);
+    assert.equal(ended.phase, "stopped");
+    assert.equal(ended.cleanupPending, false);
+    assert.deepEqual(ended.obsOutput, OUTPUT_OFF);
+    await until("the raw client is disconnected", () => raw.closed);
+    assert.equal(await isListening(), false);
+    await until("the preview notices the end", () =>
+      /^reconnecting/.test(preview.statuses.at(-1)),
+    );
+    received += preview.frames.length - before;
+  }
+  const [first] = generations;
+  assert.deepEqual(generations, [first, first + 1, first + 2]);
+
+  // The shutdown is final.
+  const refused = await runtime.ask("start obs");
+  assert.equal(refused.shuttingDown, true);
+  assert.equal(refused.phase, "stopped");
+  assert.deepEqual(refused.obsOutput, OUTPUT_OFF);
+  assert.equal(await isListening(), false);
+  preview.connection.stop();
+  return `${received} native frames in 3 sessions reached the Web Preview`;
+}
+
 // ---- main -------------------------------------------------------------------
 
-const bridge = new Bridge(buildFixture());
-try {
-  assert.equal(await bridge.answer(), "ready");
-  for (const check of [
-    checkPolicyVectors,
-    checkCanonicalMessages,
-    checkWebPreviewConsumer,
-  ]) {
-    console.log(`ok ${check.name}: ${await check(bridge)}`);
+const executable = buildFixture();
+for (const [FixtureType, name, checks] of [
+  [
+    Bridge,
+    BRIDGE_FIXTURE,
+    [checkPolicyVectors, checkCanonicalMessages, checkWebPreviewConsumer],
+  ],
+  [
+    Runtime,
+    RUNTIME_FIXTURE,
+    [
+      checkRuntimeWithoutOutput,
+      checkRuntimeOccupiedPort,
+      checkRuntimeWithOutput,
+    ],
+  ],
+]) {
+  const fixture = new FixtureType(executable, name);
+  try {
+    assert.equal(await fixture.answer(), "ready");
+    for (const check of checks) {
+      console.log(`ok ${check.name}: ${await check(fixture)}`);
+    }
+    await fixture.finish();
+  } finally {
+    fixture.child.kill();
   }
-  bridge.child.stdin.end();
-  assert.equal(await within("the end of the fixture", bridge.exit), 0);
-} finally {
-  bridge.child.kill();
 }
 console.log(
   `${basename(import.meta.url)}: passed on Node.js ${process.version}`,

@@ -795,6 +795,31 @@ input[type="range"] {
 .toggle.on span {
   background: white;
 }
+.toggle:disabled {
+  opacity: 0.5;
+}
+.steps {
+  margin: 0;
+  padding-left: 18px;
+  list-style: decimal;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.copy-text {
+  display: block;
+  margin-top: 4px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 input[type="color"] {
   background: var(--bg);
   border: 1px solid var(--border);

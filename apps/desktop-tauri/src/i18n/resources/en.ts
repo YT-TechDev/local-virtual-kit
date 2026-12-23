@@ -15,7 +15,7 @@ export const en = {
 
   // Build and runtime
   previewBuild: "Development preview",
-  offline: "LVK makes no network calls",
+  offline: "LVK makes no external network calls",
   versionTag: "v{{version}}",
 
   // Simulation controls and status
@@ -33,7 +33,7 @@ export const en = {
   avatarDesc:
     "Explore the built-in procedural model. Model import and rig mapping are not implemented.",
   obsDesc:
-    "Configure a proposed output layout. No OBS source, server or stream is created.",
+    "Send the motion of a Native Core session to the Web Preview in OBS on this computer.",
   settingsDesc: "Preferences are stored locally on this device.",
   settingsDescBrowser:
     "Browser preview: preferences are kept in memory and are not saved.",
@@ -143,7 +143,7 @@ export const en = {
   nativeShuttingDown:
     "LVK Studio is closing, so Native Core cannot start a new session.",
   nativeCleanupPending:
-    "The end of an earlier Native Core process is not confirmed. Stop again before starting a new session.",
+    "The end of an earlier Native Core session is not confirmed. Stop again before starting a new session.",
   faceTracking: "Face tracking",
   faceTracked: "Face tracked",
   faceNotTracked: "No face tracked",
@@ -210,6 +210,12 @@ export const en = {
     "Native Core was asked to stop, but its end could not be confirmed.",
   nativeErrorPreviousSessionUnresolved:
     "An earlier Native Core session has not ended yet, so no new session was started.",
+  nativeErrorObsPortInUse:
+    "The OBS output could not open because another program uses 127.0.0.1:45731. Neither Native Core nor a camera was started. Close that program, for example the Electron version of LVK, or turn the OBS output off, then start again.",
+  nativeErrorObsOutputFailed:
+    "The OBS output could not open. Neither Native Core nor a camera was started. Start again, or turn the OBS output off first.",
+  nativeErrorObsCleanupUnresolved:
+    "Native Core has ended, but LVK Studio could not confirm that the OBS output closed. No session can start until it is confirmed. Stop again.",
 
   // Avatar controls
   color: "Avatar color",
@@ -223,9 +229,42 @@ export const en = {
   background: "Background",
   transparent: "Transparent",
   solid: "Solid",
-  noObs:
-    "OBS connection is not implemented. These options only change the local output preview.",
-  obsStatus: "OBS bridge not connected",
+  outputPreviewOnly:
+    "These options only change the preview in LVK Studio. They are not sent to OBS.",
+
+  // OBS output
+  obsEnable: "OBS output for the next session",
+  obsEnableDesc:
+    "Off by default and not saved. It opens only when you start Native Core.",
+  obsNeedsNative:
+    "The simulation has no OBS output. Choose a Native Core source on the Studio page first.",
+  obsLocked: "Stop the session to change this setting.",
+  obsState: "Current output",
+  obsOff: "Off",
+  obsOpening: "Opening…",
+  obsListening: "Open",
+  obsClosing: "Closing…",
+  obsFailed: "Failed",
+  obsUnconfirmed: "Closing not confirmed",
+  obsClients: "Connected clients",
+  obsFramesPublished: "Frames sent",
+  obsEnded:
+    "The OBS output ended unexpectedly and is not reopened. Tracking in LVK Studio goes on. To use OBS again, stop the session and start a new one.",
+  obsAcceptFailing:
+    "The system does not accept new OBS connections at the moment. LVK Studio keeps trying; existing connections are not affected.",
+  obsSetup: "Use in OBS",
+  obsStepStart:
+    "Turn on the OBS output, then start Native Core with the button at the top.",
+  obsStepPreview:
+    "In the LVK repository, start the Web Preview yourself. LVK Studio does not start it.",
+  obsStepSetup:
+    "To choose an avatar, open this address in the OBS Browser Source with Interact:",
+  obsStepSource: "Then set this address as the URL of the OBS Browser Source:",
+  obsEndpoint: "Fixed address of the motion data",
+  obsPrivacy:
+    "Only motion data is sent, never camera images. The address is reachable from this computer only, but it has no password: while the output is open, other programs on this computer can connect and read the motion data.",
+  obsPreviewNotice:
+    "This preview is drawn by LVK Studio. In OBS, the Web Preview draws its own avatar; the avatar, background and canvas size chosen here are not sent to it.",
 
   // Settings categories
   general: "General",
@@ -250,9 +289,9 @@ export const en = {
     "Your latest settings could not be saved. Keep LVK Studio open to try again, or close without saving.",
   keepOpen: "Keep open",
   closeWithoutSaving: "Close without saving",
-  nativeCleanupTitle: "Native Core has not stopped",
+  nativeCleanupTitle: "The session has not ended",
   nativeCleanupBody:
-    "LVK Studio could not confirm that Native Core stopped, so the window stays open. Try again, or keep LVK Studio open.",
+    "LVK Studio could not confirm that Native Core stopped and that the OBS output closed, so the window stays open. Try again, or keep LVK Studio open.",
   tryAgain: "Try again",
 
   // Appearance
@@ -286,7 +325,7 @@ export const en = {
   runtimeBrowser: "Browser preview",
   privacy: "Privacy",
   privacyDesc:
-    "LVK opens your webcam only while a session of a Native Core camera source runs. Face and upper-body tracking run on this computer; LVK does not save or upload camera images and has no telemetry or external API calls. MediaPipe is a separate package from Google, and some versions contain an uploader for usage statistics. LVK therefore starts only one verified version, in which no networking code was found, and refuses all others. LVK does not monitor network traffic.",
+    "LVK opens your webcam only while a session of a Native Core camera source runs. Face and upper-body tracking run on this computer; LVK does not save or upload camera images and has no telemetry or external API calls. If you turn on the OBS output, motion data without images is offered to programs on this computer while the session runs. MediaPipe is a separate package from Google, and some versions contain an uploader for usage statistics. LVK therefore starts only one verified version, in which no networking code was found, and refuses all others. LVK does not monitor network traffic.",
 
   // Persistence status
   saved: "Saved on this device",

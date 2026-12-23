@@ -11,7 +11,11 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
-import { isNativeEngaged } from "../runtime/nativeSession";
+import {
+  isNativeEngaged,
+  type NativeSessionStatus,
+} from "../runtime/nativeSession";
+import { obsOutputState } from "../runtime/obsOutput";
 import {
   canChangeSource,
   isSourceAvailable,
@@ -33,9 +37,11 @@ import { Field, Panel, Select, Toggle } from "./controls";
 import {
   containmentKey,
   faceTrackingKey,
+  nativeCleanupHintKey,
   nativeFramesKey,
   nativeIssueKey,
   nativeStatusKey,
+  obsOutputKey,
   isCameraSource,
   sourceInputKey,
   sourceLabelKey,
@@ -245,9 +251,23 @@ export function OutputControls() {
       </Field>
       <p className="notice">
         <Info size={16} />
-        {t("noObs")}
+        {t("outputPreviewOnly")}
       </p>
     </>
+  );
+}
+
+/** What is wrong with the native session, and an unconfirmed end if any. */
+export function NativeIssues({ status }: { status: NativeSessionStatus }) {
+  const { t } = useTranslation();
+  return [nativeIssueKey(status), nativeCleanupHintKey(status)].map(
+    (key) =>
+      key && (
+        <p className="notice warning" role="status" key={key}>
+          <Info size={16} />
+          {t(key)}
+        </p>
+      ),
   );
 }
 
@@ -370,6 +390,10 @@ function NativeSessionPanel() {
               : "—"}
           </dd>
         </div>
+        <div>
+          <dt>{t("obs")}</dt>
+          <dd>{t(obsOutputKey(obsOutputState(sourceStatus)))}</dd>
+        </div>
         {sourceStatus.exitCode !== null && (
           <div>
             <dt>{t("nativeExitCode")}</dt>
@@ -381,12 +405,7 @@ function NativeSessionPanel() {
           <dd className="mono">{fps || "—"}</dd>
         </div>
       </dl>
-      {issue && (
-        <p className="notice warning" role="status">
-          <Info size={16} />
-          {t(issue)}
-        </p>
-      )}
+      <NativeIssues status={sourceStatus} />
       {camera && sourceStatus.receiving && !issue && (
         <p className="notice">
           <Info size={16} />

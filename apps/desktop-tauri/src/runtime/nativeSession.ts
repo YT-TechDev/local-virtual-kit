@@ -9,6 +9,7 @@ import {
   type NativeRuntimeClient,
   type NativeRuntimeIpcErrorCode,
   type NativeRuntimeSnapshot,
+  type ObsOutputPhase,
 } from "./nativeRuntime";
 import {
   createUpperBodyReceiver,
@@ -53,6 +54,9 @@ import {
  *   how long the latest one may be shown without a new snapshot. While
  *   attached, one timer moves the status on at that deadline, since a poll
  *   may stay unanswered.
+ * - The OBS output is part of the same snapshots and passes the same fences.
+ *   Its status is what the backend reported, never what was requested here;
+ *   `obsOutput.ts` says when it may be shown.
  */
 
 /** Whether the latest fresh frame carries a tracked face. */
@@ -92,6 +96,14 @@ export interface NativeSessionStatus {
    */
   readonly upperBody: NativeUpperBodyState | null;
   readonly noFrameWarning: boolean;
+  /**
+   * OBS output of the session as last reported. While the backend state is
+   * not known this may be outdated: show it through `obsOutputState`.
+   */
+  readonly obsPhase: ObsOutputPhase;
+  readonly obsClients: number;
+  readonly obsAcceptFailing: boolean;
+  /** The end of a process or of an OBS output is unconfirmed. */
   readonly cleanupPending: boolean;
   readonly error: NativeErrorCode | null;
   readonly exitCode: number | null;
@@ -112,6 +124,8 @@ export interface NativeSessionStatus {
 export interface NativeCounters {
   readonly framesAccepted: number;
   readonly framesRejected: number;
+  /** Frames handed to the open OBS output. */
+  readonly obsFramesPublished: number;
 }
 
 /** The latest accepted frame and when it was observed locally. */
@@ -205,6 +219,7 @@ export function engagedRoute(status: NativeSessionStatus): NativeRoute | null {
 const INITIAL_COUNTERS: NativeCounters = Object.freeze({
   framesAccepted: 0,
   framesRejected: 0,
+  obsFramesPublished: 0,
 });
 
 function initialStatus(available: boolean): NativeSessionStatus {
@@ -222,6 +237,9 @@ function initialStatus(available: boolean): NativeSessionStatus {
     tracking: null,
     upperBody: null,
     noFrameWarning: false,
+    obsPhase: "disabled",
+    obsClients: 0,
+    obsAcceptFailing: false,
     cleanupPending: false,
     error: null,
     exitCode: null,
@@ -254,7 +272,8 @@ export interface NativeSession {
   latestUpperBody(): NativeUpperBodySample | null;
   /** Enables polling while mounted; returns the matching detach. */
   attach(): () => void;
-  start(route: NativeRoute): Promise<void>;
+  /** `obsOutput` (default: off) is for this session only, until it ends. */
+  start(route: NativeRoute, obsOutput?: boolean): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -376,6 +395,9 @@ export function createNativeSession(
       tracking: sample?.frame.tracking.status ?? null,
       upperBody: body && upperBodyAt(body, receivedAtMs).state,
       noFrameWarning: snapshot.noFrameWarning,
+      obsPhase: snapshot.obsOutput.phase,
+      obsClients: snapshot.obsOutput.clients,
+      obsAcceptFailing: snapshot.obsOutput.acceptFailing,
       cleanupPending: snapshot.cleanupPending,
       error: snapshot.error,
       exitCode: snapshot.exitCode,
@@ -387,6 +409,7 @@ export function createNativeSession(
     setCounters({
       framesAccepted: snapshot.framesAccepted,
       framesRejected: snapshot.framesRejected,
+      obsFramesPublished: snapshot.obsOutput.framesPublished,
     });
   };
 
@@ -503,9 +526,9 @@ export function createNativeSession(
         cancelExpiry();
       };
     },
-    async start(route) {
+    async start(route, obsOutput = false) {
       if (!client || !canStartNative(status, route)) return;
-      await run("start", () => client.start(route), route);
+      await run("start", () => client.start({ route, obsOutput }), route);
     },
     async stop() {
       if (!client || !canStopNative(status)) return;

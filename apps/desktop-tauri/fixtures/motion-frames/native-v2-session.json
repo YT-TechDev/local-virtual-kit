@@ -18,6 +18,13 @@
         "framesAccepted": 0,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -112,6 +119,13 @@
         "framesAccepted": 1,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -206,6 +220,13 @@
         "framesAccepted": 2,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -282,6 +303,13 @@
         "framesAccepted": 3,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -335,6 +363,13 @@
         "framesAccepted": 3,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -383,6 +418,13 @@
         "framesAccepted": 3,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -477,6 +519,13 @@
         "framesAccepted": 4,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -577,6 +626,13 @@
         "framesAccepted": 6,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,
@@ -604,6 +660,13 @@
         "framesAccepted": 6,
         "framesRejected": 0,
         "noFrameWarning": false,
+        "obsOutput": {
+          "phase": "disabled",
+          "generation": null,
+          "clients": 0,
+          "framesPublished": 0,
+          "acceptFailing": false
+        },
         "cleanupPending": false,
         "error": null,
         "exitCode": null,

@@ -105,6 +105,13 @@ describe("native pose mapping", () => {
       framesAccepted: 1,
       framesRejected: 0,
       noFrameWarning: false,
+      obsOutput: {
+        phase: "disabled" as const,
+        generation: null,
+        clients: 0,
+        framesPublished: 0,
+        acceptFailing: false,
+      },
       cleanupPending: false,
       error: null,
       exitCode: null,

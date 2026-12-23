@@ -12,9 +12,10 @@ import {
 import type { InvokeFn } from "../settings/tauriAdapter";
 
 /**
- * Typed client for the Native Core runtime IPC commands. The only argument is
- * the closed route of a start: the executable, its arguments, its environment
- * and local files are decided in the Rust backend and cannot be chosen by the
+ * Typed client for the Native Core runtime IPC commands. The only arguments
+ * are the closed route of a start and whether it opens the OBS output: the
+ * executable, its arguments, its environment, local files, and the address of
+ * the output are decided in the Rust backend and cannot be chosen by the
  * webview.
  */
 export const NATIVE_RUNTIME_COMMANDS = {
@@ -74,8 +75,38 @@ export const NATIVE_ERROR_CODES = [
   "unexpectedExit",
   "terminationUnconfirmed",
   "previousSessionUnresolved",
+  "obsPortInUse",
+  "obsOutputFailed",
+  "obsCleanupUnresolved",
 ] as const;
 export type NativeErrorCode = (typeof NATIVE_ERROR_CODES)[number];
+
+/**
+ * The OBS output of the session in the same snapshot. `failed`: it was
+ * requested but nothing listens, because the start was refused or because the
+ * output ended on its own. `cleanupUnresolved`: it is closed, but its release
+ * is not confirmed, which blocks every start.
+ */
+export const OBS_OUTPUT_PHASES = [
+  "disabled",
+  "starting",
+  "listening",
+  "stopping",
+  "failed",
+  "cleanupUnresolved",
+] as const;
+export type ObsOutputPhase = (typeof OBS_OUTPUT_PHASES)[number];
+
+export interface ObsOutputSnapshot {
+  readonly phase: ObsOutputPhase;
+  /** The bridge generation of the session, once there was one. */
+  readonly generation: number | null;
+  /** Connected clients. */
+  readonly clients: number;
+  readonly framesPublished: number;
+  /** The system refuses new connections at the moment; it is retried. */
+  readonly acceptFailing: boolean;
+}
 
 /**
  * The Face lane of a canonical MotionFrame from Native Core. The `upperBody`
@@ -131,14 +162,16 @@ export interface NativeRuntimeSnapshot {
   readonly framesAccepted: number;
   readonly framesRejected: number;
   readonly noFrameWarning: boolean;
+  readonly obsOutput: ObsOutputSnapshot;
+  /** The end of a process or of an OBS output is unconfirmed. */
   readonly cleanupPending: boolean;
   readonly error: NativeErrorCode | null;
   readonly exitCode: number | null;
   /** Application shutdown has begun: no session is admitted any more. */
   readonly shuttingDown: boolean;
   /**
-   * A start, stop or shutdown is in progress in the backend, so this
-   * snapshot may not yet show its effect.
+   * A start, stop or shutdown, or the cleanup after an unexpected exit, is in
+   * progress in the backend, so this snapshot may not yet show its effect.
    */
   readonly operationPending: boolean;
 }
@@ -217,6 +250,56 @@ function parseEffectiveUpperBody(value: unknown): EffectiveUpperBody | null {
     : null;
 }
 
+/** What a phase of the output says about its session's phase. */
+const OBS_SESSION_PHASES: Partial<
+  Record<ObsOutputPhase, readonly NativePhase[]>
+> = {
+  starting: ["starting"],
+  listening: ["starting", "running"],
+};
+
+/**
+ * Validates the output together with the session it belongs to, so that the
+ * status of one session is never taken for that of another.
+ */
+function parseObsOutput(
+  value: unknown,
+  session: {
+    readonly phase: NativePhase;
+    readonly sessionId: number | null;
+    readonly cleanupPending: boolean;
+  },
+): ObsOutputSnapshot | null {
+  if (!isRecord(value)) return null;
+  const { phase, generation, clients, framesPublished, acceptFailing } = value;
+  if (
+    !isOneOf(OBS_OUTPUT_PHASES, phase) ||
+    !isNullableCount(generation) ||
+    !isCount(clients) ||
+    !isCount(framesPublished) ||
+    typeof acceptFailing !== "boolean"
+  ) {
+    return null;
+  }
+  const opened =
+    phase === "listening" ||
+    phase === "stopping" ||
+    phase === "cleanupUnresolved";
+  if (
+    (phase !== "disabled" && session.sessionId === null) ||
+    (opened && generation === null) ||
+    ((phase === "disabled" || phase === "starting") && generation !== null) ||
+    // Only an open listener has clients or publishes.
+    (phase !== "listening" &&
+      (clients > 0 || framesPublished > 0 || acceptFailing)) ||
+    (phase === "cleanupUnresolved" && !session.cleanupPending) ||
+    OBS_SESSION_PHASES[phase]?.includes(session.phase) === false
+  ) {
+    return null;
+  }
+  return { phase, generation, clients, framesPublished, acceptFailing };
+}
+
 /** Validates a snapshot from the backend; null when anything is unexpected. */
 export function parseNativeRuntimeSnapshot(
   value: unknown,
@@ -235,6 +318,7 @@ export function parseNativeRuntimeSnapshot(
     framesAccepted,
     framesRejected,
     noFrameWarning,
+    obsOutput,
     cleanupPending,
     error,
     exitCode,
@@ -268,6 +352,12 @@ export function parseNativeRuntimeSnapshot(
   ) {
     return null;
   }
+  const parsedOutput = parseObsOutput(obsOutput, {
+    phase,
+    sessionId,
+    cleanupPending,
+  });
+  if (!parsedOutput) return null;
   let parsedFrame: NativeMotionFrame | null = null;
   if (frame !== null) {
     parsedFrame = parseNativeFrame(frame);
@@ -304,6 +394,7 @@ export function parseNativeRuntimeSnapshot(
     framesAccepted,
     framesRejected,
     noFrameWarning,
+    obsOutput: parsedOutput,
     cleanupPending,
     error,
     exitCode: exitCode as number | null,
@@ -312,8 +403,15 @@ export function parseNativeRuntimeSnapshot(
   };
 }
 
+/** Everything the webview may say about a start. */
+export type NativeStartRequest = {
+  readonly route: NativeRoute;
+  /** Opens the OBS output for this session; fixed until it ends. */
+  readonly obsOutput: boolean;
+};
+
 export interface NativeRuntimeClient {
-  start(route: NativeRoute): Promise<NativeRuntimeSnapshot>;
+  start(request: NativeStartRequest): Promise<NativeRuntimeSnapshot>;
   stop(): Promise<NativeRuntimeSnapshot>;
   snapshot(): Promise<NativeRuntimeSnapshot>;
 }
@@ -323,7 +421,7 @@ export function createNativeRuntimeClient(
 ): NativeRuntimeClient {
   const call = async (
     command: string,
-    args?: { readonly route: NativeRoute },
+    args?: NativeStartRequest,
   ): Promise<NativeRuntimeSnapshot> => {
     let response: unknown;
     try {
@@ -337,7 +435,8 @@ export function createNativeRuntimeClient(
     return snapshot;
   };
   return {
-    start: (route) => call(NATIVE_RUNTIME_COMMANDS.start, { route }),
+    start: ({ route, obsOutput }) =>
+      call(NATIVE_RUNTIME_COMMANDS.start, { route, obsOutput }),
     stop: () => call(NATIVE_RUNTIME_COMMANDS.stop),
     snapshot: () => call(NATIVE_RUNTIME_COMMANDS.snapshot),
   };

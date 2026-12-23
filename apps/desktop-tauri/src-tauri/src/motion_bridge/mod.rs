@@ -1,14 +1,13 @@
-//! Localhost MotionFrame WebSocket bridge (transport foundation).
+//! Localhost MotionFrame WebSocket bridge: the transport of the OBS output.
 //!
 //! Sends the validated MotionFrames of one producer session to browser
 //! sources on this machine, at exactly `ws://127.0.0.1:45731/motion`. It is
 //! the Rust counterpart of the Electron in-process bridge and keeps the
 //! transport contract of `docs/MOTION_PROTOCOL.md` §10.11 to §10.13.
 //!
-//! **Inactive in the application.** Nothing in LVK Studio creates a
-//! [`MotionBridge`] yet, and creating one opens nothing: only
-//! [`MotionBridge::start`] binds the port. Connecting it to the native
-//! runtime, OBS controls, and application shutdown is a later unit.
+//! The native runtime owns the application's only [`MotionBridge`]. Creating
+//! it opens nothing: only [`MotionBridge::start`] binds the port, and the
+//! runtime calls it only for a start that the user made with the OBS output.
 //!
 //! - `handshake`: the request parser, the Host and Origin policy, and the
 //!   fixed responses. Pure.
@@ -33,15 +32,6 @@ mod connections;
 mod handshake;
 mod publication;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
-// The interface for the native runtime, unused until that is connected.
-#[allow(unused_imports)]
-pub use self::{
-    bridge::{
-        BridgePhase, BridgeStatus, CleanupOutcome, MotionBridge, ProducerSession, StartError,
-        ENDPOINT,
-    },
-    connections::ConnectionUsage,
-    publication::PublishError,
-};
+pub use bridge::{CleanupOutcome, MotionBridge, ProducerSession, StartError};
