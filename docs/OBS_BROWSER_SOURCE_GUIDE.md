@@ -68,6 +68,22 @@ pnpm dev:desktop
 
 After the native tracker has been built, the native pipeline can be started from the desktop app. The desktop app manages the development native process and local MotionFrame bridge for the native preview path.
 
+### With LVK Studio (Tauri) instead of the Electron app
+
+LVK Studio (`apps/desktop-tauri`) can take the place of the Electron app in this workflow. The Web Preview, its URLs, and everything below stay the same. Run only one of the two desktop apps with OBS output at a time: both use `127.0.0.1:45731`.
+
+1. Start the Web Preview (`pnpm dev:web`). LVK Studio does not start it.
+2. Start LVK Studio (`pnpm --filter @lvk/desktop-tauri tauri:dev`) and choose a Native Core source.
+3. On the **OBS Output** page, turn on **OBS output for the next session**. It is off at every launch and opens nothing by itself.
+4. Press Start. The page shows whether the output is open and how many clients are connected.
+5. To turn the output on or off, stop the session first.
+
+If the start is refused because `127.0.0.1:45731` is in use, close the program that uses it, such as the Electron app or the standalone bridge, or start without the OBS output. If the page says that the output ended unexpectedly, stop and start the session.
+
+The OBS Output page also has a canvas size and background. They change only the preview in LVK Studio, not the Browser Source.
+
+This path has not been validated with OBS yet; see [`apps/desktop-tauri/README.md`](../apps/desktop-tauri/README.md).
+
 ## The normal browser profile and the OBS browser profile are different storage contexts
 
 Web Preview stores the local GLB avatar workspace in the browser profile's own IndexedDB, keyed to the exact origin (`http://localhost:5173`). A browser profile is not just an application window — it is a distinct storage context.
@@ -229,7 +245,7 @@ A normal browser may be used to confirm the exact URL loads and responds before 
 
 ### Native source does not animate
 
-Confirm the native pipeline is started from the desktop app after the native tracker has been built. Native animation also requires the local MotionFrame bridge to be running and serving native frames to the Web Preview.
+Confirm the native pipeline is started from the desktop app after the native tracker has been built. Native animation also requires the local MotionFrame bridge to be running and serving native frames to the Web Preview. In LVK Studio, that means a session started with the OBS output on; a session started without it animates only the preview in LVK Studio.
 
 ### MotionFrame bridge is not running
 
@@ -286,7 +302,7 @@ Verify the actual background and transparency result locally in OBS before relyi
 - Raw camera frames stay local to the native runtime path.
 - The local GLB avatar workspace (file bytes, scale, vertical offset, yaw) stays inside the OBS Browser Source's own browser-profile IndexedDB.
 - Native and Web Preview runtime paths are local for LVK v0.1 development.
-- MotionFrame transport is local.
+- MotionFrame transport is local. It has no password: while a bridge runs, other programs on the same computer can connect and read the motion data, but never camera images.
 - Do not send camera frames or avatar workspace data to external servers in v0.1.
 - Do not add telemetry, analytics, cloud upload, remote camera processing, or external camera frame transmission for this workflow.
 - Do not publish a GLB file path, GLB bytes, OBS profile path, IndexedDB contents, or screenshots of private local state.

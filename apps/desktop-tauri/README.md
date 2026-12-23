@@ -2,7 +2,7 @@
 
 `@lvk/desktop-tauri` is the v0.17.0 foundation for a Tauri v2 desktop app that can later replace the Electron shell in `apps/desktop` without changing Native Core, the MotionFrame contract, or Web Preview behavior.
 
-**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. Electron remains the working desktop app; there is no OBS output or installer here. The Rust code contains a [MotionFrame WebSocket bridge](#motionframe-bridge-inactive), but the app does not use it yet.
+**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. A Native Core session can also send its motion to the Web Preview in OBS, see [OBS output](#obs-output). Electron remains the working desktop app; there is no installer here.
 
 | Source                                          | What runs after Start                                                                                     | Where                                                                                                      |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -11,7 +11,7 @@
 | Native Core (Camera, experimental)              | Native Core with the default webcam (OpenCV) and its MediaPipe Face Landmarker helper; face tracking only | desktop app on Windows                                                                                     |
 | Native Core (Camera + Upper Body, experimental) | the same with the MediaPipe Pose Landmarker helper as well; face, shoulders, and arms                     | desktop app on Windows 11, only after a [development opt-in](#native-core-camera--upper-body-experimental) |
 
-Nothing starts by itself. Selecting a source starts no process and opens no camera; that takes a separate Start. The source and session are never saved, so every launch begins with Simulation stopped. Only one source runs at a time.
+Nothing starts by itself. Selecting a source, or turning on the OBS output, starts no process and opens no camera and no port; that takes a separate Start. The source, the OBS choice, and the session are never saved, so every launch begins with Simulation stopped and the OBS output off. Only one source runs at a time.
 
 ## Layout
 
@@ -21,7 +21,7 @@ apps/desktop-tauri/
   src/runtime/             Runtime sources and the typed Native Core session client
   src-tauri/               Rust backend (window lifecycle, settings, Native Core supervision)
   src-tauri/src/native_runtime/  Routes, launch configuration, process containment, frame validation
-  src-tauri/src/motion_bridge/   Localhost MotionFrame WebSocket bridge, not used by the app yet
+  src-tauri/src/motion_bridge/   Localhost MotionFrame WebSocket bridge, the transport of the OBS output
   fixtures/settings/       Shared settings fixture checked by Rust and TypeScript tests
   fixtures/motion-frames/  Shared MotionFrame v1 and v2 vectors checked by Rust and TypeScript tests
 ```
@@ -69,7 +69,7 @@ cargo test --locked
 cargo test --locked -- --ignored real_native_core
 ```
 
-The tests of the MotionFrame bridge use its real port, 127.0.0.1:45731, so the Electron app and the standalone bridge must not run at the same time. Its compatibility check runs from the repository root:
+The tests of the OBS output use its real port, 127.0.0.1:45731, so the Electron app, the standalone bridge, and an LVK Studio session with the OBS output must not run at the same time. Its compatibility check also needs the Native Core build and runs from the repository root:
 
 ```bash
 pnpm test:tauri-motion-bridge
@@ -175,15 +175,29 @@ Only the upper-body source sends MotionFrame v2; the other two send Face-only v1
 
 ### Process containment (Windows)
 
-Native Core is created suspended in a Job Object owned by LVK Studio, its membership is verified, and only then is it resumed; if that fails, it never runs. The Python helper and everything it starts inherit the Job. Stop, a normal close, and an exit of Native Core end the whole tree and confirm it; an unconfirmed end blocks the next start and keeps the window open. If LVK Studio itself is terminated, Windows closes the Job and ends the tree.
+Native Core is created suspended in a Job Object owned by LVK Studio, its membership is verified, and only then is it resumed; if that fails, it never runs. The Python helper and everything it starts inherit the Job. Stop, a normal close, and an exit of Native Core end the whole tree and confirm it; an unconfirmed end blocks the next start and keeps the window open. The same holds for the end of the [OBS output](#obs-output). If LVK Studio itself is terminated, Windows closes the Job and ends the tree.
 
 The upper-body source needs more: Native Core runs its two helpers only for an owner that proves this containment (contained tracker admission, `docs/TRACKING_SPEC.md` §20.10). For this source, Rust passes a private, inheritable, wait-only event handle to the suspended process, starts the session's observers, repeats every ownership check, signals the event, and only then resumes the process, once. Without a signaled event Native Core refuses to start, so it cannot be launched by hand with the same arguments. If LVK Studio itself runs inside a Job Object with UI restrictions, the source is refused.
 
-## MotionFrame bridge (inactive)
+## OBS output
 
-`src-tauri/src/motion_bridge/` is the Rust counterpart of the Electron bridge: it sends the frames of one producer session to browser sources on this machine at `ws://127.0.0.1:45731/motion`, with the same Host and Origin policy, bounds, and replay rules ([`docs/MOTION_PROTOCOL.md`](../../docs/MOTION_PROTOCOL.md) §10.16).
+A Native Core session can offer its motion to the Web Preview in an OBS Browser Source, at the one address that the Web Preview expects: `ws://127.0.0.1:45731/motion`. The address is fixed in Rust; nothing in the app or its settings can change it.
 
-**The app does not use it yet.** Starting LVK Studio or any source opens no port, there is no setting or command for it, and OBS cannot connect. Only its tests start it. The Origin policy keeps other web pages out; it is not authentication against programs on the same computer.
+1. Choose a Native Core source, turn on **OBS output for the next session** on the OBS Output page, and press Start.
+2. Start the Web Preview yourself, from the repository root: `pnpm dev:web`. LVK Studio does not start it and serves no page.
+3. To choose an avatar, open `http://localhost:5173/?source=native` in the OBS Browser Source with **Interact**, then set the Browser Source to `http://localhost:5173/?mode=obs&source=native`. Details are in [`docs/OBS_BROWSER_SOURCE_GUIDE.md`](../../docs/OBS_BROWSER_SOURCE_GUIDE.md).
+
+What to expect:
+
+- **Off by default, for one session at a time.** The choice is kept in memory only and applies to sessions started while it is on. To change it, stop the session. The simulation has no OBS output.
+- **Motion only.** OBS gets the validated MotionFrames, not the picture in LVK Studio. The Web Preview draws its own avatar; the avatar, background, and canvas size chosen in LVK Studio are not sent. LVK Studio does not control OBS.
+- **If the port is in use**, for example by the Electron app, the start is refused before Native Core or a camera starts, with a message. Nothing is retried, no other port is tried, and the other program is left alone. Close it, or start with the OBS output off.
+- **If the output ends on its own** during a session, the page says so. Tracking in LVK Studio goes on. It is not reopened: stop and start again.
+- **Stop, an exit of Native Core, and closing LVK Studio** close the listener and every connection. Only when both the process and the output are confirmed as ended can the next session start and the window close; otherwise Stop, or closing again, retries.
+
+**It is not protected by a password.** The listener accepts connections from this computer only, and its Host and Origin policy keeps other web pages out. Any other program on this computer can connect while the output is open and read the motion data. Camera images, landmarks, raw helper output, and paths are never sent.
+
+In Rust, the native runtime (`native_runtime/supervisor.rs`) owns the only bridge (`motion_bridge/`), opens it for a session before it launches Native Core, and passes it each frame that the session has just accepted. The contract, the limits, and the exact order are in [`docs/MOTION_PROTOCOL.md`](../../docs/MOTION_PROTOCOL.md) §10.16 and [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 
 ## Settings
 
@@ -201,12 +215,12 @@ Settings are stored as `settings.json` in the platform config directory under th
 - A malformed, invalid, or unsupported file is kept as `settings.rejected-<timestamp>.json` and defaults are used.
 - If that file cannot be moved aside, or a file exists but cannot be opened, it is left untouched and the UI shows that changes are not saved. Rust itself refuses to save or reset over a file it cannot use (error `recoveryFailed`), so the original is never overwritten or discarded.
 - Closing the window waits for the latest change to be written. If that write fails, a dialog offers to keep the app open (to try again) or to close without saving. If the page never answers the close request, a repeated close after 3 seconds exits anyway.
-- The runtime source and the state of the simulation or Native Core are never persisted.
+- The runtime source, the OBS output choice, and the state of the simulation or Native Core are never persisted.
 - Outside Tauri (`dev:web`) an in-memory mock is used and the UI says so. Inside Tauri there is no mock fallback: a backend failure is reported as such.
 
 ## Security
 
-- LVK Studio has no microphone, telemetry, remote asset, or runtime download code, and no outbound network code. Its one listener, the loopback-only [MotionFrame bridge](#motionframe-bridge-inactive), is never started by the app. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
+- LVK Studio has no microphone, telemetry, remote asset, or runtime download code, and no outbound network code. Its one listener is the loopback-only [OBS output](#obs-output), open only during a session that was started with it. Other programs on this computer can connect to it. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
 - Camera images stay in Native Core and its local helper. They are not saved or uploaded, and neither they nor landmarks, raw helper output, or local paths reach the webview.
 - MediaPipe is third-party software from Google, and some versions contain an uploader for usage statistics. The app starts only one verified version without it, see [MediaPipe version](#mediapipe-version).
 - Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), and the three native runtime commands; no core or plugin permissions. `withGlobalTauri` is off.
@@ -215,7 +229,9 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Known limitations
 
-- The MotionFrame bridge is not connected to the app. OBS output, camera selection, and calibration are not implemented.
+- Camera selection and calibration are not implemented.
+- The OBS output has not been validated with OBS, on a Windows desktop, or with a real camera. CI runs it with the real Native Core dummy source and the Web Preview's connection module in Node.js, on Linux and Windows Server.
+- The OBS workflow needs a repository checkout, because the Web Preview runs from its development server.
 - Only the built-in dummy avatar is available.
 - The camera sources have not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the cameras only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
 - For the upper-body source, CI also runs the contained tracker admission with real Windows objects and Native Core's test-only admission fixture. CI hosts are Windows Server, where the production Native Core always refuses this source, so CI has never admitted it.
