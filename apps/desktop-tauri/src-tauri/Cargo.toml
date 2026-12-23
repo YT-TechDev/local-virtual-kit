@@ -21,6 +21,11 @@ tauri = { version = "2.13.1", features = [] }
 serde = { version = "1.0", features = ["derive"] }
 # float_roundtrip: parse MotionFrame numbers exactly as JSON.parse does.
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# The WebSocket opening handshake (RFC 6455 §4.2.2) of `motion_bridge` needs
+# SHA-1 and Base64, and nothing else of a WebSocket or HTTP library. `base64`
+# is already in Cargo.lock through Tauri; `sha1` is the only added package.
+base64 = "0.23"
+sha1 = { version = "0.11", default-features = false }
 
 # Windows-only: the Rust-owned Job Object that contains Native Core. The crate
 # and version are already in Cargo.lock through Tauri; no new crate is added.

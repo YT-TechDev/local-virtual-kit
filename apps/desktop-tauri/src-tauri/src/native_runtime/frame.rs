@@ -185,6 +185,14 @@ pub struct NativeMotionFrame {
 }
 
 impl NativeMotionFrame {
+    /// The schema version that this frame was validated as.
+    pub fn version(&self) -> MotionFrameVersion {
+        match self.upper_body {
+            Some(_) => MotionFrameVersion::V2,
+            None => MotionFrameVersion::V1,
+        }
+    }
+
     /// The region as sent in this frame; `None` for v1. Whether it may be
     /// used is decided by `upper_body.rs`, never by this value alone.
     pub fn upper_body(&self) -> Option<UpperBodyRegion> {

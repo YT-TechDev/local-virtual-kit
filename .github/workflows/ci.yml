@@ -181,6 +181,12 @@ jobs:
           cmake --build native/tracker-core/build --config Release --parallel 4 --target $targets
           cd apps/desktop-tauri/src-tauri
           cargo test --locked -- --ignored real_native_core
+      # v0.17.0 Phase 5A: the Rust MotionFrame bridge, which the app does not
+      # use yet, at its real loopback endpoint against the shared policy and
+      # MotionFrame vectors and the unchanged Web Preview connection. Its
+      # bounds and lifecycle are part of `cargo test` above.
+      - name: Rust MotionFrame bridge compatibility
+        run: pnpm test:tauri-motion-bridge
       - run: pnpm --filter @lvk/desktop-tauri tauri:build
 
   linux-native:

@@ -20,6 +20,7 @@
     "test:motion-ws-bridge": "node tools/check-motion-ws-bridge.mjs",
     "test:electron-motion-bridge-bounds": "node tools/check-electron-motion-bridge-bounds.mjs",
     "test:electron-motion-bridge-origin-policy": "node tools/check-electron-motion-bridge-origin-policy.mjs",
+    "test:tauri-motion-bridge": "node tools/check-tauri-motion-bridge.mjs",
     "test:electron-native-stdout-framing": "node tools/check-electron-native-stdout-framing.mjs",
     "test:native-tracker-options": "node tools/check-native-tracker-options.mjs",
     "test:native-tracker-stdout-flush": "node tools/check-native-tracker-stdout-flush.mjs",

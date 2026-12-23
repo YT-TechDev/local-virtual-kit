@@ -11,6 +11,9 @@
 
 mod commands;
 mod lifecycle;
+// Not connected to the application yet, so nothing outside its tests uses it.
+#[cfg_attr(not(test), expect(dead_code, reason = "inactive until connected"))]
+mod motion_bridge;
 mod native_runtime;
 mod navigation;
 pub mod settings;
