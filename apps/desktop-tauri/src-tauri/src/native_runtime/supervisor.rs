@@ -759,7 +759,8 @@ impl NativeRuntime {
     /// raises its fence first and then waits for that lock, so a start that
     /// is queued behind it, or arrives later, is refused before it can
     /// launch; a start that was already admitted finishes first and its
-    /// process is then ended by the shutdown.
+    /// process is then ended by the shutdown. A prepared tracker is looked at
+    /// once more: see [`Self::admit`].
     pub fn start_registered(
         &self,
         pending: &PendingOperation,
@@ -832,24 +833,36 @@ impl NativeRuntime {
     /// Makes a prepared tracker the live session, starts its observers, and
     /// only then lets it run. The operation lock is held throughout, so no
     /// stop or exit cleanup can come between the commitment and the resume.
+    ///
+    /// A shutdown raises its fence without waiting for that lock, so the state
+    /// lock orders the two. The fence is raised under it, and it is held here
+    /// from reading the fence until the tracker is signaled and resumed:
+    ///
+    /// - fence first: the tracker is neither signaled nor resumed, and ended;
+    /// - admission first: it is complete before the fence exists, and the
+    ///   shutdown, waiting for the operation lock, then ends the session.
     fn admit(&self, id: u64, route: NativeRoute, prepared: PreparedTracker) {
         let shared = &self.shared;
         let PreparedTracker { tracker, gate } = prepared;
         let Some(observers) = self.observe(id, route, tracker) else {
             return;
         };
-        // A shutdown that has begun is waiting for this start: the tracker is
-        // ended without ever running.
-        let fenced = {
+        let verified = gate.verify(&|| lock(&shared.state).is_live(id) && observers.all_active());
+        let mut fenced = None;
+        let admitted = {
+            // Nothing in this block waits, and `gate` takes no lock.
             let mut state = lock(&shared.state);
-            state.shutting_down.then(|| state.begin_stop()).flatten()
+            if state.shutting_down {
+                fenced = state.begin_stop();
+                false
+            } else {
+                verified.is_ok() && gate.admit().is_ok()
+            }
         };
+        // Ending a tracker waits, so it comes after the state lock.
         if let Some(retired) = fenced {
             shared.stop_retired(retired);
-            return;
-        }
-        let refusal = gate.resume(&|| lock(&shared.state).is_live(id) && observers.all_active());
-        if refusal.is_err() {
+        } else if !admitted {
             shared.abort_start(RuntimeErrorCode::ContainmentFailed);
         }
     }
@@ -960,7 +973,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::{channel, Receiver, Sender};
-    use std::sync::Condvar;
+    use std::sync::{Barrier, Condvar, TryLockError};
 
     // ---- fakes -------------------------------------------------------------
 
@@ -1083,18 +1096,21 @@ mod tests {
             retain: bool,
         },
         SpawnFailure,
-        /// Prepares a tracker whose resume waits for a signal and passes.
-        GatedResume(Receiver<()>),
-        /// Prepares a tracker that the final barrier refuses to resume.
-        ResumeRefusal,
+        /// Prepares a tracker whose verification waits for a signal and then
+        /// passes.
+        GatedVerification(Receiver<()>),
+        /// Prepares a tracker that the final barrier refuses, before or during
+        /// the final admission.
+        VerificationRefusal,
+        AdmissionRefusal,
         /// Prepares a tracker that is gone, or whose output ends, before the
         /// resume.
         ExitBeforeResume,
         OutputEndsBeforeResume,
     }
 
-    /// Called by a fake gate at the start of a resume.
-    type ResumeProbe = Box<dyn Fn() + Send>;
+    /// Called by a fake gate at the start of one of its steps.
+    type GateProbe = Box<dyn Fn() + Send>;
 
     #[derive(Default)]
     struct FakeLauncher {
@@ -1103,9 +1119,11 @@ mod tests {
         /// Launches and preparations.
         launches: AtomicUsize,
         prepared: AtomicUsize,
-        /// Resumes that passed.
+        /// Final admissions that passed: signaled and resumed.
         resumed: Arc<AtomicUsize>,
-        resume_probe: Mutex<Option<ResumeProbe>>,
+        verify_probe: Mutex<Option<GateProbe>>,
+        /// Runs with the supervisor's state locked.
+        admit_probe: Mutex<Option<GateProbe>>,
         processes: Mutex<Vec<Arc<FakeProcess>>>,
     }
 
@@ -1114,20 +1132,25 @@ mod tests {
     struct FakeGate {
         process: Arc<FakeProcess>,
         step: Step,
-        probe: Option<ResumeProbe>,
+        verify_probe: Option<GateProbe>,
+        admit_probe: Option<GateProbe>,
         resumed: Arc<AtomicUsize>,
     }
 
+    impl FakeGate {
+        fn refuse(&self, stage: &'static str) -> Result<(), &'static str> {
+            self.process.terminate();
+            Err(stage)
+        }
+    }
+
     impl ResumeGate for FakeGate {
-        fn resume(
-            self: Box<Self>,
-            observers_active: &dyn Fn() -> bool,
-        ) -> Result<(), &'static str> {
-            if let Some(probe) = &self.probe {
+        fn verify(&self, observers_active: &dyn Fn() -> bool) -> Result<(), &'static str> {
+            if let Some(probe) = &self.verify_probe {
                 probe();
             }
             match &self.step {
-                Step::GatedResume(gate) => {
+                Step::GatedVerification(gate) => {
                     let _ = gate.recv();
                 }
                 // The observer notices the loss on its own thread.
@@ -1136,16 +1159,21 @@ mod tests {
                 }
                 _ => {}
             }
-            let refusal = if !observers_active() {
-                Some("observer-failed")
-            } else if matches!(self.step, Step::ResumeRefusal) {
-                Some("test")
-            } else {
-                None
-            };
-            if let Some(stage) = refusal {
-                self.process.terminate();
-                return Err(stage);
+            if !observers_active() {
+                return self.refuse("observer-failed");
+            }
+            if matches!(self.step, Step::VerificationRefusal) {
+                return self.refuse("test");
+            }
+            Ok(())
+        }
+
+        fn admit(self: Box<Self>) -> Result<(), &'static str> {
+            if let Some(probe) = &self.admit_probe {
+                probe();
+            }
+            if matches!(self.step, Step::AdmissionRefusal) {
+                return self.refuse("test");
             }
             self.resumed.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -1229,7 +1257,8 @@ mod tests {
                 gate: Box::new(FakeGate {
                     process,
                     step,
-                    probe: lock(&self.resume_probe).take(),
+                    verify_probe: lock(&self.verify_probe).take(),
+                    admit_probe: lock(&self.admit_probe).take(),
                     resumed: self.resumed.clone(),
                 }),
             }
@@ -2713,7 +2742,7 @@ mod tests {
         let h = harness();
         let (seen, at_resume) = channel();
         let (runtime, launcher) = (h.runtime.clone(), h.launcher.clone());
-        *lock(&h.launcher.resume_probe) = Some(Box::new(move || {
+        *lock(&h.launcher.verify_probe) = Some(Box::new(move || {
             // Reads the committed state without waiting for the start, which
             // still holds the operation lock.
             let live = lock(&runtime.shared.state).is_live(1);
@@ -2763,7 +2792,8 @@ mod tests {
     #[test]
     fn a_refused_resume_ends_the_tracker_and_starts_nothing_else() {
         for step in [
-            Step::ResumeRefusal,
+            Step::VerificationRefusal,
+            Step::AdmissionRefusal,
             Step::ExitBeforeResume,
             Step::OutputEndsBeforeResume,
         ] {
@@ -2794,7 +2824,8 @@ mod tests {
     #[test]
     fn an_unconfirmed_refusal_is_retained_and_blocks_every_route() {
         for step in [
-            Step::ResumeRefusal,
+            Step::VerificationRefusal,
+            Step::AdmissionRefusal,
             Step::ContainmentFailure { retain: true },
         ] {
             let h = harness();
@@ -2867,24 +2898,22 @@ mod tests {
         assert_eq!(h.launcher.launches(), 1);
     }
 
-    #[test]
-    fn a_shutdown_during_the_resume_ends_the_session_it_waits_for() {
-        let h = Arc::new(harness());
+    /// Starts the upper-body route and shuts down twice, and starts another
+    /// route, after the session is committed and before its final admission.
+    /// Returns the result of the start.
+    fn start_overtaken_by_shutdown(h: &Arc<Harness>) -> NativeRuntimeSnapshot {
         let (release, gate) = channel();
-        h.launcher.then(Step::GatedResume(gate));
+        h.launcher.then(Step::GatedVerification(gate));
         let start = {
             let h = h.clone();
             std::thread::spawn(move || h.runtime.start_route(NativeRoute::CameraUpperBody))
         };
-        wait_until("resume in progress", || h.launcher.prepared() == 1);
-        wait_for(&h.runtime, "commitment", |s| s.phase == Phase::Starting);
-        // Neither a stop nor a second start can come between the commitment
-        // and the resume.
-        let others: Vec<_> = [true, false]
-            .map(|stop| {
+        wait_until("commitment", || lock(&h.runtime.shared.state).is_live(1));
+        let others: Vec<_> = [true, true, false]
+            .map(|shutdown| {
                 let h = h.clone();
                 std::thread::spawn(move || {
-                    if stop {
+                    if shutdown {
                         h.runtime.shutdown();
                     } else {
                         h.runtime.start();
@@ -2893,16 +2922,142 @@ mod tests {
             })
             .into();
         wait_for(&h.runtime, "fence", |s| s.shutting_down);
-        assert_eq!(h.launcher.running(), 1);
+        // Nothing can come between the commitment and the final admission: the
+        // tracker is still there, suspended.
+        assert_eq!((h.launcher.running(), h.launcher.resumed()), (1, 0));
         release.send(()).unwrap();
-        assert_eq!(start.join().unwrap().session_id, Some(1));
+        let started = start.join().unwrap();
         for other in others {
             other.join().unwrap();
         }
-        assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        started
+    }
+
+    /// This used to expect that the start completes and that the shutdown then
+    /// ends the running tracker. That was the race itself: the fence was
+    /// already raised when the tracker was resumed.
+    #[test]
+    fn a_shutdown_after_the_commitment_prevents_the_final_admission() {
+        let h = Arc::new(harness());
+        let started = start_overtaken_by_shutdown(&h);
+        assert_eq!(h.launcher.resumed(), 0, "the tracker ran after the fence");
+        assert_eq!(started.session_id, Some(1));
+        assert_eq!(started.phase, Phase::Stopped);
+        assert_eq!(started.error, None);
+        for _ in 0..2 {
+            assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+        }
         assert_eq!(h.launcher.launches(), 1);
         assert_eq!(h.launcher.running(), 0);
         assert_eq!(h.runtime.snapshot().phase, Phase::Stopped);
+    }
+
+    #[test]
+    fn a_shutdown_during_the_final_admission_comes_after_it() {
+        let h = harness();
+        let (seen, during) = channel();
+        let runtime = h.runtime.clone();
+        *lock(&h.launcher.admit_probe) = Some(Box::new(move || {
+            // Raising the fence takes this lock.
+            let ordered = matches!(
+                runtime.shared.state.try_lock(),
+                Err(TryLockError::WouldBlock)
+            );
+            let runtime = runtime.clone();
+            let shutdown = std::thread::spawn(move || runtime.shutdown());
+            seen.send((ordered, shutdown)).unwrap();
+        }));
+        let started = h.runtime.start_route(NativeRoute::CameraUpperBody);
+        let (ordered, shutdown) = during.try_recv().expect("one final admission");
+        assert!(
+            ordered,
+            "a fence could be raised during the final admission"
+        );
+        assert_eq!(started.phase, Phase::Starting);
+        assert_eq!(h.launcher.resumed(), 1);
+        // The session exists, so the shutdown ends it and confirms its end.
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+        assert_eq!(h.launcher.running(), 0);
+        let ended = h.runtime.snapshot();
+        assert_eq!(ended.phase, Phase::Stopped);
+        assert!(!ended.cleanup_pending);
+        assert_eq!(h.launcher.launches(), 1);
+    }
+
+    #[test]
+    fn a_shutdown_racing_the_final_admission_has_only_two_outcomes() {
+        for _ in 0..200 {
+            let h = Arc::new(harness());
+            let ready = Arc::new(Barrier::new(3));
+            let fence_seen = Arc::new(AtomicBool::new(false));
+            let admitted_after_fence = Arc::new(AtomicBool::new(false));
+            let verified = ready.clone();
+            *lock(&h.launcher.verify_probe) = Some(Box::new(move || {
+                verified.wait();
+            }));
+            let (seen, late) = (fence_seen.clone(), admitted_after_fence.clone());
+            *lock(&h.launcher.admit_probe) = Some(Box::new(move || {
+                late.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            }));
+            let start = {
+                let h = h.clone();
+                std::thread::spawn(move || h.runtime.start_route(NativeRoute::CameraUpperBody))
+            };
+            let shutdown = {
+                let (h, ready) = (h.clone(), ready.clone());
+                std::thread::spawn(move || {
+                    ready.wait();
+                    h.runtime.shutdown()
+                })
+            };
+            ready.wait();
+            while !h.runtime.snapshot().shutting_down {
+                std::hint::spin_loop();
+            }
+            fence_seen.store(true, Ordering::SeqCst);
+
+            let started = start.join().unwrap();
+            assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+            assert!(!admitted_after_fence.load(Ordering::SeqCst));
+            match h.launcher.resumed() {
+                0 => assert_eq!(started.phase, Phase::Stopped),
+                1 => assert_eq!(started.phase, Phase::Starting),
+                resumed => panic!("{resumed} admissions"),
+            }
+            assert_eq!(started.error, None);
+            assert_eq!(h.launcher.launches(), 1);
+            assert_eq!(h.launcher.running(), 0);
+            assert_eq!(h.runtime.snapshot().phase, Phase::Stopped);
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_end_stays_owned_whichever_came_first() {
+        for fence_first in [true, false] {
+            let h = Arc::new(harness());
+            lock(&h.launcher.behavior).ignore_terminate = true;
+            if fence_first {
+                let started = start_overtaken_by_shutdown(&h);
+                assert_eq!(
+                    started.error,
+                    Some(RuntimeErrorCode::TerminationUnconfirmed)
+                );
+            } else {
+                h.runtime.start_route(NativeRoute::CameraUpperBody);
+            }
+            assert_eq!(h.launcher.resumed(), usize::from(!fence_first));
+            for _ in 0..2 {
+                assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Unconfirmed);
+                assert!(h.runtime.start().cleanup_pending);
+            }
+            assert!(lock(&h.runtime.shared.state).is_unresolved(1));
+            assert_eq!(h.launcher.launches(), 1);
+
+            h.launcher.process(0).exit(Some(1));
+            assert_eq!(h.runtime.shutdown(), ShutdownOutcome::Released);
+            assert!(!h.runtime.snapshot().cleanup_pending);
+            assert_eq!(h.launcher.launches(), 1);
+        }
     }
 
     #[cfg(not(windows))]

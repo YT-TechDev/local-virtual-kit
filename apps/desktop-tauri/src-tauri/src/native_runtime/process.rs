@@ -198,17 +198,25 @@ pub struct PreparedTracker {
     pub gate: Box<dyn ResumeGate>,
 }
 
-/// The one chance to run a prepared tracker. Dropping it instead leaves the
-/// tracker suspended until its owner ends it.
+/// The one chance to run a prepared tracker, in two steps: [`Self::verify`],
+/// and only if it passes [`Self::admit`]. Dropping the gate instead leaves
+/// the tracker suspended until its owner ends it.
+///
+/// Both refusals already request the end of the tracker, which the caller
+/// must still confirm. The fixed stage is for diagnosis in tests and never
+/// crosses IPC.
 pub trait ResumeGate: Send {
-    /// Verifies everything again, signals the private admission capability
-    /// and resumes the tracker exactly once. The caller has made the tracker
-    /// its live session before; `observers_active` tells whether that
-    /// session's three observers are all still running.
+    /// Verifies everything again and changes nothing if it passes. The caller
+    /// has made the tracker its live session before; `observers_active` tells
+    /// whether that session's three observers are all still running.
+    fn verify(&self, observers_active: &dyn Fn() -> bool) -> Result<(), &'static str>;
+
+    /// The final admission: signals the private admission capability and
+    /// resumes the tracker exactly once.
     ///
-    /// On refusal the caller must end the tracker and confirm its end. The
-    /// fixed stage is for diagnosis in tests and never crosses IPC.
-    fn resume(self: Box<Self>, observers_active: &dyn Fn() -> bool) -> Result<(), &'static str>;
+    /// The supervisor calls this with its state locked, to order it against a
+    /// shutdown. It must therefore never wait and never call back.
+    fn admit(self: Box<Self>) -> Result<(), &'static str>;
 }
 
 pub enum LaunchError {

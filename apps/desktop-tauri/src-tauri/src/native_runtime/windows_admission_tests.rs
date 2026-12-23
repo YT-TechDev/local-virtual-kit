@@ -9,13 +9,17 @@
 
 use super::camera::test_files::Fixture;
 use super::executable::{resolve_from, ResolvedTracker};
-use super::process::{LaunchError, LaunchPlan, ResumeGate, TrackerProcess};
+use super::process::{
+    Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker, ResumeGate,
+    TrackerProcess,
+};
 use super::route::NativeRoute;
 use super::supervisor::{NativeRuntime, Phase, RuntimeErrorCode, ShutdownOutcome, Timeouts};
 use super::upper_body::EffectiveUpperBody;
 use super::windows_admission::{
     creation_failed, is_signaled, locator_for, nested_profile, observe_owner, prepare_contained,
-    verify_outer_job, AdmittedTracker, OwnerProfile, Prepared, ADMISSION_LOCATOR_PREFIX,
+    verify_outer_job, AdmissionGate, AdmittedTracker, OwnerProfile, Prepared,
+    ADMISSION_LOCATOR_PREFIX,
 };
 use super::windows_job::{
     confirm_within, create_job, is_alive, owned, raw, JobObjectLauncher, JobTracker,
@@ -33,7 +37,8 @@ use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
@@ -206,6 +211,12 @@ fn add_stranger(job: &OwnedHandle) -> OwnedHandle {
 
 // ---- preparation and resume -------------------------------------------------
 
+/// The final barrier: both steps of the gate, in the supervisor's order.
+fn pass(gate: AdmissionGate, observed: bool) -> Result<(), &'static str> {
+    gate.verify(&|| observed)?;
+    Box::new(gate).admit()
+}
+
 #[test]
 fn a_prepared_tracker_runs_only_when_resumed_and_with_exact_arguments() {
     let fixture = Fixture::new("admitted arguments");
@@ -246,7 +257,7 @@ fn a_prepared_tracker_runs_only_when_resumed_and_with_exact_arguments() {
     assert_ne!(peeked, 0);
     assert_eq!(available, 0, "output of a tracker that must not run yet");
 
-    assert_eq!(Box::new(gate).resume(&|| true), Ok(()));
+    assert_eq!(pass(gate, true), Ok(()));
     assert_eq!(is_signaled(&signal), Some(true));
     let mut output = String::new();
     stdout.read_to_string(&mut output).unwrap();
@@ -276,7 +287,7 @@ fn only_the_allowlisted_handles_are_inherited() {
     let value = OsString::from((raw(&foreign) as usize).to_string());
     let prepared = prepare(&node_plan("signal", [value]));
     let mut stdout = prepared.stdout;
-    assert_eq!(Box::new(prepared.gate).resume(&|| true), Ok(()));
+    assert_eq!(pass(prepared.gate, true), Ok(()));
     let mut output = String::new();
     stdout.read_to_string(&mut output).unwrap();
     assert!(output.contains("tried"), "{output}");
@@ -359,7 +370,7 @@ fn every_failure_of_the_final_barrier_ends_a_tracker_that_never_ran() {
             gate,
         } = prepared;
         let observed = stage != "observer-failed";
-        assert_eq!(Box::new(gate).resume(&|| observed), Err(stage));
+        assert_eq!(pass(gate, observed), Err(stage));
         assert_eq!(is_signaled(&event), Some(signaled), "{stage}");
         // The gate has already asked for the end of everything in the Job.
         assert_released(&tracker);
@@ -541,7 +552,7 @@ fn losing_the_owner_ends_a_suspended_and_a_running_tree() {
         gate,
         stderr: _stderr,
     } = prepare(&plan);
-    assert_eq!(Box::new(gate).resume(&|| true), Ok(()));
+    assert_eq!(pass(gate, true), Ok(()));
     await_first_frame(stdout);
     let tree = tree_witnesses(&tracker.contained.job);
     assert_eq!(tree.len(), TREE_SIZE);
@@ -588,6 +599,141 @@ fn a_tracker_lost_before_the_resume_is_refused_and_a_restart_works() {
     let tree = start_tree(&runtime, &launcher, NativeRoute::CameraUpperBody, 2);
     assert_eq!(runtime.stop().phase, Phase::Stopped);
     assert_all_ended(&tree);
+}
+
+/// Where a [`HeldGate`] waits.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    /// Everything is verified; the final admission has not begun.
+    BeforeAdmission,
+    /// The final admission has begun; nothing is signaled yet.
+    InAdmission,
+}
+
+/// The production gate, waiting at one point until it is told to go on.
+struct HeldGate {
+    gate: AdmissionGate,
+    hold: Hold,
+    reached: Sender<()>,
+    go_on: Receiver<()>,
+}
+
+impl HeldGate {
+    fn wait_at(&self, point: Hold) {
+        if self.hold == point {
+            self.reached.send(()).unwrap();
+            self.go_on.recv_timeout(WAIT).unwrap();
+        }
+    }
+}
+
+impl ResumeGate for HeldGate {
+    fn verify(&self, observers_active: &dyn Fn() -> bool) -> Result<(), &'static str> {
+        let verified = self.gate.verify(observers_active);
+        assert_eq!(verified, Ok(()));
+        self.wait_at(Hold::BeforeAdmission);
+        verified
+    }
+
+    fn admit(self: Box<Self>) -> Result<(), &'static str> {
+        self.wait_at(Hold::InAdmission);
+        Box::new(self.gate).admit()
+    }
+}
+
+/// The production launcher for one launch with a [`HeldGate`]; keeps the
+/// tracker and the owner's end of its capability to observe them.
+struct HeldLauncher {
+    hold: Hold,
+    ends: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    launched: Mutex<Option<(Arc<AdmittedTracker>, OwnedHandle)>>,
+}
+
+impl Launcher for HeldLauncher {
+    fn containment(&self) -> Containment {
+        Containment::WindowsJobObject
+    }
+
+    fn launch(&self, _plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
+        panic!("the upper-body route is never launched directly");
+    }
+
+    fn prepare(&self, plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError> {
+        let (reached, go_on) = self.ends.lock().unwrap().take().expect("one launch");
+        let prepared = prepare_contained(plan)?;
+        *self.launched.lock().unwrap() = Some((
+            prepared.tracker.clone(),
+            prepared.gate.event.try_clone().unwrap(),
+        ));
+        Ok(PreparedTracker {
+            tracker: LaunchedTracker {
+                process: prepared.tracker,
+                stdout: Box::new(prepared.stdout),
+                stderr: Box::new(prepared.stderr),
+            },
+            gate: Box::new(HeldGate {
+                gate: prepared.gate,
+                hold: self.hold,
+                reached,
+                go_on,
+            }),
+        })
+    }
+}
+
+/// The supervisor orders a shutdown against the final admission of a real
+/// suspended tracker: it is signaled and resumed before the fence, or never.
+#[test]
+fn a_shutdown_is_ordered_before_or_after_the_final_admission() {
+    for hold in [Hold::BeforeAdmission, Hold::InAdmission] {
+        let (reached, held) = channel();
+        let (go_on, released) = channel();
+        let launcher = Arc::new(HeldLauncher {
+            hold,
+            ends: Mutex::new(Some((reached, released))),
+            launched: Mutex::default(),
+        });
+        let runtime = NativeRuntime::new(
+            launcher.clone(),
+            EVERY_ROUTE,
+            Box::new(|route| Ok(tree_plan(route))),
+            Arc::new(Instant::now),
+            Timeouts::default(),
+        );
+        let start = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || runtime.start_route(NativeRoute::CameraUpperBody))
+        };
+        held.recv_timeout(WAIT).unwrap();
+        let (tracker, event) = launcher.launched.lock().unwrap().take().unwrap();
+        assert_eq!(is_signaled(&event), Some(false));
+        assert!(is_alive(&tracker.contained.process));
+
+        let shutdown = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || runtime.shutdown())
+        };
+        if hold == Hold::BeforeAdmission {
+            wait_for(&runtime, "fence", |s| s.shutting_down);
+        }
+        go_on.send(()).unwrap();
+        let started = start.join().unwrap();
+        assert_eq!(shutdown.join().unwrap(), ShutdownOutcome::Released);
+
+        let (admitted, phase) = match hold {
+            Hold::BeforeAdmission => (false, Phase::Stopped),
+            Hold::InAdmission => (true, Phase::Starting),
+        };
+        // The signal comes before the resume, so without it neither happened.
+        assert_eq!(is_signaled(&event), Some(admitted));
+        assert_eq!((started.phase, started.error), (phase, None));
+        assert_eq!(runtime.shutdown(), ShutdownOutcome::Released);
+        let ended = runtime.snapshot();
+        assert_eq!(ended.phase, Phase::Stopped);
+        assert!(!ended.cleanup_pending);
+        // `tracker` still holds the Job open: the end is not its closing.
+        assert_released(&tracker);
+    }
 }
 
 // ---- the real Native Core ---------------------------------------------------
@@ -645,7 +791,7 @@ fn real_native_core_gate_admits_only_a_signaled_capability() {
         stderr: _stderr,
         gate,
     } = prepare(&plan);
-    assert_eq!(Box::new(gate).resume(&|| true), Ok(()));
+    assert_eq!(pass(gate, true), Ok(()));
     let mut lines = Vec::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.unwrap();

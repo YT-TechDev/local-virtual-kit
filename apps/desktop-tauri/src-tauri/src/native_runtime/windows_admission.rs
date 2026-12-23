@@ -15,8 +15,9 @@
 //!    argument.
 //! 4. P4: exact ownership ([`verify_ownership`]).
 //! 5. The supervisor commits the session and starts its observers.
-//! 6. P5 ([`AdmissionGate`]): observers, P1 and P4 again; then the event is
-//!    signaled and confirmed, and the tracker is resumed exactly once.
+//! 6. P5 ([`AdmissionGate`]): observers, P1 and P4 again; then, unless a
+//!    shutdown has begun, the event is signaled and confirmed, and the
+//!    tracker is resumed exactly once.
 //!
 //! Every refusal is final for the launch: the exact tracker and the Job are
 //! terminated and stay owned until their end is confirmed. There is no retry,
@@ -410,12 +411,15 @@ pub(super) struct AdmissionGate {
 }
 
 impl AdmissionGate {
-    fn pass(&self, observers_active: &dyn Fn() -> bool) -> Result<(), Stage> {
+    fn recheck(&self, observers_active: &dyn Fn() -> bool) -> Result<(), Stage> {
         if !observers_active() {
             return Err("observer-failed");
         }
         recheck_owner(self.profile)?;
-        verify_ownership(&self.tracker)?;
+        verify_ownership(&self.tracker)
+    }
+
+    fn signal_and_resume(&self) -> Result<(), Stage> {
         signal(&self.event)?;
         // SAFETY: valid thread handle of the suspended tracker.
         match unsafe { ResumeThread(raw(&self.thread)) } {
@@ -426,17 +430,26 @@ impl AdmissionGate {
             _ => Err("resume-count"),
         }
     }
-}
 
-impl ResumeGate for AdmissionGate {
-    fn resume(self: Box<Self>, observers_active: &dyn Fn() -> bool) -> Result<(), Stage> {
-        let passed = self.pass(observers_active);
+    /// Whether or not the tracker ran, nothing of a refused launch may go on.
+    /// This only requests the end; the session still has to confirm it.
+    fn end_if_refused(&self, passed: Result<(), Stage>) -> Result<(), Stage> {
         if passed.is_err() {
-            // Whether or not it ran, nothing of this launch may go on. The
-            // session still has to confirm the end.
             self.tracker.terminate();
         }
         passed
+    }
+}
+
+impl ResumeGate for AdmissionGate {
+    fn verify(&self, observers_active: &dyn Fn() -> bool) -> Result<(), Stage> {
+        self.end_if_refused(self.recheck(observers_active))
+    }
+
+    /// Never waits: a set event is read back without a timeout, and a resume
+    /// and a termination request return at once.
+    fn admit(self: Box<Self>) -> Result<(), Stage> {
+        self.end_if_refused(self.signal_and_resume())
     }
 }
 
