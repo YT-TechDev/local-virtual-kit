@@ -50,6 +50,7 @@ function snapshot(
         ? "dummy"
         : null,
     cameraSupported: true,
+    upperBodyEnabled: true,
     sessionId: null,
     containment: "windowsJobObject",
     frame: null,
@@ -1175,7 +1176,13 @@ describe("native session upper body", () => {
     id: number,
     effectiveUpperBody: EffectiveUpperBody,
     patch: Partial<NativeRuntimeSnapshot> = {},
-  ) => running(id, { frame: FRAME_V2, effectiveUpperBody, ...patch });
+  ) =>
+    running(id, {
+      route: "cameraUpperBody",
+      frame: FRAME_V2,
+      effectiveUpperBody,
+      ...patch,
+    });
   const shown = (session: NativeSession, atMs: number) => {
     const body = session.latestUpperBody();
     return body && upperBodyAt(body, atMs);
@@ -1184,7 +1191,7 @@ describe("native session upper body", () => {
   /** A session 1 that has just been started and reports `arm(4)`. */
   async function started() {
     const env = await attachedIdle();
-    void env.session.start("dummy");
+    void env.session.start("cameraUpperBody");
     await env.settle(
       env.pending("start")[0],
       withBody(1, { region: arm(4), remainingMs: 300 }),
@@ -1305,10 +1312,10 @@ describe("native session upper body", () => {
       pending("stop")[0],
       snapshot({ phase: "stopped", sessionId: 1 }),
     );
-    void session.start("camera");
+    void session.start("cameraUpperBody");
     await settle(
       pending("start")[1],
-      withBody(2, { region: arm(1), remainingMs: 400 }, { route: "camera" }),
+      withBody(2, { region: arm(1), remainingMs: 400 }),
     );
     expect(session.latestUpperBody()).toMatchObject({ sessionId: 2 });
     expect(shown(session, 1400)).toEqual(arm(1));

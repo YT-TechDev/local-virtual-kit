@@ -77,6 +77,8 @@ export interface NativeSessionStatus {
   readonly requestedRoute: NativeRoute | null;
   /** Null until the backend has answered once. */
   readonly cameraSupported: boolean | null;
+  /** The upper-body route was opted in to; null as above. */
+  readonly upperBodyEnabled: boolean | null;
   readonly sessionId: number | null;
   readonly containment: NativeContainment | null;
   /** True while the latest snapshot carried a fresh valid frame. */
@@ -86,7 +88,7 @@ export interface NativeSessionStatus {
   /**
    * Upper-body state, independent of the Face: that of the latest snapshot
    * until its observation expires, as in `upperBodyAt`. Null when the session
-   * has none, as with every route that can be started.
+   * has none (yet), so always for a route other than the upper-body one.
    */
   readonly upperBody: NativeUpperBodyState | null;
   readonly noFrameWarning: boolean;
@@ -159,6 +161,23 @@ export function canStopNative(status: NativeSessionStatus): boolean {
   );
 }
 
+/** Whether the backend offers a route here; not whether it would work. */
+export function isRouteSupported(
+  status: NativeSessionStatus,
+  route: NativeRoute,
+): boolean {
+  switch (route) {
+    case "dummy":
+      return true;
+    case "camera":
+      return status.cameraSupported === true;
+    case "cameraUpperBody":
+      return (
+        status.cameraSupported === true && status.upperBodyEnabled === true
+      );
+  }
+}
+
 export function canStartNative(
   status: NativeSessionStatus,
   route: NativeRoute,
@@ -167,7 +186,7 @@ export function canStartNative(
     status.available &&
     !status.shuttingDown &&
     !isNativeEngaged(status) &&
-    (route !== "camera" || status.cameraSupported === true)
+    isRouteSupported(status, route)
   );
 }
 
@@ -196,6 +215,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     route: null,
     requestedRoute: null,
     cameraSupported: null,
+    upperBodyEnabled: null,
     sessionId: null,
     containment: null,
     receiving: false,
@@ -349,6 +369,7 @@ export function createNativeSession(
       route: snapshot.route,
       requestedRoute: snapshot.operationPending ? status.requestedRoute : null,
       cameraSupported: snapshot.cameraSupported,
+      upperBodyEnabled: snapshot.upperBodyEnabled,
       sessionId: id,
       containment: snapshot.containment,
       receiving: sample !== null,

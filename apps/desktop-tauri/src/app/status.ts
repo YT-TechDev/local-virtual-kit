@@ -100,6 +100,7 @@ const SOURCE_KEYS = {
   simulation: "sourceSimulation",
   nativeDummy: "sourceNativeDummy",
   nativeCamera: "sourceNativeCamera",
+  nativeCameraUpperBody: "sourceNativeCameraUpperBody",
   nativeUnknown: "sourceNativeUnknown",
 } as const satisfies Record<ShownSource, TranslationKey>;
 
@@ -107,6 +108,7 @@ const SOURCE_INPUT_KEYS = {
   simulation: "dummy",
   nativeDummy: "nativeInput",
   nativeCamera: "nativeCameraInput",
+  nativeCameraUpperBody: "nativeCameraInput",
   nativeUnknown: "nativeChecking",
 } as const satisfies Record<ShownSource, TranslationKey>;
 
@@ -114,8 +116,18 @@ const SOURCE_NOTICE_KEYS = {
   simulation: "mockNotice",
   nativeDummy: "nativeNotice",
   nativeCamera: "nativeCameraNotice",
+  nativeCameraUpperBody: "nativeUpperBodyNotice",
   nativeUnknown: "nativeUnknownNotice",
 } as const satisfies Record<ShownSource, TranslationKey>;
+
+/** What a session of the source tracks, whatever the simulation settings. */
+const SOURCE_TRACKING_KEYS = {
+  simulation: null,
+  nativeDummy: "nativeFaceOnly",
+  nativeCamera: "nativeFaceOnly",
+  nativeCameraUpperBody: "nativeFaceAndUpperBody",
+  nativeUnknown: "nativeChecking",
+} as const satisfies Record<ShownSource, TranslationKey | null>;
 
 const NATIVE_PHASE_KEYS = {
   idle: "nativeIdle",
@@ -135,6 +147,11 @@ const NATIVE_ERROR_KEYS = {
   modelInvalid: "nativeErrorModelInvalid",
   helperUnavailable: "nativeErrorHelperUnavailable",
   mediapipeUnverified: "nativeErrorMediapipeUnverified",
+  upperBodyNotEnabled: "nativeErrorUpperBodyNotEnabled",
+  poseModelNotConfigured: "nativeErrorPoseModelNotConfigured",
+  poseModelInvalid: "nativeErrorPoseModelInvalid",
+  poseHelperUnavailable: "nativeErrorPoseHelperUnavailable",
+  checksumLibraryUnavailable: "nativeErrorChecksumLibraryUnavailable",
   containmentFailed: "nativeErrorContainmentFailed",
   spawnFailed: "nativeErrorSpawnFailed",
   startupExit: "nativeErrorStartupExit",
@@ -169,6 +186,15 @@ export function sourceNoticeKey(source: ShownSource) {
   return SOURCE_NOTICE_KEYS[source];
 }
 
+export function sourceTrackingKey(source: ShownSource) {
+  return SOURCE_TRACKING_KEYS[source];
+}
+
+/** Sources that use the webcam, so that a face may or may not be tracked. */
+export function isCameraSource(source: ShownSource): boolean {
+  return source === "nativeCamera" || source === "nativeCameraUpperBody";
+}
+
 export function nativeErrorKey(code: NativeErrorCode) {
   return NATIVE_ERROR_KEYS[code];
 }
@@ -195,7 +221,7 @@ export function nativeFramesKey(status: NativeSessionStatus) {
 }
 
 /**
- * Whether the camera route tracks a face. Reported apart from reception: Native
+ * Whether a camera route tracks a face. Reported apart from reception: Native
  * Core keeps sending frames while no face is found.
  */
 export function faceTrackingKey(status: NativeSessionStatus) {
@@ -206,13 +232,15 @@ export function faceTrackingKey(status: NativeSessionStatus) {
 }
 
 /**
- * What the session reports about the upper body, apart from the face. Without
- * a v2 producer, which no route can start, it is not available at all.
+ * What the session reports about the upper body, apart from the face. Routes
+ * other than the upper-body one never have any; that one, and a session whose
+ * route is not known, may just have reported nothing yet.
  */
-export function upperBodyKey(status: NativeSessionStatus) {
-  return status.upperBody === null
-    ? ("nativeUpperBodyUnavailable" as const)
-    : UPPER_BODY_KEYS[status.upperBody];
+export function upperBodyKey(source: ShownSource, status: NativeSessionStatus) {
+  if (status.upperBody !== null) return UPPER_BODY_KEYS[status.upperBody];
+  return source === "nativeCameraUpperBody" || source === "nativeUnknown"
+    ? ("upperBodyNoData" as const)
+    : ("nativeUpperBodyUnavailable" as const);
 }
 
 /** Headline of a receiving native session. */
@@ -224,7 +252,7 @@ export function nativeLiveKey(
   if (source === "nativeDummy") return "nativeLive" as const;
   // Never "no face" alone while the upper body moves the avatar.
   return signals.arms && !signals.head
-    ? upperBodyKey(status)
+    ? upperBodyKey(source, status)
     : faceTrackingKey(status);
 }
 
@@ -232,6 +260,7 @@ export type NativeIssueKey =
   | ErrorMessageKey
   | (typeof NATIVE_ERROR_KEYS)[NativeErrorCode]
   | "nativeErrorCameraStartupExit"
+  | "nativeErrorUpperBodyStartupExit"
   | "nativeUncertain"
   | "nativeCleanupPending"
   | "nativeShuttingDown"
@@ -245,8 +274,12 @@ export function nativeIssueKey(
     return "nativeUncertain";
   }
   if (status.ipcError) return errorMessageKey(status.ipcError);
-  if (status.error === "startupExit" && status.route === "camera") {
-    return "nativeErrorCameraStartupExit";
+  if (status.error === "startupExit") {
+    // The camera routes have requirements that only Native Core can check.
+    if (status.route === "camera") return "nativeErrorCameraStartupExit";
+    if (status.route === "cameraUpperBody") {
+      return "nativeErrorUpperBodyStartupExit";
+    }
   }
   if (status.error) return nativeErrorKey(status.error);
   if (status.cleanupPending) return "nativeCleanupPending";
@@ -256,9 +289,14 @@ export function nativeIssueKey(
 }
 
 export function nativeTone(status: NativeSessionStatus): StatusTone {
-  if (nativeIssueKey(status)) return "warning";
-  if (status.route === "camera" && status.tracking !== "tracking") {
-    return "neutral";
+  // A failed upper body stays failed until a restart, even with a good face.
+  if (nativeIssueKey(status) || status.upperBody === "failed") return "warning";
+  const camera =
+    status.route === "camera" || status.route === "cameraUpperBody";
+  if (camera && status.tracking !== "tracking") {
+    return status.upperBody === "observed" || status.upperBody === "partial"
+      ? "ok"
+      : "neutral";
   }
   return status.receiving ? "ok" : "neutral";
 }

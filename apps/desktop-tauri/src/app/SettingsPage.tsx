@@ -2,6 +2,7 @@ import { Camera, Globe, Info, SunMoon, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
 import { engagedRoute, isNativeEngaged } from "../runtime/nativeSession";
+import { routeSource } from "../runtime/runtimeSource";
 import { PREVIEW_FPS_VALUES, THEME_PREFERENCES } from "../settings/types";
 import { Field, Panel, Select } from "./controls";
 import { SETTINGS_CATEGORIES, type Category } from "./navigation";
@@ -17,6 +18,7 @@ import {
   nativeIssueKey,
   nativeStatusKey,
   persistenceStatus,
+  sourceLabelKey,
 } from "./status";
 import { useStudio } from "./studioContext";
 
@@ -36,7 +38,7 @@ function NativeCoreSummary() {
       {t(nativeStatusKey(nativeStatus))}
       {route && (
         <span className="muted small block">
-          {t(route === "camera" ? "sourceNativeCamera" : "sourceNativeDummy")}
+          {t(sourceLabelKey(routeSource(route)))}
         </span>
       )}
       {nativeStatus.containment && (

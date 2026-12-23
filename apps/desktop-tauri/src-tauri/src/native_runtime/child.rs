@@ -4,7 +4,9 @@
 //! Object containment is never claimed for it.
 
 use super::process::TrackerProcess;
-use super::process::{Containment, ExitInfo, LaunchError, LaunchPlan, LaunchedTracker, Launcher};
+use super::process::{
+    Containment, ExitInfo, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
+};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +40,15 @@ impl Launcher for ChildLauncher {
             }),
             stdout: Box::new(stdout),
             stderr: Box::new(stderr),
+        })
+    }
+
+    /// There is no contained admission outside Windows, so an admitted route
+    /// is refused before anything is created.
+    fn prepare(&self, _plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError> {
+        Err(LaunchError::Containment {
+            stage: "admission-unsupported",
+            retained: None,
         })
     }
 }
@@ -129,6 +140,17 @@ mod tests {
         assert_eq!(exit.code, None, "ended by a signal");
         assert!(launched.process.confirm_released());
         launched.process.terminate(); // idempotent
+    }
+
+    #[test]
+    fn an_admitted_route_is_refused_before_anything_is_created() {
+        let marker = std::env::temp_dir().join(format!("lvk-admitted-{}", std::process::id()));
+        let refused = ChildLauncher.prepare(&shell(&format!("touch '{}'", marker.display())));
+        assert!(matches!(
+            refused,
+            Err(LaunchError::Containment { retained: None, .. })
+        ));
+        assert!(!marker.exists());
     }
 
     #[test]

@@ -4,6 +4,7 @@ import type { NativeRoute } from "./nativeRuntime";
 import {
   engagedRoute,
   isNativeEngaged,
+  isRouteSupported,
   type NativeSessionStatus,
 } from "./nativeSession";
 
@@ -16,6 +17,7 @@ export const RUNTIME_SOURCES = [
   "simulation",
   "nativeDummy",
   "nativeCamera",
+  "nativeCameraUpperBody",
 ] as const;
 export type RuntimeSource = (typeof RUNTIME_SOURCES)[number];
 
@@ -27,10 +29,28 @@ export const DEFAULT_RUNTIME_SOURCE: RuntimeSource = "simulation";
  */
 export type ShownSource = RuntimeSource | "nativeUnknown";
 
+const SOURCE_ROUTES = {
+  simulation: null,
+  nativeDummy: "dummy",
+  nativeCamera: "camera",
+  nativeCameraUpperBody: "cameraUpperBody",
+  nativeUnknown: null,
+} as const satisfies Record<ShownSource, NativeRoute | null>;
+
+const ROUTE_SOURCES = {
+  dummy: "nativeDummy",
+  camera: "nativeCamera",
+  cameraUpperBody: "nativeCameraUpperBody",
+} as const satisfies Record<NativeRoute, RuntimeSource>;
+
 /** The Native Core route of a source; null for every other source. */
 export function sourceRoute(source: ShownSource): NativeRoute | null {
-  if (source === "nativeDummy") return "dummy";
-  return source === "nativeCamera" ? "camera" : null;
+  return SOURCE_ROUTES[source];
+}
+
+/** The source that runs a Native Core route. */
+export function routeSource(route: NativeRoute): RuntimeSource {
+  return ROUTE_SOURCES[route];
 }
 
 /** True while the shown source has an active (or unsettled) session. */
@@ -58,10 +78,9 @@ export function isSourceAvailable(
   source: RuntimeSource,
   native: NativeSessionStatus,
 ): boolean {
-  if (source === "simulation") return true;
+  const route = sourceRoute(source);
   return (
-    native.available &&
-    (source !== "nativeCamera" || native.cameraSupported === true)
+    route === null || (native.available && isRouteSupported(native, route))
   );
 }
 
@@ -77,13 +96,12 @@ export function effectiveRuntimeSource(
 ): ShownSource {
   if (!native.available || !isNativeEngaged(native)) return selected;
   const route = engagedRoute(native);
-  if (route === null) return "nativeUnknown";
-  return route === "camera" ? "nativeCamera" : "nativeDummy";
+  return route === null ? "nativeUnknown" : routeSource(route);
 }
 
 /**
  * The Native Core status as far as it concerns the shown source: the outcome
- * of an ended session or refused start of the other route is left out.
+ * of an ended session or refused start of another route is left out.
  */
 export function nativeStatusForSource(
   source: ShownSource,
@@ -131,12 +149,12 @@ export function sourceSignals(
   mode: TrackingMode,
 ): { head: boolean; expression: boolean; arms: boolean } {
   if (source === "simulation") return activeSignals(simulation, mode);
-  // With the camera, receiving a frame does not mean that a face is tracked.
+  // With a camera, receiving a frame does not mean that a face is tracked.
   const face =
     native.receiving &&
     (source === "nativeDummy" || native.tracking === "tracking");
-  // Independent of the face, and never true for a route that can be started:
-  // those send face data only.
+  // Independent of the face, and only ever true for the upper-body route: the
+  // others have no upper body, whatever the tracking mode of the simulation.
   const arms =
     native.upperBody === "observed" || native.upperBody === "partial";
   return { head: face, expression: face, arms };

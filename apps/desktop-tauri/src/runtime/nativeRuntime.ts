@@ -25,10 +25,18 @@ export const NATIVE_RUNTIME_COMMANDS = {
 
 /**
  * What Native Core runs: its synthetic dummy camera, or (experimental) the
- * local webcam with MediaPipe face tracking.
+ * local webcam with MediaPipe tracking of the face, or of the face and the
+ * upper body.
  */
-export const NATIVE_ROUTES = ["dummy", "camera"] as const;
+export const NATIVE_ROUTES = ["dummy", "camera", "cameraUpperBody"] as const;
 export type NativeRoute = (typeof NATIVE_ROUTES)[number];
+
+/** The MotionFrame version of a route, fixed for each of its sessions. */
+const ROUTE_FRAME_VERSIONS = {
+  dummy: 1,
+  camera: 1,
+  cameraUpperBody: 2,
+} as const satisfies Record<NativeRoute, NativeMotionFrame["schemaVersion"]>;
 
 export const NATIVE_PHASES = [
   "idle",
@@ -55,6 +63,11 @@ export const NATIVE_ERROR_CODES = [
   "modelInvalid",
   "helperUnavailable",
   "mediapipeUnverified",
+  "upperBodyNotEnabled",
+  "poseModelNotConfigured",
+  "poseModelInvalid",
+  "poseHelperUnavailable",
+  "checksumLibraryUnavailable",
   "containmentFailed",
   "spawnFailed",
   "startupExit",
@@ -100,15 +113,20 @@ export interface NativeRuntimeSnapshot {
    * session is live, or its end is unconfirmed, it is that session's route.
    */
   readonly route: NativeRoute | null;
-  /** Whether this build can start the camera route; not whether it works. */
+  /** Whether this build can start a camera route; not whether it works. */
   readonly cameraSupported: boolean;
+  /**
+   * Whether it can also start the upper-body route: the development opt-in
+   * was given when the app was launched. Not whether the route works.
+   */
+  readonly upperBodyEnabled: boolean;
   readonly sessionId: number | null;
   readonly containment: NativeContainment;
   /** Latest accepted frame of the live session, only while it is fresh. */
   readonly frame: NativeMotionFrame | null;
   /** Age of the latest accepted frame of the live session. */
   readonly frameAgeMs: number | null;
-  /** Null without a v2 frame, so for every route that can be started. */
+  /** Null without a v2 frame, so for every route but the upper-body one. */
   readonly effectiveUpperBody: EffectiveUpperBody | null;
   readonly framesAccepted: number;
   readonly framesRejected: number;
@@ -208,6 +226,7 @@ export function parseNativeRuntimeSnapshot(
     phase,
     route,
     cameraSupported,
+    upperBodyEnabled,
     sessionId,
     containment,
     frame,
@@ -226,6 +245,7 @@ export function parseNativeRuntimeSnapshot(
     !isOneOf(NATIVE_PHASES, phase) ||
     !(route === null || isOneOf(NATIVE_ROUTES, route)) ||
     typeof cameraSupported !== "boolean" ||
+    typeof upperBodyEnabled !== "boolean" ||
     !isNullableCount(sessionId) ||
     !isOneOf(NATIVE_CONTAINMENTS, containment) ||
     !isNullableCount(frameAgeMs) ||
@@ -241,7 +261,7 @@ export function parseNativeRuntimeSnapshot(
     return null;
   }
   // Everything after the first admitted start belongs to a route. A session
-  // without one is refused instead of being taken for either route.
+  // without one is refused instead of being taken for any route.
   if (
     route === null &&
     (phase !== "idle" || sessionId !== null || cleanupPending)
@@ -260,10 +280,14 @@ export function parseNativeRuntimeSnapshot(
     // It comes from accepted frames of a session, as `frame` does.
     if (!parsedBody || sessionId === null || frameAgeMs === null) return null;
   }
-  // A session has one version: v2 always has an effective body, v1 never.
+  // The route fixes the version of its session: every v2 frame comes with an
+  // effective body, and a v1 session never has one. (Both need a session, so
+  // the route is known here.)
+  const version = route === null ? null : ROUTE_FRAME_VERSIONS[route];
+  if (parsedBody && version !== 2) return null;
   if (
     parsedFrame &&
-    (parsedFrame.schemaVersion === 2) !== (parsedBody !== null)
+    (parsedFrame.schemaVersion !== version || (version === 2) !== !!parsedBody)
   ) {
     return null;
   }
@@ -271,6 +295,7 @@ export function parseNativeRuntimeSnapshot(
     phase,
     route,
     cameraSupported,
+    upperBodyEnabled,
     sessionId,
     containment,
     frame: parsedFrame,

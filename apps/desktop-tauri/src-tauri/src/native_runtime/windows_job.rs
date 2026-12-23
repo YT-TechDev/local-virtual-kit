@@ -1,7 +1,7 @@
 //! Windows launcher: the tracker runs inside a Rust-owned Job Object.
 //!
 //! Admission follows the ownership rules of the Electron adapter
-//! (`apps/desktop/native/windows-job-owner`), reduced to the two native
+//! (`apps/desktop/native/windows-job-owner`), reduced to the two Face-only
 //! routes, without depending on Electron or its Node-API addon:
 //!
 //! 1. One unnamed Job with a non-inheritable handle; its limits are set and
@@ -22,6 +22,10 @@
 //! handle (owner exit, or dropping an unreleased session) is the kernel's
 //! kill-on-close backstop, never a confirmation.
 //!
+//! The upper-body route shares the Job, the pipes and the suspended creation
+//! below, but step 3 is replaced: `windows_admission.rs` verifies more and
+//! resumes the tracker only after its session owns and observes it.
+//!
 //! The camera route needs no other mechanism. Native Core starts its Python
 //! helper as an ordinary child: without a Job of its own and without asking
 //! for breakaway, which this Job does not permit. The helper and everything
@@ -31,11 +35,14 @@
 //! this with synthetic processes.
 
 use super::process::{
-    Containment, ExitInfo, LaunchError, LaunchPlan, LaunchedTracker, Launcher, TrackerProcess,
+    Containment, ExitInfo, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
+    TrackerProcess,
 };
+use super::windows_admission;
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
 use std::io;
+use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -62,9 +69,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 /// Exit code used for every termination this launcher requests.
-const TERMINATED_EXIT_CODE: u32 = 1;
+pub(super) const TERMINATED_EXIT_CODE: u32 = 1;
 /// Bound for confirming the end of a refused, never-resumed tracker.
-const REFUSED_CLEANUP_WAIT: Duration = Duration::from_secs(2);
+pub(super) const REFUSED_CLEANUP_WAIT: Duration = Duration::from_secs(2);
 /// Longest single wait; `INFINITE` (u32::MAX) is never passed.
 const MAX_WAIT_MS: u32 = 60_000;
 
@@ -78,9 +85,13 @@ impl Launcher for JobObjectLauncher {
     fn launch(&self, plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
         launch_contained(plan)
     }
+
+    fn prepare(&self, plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError> {
+        windows_admission::prepare_contained(plan).map(Into::into)
+    }
 }
 
-fn owned(handle: HANDLE) -> OwnedHandle {
+pub(super) fn owned(handle: HANDLE) -> OwnedHandle {
     // SAFETY: only called with a valid handle that nothing else owns.
     unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) }
 }
@@ -171,14 +182,14 @@ fn make_inheritable(handle: &OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
-fn refused(stage: &'static str) -> LaunchError {
+pub(super) fn refused(stage: &'static str) -> LaunchError {
     LaunchError::Containment {
         stage,
         retained: None,
     }
 }
 
-fn create_job() -> Result<OwnedHandle, LaunchError> {
+pub(super) fn create_job() -> Result<OwnedHandle, LaunchError> {
     // SAFETY: default security (non-inheritable handle), unnamed.
     let job = unsafe { CreateJobObjectW(null(), null()) };
     if job.is_null() {
@@ -305,68 +316,146 @@ fn launch_contained(plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError> {
     })
 }
 
+/// What `CreateProcessW` is given for a plan, NUL-terminated.
+pub(super) struct CreationText {
+    application: Vec<u16>,
+    command_line: Vec<u16>,
+    cwd: Vec<u16>,
+}
+
+impl CreationText {
+    pub(super) fn new(plan: &LaunchPlan) -> Result<Self, LaunchError> {
+        let text = || {
+            Some(Self {
+                application: wide_nul(plan.executable.as_os_str())?,
+                command_line: command_line(plan)?,
+                cwd: wide_nul(plan.cwd.as_os_str())?,
+            })
+        };
+        text().ok_or(LaunchError::Spawn(io::ErrorKind::InvalidInput))
+    }
+}
+
+/// Everything `CreateProcessW` needs to create a tracker suspended in `job`:
+/// its stdio pipes and the attribute list. Nothing exists yet.
+pub(super) struct SuspendedCreation<'a> {
+    attributes: AttributeList,
+    /// The explicit allowlist of inherited handles, which the attribute list
+    /// points to: the three child ends below, then the capability if any.
+    inherited: Vec<HANDLE>,
+    /// Pointed to by the attribute list as well.
+    _jobs: Box<[HANDLE; 1]>,
+    child_ends: [OwnedHandle; 3],
+    /// Never written: the tracker's stdin ends as soon as this is dropped.
+    stdin_write: OwnedHandle,
+    stdout_read: OwnedHandle,
+    stderr_read: OwnedHandle,
+    /// The raw values above stay valid only while these are open.
+    _borrowed: PhantomData<&'a OwnedHandle>,
+}
+
+/// A created tracker that has not run.
+pub(super) struct SuspendedTracker {
+    pub(super) process: OwnedHandle,
+    pub(super) thread: OwnedHandle,
+    pub(super) pid: u32,
+    pub(super) stdout: File,
+    pub(super) stderr: File,
+}
+
+impl<'a> SuspendedCreation<'a> {
+    pub(super) fn new(
+        job: &'a OwnedHandle,
+        capability: Option<&'a OwnedHandle>,
+    ) -> Result<Self, LaunchError> {
+        let spawn_error = |error: io::Error| LaunchError::Spawn(error.kind());
+        let (stdin_read, stdin_write) = pipe().map_err(spawn_error)?;
+        let (stdout_read, stdout_write) = pipe().map_err(spawn_error)?;
+        let (stderr_read, stderr_write) = pipe().map_err(spawn_error)?;
+        let child_ends = [stdin_read, stdout_write, stderr_write];
+        for child_end in &child_ends {
+            make_inheritable(child_end).map_err(spawn_error)?;
+        }
+
+        let inherited: Vec<_> = child_ends.iter().chain(capability).map(raw).collect();
+        let jobs = Box::new([raw(job)]);
+        let mut attributes = AttributeList::new()?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &*jobs)?;
+        Ok(Self {
+            attributes,
+            inherited,
+            _jobs: jobs,
+            child_ends,
+            stdin_write,
+            stdout_read,
+            stderr_read,
+            _borrowed: PhantomData,
+        })
+    }
+
+    /// An error means that no process was returned.
+    pub(super) fn create(mut self, mut text: CreationText) -> io::Result<SuspendedTracker> {
+        // SAFETY: plain-data structures; all-zero is a valid value.
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = self.inherited[0];
+        startup.StartupInfo.hStdOutput = self.inherited[1];
+        startup.StartupInfo.hStdError = self.inherited[2];
+        startup.lpAttributeList = self.attributes.as_ptr();
+        // SAFETY: as above.
+        let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+
+        // SAFETY: every pointer is valid for the duration of the call; `self`
+        // owns the attribute list and the arrays that it points to, and
+        // borrows the handles in them.
+        let created = unsafe {
+            CreateProcessW(
+                text.application.as_ptr(),
+                text.command_line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                null(),
+                text.cwd.as_ptr(),
+                &startup.StartupInfo as *const STARTUPINFOW,
+                &mut info,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process = owned(info.hProcess);
+        let thread = owned(info.hThread);
+        // The child owns its ends now; the parent keeps only its own.
+        drop((self.child_ends, self.stdin_write));
+        Ok(SuspendedTracker {
+            process,
+            thread,
+            pid: info.dwProcessId,
+            stdout: File::from(self.stdout_read),
+            stderr: File::from(self.stderr_read),
+        })
+    }
+}
+
 /// Creates, verifies and resumes the contained tracker. Returns the owner
 /// and the parent's stdout and stderr read ends.
 pub(super) fn spawn_contained(plan: &LaunchPlan) -> Result<(JobTracker, File, File), LaunchError> {
-    let application = wide_nul(plan.executable.as_os_str())
-        .ok_or(LaunchError::Spawn(io::ErrorKind::InvalidInput))?;
-    let mut command_line =
-        command_line(plan).ok_or(LaunchError::Spawn(io::ErrorKind::InvalidInput))?;
-    let cwd =
-        wide_nul(plan.cwd.as_os_str()).ok_or(LaunchError::Spawn(io::ErrorKind::InvalidInput))?;
-
+    let text = CreationText::new(plan)?;
     let job = create_job()?;
-
-    let spawn_error = |error: io::Error| LaunchError::Spawn(error.kind());
-    let (stdin_read, stdin_write) = pipe().map_err(spawn_error)?;
-    let (stdout_read, stdout_write) = pipe().map_err(spawn_error)?;
-    let (stderr_read, stderr_write) = pipe().map_err(spawn_error)?;
-    for child_end in [&stdin_read, &stdout_write, &stderr_write] {
-        make_inheritable(child_end).map_err(spawn_error)?;
-    }
-
-    let inherited = [raw(&stdin_read), raw(&stdout_write), raw(&stderr_write)];
-    let jobs = [raw(&job)];
-    let mut attributes = AttributeList::new()?;
-    attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherited)?;
-    attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-
-    // SAFETY: plain-data structures; all-zero is a valid value.
-    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = inherited[0];
-    startup.StartupInfo.hStdOutput = inherited[1];
-    startup.StartupInfo.hStdError = inherited[2];
-    startup.lpAttributeList = attributes.as_ptr();
-    // SAFETY: as above.
-    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
-
-    // SAFETY: every pointer is valid for the duration of the call; the
-    // attribute list, `inherited` and `jobs` outlive it.
-    let created = unsafe {
-        CreateProcessW(
-            application.as_ptr(),
-            command_line.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-            null(),
-            cwd.as_ptr(),
-            &startup.StartupInfo as *const STARTUPINFOW,
-            &mut info,
-        )
-    };
-    if created == 0 {
+    let SuspendedTracker {
+        process,
+        thread,
+        stdout,
+        stderr,
+        ..
+    } = SuspendedCreation::new(&job, None)?
+        .create(text)
         // No process exists, so nothing uncontained can be running.
-        return Err(spawn_error(io::Error::last_os_error()));
-    }
-    let process = owned(info.hProcess);
-    let thread = owned(info.hThread);
-    drop(attributes);
-    // The child owns its ends now; the parent keeps only its own.
-    drop((stdin_read, stdout_write, stderr_write, stdin_write));
+        .map_err(|error| LaunchError::Spawn(error.kind()))?;
 
     let tracker = JobTracker { job, process };
 
@@ -394,10 +483,10 @@ pub(super) fn spawn_contained(plan: &LaunchPlan) -> Result<(JobTracker, File, Fi
         });
     }
 
-    Ok((tracker, File::from(stdout_read), File::from(stderr_read)))
+    Ok((tracker, stdout, stderr))
 }
 
-fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
+pub(super) fn confirm_within(process: &dyn TrackerProcess, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if process.confirm_released() {
@@ -444,25 +533,27 @@ impl TrackerProcess for JobTracker {
     }
 
     fn confirm_released(&self) -> bool {
-        if is_alive(&self.process) {
-            return false;
-        }
-        // SAFETY: plain-data structure; all-zero is a valid value.
-        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-        let size = size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
-        let mut returned = 0u32;
-        // SAFETY: pointer and size describe `accounting`.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                raw(&self.job),
-                JobObjectBasicAccountingInformation,
-                &mut accounting as *mut _ as *mut c_void,
-                size,
-                &mut returned,
-            )
-        };
-        ok != 0 && returned == size && accounting.ActiveProcesses == 0
+        !is_alive(&self.process) && is_empty(&self.job)
     }
+}
+
+/// True only when a successful accounting query reports no active process.
+pub(super) fn is_empty(job: &OwnedHandle) -> bool {
+    // SAFETY: plain-data structure; all-zero is a valid value.
+    let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    let size = size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+    let mut returned = 0u32;
+    // SAFETY: pointer and size describe `accounting`.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            raw(job),
+            JobObjectBasicAccountingInformation,
+            &mut accounting as *mut _ as *mut c_void,
+            size,
+            &mut returned,
+        )
+    };
+    ok != 0 && returned == size && accounting.ActiveProcesses == 0
 }
 
 #[cfg(test)]

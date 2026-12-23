@@ -44,7 +44,7 @@ export function PreviewPanel({ output }: { output: boolean }) {
         : { kind: "simulation", running },
     [nativeSelected, native, running],
   );
-  // With the camera, only a tracked face or upper body is live; the avatar is
+  // With a camera, only a tracked face or upper body is live; the avatar is
   // otherwise neutral although frames arrive.
   const signals = sourceSignals(
     source,

@@ -36,8 +36,10 @@ import {
   nativeFramesKey,
   nativeIssueKey,
   nativeStatusKey,
+  isCameraSource,
   sourceInputKey,
   sourceLabelKey,
+  sourceTrackingKey,
   upperBodyKey,
 } from "./status";
 import { useStudio } from "./studioContext";
@@ -46,6 +48,10 @@ const SOURCE_CARDS = {
   simulation: { icon: Sparkles, desc: "sourceSimulationDesc" },
   nativeDummy: { icon: Cpu, desc: "sourceNativeDummyDesc" },
   nativeCamera: { icon: Camera, desc: "sourceNativeCameraDesc" },
+  nativeCameraUpperBody: {
+    icon: PersonStanding,
+    desc: "sourceNativeCameraUpperBodyDesc",
+  },
 } as const satisfies Record<RuntimeSource, unknown>;
 
 export function SourceCards() {
@@ -84,13 +90,18 @@ export function SourceCards() {
       {nativeStatus.cameraSupported === false && (
         <p className="muted small">{t("sourceCameraWindowsOnly")}</p>
       )}
+      {nativeStatus.cameraSupported === true &&
+        nativeStatus.upperBodyEnabled === false && (
+          <p className="muted small">{t("sourceUpperBodyOptIn")}</p>
+        )}
     </div>
   );
 }
 
 export function ModeCards() {
   const { t } = useTranslation();
-  const { settings, updateSettings, simulation, nativeStatus } = useStudio();
+  const { settings, updateSettings, simulation, nativeStatus, source } =
+    useStudio();
   // The mode is fixed while either source has an active session.
   const locked = simulation.running || isNativeEngaged(nativeStatus);
   return (
@@ -129,6 +140,9 @@ export function ModeCards() {
         );
       })}
       {locked && <p className="muted small">{t("stopFirst")}</p>}
+      {source !== "simulation" && (
+        <p className="muted small">{t("modeSimulationOnly")}</p>
+      )}
     </div>
   );
 }
@@ -287,7 +301,10 @@ function NativeSessionPanel() {
   const fps = useFps(fpsStore);
   const issue = nativeIssueKey(sourceStatus);
   const engaged = isNativeEngaged(sourceStatus);
-  const camera = source === "nativeCamera";
+  const camera = isCameraSource(source);
+  const tracking = sourceTrackingKey(source);
+  const Icon =
+    source === "nativeCameraUpperBody" ? PersonStanding : camera ? Camera : Cpu;
   // The counters belong to the latest session, which this source may not own.
   const { framesAccepted, framesRejected } =
     sourceStatus.sessionId === null
@@ -301,7 +318,7 @@ function NativeSessionPanel() {
             "state-icon " + (sourceStatus.receiving ? "is-running" : "")
           }
         >
-          {camera ? <Camera size={19} /> : <Cpu size={19} />}
+          <Icon size={19} />
         </span>
         <div>
           <strong>{t(nativeStatusKey(sourceStatus))}</strong>
@@ -314,13 +331,7 @@ function NativeSessionPanel() {
           <dd>
             {sourceStatus.uncertain
               ? t("nativeChecking")
-              : engaged
-                ? t(
-                    sourceStatus.upperBody === null
-                      ? "nativeFaceOnly"
-                      : "faceUpperBody",
-                  )
-                : t("none")}
+              : t(engaged && tracking ? tracking : "none")}
           </dd>
         </div>
         <div>
@@ -335,6 +346,12 @@ function NativeSessionPanel() {
           <div>
             <dt>{t("faceTracking")}</dt>
             <dd>{t(faceTrackingKey(sourceStatus))}</dd>
+          </div>
+        )}
+        {source === "nativeCameraUpperBody" && (
+          <div>
+            <dt>{t("upperBodyTracking")}</dt>
+            <dd>{t(upperBodyKey(source, sourceStatus))}</dd>
           </div>
         )}
         <div>
@@ -400,12 +417,12 @@ export function SignalsPanel() {
             <span className={active ? "signal-on" : "muted"}>
               <span className={"dot " + (active ? "green" : "")} />
               {native && key === "arms"
-                ? t(upperBodyKey(sourceStatus))
+                ? t(upperBodyKey(source, sourceStatus))
                 : native
                   ? t(
                       !active
                         ? "notActive"
-                        : source === "nativeCamera"
+                        : isCameraSource(source)
                           ? "faceTracked"
                           : "nativeReceiving",
                     )

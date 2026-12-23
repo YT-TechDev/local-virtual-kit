@@ -11,12 +11,19 @@
 //! - Other platforms (development and tests only): a direct child process
 //!   (`child.rs`), reported as such.
 //!
+//! The upper-body route is not launched in one step. [`Launcher::prepare`]
+//! creates its tracker suspended, and the supervisor resumes it through the
+//! returned [`ResumeGate`] only after the session owns and observes it
+//! (`windows_admission.rs`). Only Windows can do this.
+//!
 //! The plan is built here for one of the closed native routes, from the
-//! resolved executable, constant arguments and (camera route) the checked
+//! resolved executable, constant arguments and (camera routes) the checked
 //! local files of `camera.rs`; the renderer never supplies a path, argument
 //! or environment value.
 
-use super::camera::{resolve_camera_files, CameraFiles, EnvReader};
+use super::camera::{
+    resolve_camera_files, resolve_upper_body_files, CameraFiles, EnvReader, UpperBodyFiles,
+};
 use super::executable::ResolvedTracker;
 use super::mediapipe_package::PackageCheck;
 use super::route::NativeRoute;
@@ -65,6 +72,11 @@ pub const NATIVE_CAMERA_ARGS: [&str; 16] = [
     "--realtime",
 ];
 
+/// Selects Native Core's experimental multi-region pipeline
+/// (`docs/TRACKING_SPEC.md` §20.12). It selects a route and grants nothing:
+/// Native Core still decides on its own whether it may run.
+pub const NATIVE_UPPER_BODY_ARG: &str = "--dev-multi-region";
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct LaunchPlan {
     pub executable: PathBuf,
@@ -94,6 +106,10 @@ impl LaunchPlan {
                 resolve_camera_files(&tracker.repo_root, env, has_verified_mediapipe)
                     .map(|files| Self::native_camera(tracker, &files))
             }
+            NativeRoute::CameraUpperBody => {
+                resolve_upper_body_files(tracker, env, has_verified_mediapipe)
+                    .map(|files| Self::native_camera_upper_body(tracker, &files))
+            }
         }
     }
 
@@ -120,6 +136,21 @@ impl LaunchPlan {
             args,
             cwd: tracker.repo_root.clone(),
         }
+    }
+
+    /// The camera route's arguments followed by those of the multi-region
+    /// pipeline. The admission locator is not part of a plan: the launcher
+    /// adds it for one launch.
+    fn native_camera_upper_body(tracker: &ResolvedTracker, files: &UpperBodyFiles) -> Self {
+        let mut plan = Self::native_camera(tracker, &files.face);
+        plan.args.extend([
+            NATIVE_UPPER_BODY_ARG.into(),
+            "--dev-pose-helper-script".into(),
+            files.pose_helper_script.clone().into(),
+            "--dev-pose-model-asset".into(),
+            files.pose_model.clone().into(),
+        ]);
+        plan
     }
 }
 
@@ -161,9 +192,28 @@ pub struct LaunchedTracker {
     pub stderr: Box<dyn Read + Send>,
 }
 
+/// A tracker that exists, contained and verified, but has not run yet.
+pub struct PreparedTracker {
+    pub tracker: LaunchedTracker,
+    pub gate: Box<dyn ResumeGate>,
+}
+
+/// The one chance to run a prepared tracker. Dropping it instead leaves the
+/// tracker suspended until its owner ends it.
+pub trait ResumeGate: Send {
+    /// Verifies everything again, signals the private admission capability
+    /// and resumes the tracker exactly once. The caller has made the tracker
+    /// its live session before; `observers_active` tells whether that
+    /// session's three observers are all still running.
+    ///
+    /// On refusal the caller must end the tracker and confirm its end. The
+    /// fixed stage is for diagnosis in tests and never crosses IPC.
+    fn resume(self: Box<Self>, observers_active: &dyn Fn() -> bool) -> Result<(), &'static str>;
+}
+
 pub enum LaunchError {
-    /// Containment could not be established. Nothing ran. `retained` is a
-    /// created but never resumed process whose end is not yet confirmed.
+    /// Containment could not be established. Nothing ran. `retained` is what
+    /// may still exist of the launch, its end not yet confirmed.
     #[cfg_attr(not(windows), allow(dead_code))]
     Containment {
         stage: &'static str,
@@ -189,6 +239,9 @@ impl std::fmt::Debug for LaunchError {
 pub trait Launcher: Send + Sync {
     fn containment(&self) -> Containment;
     fn launch(&self, plan: &LaunchPlan) -> Result<LaunchedTracker, LaunchError>;
+    /// Creates the tracker of an admitted route without running it. A
+    /// launcher that cannot do that refuses; it never launches instead.
+    fn prepare(&self, plan: &LaunchPlan) -> Result<PreparedTracker, LaunchError>;
 }
 
 #[cfg(windows)]
@@ -205,18 +258,12 @@ pub fn os_launcher() -> Arc<dyn Launcher> {
 mod tests {
     use super::*;
     use crate::native_runtime::camera::test_files::Fixture;
-
-    fn tracker_in(root: &std::path::Path) -> ResolvedTracker {
-        ResolvedTracker {
-            executable: root.join("native/tracker-core/build/lvk-tracker-core"),
-            repo_root: root.to_path_buf(),
-        }
-    }
+    use crate::native_runtime::camera::POSE_MODEL_ENV;
 
     #[test]
-    fn the_camera_plan_has_exactly_the_approved_arguments() {
+    fn the_camera_plans_have_exactly_the_approved_arguments() {
         let fixture = Fixture::new("plan");
-        let tracker = tracker_in(&fixture.root);
+        let tracker = fixture.tracker();
         let plan = LaunchPlan::for_route(
             NativeRoute::Camera,
             &tracker,
@@ -246,16 +293,61 @@ mod tests {
         ]);
         // Paths with spaces stay single arguments.
         assert_eq!(plan.args, expected);
+
+        // The upper-body route is the same camera route plus five arguments.
+        let plan = LaunchPlan::for_route(
+            NativeRoute::CameraUpperBody,
+            &tracker,
+            &fixture.upper_body_env(),
+            &Fixture::verified,
+        )
+        .unwrap();
+        assert_eq!(plan.executable, tracker.executable);
+        assert_eq!(plan.cwd, tracker.repo_root);
+        expected.extend([
+            OsString::from("--dev-multi-region"),
+            OsString::from("--dev-pose-helper-script"),
+            fixture.pose_helper_script().into(),
+            OsString::from("--dev-pose-model-asset"),
+            fixture.pose_model.clone().into(),
+        ]);
+        assert_eq!(plan.args, expected);
+        // The capability is never part of a plan.
+        let admission = |arg: &OsString| arg.to_string_lossy().contains("admission");
+        assert!(!plan.args.iter().any(admission));
     }
 
     #[test]
     fn a_camera_plan_is_refused_rather_than_replaced() {
         let fixture = Fixture::new("refused plan");
-        let tracker = tracker_in(&fixture.root);
+        let tracker = fixture.tracker();
         assert_eq!(
             LaunchPlan::for_route(NativeRoute::Camera, &tracker, &|_| None, &Fixture::verified),
             Err(RuntimeErrorCode::PythonNotConfigured)
         );
+        // A missing Pose model does not turn into a Face-only camera start,
+        // and the camera route never reads the Pose configuration.
+        let without_pose = |name: &str| match name {
+            POSE_MODEL_ENV => None,
+            name => fixture.env()(name),
+        };
+        assert_eq!(
+            LaunchPlan::for_route(
+                NativeRoute::CameraUpperBody,
+                &tracker,
+                &without_pose,
+                &Fixture::verified
+            ),
+            Err(RuntimeErrorCode::PoseModelNotConfigured)
+        );
+        // Neither camera route accepts an unverified MediaPipe.
+        for route in [NativeRoute::Camera, NativeRoute::CameraUpperBody] {
+            assert_eq!(
+                LaunchPlan::for_route(route, &tracker, &fixture.upper_body_env(), &|_| false),
+                Err(RuntimeErrorCode::MediapipeUnverified),
+                "{route:?}"
+            );
+        }
         // The dummy route never reads the camera configuration.
         let dummy = LaunchPlan::for_route(
             NativeRoute::Dummy,
@@ -269,7 +361,7 @@ mod tests {
     #[test]
     fn debug_output_contains_no_path_or_argument() {
         let fixture = Fixture::new("debug");
-        let tracker = tracker_in(&fixture.root);
+        let tracker = fixture.tracker();
         let plan = LaunchPlan::for_route(
             NativeRoute::Camera,
             &tracker,
@@ -300,6 +392,8 @@ mod tests {
             "mediapipe",
             "helper",
             "--face-cascade",
+            "multi-region",
+            "pose",
         ] {
             assert!(!args.iter().any(|a| a.contains(forbidden)), "{forbidden}");
         }
