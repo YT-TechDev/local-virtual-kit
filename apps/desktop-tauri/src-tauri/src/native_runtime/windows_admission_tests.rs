@@ -780,27 +780,53 @@ fn stop_file(name: &str) -> std::path::PathBuf {
     path
 }
 
-#[test]
-#[ignore = "requires a local Native Core build"]
-fn real_native_core_gate_admits_only_a_signaled_capability() {
-    let never_written = stop_file("gate");
-    let plan = fixture_plan(&never_written);
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    fn NtQueryObject(
+        handle: HANDLE,
+        class: i32,
+        information: *mut c_void,
+        size: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
 
+/// The number of handles to the object in all processes.
+fn handles_to_object(handle: &OwnedHandle) -> u32 {
+    // `PUBLIC_OBJECT_BASIC_INFORMATION`, whose third member is `HandleCount`.
+    let mut basic = [0u32; 14];
+    // SAFETY: valid handle; pointer and size describe `basic`.
+    let status = unsafe {
+        NtQueryObject(
+            raw(handle),
+            0,
+            basic.as_mut_ptr() as *mut c_void,
+            size_of_val(&basic) as u32,
+            null_mut(),
+        )
+    };
+    assert!(status >= 0, "{status:#x}");
+    basic[2]
+}
+
+/// One launch through the gate, until its whole tree has ended.
+fn admitted_launch(plan: &LaunchPlan) {
     let Prepared {
         tracker,
         stdout,
         stderr: _stderr,
         gate,
-    } = prepare(&plan);
+    } = prepare(plan);
+    let capability = gate.event.try_clone().unwrap();
+    // Of the gate, of this test, and the one that the tracker inherited.
+    assert!(handles_to_object(&capability) >= 3);
     assert_eq!(pass(gate, true), Ok(()));
     let mut lines = Vec::new();
     for line in BufReader::new(stdout).lines() {
         let line = line.unwrap();
         // Process ids for Native Core's own checker.
         if !line.starts_with("[admission-internal]") {
-            // The tracker forwards the report of its probe together with the
-            // `\r` of the probe's own line end.
-            lines.push(line.trim_end_matches('\r').to_owned());
+            lines.push(line);
         }
         if lines.last().is_some_and(|line| line == "[admission] ready") {
             break;
@@ -811,12 +837,20 @@ fn real_native_core_gate_admits_only_a_signaled_capability() {
         [
             "[admission] gate verdict=admitted decision=contained",
             "[admission] helper started=yes verified=yes inner-active=1",
-            // The capability was closed before anything could inherit it.
+            // The capability was closed before anything could inherit it. The
+            // probe's parent compares objects, not only handle values.
             "[admission] probe started=yes capability=absent",
             "[admission] console window=none processes=3",
             "[admission] ready",
         ]
     );
+    // Whatever the probe reports: only this test still has a handle. A process
+    // that another test started meanwhile may have inherited one and ends soon.
+    let deadline = Instant::now() + WAIT;
+    while handles_to_object(&capability) != 1 {
+        assert!(Instant::now() < deadline, "the capability is still open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // The tracker, its helper in the nested inner Job, and the probe.
     let programs = [ADMISSION_FIXTURE, HELPER_FIXTURE].map(OsStr::new);
     let tree = witnesses_of(&tracker.contained.job, &programs);
@@ -824,6 +858,21 @@ fn real_native_core_gate_admits_only_a_signaled_capability() {
     tracker.terminate();
     assert_released(&tracker);
     assert_all_ended(&tree);
+}
+
+#[test]
+#[ignore = "requires a local Native Core build"]
+fn real_native_core_gate_admits_only_a_signaled_capability() {
+    let never_written = stop_file("gate");
+    let plan = fixture_plan(&never_written);
+
+    // Every launch has to pass. The unrelated events move the handle value of
+    // the capability, also over those that a probe's own events have.
+    let mut unrelated = Vec::new();
+    for _ in 0..32 {
+        admitted_launch(&plan);
+        unrelated.push(new_event());
+    }
 
     // The same launch without the signal: Native Core refuses.
     let prepared = prepare(&plan);
