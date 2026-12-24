@@ -432,6 +432,7 @@ const groupS = async () => {
 const NATIVE_CASES = [
   "locator-vectors",
   "handle-validation",
+  "capability-probe",
   "gate-unqualified",
   "gate-prerequisite-unmet",
   "gate-qualified-missing",
@@ -458,7 +459,9 @@ const groupN = async () => {
       assert(!/FAILED/.test(result.stderr), "no failure line");
       const vectors = (result.stdout.match(/\[admission\] vector /g) ?? [])
         .length;
-      const gate = /\[admission\] (gate-[a-z-]+ .*)/.exec(result.stdout);
+      const gate = /\[admission\] ((?:gate-[a-z-]+|probe) .*)/.exec(
+        result.stdout,
+      );
       return gate ? gate[1].replace(/\r$/, "") : `vectors=${vectors}`;
     });
   }
