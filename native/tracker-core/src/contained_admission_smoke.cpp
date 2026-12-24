@@ -21,7 +21,8 @@
 //       reports, and waits for the stop file.
 //
 //   lvk-contained-admission-smoke --inherit-probe <locator-value>
-//       Reports whether a handle with that value is an event in this process.
+//       Reports what the handle with that value is in this process. Its parent
+//       decides whether that is the capability (see "the worst-case probe").
 //
 // Output is fixed tokens only ("[admission] ..." on stdout; FAILED lines on
 // stderr). No handle value or path is printed; the tracker role's
@@ -47,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -83,12 +85,16 @@ void line(const std::string& text) {
 
 const char* yesNo(bool value) { return value ? "yes" : "no"; }
 
-std::string locatorFor(HANDLE handle) {
+std::string valueOf(HANDLE handle) {
   char buffer[32] = {};
   std::snprintf(buffer, sizeof(buffer), "0x%llx",
                 static_cast<unsigned long long>(
                     reinterpret_cast<std::uintptr_t>(handle)));
-  return std::string(kContainedAdmissionLocatorPrefix) + buffer;
+  return buffer;
+}
+
+std::string locatorFor(HANDLE handle) {
+  return kContainedAdmissionLocatorPrefix + valueOf(handle);
 }
 
 bool handleOpen(HANDLE handle) {
@@ -403,6 +409,388 @@ int caseGate(const std::string& name) {
   return gFailures == 0 ? 0 : 1;
 }
 
+// ---- the worst-case probe -----------------------------------------------------
+//
+// A child that inherits every inheritable handle of this process (no handle
+// list). An inherited handle keeps its value, so an unclosed capability is in
+// the slot that its locator names. (The owners count the handles to the object
+// at "ready", which also finds one with another value.) But the value does not
+// identify it: a closed value is reused, also by the events that the probe's
+// own startup creates. So the probe only reports what its slot holds, and this
+// process compares that object with the original one, of which it keeps a
+// witness.
+
+// Closes its handle on every path.
+class ScopedHandle {
+ public:
+  explicit ScopedHandle(HANDLE handle = nullptr) : handle_(handle) {}
+  ~ScopedHandle() { reset(); }
+  ScopedHandle(const ScopedHandle&) = delete;
+  ScopedHandle& operator=(const ScopedHandle&) = delete;
+  HANDLE get() const { return handle_; }
+  void reset(HANDLE handle = nullptr) {
+    if (handle_ != nullptr) {
+      CloseHandle(handle_);
+    }
+    handle_ = handle;
+  }
+
+ private:
+  HANDLE handle_;
+};
+
+// The inverse of valueOf().
+HANDLE handleOf(const std::string& value) {
+  return reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(
+      std::strtoull(value.c_str(), nullptr, 16)));
+}
+
+// NtQueryObject, as in contained_tracker_admission.cpp.
+constexpr int kObjectBasicInformation = 0;
+constexpr int kObjectTypeInformation = 2;
+
+LONG queryObject(HANDLE handle, int information, void* data, ULONG size) {
+  using QueryFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const auto query = reinterpret_cast<QueryFn>(reinterpret_cast<void*>(
+      ntdll != nullptr ? GetProcAddress(ntdll, "NtQueryObject") : nullptr));
+  ULONG returned = 0;
+  return query != nullptr ? query(handle, information, data, size, &returned)
+                          : -1;
+}
+
+// What `handle` is in this process: "closed", "event", "other", or
+// "unreadable" when that cannot be told.
+const char* slotOf(HANDLE handle) {
+  struct CountedName {
+    USHORT length;
+    USHORT maximumLength;
+    PWSTR buffer;
+  };
+  alignas(8) unsigned char type[1024] = {};
+  const LONG status =
+      queryObject(handle, kObjectTypeInformation, type, sizeof(type));
+  if (status == static_cast<LONG>(STATUS_INVALID_HANDLE)) {
+    return "closed";
+  }
+  const auto* name = reinterpret_cast<const CountedName*>(type);
+  if (status < 0 || name->buffer == nullptr) {
+    return "unreadable";
+  }
+  return name->length == 10 && std::memcmp(name->buffer, L"Event", 10) == 0
+             ? "event"
+             : "other";
+}
+
+// The number of handles to this object in all processes, or 0.
+ULONG handlesToObject(HANDLE handle) {
+  struct {
+    ULONG attributes;
+    ACCESS_MASK grantedAccess;
+    ULONG handleCount;
+    ULONG pointerCount;
+    ULONG reserved[10];
+  } basic{};
+  return queryObject(handle, kObjectBasicInformation, &basic, sizeof(basic)) < 0
+             ? 0
+             : basic.handleCount;
+}
+
+// A reference to the capability object for comparisons only. It is not
+// inheritable, grants no more than the capability does, and never reaches the
+// gate, which still has to close the original handle itself.
+HANDLE witnessOf(HANDLE capability) {
+  HANDLE witness = nullptr;
+  return DuplicateHandle(GetCurrentProcess(), capability, GetCurrentProcess(),
+                         &witness, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE
+             ? witness
+             : nullptr;
+}
+
+// "Absent" is a finding, too: whatever cannot be observed is "unverified".
+enum class Sighting { Present, Absent, Unverified };
+
+const char* sightingLabel(Sighting sighting) {
+  switch (sighting) {
+    case Sighting::Present: return "present";
+    case Sighting::Absent: return "absent";
+    case Sighting::Unverified: break;
+  }
+  return "unverified";
+}
+
+// Whether both handles of this process refer to the same kernel object.
+// CompareObjectHandles (Windows 10, Windows Server 2016) needs no access right.
+Sighting compareWithWitness(HANDLE handle, HANDLE witness) {
+  using CompareFn = BOOL(WINAPI*)(HANDLE, HANDLE);
+  const HMODULE kernelBase = GetModuleHandleW(L"kernelbase.dll");
+  const auto compare = reinterpret_cast<CompareFn>(reinterpret_cast<void*>(
+      kernelBase != nullptr ? GetProcAddress(kernelBase, "CompareObjectHandles")
+                            : nullptr));
+  if (compare == nullptr) {
+    return Sighting::Unverified;
+  }
+  SetLastError(ERROR_SUCCESS);
+  if (compare(handle, witness) != FALSE) {
+    return Sighting::Present;
+  }
+  return GetLastError() == ERROR_NOT_SAME_OBJECT ? Sighting::Absent
+                                                 : Sighting::Unverified;
+}
+
+struct Probe {
+  ScopedHandle process;
+  ScopedHandle stdinWrite;
+  ScopedHandle stdoutRead;
+  std::string slot;  // as reported by the probe
+
+  ~Probe() { stop(); }
+
+  // True when it was running and has ended by itself.
+  bool stop() {
+    stdinWrite.reset();
+    DWORD exitCode = 1;
+    const bool ended =
+        process.get() != nullptr &&
+        WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(process.get(), &exitCode) != FALSE && exitCode == 0;
+    if (process.get() != nullptr && !ended) {
+      TerminateProcess(process.get(), 1);
+      WaitForSingleObject(process.get(), 5000);
+    }
+    process.reset();
+    stdoutRead.reset();
+    return ended;
+  }
+};
+
+// Whether the slot `value` of `process`, which reported `slot` for it, holds
+// the object of `witness`.
+Sighting findCapability(HANDLE process, const std::string& slot, HANDLE value,
+                        HANDLE witness) {
+  if (witness == nullptr) {
+    return Sighting::Unverified;
+  }
+  if (slot == "closed" || slot == "other") {
+    return Sighting::Absent;  // the capability is an event
+  }
+  if (slot != "event") {
+    return Sighting::Unverified;
+  }
+  HANDLE copy = nullptr;
+  if (DuplicateHandle(process, value, GetCurrentProcess(), &copy, 0, FALSE,
+                      DUPLICATE_SAME_ACCESS) == FALSE) {
+    // Found closed in a process that still runs: an event of its own, because
+    // nothing closes an inherited capability there.
+    return GetLastError() == ERROR_INVALID_HANDLE &&
+                   WaitForSingleObject(process, 0) == WAIT_TIMEOUT
+               ? Sighting::Absent
+               : Sighting::Unverified;
+  }
+  const ScopedHandle object(copy);
+  return compareWithWitness(object.get(), witness);
+}
+
+// Starts a probe for the slot `value` ("0x...") and waits for its report. It
+// runs until its stdin is closed.
+bool startProbe(const std::string& value, Probe& probe) {
+  char self[MAX_PATH] = {};
+  GetModuleFileNameA(nullptr, self, MAX_PATH);
+  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+  HANDLE read = nullptr;
+  HANDLE write = nullptr;
+  if (CreatePipe(&read, &write, &inherit, 0) == FALSE) {
+    return false;
+  }
+  ScopedHandle stdinRead(read);
+  probe.stdinWrite.reset(write);
+  if (CreatePipe(&read, &write, &inherit, 0) == FALSE) {
+    return false;
+  }
+  probe.stdoutRead.reset(read);
+  ScopedHandle stdoutWrite(write);
+  SetHandleInformation(probe.stdinWrite.get(), HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(probe.stdoutRead.get(), HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = stdinRead.get();
+  startup.hStdOutput = stdoutWrite.get();
+  startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  std::string command =
+      "\"" + std::string(self) + "\" --inherit-probe " + value;
+  std::vector<char> buffer(command.begin(), command.end());
+  buffer.push_back('\0');
+  PROCESS_INFORMATION info{};
+  if (CreateProcessA(self, buffer.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                     nullptr, &startup, &info) == FALSE) {
+    return false;
+  }
+  CloseHandle(info.hThread);
+  probe.process.reset(info.hProcess);
+  stdinRead.reset();
+  stdoutWrite.reset();
+  char text[64] = {};
+  DWORD count = 0;
+  std::string received;
+  while (received.find('\n') == std::string::npos &&
+         ReadFile(probe.stdoutRead.get(), text, sizeof(text), &count,
+                  nullptr) &&
+         count > 0) {
+    received.append(text, count);
+  }
+  const std::string prefix = "slot=";
+  if (received.rfind(prefix, 0) == 0) {
+    probe.slot = received.substr(
+        prefix.size(), received.find_first_of("\r\n") - prefix.size());
+  }
+  return true;
+}
+
+int runInheritProbe(const char* value) {
+  const HANDLE handle = handleOf(value);
+  std::printf("slot=%s\n", handle != nullptr ? slotOf(handle) : "unreadable");
+  std::fflush(stdout);
+  char sink[16];
+  DWORD read = 0;
+  while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), sink, sizeof(sink), &read,
+                  nullptr) &&
+         read > 0) {
+  }
+  return 0;
+}
+
+void makeInheritable(HANDLE handle) {
+  expect(SetHandleInformation(handle, HANDLE_FLAG_INHERIT,
+                              HANDLE_FLAG_INHERIT) != FALSE,
+         "a handle is made inheritable");
+}
+
+// Creates unrelated events, and keeps them all, until one gets the handle
+// value `closed`. Null: another thread of this process has taken that value.
+HANDLE reuseValue(HANDLE closed, std::deque<ScopedHandle>& events) {
+  while (events.size() < 4096) {
+    events.emplace_back(CreateEventW(nullptr, TRUE, TRUE, nullptr));
+    if (events.back().get() == closed) {
+      return closed;
+    }
+  }
+  return nullptr;
+}
+
+// The verdict about real probes, with the production check consuming the
+// capability.
+int caseCapabilityProbe() {
+  admission_seam::setMembershipQuery(alwaysInJob);
+  std::string slot;
+  const auto look = [&slot](HANDLE value, HANDLE witness) {
+    Probe probe;
+    expect(startProbe(valueOf(value), probe), "a probe starts");
+    slot = probe.slot;
+    const Sighting sighting =
+        findCapability(probe.process.get(), slot, value, witness);
+    expect(probe.stop(), "a probe ends by itself");
+    return sighting;
+  };
+
+  // The value of the consumed capability, reused by an unrelated event.
+  constexpr int kReuses = 25;
+  int reuses = 0;
+  int mistaken = 0;
+  for (int round = 0; reuses < kReuses && round < 4 * kReuses; ++round) {
+    const HANDLE capability = makeEvent(true, SYNCHRONIZE);
+    const ScopedHandle witness(witnessOf(capability));
+    makeInheritable(capability);
+    // Positive control: this probe does inherit the capability.
+    expect(look(capability, witness.get()) == Sighting::Present,
+           "an inherited capability is found");
+    Arguments arguments({"self", locatorFor(capability)});
+    expect(lvk::tracker::consumeContainedTrackerAdmission(arguments.pointers) ==
+               ContainedAdmissionVerdict::Admitted,
+           "the capability is admitted");
+    expect(handlesToObject(witness.get()) == 1,
+           "the capability is closed everywhere");
+    std::deque<ScopedHandle> events;
+    const HANDLE unrelated = reuseValue(capability, events);
+    if (unrelated == nullptr) {
+      continue;
+    }
+    ++reuses;
+    makeInheritable(unrelated);
+    mistaken += look(unrelated, witness.get()) == Sighting::Absent ? 0 : 1;
+    expect(slot == "event", "the probe inherits the unrelated event");
+  }
+  expect(reuses == kReuses, "the value of a closed capability is reused");
+
+  // The values that a probe's own startup uses. It inherits no event.
+  const ScopedHandle original(makeEvent(true, SYNCHRONIZE));
+  int ownEvents = 0;
+  for (std::uintptr_t value = 4; value <= 0x100; value += 4) {
+    const Sighting sighting =
+        look(reinterpret_cast<HANDLE>(value), original.get());
+    mistaken += sighting == Sighting::Absent ? 0 : 1;
+    ownEvents += slot == "event" ? 1 : 0;
+  }
+  expect(mistaken == 0, "no other object is mistaken for the capability");
+  line("probe reuses=" + std::to_string(reuses) +
+       " own-events=" + std::to_string(ownEvents) +
+       " mistaken=" + std::to_string(mistaken));
+
+  // An object of another type.
+  {
+    HANDLE read = nullptr;
+    HANDLE write = nullptr;
+    expect(CreatePipe(&read, &write, nullptr, 0) != FALSE, "pipe");
+    const ScopedHandle ends[] = {ScopedHandle(read), ScopedHandle(write)};
+    makeInheritable(read);
+    expect(look(read, original.get()) == Sighting::Absent && slot == "other",
+           "a pipe is not the capability");
+  }
+
+  // The witness itself never reaches a probe.
+  {
+    const ScopedHandle witness(witnessOf(original.get()));
+    expect(look(witness.get(), witness.get()) == Sighting::Absent,
+           "the witness is not inherited");
+  }
+
+  // A failed observation never counts as absence.
+  {
+    const HANDLE value = original.get();
+    makeInheritable(value);
+    Probe probe;
+    expect(startProbe(valueOf(value), probe), "a probe starts");
+    const HANDLE process = probe.process.get();
+    const auto find = [&](HANDLE in, const char* reported, HANDLE witness) {
+      return findCapability(in, reported, value, witness);
+    };
+    expect(find(process, "event", value) == Sighting::Present, "found");
+    expect(find(process, "event", nullptr) == Sighting::Unverified,
+           "without a witness");
+    expect(find(process, "unreadable", value) == Sighting::Unverified,
+           "an unreadable slot");
+    expect(find(process, "", value) == Sighting::Unverified, "no report");
+    expect(compareWithWitness(nullptr, value) == Sighting::Unverified,
+           "a comparison that fails");
+    HANDLE copy = nullptr;
+    expect(DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(),
+                           &copy, SYNCHRONIZE, FALSE, 0) != FALSE,
+           "a process handle without PROCESS_DUP_HANDLE");
+    const ScopedHandle weak(copy);
+    expect(find(weak.get(), "event", value) == Sighting::Unverified,
+           "a slot that cannot be opened");
+    expect(DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(),
+                           &copy, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE,
+           "a second process handle");
+    const ScopedHandle ended(copy);
+    expect(probe.stop(), "a probe ends by itself");
+    expect(find(ended.get(), "event", value) == Sighting::Unverified,
+           "a probe that has ended");
+    expect(handlesToObject(value) == 1, "no handle is left");
+  }
+  return gFailures == 0 ? 0 : 1;
+}
+
 // ---- tracker role ------------------------------------------------------------
 
 std::string gStopFile;
@@ -426,99 +814,6 @@ bool waitForStop(int boundMs) {
 void pauseInGate() noexcept {
   line("paused-in-gate");
   waitForStop(30000);
-}
-
-struct Probe {
-  HANDLE process = nullptr;
-  HANDLE stdinWrite = nullptr;
-  HANDLE stdoutRead = nullptr;
-};
-
-// A worst-case child: every inheritable handle of this process is inherited
-// (no handle list). It reports whether the capability's value names an event
-// in its own handle table, then waits for its stdin to close.
-bool startProbe(const std::string& selfPath, const std::string& value,
-                Probe& probe, std::string& report) {
-  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
-  HANDLE stdinRead = nullptr;
-  HANDLE stdoutWrite = nullptr;
-  if (CreatePipe(&stdinRead, &probe.stdinWrite, &inherit, 0) == FALSE ||
-      CreatePipe(&probe.stdoutRead, &stdoutWrite, &inherit, 0) == FALSE) {
-    return false;
-  }
-  SetHandleInformation(probe.stdinWrite, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(probe.stdoutRead, HANDLE_FLAG_INHERIT, 0);
-  STARTUPINFOA startup{};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdInput = stdinRead;
-  startup.hStdOutput = stdoutWrite;
-  startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-  std::string command = "\"" + selfPath + "\" --inherit-probe " + value;
-  std::vector<char> buffer(command.begin(), command.end());
-  buffer.push_back('\0');
-  PROCESS_INFORMATION info{};
-  const BOOL created =
-      CreateProcessA(selfPath.c_str(), buffer.data(), nullptr, nullptr, TRUE,
-                     0, nullptr, nullptr, &startup, &info);
-  CloseHandle(stdinRead);
-  CloseHandle(stdoutWrite);
-  if (created == FALSE) {
-    return false;
-  }
-  CloseHandle(info.hThread);
-  probe.process = info.hProcess;
-  char text[64] = {};
-  DWORD read = 0;
-  std::string received;
-  while (received.find('\n') == std::string::npos &&
-         ReadFile(probe.stdoutRead, text, sizeof(text) - 1, &read, nullptr) &&
-         read > 0) {
-    received.append(text, read);
-  }
-  report = received.substr(0, received.find('\n'));
-  return true;
-}
-
-// True when `handle` is open here and names an event object.
-bool isEventHandle(HANDLE handle) {
-  DWORD flags = 0;
-  if (GetHandleInformation(handle, &flags) == FALSE) {
-    return false;
-  }
-  struct CountedName {
-    USHORT length;
-    USHORT maximumLength;
-    PWSTR buffer;
-  };
-  using QueryFn = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
-  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-  const auto query = reinterpret_cast<QueryFn>(reinterpret_cast<void*>(
-      ntdll != nullptr ? GetProcAddress(ntdll, "NtQueryObject") : nullptr));
-  alignas(8) unsigned char type[1024] = {};
-  ULONG returned = 0;
-  if (query == nullptr || query(handle, 2, type, sizeof(type), &returned) < 0) {
-    return false;
-  }
-  const auto* name = reinterpret_cast<const CountedName*>(type);
-  return name->buffer != nullptr && name->length == 10 &&
-         std::memcmp(name->buffer, L"Event", 10) == 0;
-}
-
-int runInheritProbe(const char* value) {
-  const unsigned long long parsed = std::strtoull(value, nullptr, 16);
-  const bool present =
-      parsed != 0 &&
-      isEventHandle(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(parsed)));
-  std::printf("capability=%s\n", present ? "present" : "absent");
-  std::fflush(stdout);
-  char sink[16];
-  DWORD read = 0;
-  while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), sink, sizeof(sink), &read,
-                  nullptr) &&
-         read > 0) {
-  }
-  return 0;
 }
 
 int runTrackerRole(int argc, char* argv[]) {
@@ -555,6 +850,8 @@ int runTrackerRole(int argc, char* argv[]) {
   if (pause) {
     admission_seam::setAfterAdmissionHook(pauseInGate);
   }
+  const HANDLE capability = handleOf(locatorValue);
+  ScopedHandle witness(witnessOf(capability));
   std::vector<char*> arguments(argv, argv + argc);
   const lvk::tracker::MultiRegionStartupGate gate =
       lvk::tracker::establishAdmittedMultiRegionDecision(qualification,
@@ -583,15 +880,15 @@ int runTrackerRole(int argc, char* argv[]) {
   line(std::string("helper started=") + yesNo(started) +
        " verified=" + yesNo(started && session->testOnlyChildInWindowsJob()) +
        " inner-active=" + std::to_string(holder.activeProcesses));
-  char self[MAX_PATH] = {};
-  GetModuleFileNameA(nullptr, self, MAX_PATH);
   Probe probe;
-  std::string report;
-  const bool probed = startProbe(self, locatorValue.empty() ? "0" : locatorValue,
-                                 probe, report);
+  const bool probed = startProbe(locatorValue, probe);
   std::cout << "[admission-internal] probe-pid="
-            << (probed ? GetProcessId(probe.process) : 0) << "\n";
-  line(std::string("probe started=") + yesNo(probed) + " " + report);
+            << (probed ? GetProcessId(probe.process.get()) : 0) << "\n";
+  line(std::string("probe started=") + yesNo(probed) + " capability=" +
+       sightingLabel(findCapability(probe.process.get(), probe.slot, capability,
+                                    witness.get())));
+  // From "ready" on, the owner's handle must be the only one to the object.
+  witness.reset();
   // The console this contained tree runs on (E6-QW-B4-R2): whether it has
   // a window, and how many processes share it. A private, windowless
   // console is shared by exactly the tracker, its helper, and the probe.
@@ -609,12 +906,7 @@ int runTrackerRole(int argc, char* argv[]) {
       session != nullptr ? session->resolveChildCleanup()
                          : lvk::tracker::HelperChildCleanupDisposition{};
   delete session;
-  if (probe.stdinWrite != nullptr) CloseHandle(probe.stdinWrite);
-  if (probe.process != nullptr) {
-    WaitForSingleObject(probe.process, 5000);
-    CloseHandle(probe.process);
-  }
-  if (probe.stdoutRead != nullptr) CloseHandle(probe.stdoutRead);
+  probe.stop();
   line(std::string("done stopped=") + yesNo(stopped) + " disposition=" +
        lvk::tracker::helperChildCleanupDispositionLabel(disposition));
   return gFailures == 0 ? 0 : 1;
@@ -642,6 +934,8 @@ int main(int argc, char* argv[]) {
     status = caseLocatorVectors();
   } else if (name == "handle-validation") {
     status = caseHandleValidation();
+  } else if (name == "capability-probe") {
+    status = caseCapabilityProbe();
   } else if (name.rfind("gate-", 0) == 0) {
     status = caseGate(name);
   } else {
