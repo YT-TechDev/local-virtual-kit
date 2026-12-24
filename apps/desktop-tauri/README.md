@@ -128,7 +128,7 @@ Settings > Camera holds what the next camera session requests from the camera, f
 - An invalid value is shown as such and is not saved or corrected. Until it is fixed, the camera sources cannot be started.
 - Each Start sends the values shown at that moment. Rust checks them again before it opens a port, prepares a tracker, or launches anything, and refuses the start if one is invalid (`cameraConfigInvalid`). Nothing else is tried instead.
 - A session keeps the values it was started with, and the session panel shows those. While a session exists or may exist, the settings can be neither edited nor reset.
-- The MediaPipe helper takes frames of up to 32 MiB (width x height x 3 bytes). No face can be tracked in larger ones, such as 7680x4320, although the setting allows them.
+- The MediaPipe helper takes frames of up to 32 MiB (width x height x 3 bytes). No face can be tracked in larger ones, such as 7680x4320, although the setting allows them. The page says so while the values on it ask for such a size. That is only advice: the values are kept and sent as they are, and the camera may deliver another size.
 
 ### Native Core (Camera + Upper Body, experimental)
 
@@ -179,6 +179,9 @@ To move to another version, repeat both checks above, check the resolved package
 ### What the UI tells apart
 
 - **Starting** → process started, no valid MotionFrame yet. **Receiving** → frames arrive. **Face tracked / No face tracked** → the tracking status inside those frames. Without a tracked face, or without fresh frames, the avatar is neutral; nothing is synthesized. With the dummy and the face-only camera source the arms stay neutral, because these send face data only.
+- **No current frames** → the latest frame is more than 1800 ms old. The avatar, the status, and "Use current position" follow one rule (`runtime/frameFreshness.ts`): the age that Rust reports, plus the whole duration of the request, plus the time since. It takes effect on time, also while a request stays unanswered, and ends with the next fresh frame. It does not mean that Native Core stopped, that the camera was released, or that the OBS output ended.
+- The upper body expires on its own, earlier or later than the face. While only the upper body is current, the preview says so instead of reporting that nothing is tracked.
+- If the backend has not answered for 1800 ms during a session, the last reported state is shown as such, and the state of the OBS output as unknown until the next answer.
 - If Native Core cannot start MediaPipe or open the camera, it exits and the session ends with an error. No other source, camera backend, or tracking backend takes its place.
 - If the result of a request is lost, or after a webview reload, the state is unknown until the backend answers. Until then Start and source changes are refused, Stop is available, and the session is not labeled with a route unless that is known.
 
@@ -227,7 +230,7 @@ Settings > Calibration sets how the avatar in LVK Studio moves with the position
 | Sensitivity      | 0..8    | 3.2 / 2.4 / 0.9     |
 | Deadzone         | 0..0.45 | 0 / 0 / 0           |
 
-- "Use current position" takes the neutral position once, from the latest frame of a running camera session, and only if that frame is fresh and has a tracked face. It is not available for the simulation, the dummy source, or a session whose state is not known.
+- "Use current position" takes the neutral position once, from the latest frame of a running camera session, and only if that frame is fresh and has a tracked face. It is not available for the simulation, the dummy source, or a session whose state is not known, and it is checked again when it is pressed.
 - Only the resulting numbers are saved, never frames or other tracking data.
 - It applies only where the app draws its own avatar. The tracking, the MotionFrames, the OBS output, head rotation, expression, and the upper body do not change, and without a tracked face the avatar is neutral as before.
 - The Web Preview, also in OBS, has its own calibration and does not receive this one.
@@ -251,6 +254,17 @@ Settings are stored as `settings.json` in the platform config directory under th
 - Closing the window waits for the latest change to be written. If that write fails, a dialog offers to keep the app open (to try again) or to close without saving. If the page never answers the close request, a repeated close after 3 seconds exits anyway.
 - The runtime source, the OBS output choice, and the state of the simulation or Native Core are never persisted.
 - Outside Tauri (`dev:web`) an in-memory mock is used and the UI says so. Inside Tauri there is no mock fallback: a backend failure is reported as such.
+
+## Diagnostics
+
+Settings > Diagnostics sums up what the app already knows: its version and environment, the Native Core session and its route, frames and tracking, the requested camera capture, the OBS output, error codes, and whether the settings are stored. Opening the page starts, asks for, and collects nothing.
+
+- **Current, last reported, unknown.** A value from the backend is shown as current only while the backend answers. After a failed or overdue answer it is marked as last reported. While a start or stop is in progress, or its outcome is not known, the state is unknown. The frame counts are from the latest change or refresh of the status.
+- **What it does not show.** The requested capture is not what the camera delivers, a started process is not a received frame, and nothing here measures the FPS of the camera or of the tracking.
+- **Refresh status** asks the backend once for its state, with the same read-only request as the automatic polling, also without a session. It starts, stops, and changes nothing. It is off during a start or stop. The time it shows is that of the window, and it means only that the backend answered.
+- **Copy diagnostics** puts the text of the preview on the clipboard, exactly as shown and only when pressed. If the WebView does not allow that, the page says so, and the text can be selected and copied by hand.
+
+The text (`app/diagnosticsText.ts`) is a fixed list of lines in English. Each value is a word from a fixed list, a checked number, or the app version; anything else becomes `unrecognized`. So it holds no camera images, tracking data, error messages, paths, file names, environment values, or names of the user or computer. It is not saved and not sent.
 
 ## Security
 
