@@ -100,6 +100,11 @@ export const createNeutralUpperBodyPresentationFrame =
  *   including null for a disconnected, disabled, or non-native source, clears
  *   the observation timeline and every joint transition, so the same numeric
  *   observation id on a new connection is a new observation.
+ * - A transition starts at `displayedMs`, the time of the last rendered frame,
+ *   because the pose it leaves was displayed until then. Started at the
+ *   evaluation that finds the new target, it would lose one frame interval per
+ *   observation. With a new observation at every rendered frame that is all of
+ *   it, and the pose would never move.
  * - A usable observation with a new id starts one tracking transition per
  *   usable joint, from the displayed pose. Repeated reads of the same id do not
  *   restart it. A same-id recovery after a temporary invalidation retargets on
@@ -124,6 +129,7 @@ export class UpperBodyPresentation {
   update(
     session: NativeUpperBodySession | null,
     nowMs: number,
+    displayedMs: number = nowMs,
   ): UpperBodyPresentationFrame {
     const connection = session?.connection ?? null;
     if (connection !== this.connection) {
@@ -139,7 +145,7 @@ export class UpperBodyPresentation {
     ) {
       this.timeline = {
         observationId: observation.observationId,
-        startMs: nowMs,
+        startMs: displayedMs,
       };
     }
 
@@ -154,7 +160,7 @@ export class UpperBodyPresentation {
         transition = {
           key,
           from: this.frame.pose[joint],
-          startMs: tracking ? timeline.startMs : nowMs,
+          startMs: tracking ? timeline.startMs : displayedMs,
           durationMs: tracking
             ? UPPER_BODY_TRACKING_BLEND_MS
             : UPPER_BODY_NEUTRAL_BLEND_MS,

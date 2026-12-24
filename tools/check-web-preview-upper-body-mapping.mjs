@@ -880,6 +880,7 @@ function liveConnection(reconnectDelayMs = RECONNECT_DELAY_MS) {
   sim.sockets[0].open();
   const presentation = new UpperBodyPresentation();
   let timestampMs = 0;
+  let lastFrameMs = null;
   const socket = () => sim.sockets.at(-1);
   return {
     ...sim,
@@ -895,6 +896,17 @@ function liveConnection(reconnectDelayMs = RECONNECT_DELAY_MS) {
     render: (t) => {
       sim.at(t);
       return presentation.update(connection.readUpperBodySession(), t);
+    },
+    /** `render` as `DummyAvatar` calls it, with the time of the last frame. */
+    renderFrame: (t) => {
+      sim.at(t);
+      const displayedMs = lastFrameMs ?? t;
+      lastFrameMs = t;
+      return presentation.update(
+        connection.readUpperBodySession(),
+        t,
+        displayedMs,
+      );
     },
   };
 }
@@ -1536,6 +1548,319 @@ test("integration: hierarchy, anatomical sides, unchanged head, and Face indepen
   assert.deepEqual(torso.children[0].props.scale, [0.9, 1.35, 0.45]);
   assert.equal(torso.children[0].props.position, undefined);
   assert.deepEqual(torso.props.quaternion, [0, 0, 0, 1]);
+});
+
+// ---------------------------------------------------------------------------
+// Render cadence against observation cadence. Every stream below is synthetic.
+
+/** Both arms swing together between hanging and horizontal, once per 2 s. */
+const SWING_PERIOD_MS = 2000;
+const swingAngle = (t) =>
+  (Math.PI / 4) * (1 - Math.cos((2 * Math.PI * t) / SWING_PERIOD_MS));
+const swingParts = (t) => {
+  const phi = swingAngle(t);
+  const segment = (sideSign) =>
+    dir([sideSign * Math.sin(phi), -Math.cos(phi), 0]);
+  return {
+    shoulderLine: dir([1, 0, 0]),
+    leftUpperArm: segment(1),
+    leftForearm: segment(1),
+    rightUpperArm: segment(-1),
+    rightForearm: segment(-1),
+  };
+};
+
+/**
+ * Drives the production P4 connection and presentation with a synthetic
+ * producer: one MotionFrame at every time in `frameTimes`, and a new
+ * observation, captured `latencyMs` earlier, at most every `observationMs`.
+ */
+function playStream({
+  frameTimes,
+  observationMs = 0,
+  latencyMs = 100,
+  renderMs,
+  durationMs = 6000,
+  bodyOf = (id, parts, ageMs) => observedBody(id, parts, ageMs),
+}) {
+  const sim = liveConnection();
+  const renders = [];
+  let id = 0;
+  let capturedAt = 0;
+  let nextObservationAt = 0;
+  let index = 0;
+  for (let t = 0; t <= durationMs; t += renderMs) {
+    for (; index < frameTimes.length && frameTimes[index] <= t; index++) {
+      const now = frameTimes[index];
+      sim.at(now);
+      if (now >= nextObservationAt) {
+        id++;
+        capturedAt = now - latencyMs;
+        nextObservationAt = now + observationMs;
+      }
+      const ageMs = Math.floor(now - capturedAt);
+      sim.send(
+        ageMs > 400
+          ? { state: "unobserved" }
+          : bodyOf(id, swingParts(capturedAt), ageMs),
+      );
+    }
+    const frame = structuredClone(sim.renderFrame(t));
+    renders.push({
+      t,
+      body: sim.connection.readUpperBody(),
+      pose: frame.pose,
+      usable: frame.usable,
+      left: quaternionAngle(frame.pose.leftUpperArm, IDENTITY_Q),
+      right: quaternionAngle(frame.pose.rightUpperArm, IDENTITY_Q),
+    });
+  }
+  return renders;
+}
+const every = (intervalMs, durationMs = 6000) =>
+  Array.from(
+    { length: Math.floor(durationMs / intervalMs) + 1 },
+    (_, index) => index * intervalMs,
+  );
+/** Joint rotation in degrees; `quaternionAngle` is half the rotation angle. */
+const rotationDegrees = (halfAngle) => (2 * halfAngle * 180) / Math.PI;
+/** Range of a joint's rotation after the first swing, in degrees. */
+const travel = (renders, side) => {
+  const angles = renders
+    .filter(({ t }) => t >= SWING_PERIOD_MS)
+    .map((entry) => rotationDegrees(entry[side]));
+  return Math.max(...angles) - Math.min(...angles);
+};
+
+test("cadence: arms follow fresh observations however often frames are rendered", () => {
+  for (const [name, frameMs, observationMs] of [
+    ["about 12 frames per second", 85, 0],
+    ["10 frames per second", 100, 0],
+    ["30 frames per second", 1000 / 30, 0],
+    ["30 frames per second with repeated observations", 1000 / 30, 85],
+    ["60 frames per second with repeated observations", 1000 / 60, 60],
+  ]) {
+    for (const renderMs of [1000 / 60, 1000 / 30, 50, 85, 100, 125]) {
+      const renders = playStream({
+        frameTimes: every(frameMs),
+        observationMs,
+        renderMs,
+      });
+      for (const side of ["left", "right"]) {
+        const range = travel(renders, side);
+        assert.ok(
+          range > 60,
+          `${name}, rendered every ${renderMs.toFixed(1)} ms: ${side} arm moved ${range.toFixed(1)} of 90 degrees`,
+        );
+      }
+    }
+  }
+});
+
+test("cadence: irregular arrivals and short validity windows still move the arms", () => {
+  // Deterministic arrival gaps of 25 to 145 ms, 85 ms on average.
+  const gaps = [85, 25, 145, 60, 110, 40, 130, 85];
+  const frameTimes = [0];
+  while (frameTimes.at(-1) < 6000)
+    frameTimes.push(
+      frameTimes.at(-1) + gaps[(frameTimes.length - 1) % gaps.length],
+    );
+  for (const [latencyMs, minimumDegrees] of [
+    [100, 60],
+    // 50 ms remain of each observation, so the arms often return to neutral.
+    [350, 25],
+  ]) {
+    for (const renderMs of [1000 / 60, 1000 / 30, 100, 125]) {
+      const renders = playStream({ frameTimes, latencyMs, renderMs });
+      assert.ok(
+        travel(renders, "left") > minimumDegrees,
+        `latency ${latencyMs}, rendered every ${renderMs.toFixed(1)} ms: ${travel(renders, "left").toFixed(1)} degrees`,
+      );
+    }
+  }
+});
+
+test("cadence: mixed states and independently missing arms show only current parts", () => {
+  // The body of each synthetic observation, by its id.
+  const cycle = [
+    (id, parts, ageMs) => observedBody(id, parts, ageMs),
+    (id, { leftUpperArm: _upper, leftForearm: _fore, ...parts }, ageMs) =>
+      observedBody(id, parts, ageMs),
+    (id, { rightUpperArm: _upper, rightForearm: _fore, ...parts }, ageMs) =>
+      observedBody(id, parts, ageMs),
+    (id, { leftForearm: _fore, ...parts }, ageMs) =>
+      observedBody(id, parts, ageMs),
+    (id, { shoulderLine }, ageMs) => observedBody(id, { shoulderLine }, ageMs),
+    (id, _parts, ageMs) => ({
+      state: "no_detection",
+      observationId: id,
+      ageMs,
+    }),
+    () => ({ state: "unobserved" }),
+  ];
+  const bodyOf = (id, parts, ageMs) =>
+    cycle[id % cycle.length](id, parts, ageMs);
+  for (const renderMs of [1000 / 60, 1000 / 30, 85, 100, 125]) {
+    const renders = playStream({
+      frameTimes: every(85, 12_000),
+      durationMs: 12_000,
+      renderMs,
+      bodyOf,
+    });
+    for (const { t, body, pose, usable } of renders) {
+      const parts = body?.parts ?? {};
+      assert.deepEqual(
+        JOINTS.map((joint) => usable[joint]),
+        PARTS.map((part) => part in parts),
+      );
+      // With a blend duration between frames, exactly the current parts.
+      if (renderMs >= 100 && t > 0) assertReconstructs(pose, parts);
+    }
+    for (const side of ["left", "right"])
+      assert.ok(
+        travel(renders, side) > 60,
+        `rendered every ${renderMs.toFixed(1)} ms: ${side} arm moved ${travel(renders, side).toFixed(1)} of 90 degrees`,
+      );
+  }
+});
+
+test("cadence: an observation per rendered frame advances the blend and never overshoots", () => {
+  const sim = liveConnection();
+  sim.send(observedBody(1, TPOSE));
+  assertNeutral(sim.renderFrame(0).pose, 0);
+  // The same target under a new id at every rendered frame: the elapsed time
+  // is kept, so each frame covers its share of the remaining distance.
+  let remaining = poseDistance(NEUTRAL_POSE, targetPose(TPOSE));
+  for (let frame = 1; frame <= 8; frame++) {
+    const t = frame * 40;
+    sim.at(t);
+    sim.send(observedBody(frame + 1, TPOSE));
+    const distance = poseDistance(sim.renderFrame(t).pose, targetPose(TPOSE));
+    assert.ok(
+      Math.abs(distance - remaining * (1 - smoothstep(0.4))) < 1e-9,
+      `frame ${frame}`,
+    );
+    remaining = distance;
+  }
+  // A blend ends one blend duration after the last frame with the old pose.
+  const settled = liveConnection();
+  settled.send(observedBody(1, TPOSE));
+  settled.renderFrame(0);
+  settled.renderFrame(100);
+  settled.at(116);
+  settled.send(observedBody(2, X14));
+  assert.ok(
+    Math.abs(
+      progressBetween(
+        settled.renderFrame(116).pose,
+        targetPose(TPOSE),
+        targetPose(X14),
+      ) - smoothstep(0.16),
+    ) < 1e-9,
+  );
+  assert.ok(poseDistance(settled.renderFrame(199).pose, targetPose(X14)) > 0);
+  assertReconstructs(settled.renderFrame(200).pose, X14);
+  // From a full blend duration per frame on, the current target is displayed.
+  sim.at(420);
+  sim.send(observedBody(20, X6));
+  sim.renderFrame(420);
+  sim.at(520);
+  sim.send(observedBody(21, X14));
+  assertReconstructs(sim.renderFrame(520).pose, X14);
+});
+
+test("cadence: a replaced blend keeps no superseded or expired target", () => {
+  // The arms alternate between present and missing at every rendered frame.
+  const sim = liveConnection();
+  const { shoulderLine } = TPOSE;
+  for (let frame = 0; frame < 10; frame++) {
+    const t = frame * 100;
+    const present = frame % 2 === 0;
+    sim.at(t);
+    sim.send(observedBody(frame + 1, present ? TPOSE : { shoulderLine }));
+    const { pose, usable } = sim.renderFrame(t);
+    assert.equal(usable.leftUpperArm, present);
+    if (frame > 0) assertReconstructs(pose, present ? TPOSE : { shoulderLine });
+  }
+  // Each observation expires before the next rendered frame.
+  const expiring = liveConnection();
+  for (let frame = 0; frame < 10; frame++) {
+    expiring.at(frame * 200);
+    expiring.send(observedBody(frame + 1, TPOSE, 350));
+    const shown = expiring.renderFrame(frame * 200);
+    assert.deepEqual(usableOf(shown), ALL_USABLE);
+    if (frame > 0) assertReconstructs(shown.pose, TPOSE);
+    const after = expiring.renderFrame(frame * 200 + 100);
+    assert.deepEqual(usableOf(after), NONE_USABLE);
+    assertNeutral(after.pose, 0);
+  }
+  // A terminal failure that replaces such a blend is neutral and stays so.
+  const failing = liveConnection();
+  for (const id of [1, 2]) {
+    failing.at(id * 100);
+    failing.send(observedBody(id, TPOSE));
+    failing.renderFrame(id * 100);
+  }
+  failing.at(300);
+  failing.send({ state: "failed" });
+  assertNeutral(failing.renderFrame(300).pose, 0);
+  failing.at(400);
+  failing.send(observedBody(3, TPOSE));
+  assert.deepEqual(usableOf(failing.renderFrame(400)), NONE_USABLE);
+  assertNeutral(failing.renderFrame(500).pose, 0);
+});
+
+test("cadence: stop, restart, and schema changes keep sessions apart", () => {
+  const sim = liveConnection(100);
+  const reconnect = () => {
+    sim.fire(sim.timer(100));
+    sim.socket().open();
+  };
+  for (const id of [1, 2, 3, 4]) {
+    sim.at(id * 100);
+    sim.send(observedBody(id, TPOSE));
+    sim.renderFrame(id * 100);
+  }
+  assertReconstructs(sim.renderFrame(400).pose, TPOSE);
+  // Restart between two rendered frames: the same id is a new observation.
+  sim.socket().close();
+  reconnect();
+  sim.send(observedBody(4, X14));
+  const restarted = sim.renderFrame(500);
+  assert.deepEqual(usableOf(restarted), ALL_USABLE);
+  assertReconstructs(restarted.pose, X14);
+  // Stopped: neutral from the next rendered frame on.
+  sim.socket().close();
+  const stopped = sim.renderFrame(600);
+  assert.deepEqual(usableOf(stopped), NONE_USABLE);
+  assertNeutral(stopped.pose, 0);
+  // A v1 session has no body, and a v2 session after it starts afresh.
+  reconnect();
+  sim.sendV1();
+  assert.deepEqual(usableOf(sim.renderFrame(700)), NONE_USABLE);
+  assertNeutral(sim.renderFrame(800).pose, 0);
+  sim.socket().close();
+  reconnect();
+  sim.send(observedBody(4, TPOSE));
+  assertReconstructs(sim.renderFrame(900).pose, TPOSE);
+});
+
+test("integration: the rendered avatar follows one new observation per rendered frame", (t) => {
+  const sim = liveConnection();
+  t.mock.method(performance, "now", () => sim.now());
+  const props = {
+    motion: motionOf(),
+    readUpperBodySession: () => sim.connection.readUpperBodySession(),
+  };
+  const avatar = mountAvatar(props);
+  for (let frame = 0; frame <= 20; frame++) {
+    const now = frame * 100;
+    sim.at(now);
+    sim.send(observedBody(frame + 1, swingParts(now)));
+    avatar.frame();
+    if (frame > 0)
+      assertRenderedReconstructs(avatar.render(props), swingParts(now));
+  }
 });
 
 test("19/20: source switch, enable toggle, unmount, and GLB switching reset ownership", (t) => {
