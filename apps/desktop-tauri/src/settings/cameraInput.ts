@@ -54,6 +54,34 @@ export function cameraWithText(
     : { ...camera, [field]: value };
 }
 
+/**
+ * The largest frame that the MediaPipe helpers accept, in bytes:
+ * `kFramePacketMaxPayloadBytes` in Native Core's `helper_frame_packet.h`.
+ */
+export const HELPER_MAX_FRAME_BYTES = 32 * 1024 * 1024;
+
+/** BGR, as Native Core sends the frames to its helpers. */
+const BYTES_PER_PIXEL = 3;
+
+/**
+ * The size on the screen if frames of it are too large for the helpers, or
+ * null. An invalid text stands for no size, so nothing is said about it, and
+ * nothing about the older preference behind it. Only an advisory: the size is
+ * a request, and the camera may deliver another one.
+ */
+export function oversizedCapture(
+  camera: CameraSettings,
+  draft: CameraDraft,
+): { readonly width: number; readonly height: number } | null {
+  const width = parseCameraText("width", cameraText(camera, draft, "width"));
+  const height = parseCameraText("height", cameraText(camera, draft, "height"));
+  return width !== null &&
+    height !== null &&
+    width * height * BYTES_PER_PIXEL > HELPER_MAX_FRAME_BYTES
+    ? { width, height }
+    : null;
+}
+
 function withoutField(draft: CameraDraft, field: CameraField): CameraDraft {
   return Object.fromEntries(
     Object.entries(draft).filter(([key]) => key !== field),

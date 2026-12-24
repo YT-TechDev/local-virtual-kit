@@ -1,0 +1,543 @@
+import { describe, expect, it } from "vitest";
+import {
+  FACE_FRAME,
+  LOST_FRAME,
+  cameraSnapshot,
+  clockedSessionWith,
+  ipcDown,
+  upperBodySnapshot,
+  type ClockedSession,
+} from "../runtime/clockedSession.testkit";
+import {
+  NATIVE_CONTAINMENTS,
+  NATIVE_ERROR_CODES,
+  NATIVE_FRAME_STALE_MS,
+  NATIVE_PHASES,
+  NATIVE_ROUTES,
+  OBS_OUTPUT_PHASES,
+  createNativeRuntimeClient,
+} from "../runtime/nativeRuntime";
+import {
+  createNativeSession,
+  type NativeSessionStatus,
+} from "../runtime/nativeSession";
+import {
+  BACKEND_ERROR_CODES,
+  LOAD_ISSUE_CODES,
+  SettingsError,
+  type SettingsAdapter,
+} from "../settings/adapter";
+import { loadInitialSettings } from "../settings/persistence";
+import { DEFAULT_SETTINGS } from "../settings/types";
+import { diagnosticsText, type DiagnosticsInput } from "./diagnosticsText";
+
+const COUNTERS = {
+  framesAccepted: 12,
+  framesRejected: 3,
+  obsFramesPublished: 9,
+};
+/** Idle, as answered by the backend. */
+const IDLE: NativeSessionStatus = {
+  ...createNativeSession(null).getStatus(),
+  available: true,
+  cameraSupported: true,
+  upperBodyEnabled: false,
+  containment: "windowsJobObject",
+};
+const RUNNING: NativeSessionStatus = {
+  ...IDLE,
+  phase: "running",
+  route: "camera",
+  sessionId: 1,
+  requestedCapture: DEFAULT_SETTINGS.camera,
+  receiving: true,
+  tracking: "tracking",
+};
+
+const textOf = (patch: Partial<DiagnosticsInput> = {}) =>
+  diagnosticsText({
+    version: "0.17.0",
+    adapterKind: "tauri",
+    status: IDLE,
+    counters: COUNTERS,
+    persistence: { kind: "saved" },
+    loadIssue: null,
+    ...patch,
+  });
+/** The lines by name. */
+const valuesOf = (text: string): Partial<Record<string, string>> =>
+  Object.fromEntries(
+    text
+      .split("\n")
+      .slice(1)
+      .map((line) => line.split(/: (.*)/).slice(0, 2)),
+  );
+const of = (status: Partial<NativeSessionStatus>, base = RUNNING) =>
+  valuesOf(textOf({ status: { ...base, ...status } }));
+const ofSession = ({ session }: ClockedSession) =>
+  valuesOf(
+    textOf({ status: session.getStatus(), counters: session.getCounters() }),
+  );
+
+/** Everything a line can look like: fixed words, plain numbers, a size. */
+const WORD = "[a-z][A-Za-z_]*";
+const VALUE = `(?:${WORD}|-?\\d+|camera \\d+, \\d+x\\d+, [\\d.]+ fps)`;
+const LINE = new RegExp(
+  `^[a-z][A-Za-z]+\\.${WORD}: (?:\\d+\\.\\d+\\.\\d+|${VALUE}(?: \\[last reported(?:: ${VALUE})?\\])?)$`,
+);
+function expectAllowlisted(text: string) {
+  const [title, ...lines] = text.split("\n");
+  expect(title).toBe("LVK Studio diagnostics");
+  for (const line of lines) expect(line).toMatch(LINE);
+  // The page has room for it, and it is one block of plain ASCII.
+  expect(lines.length).toBeLessThan(40);
+  expect(text).not.toMatch(/[^\x20-\x7e\n]/);
+}
+
+describe("the diagnostic text", () => {
+  it("is this for a running camera session", () => {
+    const text = textOf({
+      status: { ...RUNNING, obsPhase: "listening", obsClients: 2 },
+    });
+    expect(text).toBe(`LVK Studio diagnostics
+app.version: 0.17.0
+app.environment: desktopApp
+native.available: yes
+native.cameraSources: offered
+native.upperBodyOptIn: disabled
+runtime.report: current
+runtime.phase: running
+runtime.route: camera
+runtime.requestedRoute: none
+runtime.operation: none
+runtime.uncertain: no
+runtime.containment: windowsJobObject
+runtime.error: none
+runtime.exitCode: none
+runtime.ipcError: none
+runtime.cleanupUnconfirmed: no
+runtime.appClosing: no
+frames.reception: fresh
+frames.accepted: 12
+frames.rejected: 3
+face.tracking: tracking
+upperBody.state: notApplicable
+camera.requestedCapture: camera 0, 640x480, 60 fps
+obs.state: listening
+obs.clients: 2
+obs.framesPublished: 9
+settings.status: saved
+settings.error: none
+settings.loadIssue: none`);
+    // The same state gives the same text.
+    expect(
+      textOf({ status: { ...RUNNING, obsPhase: "listening", obsClients: 2 } }),
+    ).toBe(text);
+  });
+
+  it("tells idle, starting, running, stopping and failed apart", () => {
+    expect(of({}, IDLE)).toMatchObject({
+      "runtime.phase": "idle",
+      "runtime.route": "none",
+      "frames.reception": "notRunning",
+      "frames.accepted": "none",
+      "face.tracking": "noCurrentFrame",
+      "camera.requestedCapture": "none",
+      "obs.state": "disabled",
+      "obs.clients": "none",
+    });
+    const noFrame = { receiving: false, tracking: null };
+    // A process that was started has not sent a frame yet.
+    expect(of({ phase: "starting", ...noFrame })).toMatchObject({
+      "runtime.phase": "starting",
+      "frames.reception": "waiting",
+      "face.tracking": "noCurrentFrame",
+    });
+    expect(of({ phase: "stopping", ...noFrame })).toMatchObject({
+      "runtime.phase": "stopping",
+      "frames.reception": "notRunning",
+    });
+    expect(
+      of({
+        ...noFrame,
+        phase: "error",
+        error: "terminationUnconfirmed",
+        exitCode: -1073741819,
+        cleanupPending: true,
+      }),
+    ).toMatchObject({
+      "runtime.phase": "error",
+      "runtime.error": "terminationUnconfirmed",
+      "runtime.exitCode": "-1073741819",
+      "runtime.cleanupUnconfirmed": "yes",
+    });
+    expect(of({ shuttingDown: true })["runtime.appClosing"]).toBe("yes");
+  });
+
+  it("tells the routes apart, and a dummy frame from a face", () => {
+    expect(of({ route: "dummy", requestedCapture: null })).toMatchObject({
+      "runtime.route": "dummy",
+      "face.tracking": "syntheticFrames",
+      "camera.requestedCapture": "none",
+    });
+    expect(of({ tracking: "lost" })["face.tracking"]).toBe("lost");
+    const upper = { route: "cameraUpperBody" } as const;
+    expect(of(upper)["upperBody.state"]).toBe("noCurrentData");
+    expect(of({ ...upper, upperBody: "partial" })).toMatchObject({
+      "runtime.route": "cameraUpperBody",
+      "upperBody.state": "partial",
+    });
+    expect(of({ upperBodyEnabled: true })["native.upperBodyOptIn"]).toBe(
+      "enabled",
+    );
+    expect(of({ cameraSupported: false })["native.cameraSources"]).toBe(
+      "notOffered",
+    );
+  });
+
+  it("tells the states of the OBS output apart", () => {
+    for (const obsPhase of ["disabled", "failed", "cleanupUnresolved"] as const)
+      expect(of({ obsPhase, obsClients: 0 })).toMatchObject({
+        "obs.state": obsPhase,
+        // Not "0": there is nothing to count.
+        "obs.clients": "none",
+        "obs.framesPublished": "none",
+      });
+    expect(of({ obsPhase: "listening", obsClients: 0 })).toMatchObject({
+      "obs.state": "listening",
+      "obs.clients": "0",
+      "obs.framesPublished": "9",
+    });
+  });
+
+  it("does not present the last report as the current state", async () => {
+    const obsOutput = {
+      phase: "listening",
+      generation: 1,
+      clients: 2,
+      framesPublished: 7,
+      acceptFailing: false,
+    } as const;
+    const outdated = {
+      "runtime.report": "lastReported",
+      "runtime.phase": "running [last reported]",
+      "runtime.route": "camera [last reported]",
+      "frames.accepted": "5 [last reported]",
+      "camera.requestedCapture": "camera 0, 640x480, 60 fps [last reported]",
+      "obs.state": "unknown [last reported: listening]",
+      "obs.clients": "2 [last reported]",
+    };
+    // An answer that does not come.
+    const silent = await clockedSessionWith(cameraSnapshot({ obsOutput }));
+    silent.advance(NATIVE_FRAME_STALE_MS);
+    expect(ofSession(silent)).toMatchObject({
+      "runtime.report": "current",
+      "frames.reception": "fresh",
+      "obs.state": "listening",
+    });
+    silent.advance(1);
+    expect(ofSession(silent)).toMatchObject({
+      ...outdated,
+      "runtime.ipcError": "none",
+      "frames.reception": "expired",
+      "face.tracking": "noCurrentFrame",
+    });
+    // A request that failed.
+    const failed = await clockedSessionWith(cameraSnapshot({ obsOutput }));
+    await failed.poll(ipcDown());
+    expect(ofSession(failed)).toMatchObject({
+      ...outdated,
+      "runtime.ipcError": "ipcFailed",
+      "frames.reception": "noAnswer",
+    });
+  });
+
+  it("calls the state unknown during and after an operation", async () => {
+    const env = await clockedSessionWith(cameraSnapshot());
+    void env.session.stop();
+    const unknown = {
+      "runtime.report": "unknown",
+      "runtime.phase": "unknown [last reported: running]",
+      "runtime.cleanupUnconfirmed": "unknown [last reported: no]",
+      "obs.state": "unknown [last reported: disabled]",
+    };
+    expect(ofSession(env)).toMatchObject({
+      ...unknown,
+      "runtime.operation": "stopRequested",
+    });
+    await env.answer("stop", ipcDown());
+    expect(ofSession(env)).toMatchObject({
+      ...unknown,
+      "runtime.operation": "none",
+      "runtime.uncertain": "yes",
+      "runtime.ipcError": "ipcFailed",
+    });
+    expect(
+      of({ uncertain: true, operationPending: true })["runtime.operation"],
+    ).toBe("pendingInBackend");
+    // What was asked for is not what runs.
+    expect(
+      of({ busy: "start", requestedRoute: "cameraUpperBody" }, IDLE),
+    ).toMatchObject({
+      "runtime.route": "unknown [last reported: none]",
+      "runtime.requestedRoute": "cameraUpperBody",
+      "runtime.operation": "startRequested",
+    });
+  });
+
+  it("claims nothing before the first answer", () => {
+    const before = createNativeSession({
+      start: () => Promise.reject(new Error()),
+      stop: () => Promise.reject(new Error()),
+      snapshot: () => Promise.reject(new Error()),
+    }).getStatus();
+    const text = textOf({ status: before });
+    const values = valuesOf(text);
+    for (const name of [
+      "native.cameraSources",
+      "native.upperBodyOptIn",
+      "runtime.report",
+      "runtime.phase",
+      "runtime.route",
+      "runtime.containment",
+      "runtime.error",
+      "runtime.cleanupUnconfirmed",
+      "frames.accepted",
+      "upperBody.state",
+      "obs.state",
+      "obs.clients",
+    ]) {
+      expect(values[name], name).toBe("unknown");
+    }
+    expect(text).not.toContain("last reported");
+  });
+
+  it("claims no Native Core state outside the desktop app", () => {
+    const text = textOf({
+      adapterKind: "browserMock",
+      status: createNativeSession(null).getStatus(),
+    });
+    expect(text).toBe(`LVK Studio diagnostics
+app.version: 0.17.0
+app.environment: browserPreview
+native.available: no
+settings.status: memoryOnly
+settings.error: none
+settings.loadIssue: none`);
+  });
+
+  it("names the state of the settings with fixed codes", () => {
+    const settings = (patch: Partial<DiagnosticsInput>) =>
+      valuesOf(textOf(patch));
+    for (const kind of ["saved", "saving", "defaults"] as const) {
+      expect(settings({ persistence: { kind } })).toMatchObject({
+        "settings.status": kind,
+        "settings.error": "none",
+      });
+    }
+    for (const code of BACKEND_ERROR_CODES) {
+      expect(settings({ persistence: { kind: "error", code } })).toMatchObject({
+        "settings.status": "error",
+        "settings.error": code,
+      });
+    }
+    for (const loadIssue of LOAD_ISSUE_CODES) {
+      expect(settings({ loadIssue })["settings.loadIssue"]).toBe(loadIssue);
+    }
+    // Not stored, but not reported as fine either.
+    expect(
+      settings({
+        adapterKind: "browserMock",
+        persistence: { kind: "disabled", code: "invalidResponse" },
+      }),
+    ).toMatchObject({
+      "settings.status": "disabled",
+      "settings.error": "invalidResponse",
+    });
+  });
+
+  it("consists of listed words and numbers in every state", () => {
+    const bases = [
+      {},
+      { uncertain: true },
+      { ipcError: "invalidResponse" },
+      { answerOverdue: true },
+    ] as const;
+    for (const base of bases) {
+      const states: Partial<NativeSessionStatus>[] = [
+        ...NATIVE_PHASES.map((phase) => ({ phase })),
+        ...NATIVE_ROUTES.map((route) => ({ route, requestedRoute: route })),
+        ...NATIVE_ERROR_CODES.map((error) => ({ error, exitCode: 101 })),
+        ...NATIVE_CONTAINMENTS.map((containment) => ({ containment })),
+        ...OBS_OUTPUT_PHASES.map((obsPhase) => ({ obsPhase })),
+        { requestedCapture: { index: 9, width: 1, height: 7, fps: 29.97 } },
+      ];
+      for (const state of states) {
+        const text = textOf({ status: { ...RUNNING, ...base, ...state } });
+        expectAllowlisted(text);
+        expect(text).not.toContain("unrecognized");
+      }
+    }
+  });
+});
+
+describe("what never gets into the diagnostic text", () => {
+  const SENTINELS = [
+    "C:\\Users\\someone\\AppData\\Roaming\\LVK\\settings.json",
+    "/home/someone/.venv/bin/python",
+    "settings.invalid-1700000000.json",
+    "Error: spawn failed\n    at start (main.js:1:2)",
+    "LVK_UPPER_BODY_MODEL=/models/pose_landmarker.task",
+    "https://example.invalid/session/abc",
+    "token=0123456789abcdef",
+    "someone@workstation",
+  ];
+  /** No sentinel, and no part of one that would tell something. */
+  const expectClean = (text: string) => {
+    expectAllowlisted(text);
+    expect(text).not.toMatch(
+      /someone|json|python|main\.js|LVK_|example|token|workstation|[\\/@=<>{}"]/,
+    );
+  };
+
+  it("is any text in place of a listed word, a number or a version", () => {
+    for (const sentinel of SENTINELS) {
+      // Whatever its type says, each value is a text that must not be shown.
+      const status = Object.fromEntries(
+        Object.keys(RUNNING).map((key) => [
+          key,
+          key === "busy" ? null : (sentinel as unknown),
+        ]),
+      ) as unknown as NativeSessionStatus;
+      for (const patch of [
+        {},
+        { uncertain: false },
+        { uncertain: false, answerOverdue: false, ipcError: null },
+        { obsPhase: "listening", uncertain: false } as const,
+      ]) {
+        const text = textOf({
+          version: sentinel,
+          status: { ...status, ...patch },
+          counters: {
+            framesAccepted: sentinel,
+            framesRejected: { toString: () => sentinel },
+            obsFramesPublished: sentinel,
+          } as never,
+          persistence: { kind: "error", code: sentinel as never },
+          loadIssue: sentinel as never,
+        });
+        expectClean(text);
+        expect(text).toContain("unrecognized");
+      }
+      // One value at a time, too.
+      for (const key of Object.keys(RUNNING)) {
+        expectClean(
+          textOf({ status: { ...RUNNING, [key]: sentinel as never } }),
+        );
+      }
+      for (const field of ["index", "width", "height", "fps"]) {
+        expect(
+          of({
+            requestedCapture: {
+              ...DEFAULT_SETTINGS.camera,
+              [field]: sentinel,
+            },
+          })["camera.requestedCapture"],
+        ).toBe("unrecognized");
+      }
+    }
+  });
+
+  it("is a number that makes no sense as one", () => {
+    for (const value of [NaN, Infinity, -1, 0.31, 2 ** 53]) {
+      const text = textOf({
+        status: { ...RUNNING, obsPhase: "listening", obsClients: value },
+        counters: {
+          framesAccepted: value,
+          framesRejected: value,
+          obsFramesPublished: value,
+        },
+      });
+      expect(text.match(/: unrecognized$/gm)).toHaveLength(4);
+      expectAllowlisted(text);
+    }
+    expect(of({ exitCode: 0.31 })["runtime.exitCode"]).toBe("unrecognized");
+  });
+
+  it("is anything added to the state it is given", () => {
+    const [path] = SENTINELS;
+    const input: DiagnosticsInput = {
+      version: "0.17.0",
+      adapterKind: "tauri",
+      status: { ...RUNNING, frame: FACE_FRAME, stderr: path } as never,
+      counters: { ...COUNTERS, detail: path } as never,
+      persistence: {
+        kind: "error",
+        code: "writeFailed",
+        detail: path,
+      } as never,
+      loadIssue: null,
+    };
+    expect(diagnosticsText({ ...input, error: new Error(path) } as never)).toBe(
+      textOf({
+        status: RUNNING,
+        persistence: { kind: "error", code: "writeFailed" },
+      }),
+    );
+  });
+
+  it("is tracking data of a session, or the message of an error", async () => {
+    const face = await clockedSessionWith(cameraSnapshot());
+    const lost = await clockedSessionWith(
+      cameraSnapshot({ frame: LOST_FRAME }),
+    );
+    const upper = await clockedSessionWith(upperBodySnapshot(4242, 500));
+    for (const { session } of [face, lost, upper]) {
+      expect(session.latestFrame()).not.toBeNull();
+      const text = textOf({
+        status: session.getStatus(),
+        counters: session.getCounters(),
+      });
+      expectClean(text);
+      // Neither positions nor confidence, neither parts nor observations.
+      expect(text).not.toMatch(/0\.31|0\.22|0\.07|0\.9|leftUpperArm|4242/);
+    }
+
+    const [path] = SENTINELS;
+    const session = createNativeSession(
+      createNativeRuntimeClient(() => Promise.reject(new Error(path))),
+    );
+    await session.refresh();
+    const failing: SettingsAdapter = {
+      kind: "tauri",
+      load: () => Promise.reject(new SettingsError("ipcFailed", path)),
+      save: () => Promise.reject(new Error(path)),
+      reset: () => Promise.reject(new Error(path)),
+    };
+    const { persistence } = await loadInitialSettings(failing);
+    const text = textOf({ status: session.getStatus(), persistence });
+    expectClean(text);
+    expect(valuesOf(text)).toMatchObject({
+      "runtime.ipcError": "ipcFailed",
+      "settings.error": "ipcFailed",
+    });
+    // Its file name stays on the settings page.
+    const recovered = await loadInitialSettings({
+      ...failing,
+      load: async () => ({
+        settings: DEFAULT_SETTINGS,
+        source: "defaults",
+        issue: { code: "malformed", preservedAs: SENTINELS[2], detail: path },
+        writable: true,
+      }),
+    });
+    expectClean(textOf({ loadIssue: recovered.loadIssue!.code }));
+    expectClean(textOf({ loadIssue: recovered.loadIssue as never }));
+  });
+
+  it("is the number of a session", () => {
+    expect(textOf({ status: { ...RUNNING, sessionId: 987654 } })).not.toContain(
+      "987654",
+    );
+  });
+});

@@ -14,8 +14,10 @@ import { RUNTIME_SOURCES } from "../runtime/runtimeSource";
 import { BACKEND_ERROR_CODES, LOAD_ISSUE_CODES } from "../settings/adapter";
 import {
   containmentKey,
+  copyResultKey,
   errorMessageKey,
   faceTrackingKey,
+  frameReception,
   isCameraSource,
   loadIssueMessageKey,
   nativeCleanupHintKey,
@@ -28,6 +30,9 @@ import {
   obsOutputKey,
   obsOutputTone,
   persistenceStatus,
+  previewBadgeKey,
+  refreshOutcomeKey,
+  reportBasisKey,
   sourceInputKey,
   sourceLabelKey,
   sourceNoticeKey,
@@ -103,6 +108,94 @@ describe("native runtime status", () => {
     );
     expect(nativeTone(nativeStatus({ phase: "starting" }))).toBe("neutral");
     expect(nativeTone(nativeStatus({ receiving: true }))).toBe("ok");
+  });
+
+  it("tells the reasons for missing frames apart", () => {
+    const cases = [
+      [{ phase: "running", receiving: true }, "fresh"],
+      [{ busy: "start", phase: "stopped" }, "waiting"],
+      [{ phase: "starting" }, "waiting"],
+      [{ phase: "running" }, "expired"],
+      // The process is not said to have stopped while its answer is missing.
+      [{ phase: "running", answerOverdue: true }, "expired"],
+      [{ phase: "running", busy: "stop" }, "expired"],
+      [{ phase: "running", ipcError: "ipcFailed" }, "noAnswer"],
+      [{ uncertain: true, ipcError: "invalidResponse" }, "noAnswer"],
+      [{ uncertain: true }, "unknown"],
+      [{ phase: "running", uncertain: true }, "unknown"],
+      [{ phase: "idle" }, "notRunning"],
+      [{ phase: "stopped" }, "notRunning"],
+      [{ phase: "stopping" }, "notRunning"],
+      [{ phase: "error", error: "unexpectedExit" }, "notRunning"],
+      [{ phase: "stopped", ipcError: "ipcFailed" }, "notRunning"],
+    ] as const satisfies readonly (readonly [
+      Partial<NativeSessionStatus>,
+      string,
+    ])[];
+    const texts = new Map<string, string>();
+    for (const [patch, reception] of cases) {
+      const status = nativeStatus(patch);
+      expect(frameReception(status), JSON.stringify(patch)).toBe(reception);
+      texts.set(reception, en[nativeFramesKey(status)]);
+    }
+    expect(new Set(texts.values()).size).toBe(6);
+  });
+
+  it("says in the preview why nothing moves, or what still does", () => {
+    const badge = (
+      patch: Partial<NativeSessionStatus>,
+      signals = { head: false, arms: false },
+    ) =>
+      previewBadgeKey(
+        "nativeCameraUpperBody",
+        nativeStatus({ phase: "running", route: "cameraUpperBody", ...patch }),
+        signals,
+      );
+    const tracked = { receiving: true, tracking: "tracking" } as const;
+    expect(badge(tracked, { head: true, arms: false })).toBe("faceTracked");
+    expect(badge({ receiving: true, tracking: "lost" })).toBe("faceNotTracked");
+    // Not "running" alone, and not "stopped".
+    expect(badge({})).toBe("nativeNotReceiving");
+    expect(badge({ ipcError: "ipcFailed" })).toBe("nativeFramesNoAnswer");
+    // The face is stale, the upper body is not: that is what is live.
+    for (const [upperBody, key] of [
+      ["observed", "upperBodyTracked"],
+      ["partial", "upperBodyPartial"],
+    ] as const) {
+      expect(badge({ upperBody }, { head: false, arms: true })).toBe(key);
+    }
+    expect(badge({ phase: "starting" })).toBe("nativeStarting");
+    expect(badge({ busy: "stop" })).toBe("nativeStopping");
+    expect(badge({ uncertain: true })).toBe("nativeChecking");
+    expect(badge({ phase: "stopped" })).toBe("nativeStopped");
+    expect(badge({ phase: "error", error: "unexpectedExit" })).toBe(
+      "nativeError",
+    );
+  });
+
+  it("has a text of its own for every outcome of a refresh and a copy", () => {
+    const refreshes = (
+      [
+        "applied",
+        "superseded",
+        "busy",
+        "unavailable",
+        "ipcFailed",
+        "invalidResponse",
+      ] as const
+    ).map((outcome) => en[refreshOutcomeKey(outcome)]);
+    expect(new Set(refreshes).size).toBe(6);
+    expect(refreshes.filter((text) => /^Refreshed/.test(text))).toEqual([
+      en.refreshApplied,
+    ]);
+    const copies = (
+      ["pending", "copied", "failed", "unavailable"] as const
+    ).map((result) => en[copyResultKey(result)]);
+    expect(new Set(copies).size).toBe(4);
+    const bases = (["current", "lastReported", "unknown"] as const).map(
+      (basis) => en[reportBasisKey(basis)],
+    );
+    expect(new Set(bases).size).toBe(3);
   });
 
   it("distinguishes frame reception from a tracked face", () => {

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   CAMERA_FIELDS,
+  HELPER_MAX_FRAME_BYTES,
   NO_CAMERA_DRAFT,
   cameraText,
   cameraWithText,
   draftAfterLeaving,
   draftWithText,
   isCameraDraftValid,
+  oversizedCapture,
   parseCameraText,
 } from "./cameraInput";
 import {
@@ -118,5 +120,55 @@ describe("editing the camera settings", () => {
 
   it("changes nothing for the same value", () => {
     expect(cameraWithText(CAMERA, "width", "640")).toBe(CAMERA);
+  });
+});
+
+describe("the advisory for a requested size that the helpers refuse", () => {
+  const of = (width: number, height: number, draft = NO_CAMERA_DRAFT) =>
+    oversizedCapture({ ...CAMERA, width, height }, draft);
+
+  it("is not given for usual sizes", () => {
+    expect(oversizedCapture(CAMERA, NO_CAMERA_DRAFT)).toBeNull();
+    for (const [width, height] of [
+      [1280, 720],
+      [1920, 1080],
+      [3840, 2160],
+    ]) {
+      expect(of(width, height)).toBeNull();
+    }
+  });
+
+  it("starts with the first byte above the limit", () => {
+    // No size has exactly 32 MiB, which is no multiple of three bytes. These
+    // two are the closest below and above it.
+    expect(HELPER_MAX_FRAME_BYTES).toBe(33_554_432);
+    expect(3315 * 3374 * 3).toBe(HELPER_MAX_FRAME_BYTES - 2);
+    expect(of(3315, 3374)).toBeNull();
+    expect(4051 * 2761 * 3).toBe(HELPER_MAX_FRAME_BYTES + 1);
+    expect(of(4051, 2761)).toEqual({ width: 4051, height: 2761 });
+    expect(of(7680, 4320)).toEqual({ width: 7680, height: 4320 });
+  });
+
+  it("goes by the shown text and never by a value it hides", () => {
+    // Invalid: neither the text nor the older preference is judged.
+    for (const draft of [{ width: "7681" }, { height: "" }, { width: "8k" }]) {
+      expect(of(7680, 4320, draft)).toBeNull();
+      expect(of(640, 480, draft)).toBeNull();
+    }
+    // Another field, or another notation of the same value, does not matter.
+    expect(of(7680, 4320, { fps: "0" })).not.toBeNull();
+    expect(of(7680, 4320, { width: " 7680" })).toEqual({
+      width: 7680,
+      height: 4320,
+    });
+  });
+
+  it("is only an advisory: the size is kept and stays valid", () => {
+    const { type, camera, valid } = page();
+    type("width", "7680");
+    type("height", "4320");
+    expect(oversizedCapture(camera(), NO_CAMERA_DRAFT)).not.toBeNull();
+    expect(camera()).toEqual({ ...CAMERA, width: 7680, height: 4320 });
+    expect(valid()).toBe(true);
   });
 });

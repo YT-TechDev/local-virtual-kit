@@ -137,7 +137,9 @@ export const ja: Record<TranslationKey, string> = {
   nativeFrames: "MotionFrame",
   nativeReceiving: "受信中",
   nativeWaiting: "最初のフレームを待機中",
-  nativeNotReceiving: "受信なし",
+  nativeNotReceiving: "現在のフレームなし",
+  nativeFramesNoAnswer: "不明（バックエンドが応答していません）",
+  nativeFramesNone: "なし（実行中のセッションなし）",
   nativeAccepted: "受理したフレーム",
   nativeRejected: "破棄した行",
   nativeNoFrame:
@@ -332,6 +334,8 @@ export const ja: Record<TranslationKey, string> = {
   cameraInputBlocksStart:
     "カメラ設定に正しくない値があるため、カメラトラッキングを開始できません。",
   cameraOpenSettings: "カメラ設定を開く",
+  cameraSizeAdvisory:
+    "{{width}}×{{height}} のフレームは、ローカルの MediaPipe ヘルパーが受け付ける上限 32 MiB（幅 × 高さ × 3 バイト）を超えるため、トラッキングできません。これは要求するサイズで、カメラが実際に出力するサイズは異なることがあります。このまま開始することもできます。",
 
   // Calibration
   calibrationDesc:
@@ -368,6 +372,61 @@ export const ja: Record<TranslationKey, string> = {
   settingsStorage: "設定の保存先",
   storageTauri: "ローカルファイル（デスクトップアプリ）",
   storageBrowser: "メモリのみ（ブラウザプレビュー）",
+  refreshStatus: "状態を更新",
+  refreshStatusDesc:
+    "デスクトップバックエンドに現在の状態を 1 回だけ問い合わせます。起動・停止・変更は行いません。",
+  refreshPending: "バックエンドの応答を待っています…",
+  refreshApplied:
+    "{{time}} に更新しました（このウィンドウの時計）。バックエンドが応答したことを示すもので、トラッキングの動作を示すものではありません。",
+  refreshSuperseded:
+    "{{time}} の更新は反映していません。応答が届く前にセッションが変わりました。",
+  refreshBusy:
+    "Native Core セッションの開始・停止・後処理の間は利用できません。",
+  refreshFailed:
+    "{{time}} の更新に失敗しました。デスクトップバックエンドに接続できませんでした。",
+  refreshInvalid:
+    "{{time}} の更新に失敗しました。デスクトップバックエンドから予期しない応答がありました。",
+  diagReport: "報告された状態",
+  diagReportCurrent: "現在の状態",
+  diagReportOutdated: "古い情報（バックエンドが応答していません）",
+  diagReportUnknown: "現在は不明",
+  diagLastReported: "最後の報告: {{value}}",
+  diagAvailability: "Native Core",
+  diagAvailable: "ここから起動可能（ビルドの有無は開始時に確認）",
+  diagPhase: "セッションの状態",
+  diagRoute: "セッションのソース",
+  diagRequestedRoute: "要求したソース（未確認）",
+  diagOperation: "進行中の操作",
+  diagOperationStart: "開始を要求済み",
+  diagOperationStop: "停止を要求済み",
+  diagOperationBackend: "バックエンドで処理中",
+  diagOperationUnsettled: "結果は不明",
+  diagCameraSources: "カメラソース",
+  diagOffered: "選択可能（動作は未確認）",
+  diagNotOffered: "この環境では選択不可",
+  diagUpperBodyOptIn: "上半身トラッキングの有効化",
+  diagEnabled: "有効",
+  diagDisabled: "無効",
+  diagError: "セッションのエラーコード",
+  diagIpcError: "問い合わせのエラーコード",
+  diagCleanup: "終了の未確認",
+  diagClosing: "LVK Studio の終了処理",
+  diagYes: "あり",
+  diagNo: "なし",
+  diagSettingsError: "設定のエラーコード",
+  diagLoadIssue: "設定ファイルの問題",
+  diagPreview: "診断プレビュー",
+  diagPreviewDesc:
+    "「診断をコピー」は、このテキストをそのままこの PC のクリップボードにコピーします。内容は決まった語句、数値、エラーコードだけで、画像、トラッキングデータ、ファイルのパスや名前は含みません。LVK は保存も送信もしません。",
+  diagCountsNote:
+    "この画面のフレーム数は、状態が最後に変化または更新された時点の値です。",
+  copyDiagnostics: "診断をコピー",
+  copyPending: "コピー中…",
+  copyDone: "クリップボードにコピーしました。",
+  copyFailed:
+    "コピーできませんでした。上のテキストを選択して手動でコピーしてください。",
+  copyUnavailable:
+    "ここではクリップボードを利用できません。上のテキストを選択して手動でコピーしてください。",
 
   // About
   version: "バージョン",

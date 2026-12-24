@@ -50,13 +50,19 @@ export type ObsOutputState = ObsOutputPhase | "confirming";
 
 /**
  * The state that may be shown. The last reported one is not shown as current
- * while a start or stop is on its way, after a failed request, or while the
- * backend state is uncertain. Only a transition that the backend itself
- * reports as in progress is shown as such.
+ * while a start or stop is on its way, after a failed request, while an answer
+ * is overdue, or while the backend state is uncertain. Only a transition that
+ * the backend itself reports as in progress is shown as such.
  */
 export function obsOutputState(status: NativeSessionStatus): ObsOutputState {
   if (!status.available) return "disabled";
-  if (status.busy !== null || status.ipcError !== null) return "confirming";
+  if (
+    status.busy !== null ||
+    status.ipcError !== null ||
+    status.answerOverdue
+  ) {
+    return "confirming";
+  }
   if (!status.uncertain) return status.obsPhase;
   const inProgress =
     status.obsPhase === "starting" || status.obsPhase === "stopping";

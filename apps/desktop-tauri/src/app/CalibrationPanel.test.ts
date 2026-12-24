@@ -1,10 +1,17 @@
-import { createElement } from "react";
+import { createElement, type ButtonHTMLAttributes } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { I18nextProvider } from "react-i18next";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createI18n } from "../i18n/i18n";
 import { en } from "../i18n/resources/en";
 import { ja } from "../i18n/resources/ja";
+import {
+  FACE_FRAME,
+  cameraSnapshot,
+  clockedSessionWith,
+  type ClockedSession,
+} from "../runtime/clockedSession.testkit";
+import { NATIVE_FRAME_STALE_MS } from "../runtime/nativeRuntime";
 import {
   createNativeSession,
   type NativeSessionStatus,
@@ -13,9 +20,25 @@ import {
   DEFAULT_CALIBRATION,
   DEFAULT_SETTINGS,
   type CalibrationSettings,
+  type Settings,
 } from "../settings/types";
 import { CalibrationPanel } from "./CalibrationPanel";
 import { StudioContext, type StudioContextValue } from "./studioContext";
+
+// There is no DOM here: the buttons are kept, to be pressed by the test.
+const { rendered } = vi.hoisted(() => ({
+  rendered: [] as { disabled?: boolean; onClick?: unknown }[],
+}));
+vi.mock("../components/ui/button", () => ({
+  Button: ({
+    disabled,
+    onClick,
+    children,
+  }: ButtonHTMLAttributes<HTMLButtonElement>) => {
+    rendered.push({ disabled, onClick });
+    return createElement("button", { disabled }, children);
+  },
+}));
 
 const escaped = (text: string) =>
   renderToStaticMarkup(createElement("i", null, text)).slice(3, -4);
@@ -131,5 +154,97 @@ describe("Calibration settings", () => {
     expect(panel.resetDisabled).toBe(false);
     expect(panel.html).toContain('<dd class="mono">0.250</dd>');
     expect(panel.html).not.toContain("-0.000");
+  });
+});
+
+describe("the button for the neutral position", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** The panel over a session whose clock and answers the test controls. */
+  function panelOf(env: ClockedSession) {
+    vi.spyOn(performance, "now").mockImplementation(env.now);
+    let settings: Settings = DEFAULT_SETTINGS;
+    /** The page as it is now; what it offers may be outdated when pressed. */
+    const show = () => {
+      rendered.length = 0;
+      const context = {
+        settings,
+        updateSettings: (recipe) => void (settings = recipe(settings)),
+        native: env.session,
+        nativeStatus: env.session.getStatus(),
+      } as Partial<StudioContextValue> as StudioContextValue;
+      renderToStaticMarkup(
+        createElement(
+          I18nextProvider,
+          { i18n: createI18n("en", false) },
+          createElement(
+            StudioContext.Provider,
+            { value: context },
+            createElement(CalibrationPanel),
+          ),
+        ),
+      );
+      const [button] = rendered;
+      return {
+        offered: button.disabled === false,
+        press: button.onClick as () => void,
+      };
+    };
+    return { show, settings: () => settings };
+  }
+  const CENTER = FACE_FRAME.face.position;
+
+  it("follows the freshness of the frame, without another answer", async () => {
+    const env = await clockedSessionWith(cameraSnapshot());
+    const { show } = panelOf(env);
+    env.advance(NATIVE_FRAME_STALE_MS);
+    expect(show().offered).toBe(true);
+    env.advance(1);
+    expect(env.open("snapshot")).toHaveLength(1);
+    expect(show().offered).toBe(false);
+    // A fresh frame of the same session is enough.
+    await env.answer("snapshot", cameraSnapshot({ frame: null }));
+    expect(show().offered).toBe(false);
+    await env.poll(cameraSnapshot());
+    expect(show().offered).toBe(true);
+    expect(env.sent("start")).toBe(0);
+  });
+
+  it("takes the face of that moment and nothing else", async () => {
+    const env = await clockedSessionWith(cameraSnapshot());
+    const { show, settings } = panelOf(env);
+    show().press();
+    expect(settings()).toEqual({
+      ...DEFAULT_SETTINGS,
+      calibration: { ...DEFAULT_CALIBRATION, center: CENTER },
+    });
+  });
+
+  it("takes nothing if the frame expired after it was shown", async () => {
+    const env = await clockedSessionWith(cameraSnapshot());
+    const { show, settings } = panelOf(env);
+    const { offered, press } = show();
+    expect(offered).toBe(true);
+    // Pressed before the timer has run, and before the page has followed.
+    env.freeze(NATIVE_FRAME_STALE_MS + 1);
+    press();
+    expect(settings()).toBe(DEFAULT_SETTINGS);
+    env.advance(0);
+    press();
+    expect(settings()).toBe(DEFAULT_SETTINGS);
+    expect(show().offered).toBe(false);
+  });
+
+  it("takes nothing if the session changed after it was shown", async () => {
+    const env = await clockedSessionWith(cameraSnapshot());
+    const { show, settings } = panelOf(env);
+    const { press } = show();
+    void env.session.stop();
+    press();
+    expect(show().offered).toBe(false);
+    await env.answer("stop", cameraSnapshot({ phase: "stopped" }));
+    press();
+    expect(show().offered).toBe(false);
+    expect(settings()).toBe(DEFAULT_SETTINGS);
   });
 });

@@ -8,6 +8,7 @@ import {
   type NeutralCapture,
 } from "../avatar/neutralCapture";
 import { Button } from "../components/ui/button";
+import type { NativeSessionStatus } from "../runtime/nativeSession";
 import {
   AXES,
   CALIBRATION_BOUNDS,
@@ -75,7 +76,10 @@ function AxisSliders({
 export function CalibrationPanel() {
   const { t } = useTranslation();
   const { settings, updateSettings, native, nativeStatus } = useStudio();
-  const [latest, setLatest] = useState<NeutralCapture | null>(null);
+  const [latest, setLatest] = useState<{
+    readonly taken: NeutralCapture;
+    readonly status: NativeSessionStatus;
+  } | null>(null);
   const { calibration } = settings;
   const setCalibration = (patch: Partial<CalibrationSettings>) =>
     updateSettings((s) => ({
@@ -85,23 +89,25 @@ export function CalibrationPanel() {
 
   const capture = () => {
     // Read from the session now, not from what was rendered last.
-    const taken = takeNeutral(
-      native.getStatus(),
-      native.latestFrame(),
-      performance.now(),
-    );
-    setLatest(taken);
+    const status = native.getStatus();
+    const taken = takeNeutral(status, native.latestFrame(), performance.now());
+    setLatest({ taken, status });
     if (taken.ok) setCalibration({ center: taken.center });
   };
 
   const block = neutralCaptureBlock(nativeStatus);
-  // Why the button is off, or else what came of its last use.
-  const shownBlock = block ?? (latest && !latest.ok ? latest.block : null);
+  // Why the button is off, or else why its last use was refused, unless the
+  // session has changed since.
+  const refused =
+    latest && !latest.taken.ok && latest.status === nativeStatus
+      ? latest.taken.block
+      : null;
+  const shownBlock = block ?? refused;
   // Not after another change of the center, such as a reset.
   const captured =
     shownBlock === null &&
-    latest?.ok === true &&
-    latest.center === calibration.center;
+    latest?.taken.ok === true &&
+    latest.taken.center === calibration.center;
   return (
     <>
       <Panel title={t("neutralPosition")} icon={Focus}>

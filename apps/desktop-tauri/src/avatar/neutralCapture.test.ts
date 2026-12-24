@@ -3,7 +3,11 @@ import {
   NATIVE_FRAME_STALE_MS,
   createNativeRuntimeClient,
 } from "../runtime/nativeRuntime";
-import { createNativeSession } from "../runtime/nativeSession";
+import {
+  NATIVE_POLL_INTERVAL_MS,
+  NATIVE_POLL_RETRY_MS,
+  createNativeSession,
+} from "../runtime/nativeSession";
 import { DEFAULT_CALIBRATION, DEFAULT_SETTINGS } from "../settings/types";
 import { nativePoseAt } from "./nativePose";
 import { neutralCaptureBlock, takeNeutral } from "./neutralCapture";
@@ -57,13 +61,28 @@ const DUMMY = { route: "dummy", requestedCapture: null };
 async function studio(first: Answer | null) {
   let nowMs = 1000;
   let answer: (() => Promise<unknown>) | null = null;
-  const timers: (() => void)[] = [];
+  type Timer = { readonly callback: () => void; readonly ms: number };
+  const timers: Timer[] = [];
+  const isPoll = ({ ms }: Timer) =>
+    [0, NATIVE_POLL_INTERVAL_MS, NATIVE_POLL_RETRY_MS].includes(ms);
+  const run = (which: (timer: Timer) => boolean) => {
+    const due = timers.filter(which);
+    timers.splice(0, timers.length, ...timers.filter((each) => !which(each)));
+    due.forEach((timer) => timer.callback());
+  };
   const session = createNativeSession(
     createNativeRuntimeClient(() => answer!()),
     {
       now: () => nowMs,
-      setTimer: (callback) => timers.push(callback),
-      clearTimer: () => timers.splice(0),
+      setTimer: (callback, ms) => {
+        const timer = { callback, ms };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer: (timer) => {
+        const index = timers.indexOf(timer as Timer);
+        if (index >= 0) timers.splice(index, 1);
+      },
     },
   );
   session.attach();
@@ -88,13 +107,15 @@ async function studio(first: Answer | null) {
     /** What the panel says without an attempt. */
     block: () => neutralCaptureBlock(session.getStatus()),
     pose: () => nativePoseAt(session.latestFrame(), nowMs),
-    advance: (ms: number) => void (nowMs += ms),
+    /** Time passes, and the status follows; no poll is sent. */
+    advance(ms: number) {
+      nowMs += ms;
+      run((timer) => !isPoll(timer));
+    },
+    /** Time passes, but no timer has run yet. */
+    advanceUnnoticed: (ms: number) => void (nowMs += ms),
     poll: (patch: Answer, delayMs = 0) =>
-      answered(
-        () => timers.splice(0).forEach((timer) => timer()),
-        patch,
-        delayMs,
-      ),
+      answered(() => run(isPoll), patch, delayMs),
     start: (patch: Answer, delayMs = 0) =>
       answered(
         () => void session.start("camera", false, DEFAULT_SETTINGS.camera),
@@ -104,7 +125,7 @@ async function studio(first: Answer | null) {
     /** Polls whose answer does not arrive, or fails. */
     async pollWith(respond: () => Promise<unknown>) {
       answer = respond;
-      timers.splice(0).forEach((timer) => timer());
+      run(isPoll);
       await settle();
     },
     /** Starts or stops without an answer. */
@@ -188,11 +209,13 @@ describe("taking the neutral position", () => {
     env.advance(NATIVE_FRAME_STALE_MS - 100);
     expect(env.pose()).not.toBeNull();
     expect(env.take()).toMatchObject({ ok: true });
-    // No answer meanwhile: the status still says that a face is tracked.
-    env.advance(1);
+    // Until the timer of the status has run, a face still seems to be tracked.
+    env.advanceUnnoticed(1);
     expect(env.block()).toBeNull();
     expect(env.pose()).toBeNull();
     expect(env.take()).toEqual(refused("noFrame"));
+    env.advance(0);
+    expect(env.block()).toBe("noFrame");
   });
 
   it("does not count a repeated frame as a new one", async () => {
@@ -266,13 +289,14 @@ describe("a frame in a delayed answer", () => {
   type Env = Awaited<ReturnType<typeof studio>>;
   /** Rendering and the neutral position always agree on a frame. */
   const expectUsable = (env: Env, center: object = POSITION) => {
+    expect(env.block()).toBeNull();
     expect(env.pose()).not.toBeNull();
     expect(env.take()).toEqual({ ok: true, center });
   };
   const expectStale = (env: Env) => {
-    // Neither the lack of a frame nor the state of the session decides.
+    // Not the lack of a frame decides, but its age, and the panel says so.
     expect(env.session.latestFrame()).not.toBeNull();
-    expect(env.block()).toBeNull();
+    expect(env.block()).toBe("noFrame");
     expect(env.pose()).toBeNull();
     expect(env.take()).toEqual(refused("noFrame"));
   };

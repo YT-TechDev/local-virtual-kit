@@ -6,6 +6,8 @@ import type {
 } from "../runtime/nativeRuntime";
 import {
   isNativeEngaged,
+  type NativeRefreshOutcome,
+  type NativeReportBasis,
   type NativeSessionStatus,
   type NativeUpperBodyState,
 } from "../runtime/nativeSession";
@@ -18,6 +20,7 @@ import type {
 } from "../settings/adapter";
 import type { NeutralCaptureBlock } from "../avatar/neutralCapture";
 import type { PersistenceState } from "../settings/persistence";
+import type { CopyResult } from "./diagnosticsCopy";
 
 export type StatusTone = "ok" | "neutral" | "warning";
 
@@ -199,6 +202,28 @@ const NEUTRAL_BLOCK_KEYS = {
   noFace: "neutralNoFace",
 } as const satisfies Record<NeutralCaptureBlock, TranslationKey>;
 
+const REPORT_BASIS_KEYS = {
+  current: "diagReportCurrent",
+  lastReported: "diagReportOutdated",
+  unknown: "diagReportUnknown",
+} as const satisfies Record<NativeReportBasis, TranslationKey>;
+
+const REFRESH_KEYS = {
+  applied: "refreshApplied",
+  superseded: "refreshSuperseded",
+  busy: "refreshBusy",
+  unavailable: "sourceDesktopOnly",
+  ipcFailed: "refreshFailed",
+  invalidResponse: "refreshInvalid",
+} as const satisfies Record<NativeRefreshOutcome, TranslationKey>;
+
+const COPY_KEYS = {
+  pending: "copyPending",
+  copied: "copyDone",
+  failed: "copyFailed",
+  unavailable: "copyUnavailable",
+} as const satisfies Record<CopyResult, TranslationKey>;
+
 export function sourceLabelKey(source: ShownSource) {
   return SOURCE_KEYS[source];
 }
@@ -251,6 +276,22 @@ export function containmentKey(containment: NativeContainment) {
   return CONTAINMENT_KEYS[containment];
 }
 
+export function nativePhaseKey(phase: NativePhase) {
+  return NATIVE_PHASE_KEYS[phase];
+}
+
+export function reportBasisKey(basis: NativeReportBasis) {
+  return REPORT_BASIS_KEYS[basis];
+}
+
+export function refreshOutcomeKey(outcome: NativeRefreshOutcome) {
+  return REFRESH_KEYS[outcome];
+}
+
+export function copyResultKey(result: CopyResult) {
+  return COPY_KEYS[result];
+}
+
 /** Session state as shown to the user, including pending start/stop. */
 export function nativeStatusKey(status: NativeSessionStatus) {
   if (status.busy === "start") return NATIVE_PHASE_KEYS.starting;
@@ -260,12 +301,42 @@ export function nativeStatusKey(status: NativeSessionStatus) {
   return NATIVE_PHASE_KEYS[status.phase];
 }
 
-/** Whether valid MotionFrames arrive; process start alone is not enough. */
+/**
+ * Whether valid MotionFrames arrive. `expired`: the session runs, as far as
+ * known, but its latest frame is too old, which does not mean that anything
+ * stopped. `noAnswer`: a session may exist, but the latest request to the
+ * backend failed.
+ */
+export type FrameReception =
+  | "fresh"
+  | "waiting"
+  | "expired"
+  | "noAnswer"
+  | "unknown"
+  | "notRunning";
+
+const FRAME_RECEPTION_KEYS = {
+  fresh: "nativeReceiving",
+  waiting: "nativeWaiting",
+  expired: "nativeNotReceiving",
+  noAnswer: "nativeFramesNoAnswer",
+  unknown: "nativeChecking",
+  notRunning: "nativeFramesNone",
+} as const satisfies Record<FrameReception, TranslationKey>;
+
+/** Process start alone is not enough for `fresh`. */
+export function frameReception(status: NativeSessionStatus): FrameReception {
+  if (status.receiving) return "fresh";
+  if (!isNativeEngaged(status)) return "notRunning";
+  if (status.ipcError !== null) return "noAnswer";
+  if (status.busy === "start") return "waiting";
+  if (status.uncertain) return "unknown";
+  if (status.phase === "starting") return "waiting";
+  return status.phase === "running" ? "expired" : "notRunning";
+}
+
 export function nativeFramesKey(status: NativeSessionStatus) {
-  if (status.receiving) return "nativeReceiving" as const;
-  if (status.busy === "start" || status.phase === "starting")
-    return "nativeWaiting" as const;
-  return "nativeNotReceiving" as const;
+  return FRAME_RECEPTION_KEYS[frameReception(status)];
 }
 
 /**
@@ -302,6 +373,27 @@ export function nativeLiveKey(
   return signals.arms && !signals.head
     ? upperBodyKey(source, status)
     : faceTrackingKey(status);
+}
+
+/**
+ * Headline of the preview for a native session. Without fresh frames it is
+ * the state of the session, or why frames are missing while that one says
+ * nothing about it; but never that alone while the upper body, which has its
+ * own expiry, still moves the avatar.
+ */
+export function previewBadgeKey(
+  source: ShownSource,
+  status: NativeSessionStatus,
+  signals: { readonly head: boolean; readonly arms: boolean },
+) {
+  if (status.receiving || signals.arms) {
+    return nativeLiveKey(source, status, signals);
+  }
+  const reception = frameReception(status);
+  return status.busy === null &&
+    (reception === "expired" || reception === "noAnswer")
+    ? FRAME_RECEPTION_KEYS[reception]
+    : nativeStatusKey(status);
 }
 
 export type NativeIssueKey =

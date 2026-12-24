@@ -6,11 +6,16 @@ import { createI18n } from "../i18n/i18n";
 import { en } from "../i18n/resources/en";
 import { ja } from "../i18n/resources/ja";
 import {
+  cameraSnapshot,
+  idleSnapshot,
+} from "../runtime/clockedSession.testkit";
+import { createNativeRuntimeClient } from "../runtime/nativeRuntime";
+import {
   createNativeSession,
   type NativeSessionStatus,
 } from "../runtime/nativeSession";
 import type { CameraDraft } from "../settings/cameraInput";
-import { DEFAULT_SETTINGS } from "../settings/types";
+import { DEFAULT_SETTINGS, type CameraSettings } from "../settings/types";
 import { CameraPanel } from "./CameraPanel";
 import { StudioContext, type StudioContextValue } from "./studioContext";
 
@@ -19,12 +24,16 @@ const escaped = (text: string) =>
 
 function render(
   patch: Partial<NativeSessionStatus> = {},
-  { draft = {} as CameraDraft, language = "en" as "en" | "ja" } = {},
+  {
+    camera = DEFAULT_SETTINGS.camera as CameraSettings,
+    draft = {} as CameraDraft,
+    language = "en" as "en" | "ja",
+  } = {},
 ) {
   const native = createNativeSession(null);
   const text = language === "en" ? en : ja;
   const context = {
-    settings: DEFAULT_SETTINGS,
+    settings: { ...DEFAULT_SETTINGS, camera },
     cameraDraft: draft,
     editCamera: () => {},
     leaveCameraField: () => {},
@@ -101,6 +110,56 @@ describe("Camera settings", () => {
     const panel = render(patch);
     expect(panel.locked).toEqual([true, true, true, true]);
     expect(panel.shows(reason)).toBe(true);
+  });
+
+  describe("for a size that the helpers refuse", () => {
+    const LARGE = { index: 0, width: 7680, height: 4320, fps: 30 };
+
+    it.each([
+      ["en", "This is the requested size; the camera may deliver another one."],
+      ["ja", "カメラが実際に出力するサイズは異なることがあります。"],
+    ] as const)(
+      "advises, and tells request from delivery (%s)",
+      (language, note) => {
+        const panel = render({}, { camera: LARGE, language });
+        expect(panel.html).toContain("7680×4320");
+        expect(panel.html).toContain("32 MiB");
+        expect(panel.html).toContain(note);
+        // Not an error, and nothing is changed or locked.
+        expect(panel.values).toEqual(["0", "7680", "4320", "30"]);
+        expect(panel.invalid).toEqual([false, false, false, false]);
+        expect(panel.locked).toEqual([false, false, false, false]);
+      },
+    );
+
+    it("says nothing at the limit, or about a text that is not valid", () => {
+      const limit = { ...LARGE, width: 3315, height: 3374 };
+      expect(render({}, { camera: limit }).html).not.toContain("MiB");
+      const draft = { width: "7681" };
+      expect(render({}, { camera: LARGE, draft }).html).not.toContain("MiB");
+    });
+
+    it("leaves the start and its arguments as they were", async () => {
+      const calls: unknown[] = [];
+      const session = createNativeSession(
+        createNativeRuntimeClient(async (command, args) => {
+          calls.push([command, args]);
+          return command === "native_runtime_start"
+            ? cameraSnapshot({ requestedCapture: LARGE })
+            : idleSnapshot();
+        }),
+      );
+      await session.refresh();
+      await session.start("camera", false, LARGE);
+      expect(calls[1]).toEqual([
+        "native_runtime_start",
+        { route: "camera", obsOutput: false, camera: LARGE },
+      ]);
+      expect(session.getStatus()).toMatchObject({
+        phase: "running",
+        requestedCapture: LARGE,
+      });
+    });
   });
 
   it("can be changed again after a session", () => {
