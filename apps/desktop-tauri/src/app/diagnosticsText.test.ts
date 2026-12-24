@@ -153,9 +153,10 @@ settings.loadIssue: none`);
       "frames.reception": "waiting",
       "face.tracking": "noCurrentFrame",
     });
+    // Without a frame, but not yet known to have ended.
     expect(of({ phase: "stopping", ...noFrame })).toMatchObject({
       "runtime.phase": "stopping",
-      "frames.reception": "notRunning",
+      "frames.reception": "expired",
     });
     expect(
       of({
@@ -173,6 +174,39 @@ settings.loadIssue: none`);
     });
     expect(of({ shuttingDown: true })["runtime.appClosing"]).toBe("yes");
   });
+
+  it.each([
+    { phase: "error", error: "terminationUnconfirmed" },
+    { phase: "error", error: "previousSessionUnresolved" },
+    { phase: "error", error: "obsCleanupUnresolved" },
+    { phase: "stopped", error: null },
+  ] as const)(
+    "does not call a session ended before that is confirmed: %j",
+    async (end) => {
+      const ended = { ...end, frame: null, frameAgeMs: null };
+      const env = await clockedSessionWith(cameraSnapshot());
+      void env.session.stop();
+      await env.answer(
+        "stop",
+        cameraSnapshot({ ...ended, cleanupPending: true }),
+      );
+      const text = textOf({ status: env.session.getStatus() });
+      expect(text).not.toContain("frames.reception: notRunning");
+      expect(valuesOf(text)).toMatchObject({
+        "runtime.report": "current",
+        "runtime.phase": end.phase,
+        "runtime.cleanupUnconfirmed": "yes",
+        "frames.reception": "expired",
+      });
+
+      // Polling goes on until the end is confirmed; then it may be said.
+      await env.poll(cameraSnapshot({ ...ended, cleanupPending: false }));
+      expect(ofSession(env)).toMatchObject({
+        "runtime.cleanupUnconfirmed": "no",
+        "frames.reception": "notRunning",
+      });
+    },
+  );
 
   it("tells the routes apart, and a dummy frame from a face", () => {
     expect(of({ route: "dummy", requestedCapture: null })).toMatchObject({

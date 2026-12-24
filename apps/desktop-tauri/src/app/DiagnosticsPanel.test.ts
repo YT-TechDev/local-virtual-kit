@@ -189,6 +189,41 @@ describe("Diagnostics settings", () => {
     });
   });
 
+  it.each([
+    ["en", en],
+    ["ja", ja],
+  ] as const)(
+    "does not say that an unconfirmed session has ended (%s)",
+    async (language, texts) => {
+      const written: string[] = [];
+      vi.stubGlobal("navigator", {
+        clipboard: { writeText: async (text: string) => written.push(text) },
+      });
+      const unresolved = {
+        phase: "error",
+        error: "terminationUnconfirmed",
+        frame: null,
+        frameAgeMs: null,
+      } as const;
+      const env = await clockedSessionWith(
+        cameraSnapshot({ ...unresolved, cleanupPending: true }),
+      );
+      const page = show(env.session, {}, language);
+      expect(page.rows[texts.nativeFrames]).toBe(texts.nativeNotReceiving);
+      expect(page.rows[texts.diagCleanup]).toBe(texts.diagYes);
+      expect(page.shows("nativeFramesNone")).toBe(false);
+      page.copy.onClick();
+      expect(written).toEqual([page.preview]);
+      expect(page.preview).toContain("runtime.cleanupUnconfirmed: yes");
+      expect(page.preview).not.toContain("frames.reception: notRunning");
+
+      await env.poll(cameraSnapshot(unresolved));
+      expect(show(env.session, {}, language).shows("nativeFramesNone")).toBe(
+        true,
+      );
+    },
+  );
+
   it("shows no summary of a state that was never reported", () => {
     const env = clockedSession();
     const { rows } = show(env.session);

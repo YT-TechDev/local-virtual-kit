@@ -302,10 +302,11 @@ export function nativeStatusKey(status: NativeSessionStatus) {
 }
 
 /**
- * Whether valid MotionFrames arrive. `expired`: the session runs, as far as
- * known, but its latest frame is too old, which does not mean that anything
- * stopped. `noAnswer`: a session may exist, but the latest request to the
- * backend failed.
+ * Whether valid MotionFrames arrive. `expired`: no frame is current (any
+ * more), which does not mean that anything stopped; also while a session is
+ * stopping or its end is not confirmed. `noAnswer`: a session may exist, but
+ * the latest request to the backend failed. `notRunning`: no session exists,
+ * and none may exist.
  */
 export type FrameReception =
   | "fresh"
@@ -331,8 +332,8 @@ export function frameReception(status: NativeSessionStatus): FrameReception {
   if (status.ipcError !== null) return "noAnswer";
   if (status.busy === "start") return "waiting";
   if (status.uncertain) return "unknown";
-  if (status.phase === "starting") return "waiting";
-  return status.phase === "running" ? "expired" : "notRunning";
+  // Engaged in any other phase: running, stopping, or not confirmed ended.
+  return status.phase === "starting" ? "waiting" : "expired";
 }
 
 export function nativeFramesKey(status: NativeSessionStatus) {
@@ -378,8 +379,9 @@ export function nativeLiveKey(
 /**
  * Headline of the preview for a native session. Without fresh frames it is
  * the state of the session, or why frames are missing while that one says
- * nothing about it; but never that alone while the upper body, which has its
- * own expiry, still moves the avatar.
+ * nothing about it, or would call a session stopped whose end is not
+ * confirmed; but never that alone while the upper body, which has its own
+ * expiry, still moves the avatar.
  */
 export function previewBadgeKey(
   source: ShownSource,
@@ -390,8 +392,9 @@ export function previewBadgeKey(
     return nativeLiveKey(source, status, signals);
   }
   const reception = frameReception(status);
+  const explained = status.phase === "stopping" || status.phase === "error";
   return status.busy === null &&
-    (reception === "expired" || reception === "noAnswer")
+    (reception === "noAnswer" || (reception === "expired" && !explained))
     ? FRAME_RECEPTION_KEYS[reception]
     : nativeStatusKey(status);
 }

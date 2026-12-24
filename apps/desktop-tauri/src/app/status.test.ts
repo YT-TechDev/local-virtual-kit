@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { en } from "../i18n/resources/en";
+import { ja } from "../i18n/resources/ja";
 import {
   NATIVE_CONTAINMENTS,
   NATIVE_ERROR_CODES,
@@ -8,6 +9,7 @@ import {
 } from "../runtime/nativeRuntime";
 import {
   createNativeSession,
+  isNativeEngaged,
   type NativeSessionStatus,
 } from "../runtime/nativeSession";
 import { RUNTIME_SOURCES } from "../runtime/runtimeSource";
@@ -125,7 +127,8 @@ describe("native runtime status", () => {
       [{ phase: "running", uncertain: true }, "unknown"],
       [{ phase: "idle" }, "notRunning"],
       [{ phase: "stopped" }, "notRunning"],
-      [{ phase: "stopping" }, "notRunning"],
+      // Its end is still awaited, so it is not "no session running".
+      [{ phase: "stopping" }, "expired"],
       [{ phase: "error", error: "unexpectedExit" }, "notRunning"],
       [{ phase: "stopped", ipcError: "ipcFailed" }, "notRunning"],
     ] as const satisfies readonly (readonly [
@@ -139,6 +142,80 @@ describe("native runtime status", () => {
       texts.set(reception, en[nativeFramesKey(status)]);
     }
     expect(new Set(texts.values()).size).toBe(6);
+  });
+
+  describe("while the end of a session is not confirmed", () => {
+    const UNRESOLVED = [
+      { phase: "error", error: "terminationUnconfirmed" },
+      { phase: "error", error: "previousSessionUnresolved" },
+      { phase: "error", error: "obsCleanupUnresolved" },
+      // Whatever else is reported with it.
+      { phase: "error", error: "unexpectedExit" },
+      { phase: "stopped" },
+      { phase: "idle" },
+    ] as const satisfies readonly Partial<NativeSessionStatus>[];
+
+    it.each(UNRESOLVED)("does not take it for ended: %j", (patch) => {
+      const status = nativeStatus({ ...patch, cleanupPending: true });
+      expect(frameReception(status)).toBe("expired");
+      for (const text of [en, ja]) {
+        expect(text[nativeFramesKey(status)]).toBe(text.nativeNotReceiving);
+      }
+      // Trying to stop it again does not change that.
+      expect(frameReception({ ...status, busy: "stop" })).toBe("expired");
+    });
+
+    it.each([...UNRESOLVED, { phase: "stopping" } as const])(
+      "tells an IPC failure and an unknown state apart: %j",
+      (patch) => {
+        const status = nativeStatus({ ...patch, cleanupPending: true });
+        const reception = (more: Partial<NativeSessionStatus>) =>
+          frameReception({ ...status, ...more });
+        expect(reception({ ipcError: "ipcFailed" })).toBe("noAnswer");
+        expect(reception({ uncertain: true })).toBe("unknown");
+        expect(reception({ uncertain: true, operationPending: true })).toBe(
+          "unknown",
+        );
+      },
+    );
+
+    it.each(UNRESOLVED)("is over once it is confirmed: %j", (patch) => {
+      const status = nativeStatus({ ...patch, cleanupPending: false });
+      expect(frameReception(status)).toBe("notRunning");
+      expect(nativeFramesKey(status)).toBe("nativeFramesNone");
+    });
+
+    it("never calls an engaged session not running", () => {
+      for (const phase of NATIVE_PHASES) {
+        for (const cleanupPending of [false, true]) {
+          for (const uncertain of [false, true]) {
+            for (const busy of [null, "start", "stop"] as const) {
+              for (const ipcError of [null, "ipcFailed"] as const) {
+                const status = nativeStatus({
+                  phase,
+                  cleanupPending,
+                  uncertain,
+                  busy,
+                  ipcError,
+                });
+                expect(
+                  frameReception(status) === "notRunning",
+                  JSON.stringify(status),
+                ).toBe(!isNativeEngaged(status));
+              }
+            }
+          }
+        }
+      }
+    });
+
+    it("keeps following a frame that is still fresh during a stop", () => {
+      const stopping = { busy: "stop", phase: "running" } as const;
+      expect(
+        frameReception(nativeStatus({ ...stopping, receiving: true })),
+      ).toBe("fresh");
+      expect(frameReception(nativeStatus(stopping))).toBe("expired");
+    });
   });
 
   it("says in the preview why nothing moves, or what still does", () => {
@@ -167,10 +244,26 @@ describe("native runtime status", () => {
     expect(badge({ phase: "starting" })).toBe("nativeStarting");
     expect(badge({ busy: "stop" })).toBe("nativeStopping");
     expect(badge({ uncertain: true })).toBe("nativeChecking");
+    expect(badge({ phase: "stopping" })).toBe("nativeStopping");
     expect(badge({ phase: "stopped" })).toBe("nativeStopped");
     expect(badge({ phase: "error", error: "unexpectedExit" })).toBe(
       "nativeError",
     );
+    // An unconfirmed end is still an error, but never "stopped".
+    const unconfirmed = { cleanupPending: true } as const;
+    expect(
+      badge({
+        ...unconfirmed,
+        phase: "error",
+        error: "terminationUnconfirmed",
+      }),
+    ).toBe("nativeError");
+    expect(badge({ ...unconfirmed, phase: "stopped" })).toBe(
+      "nativeNotReceiving",
+    );
+    expect(
+      badge({ ...unconfirmed, phase: "error", ipcError: "ipcFailed" }),
+    ).toBe("nativeFramesNoAnswer");
   });
 
   it("has a text of its own for every outcome of a refresh and a copy", () => {
