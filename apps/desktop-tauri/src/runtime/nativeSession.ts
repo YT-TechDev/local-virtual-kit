@@ -1,5 +1,6 @@
 import type { UpperBodyRegion } from "@lvk/motion-protocol";
 import type { CameraSettings } from "../settings/types";
+import { freshForMs, isSampleFresh, type FrameAge } from "./frameFreshness";
 import {
   NativeRuntimeIpcError,
   isCameraRoute,
@@ -53,10 +54,17 @@ import {
  *   session is never presented as the dummy route (see `engagedRoute`).
  * - The upper body is kept apart from the Face frame and passes the same
  *   fences. It is dropped when a start or stop begins, on an IPC failure, and
- *   with every applied snapshot that carries none; `nativeUpperBody.ts` says
- *   how long the latest one may be shown without a new snapshot. While
- *   attached, one timer moves the status on at that deadline, since a poll
- *   may stay unanswered.
+ *   with every applied snapshot that carries none.
+ * - What the status says about the face and the upper body ends on time, not
+ *   with the next snapshot, since a poll may stay unanswered:
+ *   `frameFreshness.ts` and `nativeUpperBody.ts` say when, each on its own.
+ *   In the same way an answer stops counting as the current state when the
+ *   next one is overdue. While attached, one timer waits for whichever comes
+ *   first; it goes by the clock and by what is held then, so an obsolete one
+ *   changes nothing. None of this says that anything stopped.
+ * - `refresh()` is a poll that the user asks for, also while idle. It is the
+ *   same single request with the same fences, starts nothing, and takes the
+ *   place of a scheduled poll.
  * - The requested capture of a camera session is what the backend reports for
  *   it, never the current preferences or what was requested here.
  * - The OBS output is part of the same snapshots and passes the same fences.
@@ -71,6 +79,17 @@ export type NativeTracking = NativeMotionFrame["tracking"]["status"];
 export type NativeUpperBodyState = UpperBodyRegion["state"];
 
 export type NativeBusy = "start" | "stop" | null;
+
+/** What came of a status refresh; only `applied` is a success. */
+export type NativeRefreshOutcome =
+  | "applied"
+  /** Answered, but a start, a stop or a newer session made it outdated. */
+  | "superseded"
+  /** Not asked: a start, a stop or a cleanup is in progress. */
+  | "busy"
+  /** Not asked: outside the desktop app there is no backend. */
+  | "unavailable"
+  | NativeRuntimeIpcErrorCode;
 
 export interface NativeSessionStatus {
   /** False outside the desktop app: Native Core cannot be started there. */
@@ -95,7 +114,10 @@ export interface NativeSessionStatus {
   readonly upperBodyEnabled: boolean | null;
   readonly sessionId: number | null;
   readonly containment: NativeContainment | null;
-  /** True while the latest snapshot carried a fresh valid frame. */
+  /**
+   * True while the latest valid frame is fresh, as in `isSampleFresh`. False
+   * says nothing about the process, the camera or the OBS output.
+   */
   readonly receiving: boolean;
   /** Tracking status of that frame; null while not receiving. */
   readonly tracking: NativeTracking | null;
@@ -127,6 +149,12 @@ export interface NativeSessionStatus {
   readonly uncertain: boolean;
   /** The latest applied response reported a pending backend operation. */
   readonly operationPending: boolean;
+  /**
+   * The backend has not answered for longer than a frame stays fresh although
+   * a session was live. What it reported before may be outdated; it does not
+   * mean that anything stopped or failed.
+   */
+  readonly answerOverdue: boolean;
   /** Studio is closing: Native Core admits no session any more. */
   readonly shuttingDown: boolean;
 }
@@ -136,6 +164,30 @@ export interface NativeCounters {
   readonly framesRejected: number;
   /** Frames handed to the open OBS output. */
   readonly obsFramesPublished: number;
+}
+
+/**
+ * How far the status describes the backend now. `current`: as it answered
+ * last, with nothing pending since. `lastReported`: it answered before, but
+ * the latest request failed or its answer is overdue. `unknown`: an operation
+ * is in progress or its outcome is not settled.
+ */
+export type NativeReportBasis = "current" | "lastReported" | "unknown";
+
+export function nativeReportBasis(
+  status: NativeSessionStatus,
+): NativeReportBasis {
+  if (!status.available || status.busy !== null || status.uncertain) {
+    return "unknown";
+  }
+  return status.ipcError !== null || status.answerOverdue
+    ? "lastReported"
+    : "current";
+}
+
+/** Whether the backend has answered at all since the webview was loaded. */
+export function hasNativeReport(status: NativeSessionStatus): boolean {
+  return status.cameraSupported !== null;
 }
 
 /** The latest accepted frame and when it was observed locally. */
@@ -206,6 +258,14 @@ export function isRouteSupported(
   }
 }
 
+/**
+ * Whether a refresh applies. Not during a lifecycle operation: its own result
+ * and the polls after it settle the state.
+ */
+export function canRefreshNative(status: NativeSessionStatus): boolean {
+  return status.available && status.busy === null && !status.operationPending;
+}
+
 export function canStartNative(
   status: NativeSessionStatus,
   route: NativeRoute,
@@ -262,6 +322,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     // In the desktop app a session may already exist (a reloaded webview).
     uncertain: available,
     operationPending: false,
+    answerOverdue: false,
     shuttingDown: false,
   });
 }
@@ -316,6 +377,11 @@ export interface NativeSession {
     camera: CameraSettings,
   ): Promise<void>;
   stop(): Promise<void>;
+  /**
+   * Asks once for the current state. Joins a poll that is on its way, so
+   * there is never a second request, and starts and changes nothing.
+   */
+  refresh(): Promise<NativeRefreshOutcome>;
 }
 
 export function createNativeSession(
@@ -333,6 +399,9 @@ export function createNativeSession(
   let counters = INITIAL_COUNTERS;
   let sample: NativeFrameSample | null = null;
   let body: NativeUpperBodySample | null = null;
+  // The latest answer about a live session: it ages from its request on, and
+  // counts as the current state for as long as a frame counts as fresh.
+  let answer: FrameAge | null = null;
   const receiver = createUpperBodyReceiver();
   const statusListeners = new Set<() => void>();
   const counterListeners = new Set<() => void>();
@@ -342,10 +411,10 @@ export function createNativeSession(
   let newestSessionId: number | null = null;
   let attached = 0;
   let timer: unknown = null;
-  let pollInFlight = false;
+  let pollInFlight: Promise<NativeRefreshOutcome> | null = null;
   // Poll regardless of phase until a snapshot is applied (after attach).
   let resync = false;
-  // The timer that ends the current body; any other one changes nothing.
+  // The timer that waits for the next expiry; any other one changes nothing.
   let expiry: { readonly timer: unknown } | null = null;
 
   const setStatus = (patch: Partial<NativeSessionStatus>) => {
@@ -367,31 +436,46 @@ export function createNativeSession(
     expiry = null;
   };
 
-  /** Replaces the expiry timer with one for the body as of `nowMs`. */
+  /** What the clock decides about the status. */
+  const statusAt = (nowMs: number) => {
+    const frame = sample && isSampleFresh(sample, nowMs) ? sample.frame : null;
+    return {
+      receiving: frame !== null,
+      tracking: frame?.tracking.status ?? null,
+      upperBody: body && upperBodyAt(body, nowMs).state,
+      answerOverdue: answer !== null && !isSampleFresh(answer, nowMs),
+    };
+  };
+
+  /** Replaces the expiry timer with one for the next change of `statusAt`. */
   const watchExpiry = (nowMs: number) => {
     cancelExpiry();
-    if (attached === 0 || !body || body.deadlineMs === null) return;
-    const leftMs = body.deadlineMs - nowMs;
-    if (leftMs < 0) return;
+    if (attached === 0) return;
+    const leftMs = [
+      sample && freshForMs(sample, nowMs),
+      body && body.deadlineMs !== null ? body.deadlineMs - nowMs : null,
+      answer && freshForMs(answer, nowMs),
+    ].filter((ms) => ms !== null && ms >= 0) as number[];
+    if (leftMs.length === 0) return;
     const watch: { readonly timer: unknown } = {
-      // Usable up to and including the deadline; timers drop fractions.
+      // Each is usable up to and including its end; timers drop fractions.
       timer: setTimer(
         () => {
           if (expiry !== watch) return;
           expiry = null;
-          refreshBody();
+          reconcile();
         },
-        Math.floor(leftMs) + 1,
+        Math.floor(Math.min(...leftMs)) + 1,
       ),
     };
     expiry = watch;
   };
 
-  /** Brings the status in line with the body at the current time. */
-  const refreshBody = () => {
+  /** Brings the status in line with what is held at the current time. */
+  const reconcile = () => {
     const nowMs = now();
     watchExpiry(nowMs);
-    setStatus({ upperBody: body && upperBodyAt(body, nowMs).state });
+    setStatus(statusAt(nowMs));
   };
 
   /**
@@ -400,12 +484,15 @@ export function createNativeSession(
    * session; fenced-out responses change nothing, uncertainty included. A
    * response that reports a pending backend operation establishes or keeps
    * uncertainty; only one without settles it. `requestedAtMs` is the local
-   * time just before the request.
+   * time just before the request. Returns whether it was applied.
    */
-  const apply = (snapshot: NativeRuntimeSnapshot, requestedAtMs: number) => {
+  const apply = (
+    snapshot: NativeRuntimeSnapshot,
+    requestedAtMs: number,
+  ): boolean => {
     const id = snapshot.sessionId;
     if (newestSessionId !== null && (id === null || id < newestSessionId)) {
-      return;
+      return false;
     }
     newestSessionId = id;
     resync = false;
@@ -424,7 +511,19 @@ export function createNativeSession(
       snapshot.effectiveUpperBody && id !== null
         ? receiver.receive(id, snapshot.effectiveUpperBody, requestedAtMs)
         : null;
+    // Only the state of a live session changes on its own, and only then the
+    // next answer is awaited.
+    answer =
+      ACTIVE_PHASES.has(snapshot.phase) || snapshot.cleanupPending
+        ? { ageMs: 0, receivedAtMs: requestedAtMs }
+        : null;
     watchExpiry(receivedAtMs);
+    // First, so that whoever is told of a new status reads the counts of it.
+    setCounters({
+      framesAccepted: snapshot.framesAccepted,
+      framesRejected: snapshot.framesRejected,
+      obsFramesPublished: snapshot.obsOutput.framesPublished,
+    });
     setStatus({
       phase: snapshot.phase,
       route: snapshot.route,
@@ -437,9 +536,7 @@ export function createNativeSession(
       upperBodyEnabled: snapshot.upperBodyEnabled,
       sessionId: id,
       containment: snapshot.containment,
-      receiving: sample !== null,
-      tracking: sample?.frame.tracking.status ?? null,
-      upperBody: body && upperBodyAt(body, receivedAtMs).state,
+      ...statusAt(receivedAtMs),
       noFrameWarning: snapshot.noFrameWarning,
       obsPhase: snapshot.obsOutput.phase,
       obsClients: snapshot.obsOutput.clients,
@@ -452,24 +549,18 @@ export function createNativeSession(
       operationPending: snapshot.operationPending,
       shuttingDown: snapshot.shuttingDown,
     });
-    setCounters({
-      framesAccepted: snapshot.framesAccepted,
-      framesRejected: snapshot.framesRejected,
-      obsFramesPublished: snapshot.obsOutput.framesPublished,
-    });
+    return true;
   };
 
-  const failIpc = (error: unknown) => {
+  const failIpc = (error: unknown): NativeRuntimeIpcErrorCode => {
+    const ipcError =
+      error instanceof NativeRuntimeIpcError ? error.code : "ipcFailed";
     sample = null;
     body = null;
+    answer = null;
     cancelExpiry();
-    setStatus({
-      receiving: false,
-      tracking: null,
-      upperBody: null,
-      ipcError:
-        error instanceof NativeRuntimeIpcError ? error.code : "ipcFailed",
-    });
+    setStatus({ ...statusAt(now()), ipcError });
+    return ipcError;
   };
 
   const cancelTimer = () => {
@@ -491,28 +582,37 @@ export function createNativeSession(
     if (timer !== null || pollInFlight || !shouldPoll()) return;
     timer = setTimer(() => {
       timer = null;
-      void poll();
+      if (client && shouldPoll()) void poll(client);
     }, delay);
   };
 
-  const poll = async () => {
-    if (!client || pollInFlight || !shouldPoll()) return;
-    pollInFlight = true;
+  const requestSnapshot = async (
+    from: NativeRuntimeClient,
+  ): Promise<NativeRefreshOutcome> => {
     const requested = epoch;
-    let delay = NATIVE_POLL_INTERVAL_MS;
     try {
       const requestedAtMs = now();
-      const snapshot = await client.snapshot();
-      if (requested === epoch) apply(snapshot, requestedAtMs);
+      const snapshot = await from.snapshot();
+      return requested === epoch && apply(snapshot, requestedAtMs)
+        ? "applied"
+        : "superseded";
     } catch (error) {
-      if (requested === epoch) {
-        failIpc(error);
-        delay = NATIVE_POLL_RETRY_MS;
-      }
-    } finally {
-      pollInFlight = false;
-      schedule(delay);
+      return requested === epoch ? failIpc(error) : "superseded";
     }
+  };
+
+  /** Sends the only snapshot request, or joins the one that is on its way. */
+  const poll = (from: NativeRuntimeClient): Promise<NativeRefreshOutcome> => {
+    pollInFlight ??= requestSnapshot(from).then((outcome) => {
+      pollInFlight = null;
+      schedule(
+        outcome === "applied" || outcome === "superseded"
+          ? NATIVE_POLL_INTERVAL_MS
+          : NATIVE_POLL_RETRY_MS,
+      );
+      return outcome;
+    });
+    return pollInFlight;
   };
 
   const run = async (
@@ -522,9 +622,17 @@ export function createNativeSession(
   ) => {
     epoch++;
     cancelTimer();
+    // The frame is kept, and expires, as the avatar goes on showing it.
     body = null;
-    cancelExpiry();
-    setStatus({ busy, requestedRoute, upperBody: null, ipcError: null });
+    answer = null;
+    const beganAtMs = now();
+    watchExpiry(beganAtMs);
+    setStatus({
+      busy,
+      requestedRoute,
+      ...statusAt(beganAtMs),
+      ipcError: null,
+    });
     try {
       const requestedAtMs = now();
       const snapshot = await request();
@@ -561,7 +669,7 @@ export function createNativeSession(
       attached++;
       resync = true;
       schedule(0);
-      refreshBody();
+      reconcile();
       let detached = false;
       return () => {
         if (detached) return;
@@ -586,6 +694,12 @@ export function createNativeSession(
       if (!client || !canStopNative(status)) return;
       // A stop does not settle which route a lost start may have started.
       await run("stop", () => client.stop(), status.requestedRoute);
+    },
+    async refresh() {
+      if (!client) return "unavailable";
+      if (!canRefreshNative(status)) return "busy";
+      cancelTimer();
+      return poll(client);
     },
   };
 }

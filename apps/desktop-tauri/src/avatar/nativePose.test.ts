@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sampleAgeMs } from "../runtime/frameFreshness";
 import {
   NATIVE_FRAME_STALE_MS,
   type NativeMotionFrame,
@@ -13,7 +14,6 @@ import {
   eyeScale,
   mapNativeFrameToPose,
   nativePoseAt,
-  sampleAgeMs,
 } from "./nativePose";
 
 const FRAME: NativeMotionFrame = {

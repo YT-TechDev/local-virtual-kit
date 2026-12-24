@@ -134,7 +134,13 @@ function manualTimers() {
     clearTimer: (id: unknown) => {
       timers.delete(id as number);
     },
-    delays: () => [...timers.values()].map((t) => t.ms),
+    /** Of the polls; `nativeFaceExpiry.test.ts` covers the expiry timer. */
+    delays: () =>
+      [...timers.values()]
+        .map((t) => t.ms)
+        .filter((ms) =>
+          [0, NATIVE_POLL_INTERVAL_MS, NATIVE_POLL_RETRY_MS].includes(ms),
+        ),
     fire() {
       const all = [...timers.entries()];
       timers.clear();
@@ -1564,7 +1570,7 @@ describe("native session upper body", () => {
       expect(states).toEqual(["unobserved"]);
 
       // Only the body changed, once, and polling is still single-flight.
-      advanceTo(60_000);
+      advanceTo(2795); // Up to here the face is fresh.
       expect(states).toEqual(["unobserved"]);
       expect(pending("snapshot")).toHaveLength(polls + 1);
       expect(session.getStatus()).toEqual({
@@ -1573,6 +1579,12 @@ describe("native session upper body", () => {
       });
       expect(session.latestFrame()).toBe(face);
       expect(signals(session)).toMatchObject({ head: true, expression: true });
+
+      // Then the face expires as well, by its own rule.
+      advanceTo(60_000);
+      expectBody(env, 60_000, false);
+      expect(signals(session)).toMatchObject({ head: false });
+      expect(pending("snapshot")).toHaveLength(polls + 1);
       expect(env.waiting()).toEqual([]);
     });
 
@@ -1734,7 +1746,8 @@ describe("native session upper body", () => {
       session.attach();
       expectBody(env, 1434, false);
       expect(states).toEqual(["unobserved"]);
-      expect(env.waiting()).toEqual([1434]); // The resync poll only.
+      // The resync poll, and the expiry of the face.
+      expect(env.waiting()).toEqual([1434, 2829]);
     });
 
     it("sets no timer for a state without an observation", async () => {
@@ -1744,7 +1757,8 @@ describe("native session upper body", () => {
         env.calls.at(-1),
         withBody(1, { region: { state: "failed" }, remainingMs: null }),
       );
-      expect(env.waiting()).toEqual([1066]);
+      // The next poll, and the expiry of the face.
+      expect(env.waiting()).toEqual([1066, 2829]);
       env.advanceTo(5000);
       expect(env.session.getStatus().upperBody).toBe("failed");
     });
@@ -1759,9 +1773,12 @@ describe("native session upper body", () => {
       await settle(pending("start")[0], running(1, { route: "camera" }));
       const status = session.getStatus();
       expect(status).toMatchObject({ receiving: true, upperBody: null });
-      expect(env.waiting()).toEqual([1033]);
-      advanceTo(5000);
+      // The next poll, and the expiry of the face.
+      expect(env.waiting()).toEqual([1033, 2796]);
+      advanceTo(2795);
       expect(session.getStatus()).toBe(status);
+      advanceTo(5000);
+      expect(session.getStatus().upperBody).toBeNull();
       expect(env.waiting()).toEqual([]);
     });
   });

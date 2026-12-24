@@ -1,7 +1,5 @@
-import {
-  NATIVE_FRAME_STALE_MS,
-  type NativeMotionFrame,
-} from "../runtime/nativeRuntime";
+import { isSampleFresh } from "../runtime/frameFreshness";
+import type { NativeMotionFrame } from "../runtime/nativeRuntime";
 import type { NativeFrameSample } from "../runtime/nativeSession";
 import type { CalibrationSettings } from "../settings/types";
 import { calibratedRootPosition } from "./faceCalibration";
@@ -62,11 +60,6 @@ export function mapNativeFrameToPose(
   };
 }
 
-/** Age of a sample at local time `nowMs`. */
-export function sampleAgeMs(sample: NativeFrameSample, nowMs: number): number {
-  return sample.ageMs + Math.max(0, nowMs - sample.receivedAtMs);
-}
-
 /**
  * The pose to render now, or null for neutral: no frame, a stale frame (also
  * when polling stops delivering), or a frame that is not tracking. Neutral is
@@ -77,8 +70,7 @@ export function nativePoseAt(
   nowMs: number,
   calibration?: CalibrationSettings,
 ): AvatarFacePose | null {
-  if (!sample) return null;
-  if (sampleAgeMs(sample, nowMs) > NATIVE_FRAME_STALE_MS) return null;
+  if (!sample || !isSampleFresh(sample, nowMs)) return null;
   if (sample.frame.tracking.status !== "tracking") return null;
   return mapNativeFrameToPose(sample.frame, calibration);
 }

@@ -1,13 +1,12 @@
 import { Globe, Info, SunMoon, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
-import { engagedRoute, isNativeEngaged } from "../runtime/nativeSession";
-import { obsOutputState } from "../runtime/obsOutput";
-import { routeSource } from "../runtime/runtimeSource";
+import { isNativeEngaged } from "../runtime/nativeSession";
 import { PREVIEW_FPS_VALUES, THEME_PREFERENCES } from "../settings/types";
 import { CalibrationPanel } from "./CalibrationPanel";
 import { CameraPanel } from "./CameraPanel";
 import { Field, Panel, Select } from "./controls";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { SETTINGS_CATEGORIES, type Category } from "./navigation";
 import {
   AvatarControls,
@@ -15,59 +14,8 @@ import {
   MotionSliders,
   OutputControls,
 } from "./panels";
-import {
-  containmentKey,
-  loadIssueMessageKey,
-  nativeIssueKey,
-  nativeStatusKey,
-  obsOutputKey,
-  persistenceStatus,
-  sourceLabelKey,
-} from "./status";
+import { loadIssueMessageKey, persistenceStatus } from "./status";
 import { useStudio } from "./studioContext";
-
-function NativeCoreSummary() {
-  const { t } = useTranslation();
-  const { nativeStatus } = useStudio();
-  if (!nativeStatus.available) {
-    return <span className="muted">{t("sourceDesktopOnly")}</span>;
-  }
-  const issue = nativeIssueKey(nativeStatus);
-  // The latest session's route, unless another one may be running by now.
-  const route = isNativeEngaged(nativeStatus)
-    ? engagedRoute(nativeStatus)
-    : nativeStatus.route;
-  return (
-    <span>
-      {t(nativeStatusKey(nativeStatus))}
-      {route && (
-        <span className="muted small block">
-          {t(sourceLabelKey(routeSource(route)))}
-        </span>
-      )}
-      {nativeStatus.containment && (
-        <span className="muted small block">
-          {t(containmentKey(nativeStatus.containment))}
-        </span>
-      )}
-      {issue && <span className="muted small block">{t(issue)}</span>}
-    </span>
-  );
-}
-
-function PersistenceSummary() {
-  const { t } = useTranslation();
-  const { persistence, adapterKind } = useStudio();
-  const status = persistenceStatus(persistence, adapterKind);
-  return (
-    <span>
-      {t(status.key)}
-      {status.detailKey && (
-        <span className="muted small block">{t(status.detailKey)}</span>
-      )}
-    </span>
-  );
-}
 
 function LoadIssueNotice() {
   const { t } = useTranslation();
@@ -207,28 +155,7 @@ function CategoryContent({ category }: { category: Category }) {
         </Panel>
       );
     case "diagnostics":
-      return (
-        <Panel title={t("diagnostics")}>
-          <p className="notice">
-            <Info size={16} />
-            {t("diagnosticDesc")}
-          </p>
-          <Field label="Native Core">
-            <NativeCoreSummary />
-          </Field>
-          <Field label={t("obs")}>
-            <span>{t(obsOutputKey(obsOutputState(nativeStatus)))}</span>
-          </Field>
-          <Field label={t("settingsStorage")}>
-            <span>
-              {t(adapterKind === "tauri" ? "storageTauri" : "storageBrowser")}
-            </span>
-          </Field>
-          <Field label={t("local")}>
-            <PersistenceSummary />
-          </Field>
-        </Panel>
-      );
+      return <DiagnosticsPanel />;
     case "about":
       return (
         <Panel title="Local Virtual Kit">

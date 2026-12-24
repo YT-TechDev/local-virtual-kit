@@ -136,7 +136,9 @@ export const en = {
   nativeFrames: "MotionFrames",
   nativeReceiving: "Receiving",
   nativeWaiting: "Waiting for the first frame",
-  nativeNotReceiving: "Not receiving",
+  nativeNotReceiving: "No current frames",
+  nativeFramesNoAnswer: "Not known: the backend did not answer",
+  nativeFramesNone: "None: no session running",
   nativeAccepted: "Accepted frames",
   nativeRejected: "Rejected lines",
   nativeNoFrame:
@@ -330,6 +332,8 @@ export const en = {
   cameraInputBlocksStart:
     "A camera setting is not valid, so camera tracking cannot start.",
   cameraOpenSettings: "Open camera settings",
+  cameraSizeAdvisory:
+    "Frames of {{width}}×{{height}} are larger than the 32 MiB (width × height × 3 bytes) that the local MediaPipe helper accepts, so nothing can be tracked in them. This is the requested size; the camera may deliver another one. You can still start.",
 
   // Calibration
   calibrationDesc:
@@ -366,6 +370,61 @@ export const en = {
   settingsStorage: "Settings storage",
   storageTauri: "Local file (desktop app)",
   storageBrowser: "Memory only (browser preview)",
+  refreshStatus: "Refresh status",
+  refreshStatusDesc:
+    "Asks the desktop backend once for its current state. Starts, stops and changes nothing.",
+  refreshPending: "Waiting for the backend to answer…",
+  refreshApplied:
+    "Refreshed at {{time}} (clock of this window). The backend answered; this does not show that tracking works.",
+  refreshSuperseded:
+    "Not refreshed at {{time}}: the session changed before the answer arrived.",
+  refreshBusy:
+    "Not available while a Native Core session is starting, stopping or being cleaned up.",
+  refreshFailed:
+    "Not refreshed at {{time}}: the desktop backend could not be reached.",
+  refreshInvalid:
+    "Not refreshed at {{time}}: the desktop backend returned an unexpected response.",
+  diagReport: "Reported state",
+  diagReportCurrent: "Current",
+  diagReportOutdated: "Outdated: the backend is not answering",
+  diagReportUnknown: "Not known at the moment",
+  diagLastReported: "Last reported: {{value}}",
+  diagAvailability: "Native Core",
+  diagAvailable: "Can be started here (build is checked at the start)",
+  diagPhase: "Session state",
+  diagRoute: "Source of the session",
+  diagRequestedRoute: "Requested source, not confirmed",
+  diagOperation: "Operation in progress",
+  diagOperationStart: "Start requested",
+  diagOperationStop: "Stop requested",
+  diagOperationBackend: "In the backend",
+  diagOperationUnsettled: "Outcome not known",
+  diagCameraSources: "Camera sources",
+  diagOffered: "Offered here, not tested",
+  diagNotOffered: "Not offered here",
+  diagUpperBodyOptIn: "Upper-body opt-in",
+  diagEnabled: "Enabled",
+  diagDisabled: "Not enabled",
+  diagError: "Session error code",
+  diagIpcError: "Request error code",
+  diagCleanup: "Unconfirmed end",
+  diagClosing: "LVK Studio is closing",
+  diagYes: "Yes",
+  diagNo: "No",
+  diagSettingsError: "Settings error code",
+  diagLoadIssue: "Settings file problem",
+  diagPreview: "Diagnostics preview",
+  diagPreviewDesc:
+    "Copy diagnostics copies exactly this text to the clipboard of this computer. It contains only fixed words, numbers and error codes: no images, tracking data, file paths or names. LVK neither saves nor sends it.",
+  diagCountsNote:
+    "The frame counts on this page are from the latest change or refresh of the status.",
+  copyDiagnostics: "Copy diagnostics",
+  copyPending: "Copying…",
+  copyDone: "Copied to the clipboard.",
+  copyFailed:
+    "The text could not be copied. Select it above and copy it yourself.",
+  copyUnavailable:
+    "The clipboard is not available here. Select the text above and copy it yourself.",
 
   // About
   version: "Version",

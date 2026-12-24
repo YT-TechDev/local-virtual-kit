@@ -1,11 +1,11 @@
-import { isCameraRoute, NATIVE_FRAME_STALE_MS } from "../runtime/nativeRuntime";
+import { isSampleFresh } from "../runtime/frameFreshness";
+import { isCameraRoute } from "../runtime/nativeRuntime";
 import type {
   NativeFrameSample,
   NativeSessionStatus,
 } from "../runtime/nativeSession";
 import type { AxisValues } from "../settings/types";
 import { centerFrom } from "./faceCalibration";
-import { sampleAgeMs } from "./nativePose";
 
 /**
  * Taking the current face position as the neutral one. It happens once, for
@@ -21,7 +21,7 @@ export type NeutralCaptureBlock =
   | "unknown"
   /** No running camera session: none at all, the dummy route, or an ended one. */
   | "noCameraSession"
-  /** The camera session has no fresh frame. */
+  /** The camera session has no fresh frame (any more). */
   | "noFrame"
   /** Its latest frame tracks no face. */
   | "noFace";
@@ -67,7 +67,7 @@ export function takeNeutral(
   if (
     !sample ||
     sample.sessionId !== status.sessionId ||
-    sampleAgeMs(sample, nowMs) > NATIVE_FRAME_STALE_MS
+    !isSampleFresh(sample, nowMs)
   ) {
     return { ok: false, block: "noFrame" };
   }

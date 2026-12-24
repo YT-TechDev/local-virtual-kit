@@ -1,0 +1,251 @@
+import {
+  NATIVE_CONTAINMENTS,
+  NATIVE_ERROR_CODES,
+  NATIVE_PHASES,
+  NATIVE_ROUTES,
+  OBS_OUTPUT_PHASES,
+  isCameraRoute,
+  type NativeRuntimeIpcErrorCode,
+} from "../runtime/nativeRuntime";
+import {
+  hasNativeReport,
+  nativeReportBasis,
+  type NativeCounters,
+  type NativeSessionStatus,
+  type NativeTracking,
+  type NativeUpperBodyState,
+} from "../runtime/nativeSession";
+import { obsOutputState } from "../runtime/obsOutput";
+import {
+  BACKEND_ERROR_CODES,
+  LOAD_ISSUE_CODES,
+  type LoadIssueCode,
+  type SettingsAdapterKind,
+  type SettingsErrorCode,
+} from "../settings/adapter";
+import type { PersistenceState } from "../settings/persistence";
+import type { CameraSettings } from "../settings/types";
+import { parseCameraSettings } from "../settings/validate";
+import { frameReception } from "./status";
+
+/**
+ * The diagnostic text: what the user sees in the preview is what is copied.
+ *
+ * It is an allowlist. Each line is written here, and a value gets into it
+ * only as a word of a fixed list, a checked number, or the version of the
+ * app. Nothing is serialized, so an error message, a path, a file name or
+ * tracking data cannot get in, whatever the state holds. The text is English
+ * in every language of the app, stays in memory, and is sent nowhere.
+ *
+ * What the backend reported is marked unless it is the current state, and
+ * what is not known is called unknown.
+ */
+export interface DiagnosticsInput {
+  readonly version: string;
+  readonly adapterKind: SettingsAdapterKind;
+  readonly status: NativeSessionStatus;
+  readonly counters: NativeCounters;
+  readonly persistence: PersistenceState;
+  /** The code alone: the issue also names files. */
+  readonly loadIssue: LoadIssueCode | null;
+}
+
+const TRACKING_WORDS: readonly NativeTracking[] = [
+  "tracking",
+  "lost",
+  "not_started",
+];
+const UPPER_BODY_WORDS: readonly NativeUpperBodyState[] = [
+  "observed",
+  "partial",
+  "no_detection",
+  "unobserved",
+  "unavailable",
+  "failed",
+];
+const IPC_ERROR_WORDS: readonly NativeRuntimeIpcErrorCode[] = [
+  "ipcFailed",
+  "invalidResponse",
+];
+const SETTINGS_ERROR_WORDS: readonly SettingsErrorCode[] = [
+  ...BACKEND_ERROR_CODES,
+  "ipcFailed",
+  "invalidResponse",
+];
+const PERSISTENCE_WORDS: readonly PersistenceState["kind"][] = [
+  "saved",
+  "defaults",
+  "saving",
+  "error",
+  "disabled",
+];
+const VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
+
+/** Stands for a value that is none of the expected ones, and hides it. */
+const UNRECOGNIZED = "unrecognized";
+
+const word = (allowed: readonly string[], value: string | null) =>
+  value === null ? "none" : allowed.includes(value) ? value : UNRECOGNIZED;
+
+const count = (value: number) =>
+  Number.isSafeInteger(value) && value >= 0 ? String(value) : UNRECOGNIZED;
+
+const yesNo = (value: boolean) => (value ? "yes" : "no");
+
+/** Known for good once the backend has answered. */
+const constant = (value: boolean | null, yes: string, no: string) =>
+  value === null ? "unknown" : value ? yes : no;
+
+function capture(value: CameraSettings | null): string {
+  if (value === null) return "none";
+  const camera = parseCameraSettings(value);
+  return camera
+    ? `camera ${camera.index}, ${camera.width}x${camera.height}, ${camera.fps} fps`
+    : UNRECOGNIZED;
+}
+
+function operation({ busy, operationPending }: NativeSessionStatus): string {
+  if (busy === "start") return "startRequested";
+  if (busy === "stop") return "stopRequested";
+  return operationPending ? "pendingInBackend" : "none";
+}
+
+type Line = readonly [name: string, value: string];
+
+function runtimeLines({ status, counters }: DiagnosticsInput): Line[] {
+  const basis = nativeReportBasis(status);
+  const known = hasNativeReport(status);
+  /** A value as the backend reported it, and whether it still holds. */
+  const reported = (value: string) => {
+    if (!known) return "unknown";
+    if (basis === "current") return value;
+    return basis === "lastReported"
+      ? `${value} [last reported]`
+      : `unknown [last reported: ${value}]`;
+  };
+  const hasSession = status.sessionId !== null;
+  const cameraRoute = isCameraRoute(status.route);
+
+  const obsState = obsOutputState(status);
+  const lastObs = word(OBS_OUTPUT_PHASES, status.obsPhase);
+  // Only an open output has clients and sends frames.
+  const obsCount = (value: number) =>
+    reported(status.obsPhase === "listening" ? count(value) : "none");
+
+  return [
+    [
+      "native.cameraSources",
+      constant(status.cameraSupported, "offered", "notOffered"),
+    ],
+    [
+      "native.upperBodyOptIn",
+      constant(status.upperBodyEnabled, "enabled", "disabled"),
+    ],
+    ["runtime.report", known ? basis : "unknown"],
+    ["runtime.phase", reported(word(NATIVE_PHASES, status.phase))],
+    ["runtime.route", reported(word(NATIVE_ROUTES, status.route))],
+    ["runtime.requestedRoute", word(NATIVE_ROUTES, status.requestedRoute)],
+    ["runtime.operation", operation(status)],
+    ["runtime.uncertain", yesNo(status.uncertain)],
+    [
+      "runtime.containment",
+      reported(word(NATIVE_CONTAINMENTS, status.containment)),
+    ],
+    ["runtime.error", reported(word(NATIVE_ERROR_CODES, status.error))],
+    [
+      "runtime.exitCode",
+      reported(
+        status.exitCode === null
+          ? "none"
+          : Number.isSafeInteger(status.exitCode)
+            ? String(status.exitCode)
+            : UNRECOGNIZED,
+      ),
+    ],
+    ["runtime.ipcError", word(IPC_ERROR_WORDS, status.ipcError)],
+    ["runtime.cleanupUnconfirmed", reported(yesNo(status.cleanupPending))],
+    ["runtime.appClosing", reported(yesNo(status.shuttingDown))],
+    ["frames.reception", frameReception(status)],
+    [
+      "frames.accepted",
+      reported(hasSession ? count(counters.framesAccepted) : "none"),
+    ],
+    [
+      "frames.rejected",
+      reported(hasSession ? count(counters.framesRejected) : "none"),
+    ],
+    [
+      "face.tracking",
+      !status.receiving
+        ? "noCurrentFrame"
+        : cameraRoute
+          ? word(TRACKING_WORDS, status.tracking)
+          : "syntheticFrames",
+    ],
+    [
+      "upperBody.state",
+      status.upperBody !== null
+        ? word(UPPER_BODY_WORDS, status.upperBody)
+        : basis === "unknown"
+          ? "unknown"
+          : status.route === "cameraUpperBody"
+            ? "noCurrentData"
+            : "notApplicable",
+    ],
+    // As requested from the camera; nothing measures what it delivers.
+    ["camera.requestedCapture", reported(capture(status.requestedCapture))],
+    [
+      "obs.state",
+      obsState !== "confirming"
+        ? word(OBS_OUTPUT_PHASES, obsState)
+        : known
+          ? `unknown [last reported: ${lastObs}]`
+          : "unknown",
+    ],
+    ["obs.clients", obsCount(status.obsClients)],
+    ["obs.framesPublished", obsCount(counters.obsFramesPublished)],
+  ];
+}
+
+function settingsLines({
+  adapterKind,
+  persistence,
+  loadIssue,
+}: DiagnosticsInput): Line[] {
+  const kind = word(PERSISTENCE_WORDS, persistence.kind);
+  const failed =
+    persistence.kind === "error" || persistence.kind === "disabled";
+  return [
+    // The browser preview keeps settings in memory: nothing is ever stored.
+    [
+      "settings.status",
+      adapterKind === "browserMock" && !failed ? "memoryOnly" : kind,
+    ],
+    [
+      "settings.error",
+      word(SETTINGS_ERROR_WORDS, failed ? persistence.code : null),
+    ],
+    ["settings.loadIssue", word(LOAD_ISSUE_CODES, loadIssue)],
+  ];
+}
+
+/** One line per value, without a line break at the end. */
+export function diagnosticsText(input: DiagnosticsInput): string {
+  const { version, adapterKind, status } = input;
+  const lines: Line[] = [
+    ["app.version", VERSION.test(version) ? version : UNRECOGNIZED],
+    [
+      "app.environment",
+      adapterKind === "tauri" ? "desktopApp" : "browserPreview",
+    ],
+    // Whether it can be started from here. Its files are checked at a start.
+    ["native.available", yesNo(status.available)],
+    // Outside the desktop app there is no backend that could report.
+    ...(status.available ? runtimeLines(input) : []),
+    ...settingsLines(input),
+  ];
+  return [
+    "LVK Studio diagnostics",
+    ...lines.map(([name, value]) => `${name}: ${value}`),
+  ].join("\n");
+}

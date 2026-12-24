@@ -11,12 +11,7 @@ import {
 import { Button } from "../components/ui/button";
 import { sourceSignals } from "../runtime/runtimeSource";
 import { formatResolution } from "../settings/types";
-import {
-  nativeLiveKey,
-  nativeStatusKey,
-  sourceInputKey,
-  sourceLabelKey,
-} from "./status";
+import { previewBadgeKey, sourceInputKey, sourceLabelKey } from "./status";
 import { useStudio } from "./studioContext";
 
 export function PreviewPanel({ output }: { output: boolean }) {
@@ -53,13 +48,11 @@ export function PreviewPanel({ output }: { output: boolean }) {
     settings.tracking.mode,
   );
   const live = nativeSelected ? signals.head || signals.arms : running;
-  const badge = !nativeSelected
-    ? running
+  const badge = nativeSelected
+    ? previewBadgeKey(source, sourceStatus, signals)
+    : running
       ? "live"
-      : "idle"
-    : !sourceStatus.receiving
-      ? nativeStatusKey(sourceStatus)
-      : nativeLiveKey(source, sourceStatus, signals);
+      : "idle";
   const { resolution, background } = settings.output;
   const viewportClass = output
     ? background === "transparent"

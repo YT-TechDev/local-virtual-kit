@@ -1,8 +1,9 @@
-import { Camera, Info } from "lucide-react";
+import { Camera, Info, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   CAMERA_FIELDS,
   cameraText,
+  oversizedCapture,
   parseCameraText,
 } from "../settings/cameraInput";
 import { CAMERA_BOUNDS, type CameraField } from "../settings/types";
@@ -27,6 +28,7 @@ export function CameraPanel() {
   const { settings, cameraDraft, editCamera, leaveCameraField, nativeStatus } =
     useStudio();
   const lockKey = cameraLockKey(nativeStatus);
+  const oversized = oversizedCapture(settings.camera, cameraDraft);
   return (
     <Panel title={t("camera")} icon={Camera}>
       <p className="notice">
@@ -62,6 +64,14 @@ export function CameraPanel() {
           </Field>
         );
       })}
+      <div role="status">
+        {oversized && (
+          <p className="notice warning">
+            <TriangleAlert size={16} />
+            {t("cameraSizeAdvisory", oversized)}
+          </p>
+        )}
+      </div>
       {lockKey && (
         <p className="muted small" role="status">
           {t(lockKey)}
