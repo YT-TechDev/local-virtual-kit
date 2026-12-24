@@ -4,12 +4,12 @@
 
 **Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. A Native Core session can also send its motion to the Web Preview in OBS, see [OBS output](#obs-output). Electron remains the working desktop app; there is no installer here.
 
-| Source                                          | What runs after Start                                                                                     | Where                                                                                                      |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Simulation (default)                            | synthetic motion in the webview; no process, no camera                                                    | everywhere                                                                                                 |
-| Native Core (Dummy)                             | the local Native Core build with its synthetic dummy camera                                               | desktop app (Windows, Linux dev)                                                                           |
-| Native Core (Camera, experimental)              | Native Core with the default webcam (OpenCV) and its MediaPipe Face Landmarker helper; face tracking only | desktop app on Windows                                                                                     |
-| Native Core (Camera + Upper Body, experimental) | the same with the MediaPipe Pose Landmarker helper as well; face, shoulders, and arms                     | desktop app on Windows 11, only after a [development opt-in](#native-core-camera--upper-body-experimental) |
+| Source                                          | What runs after Start                                                                                                          | Where                                                                                                      |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Simulation (default)                            | synthetic motion in the webview; no process, no camera                                                                         | everywhere                                                                                                 |
+| Native Core (Dummy)                             | the local Native Core build with its synthetic dummy camera                                                                    | desktop app (Windows, Linux dev)                                                                           |
+| Native Core (Camera, experimental)              | Native Core with the [selected webcam](#camera-settings) (OpenCV) and its MediaPipe Face Landmarker helper; face tracking only | desktop app on Windows                                                                                     |
+| Native Core (Camera + Upper Body, experimental) | the same with the MediaPipe Pose Landmarker helper as well; face, shoulders, and arms                                          | desktop app on Windows 11, only after a [development opt-in](#native-core-camera--upper-body-experimental) |
 
 Nothing starts by itself. Selecting a source, or turning on the OBS output, starts no process and opens no camera and no port; that takes a separate Start. The source, the OBS choice, and the session are never saved, so every launch begins with Simulation stopped and the OBS output off. Only one source runs at a time.
 
@@ -22,7 +22,7 @@ apps/desktop-tauri/
   src-tauri/               Rust backend (window lifecycle, settings, Native Core supervision)
   src-tauri/src/native_runtime/  Routes, launch configuration, process containment, frame validation
   src-tauri/src/motion_bridge/   Localhost MotionFrame WebSocket bridge, the transport of the OBS output
-  fixtures/settings/       Shared settings fixture checked by Rust and TypeScript tests
+  fixtures/settings/       Shared settings defaults and vectors checked by Rust and TypeScript tests
   fixtures/motion-frames/  Shared MotionFrame v1 and v2 vectors checked by Rust and TypeScript tests
 ```
 
@@ -30,7 +30,7 @@ apps/desktop-tauri/
 
 | Layer       | Owns                                                                                                                                                                                                                                                                              | Does not own                                                                     |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received frames to the avatar                                                                                                                                           | filesystem, processes, camera, tracking, network                                 |
+| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received frames to the avatar, face-following calibration                                                                                                               | filesystem, processes, camera, tracking, network                                 |
 | Rust        | window creation, navigation, and close policy; typed, versioned, validated settings persistence through `settings_load`, `settings_save`, `settings_reset`; Native Core launch configuration, containment, and session state through `native_runtime_start`, `_stop`, `_snapshot` | tracking, camera access, MotionFrame schema, any other command or plugin surface |
 | Native Core | camera access, tracking, the MediaPipe helper process, MotionFrame output (unchanged by this app)                                                                                                                                                                                 | UI, sessions                                                                     |
 
@@ -110,7 +110,25 @@ Windows only. Nothing is downloaded or installed by the app; all of this must ex
 
 Rust checks both files and the repository's helper script before it starts anything: absolute path on a local drive (no network share, also not behind a link or a mapped drive), existing file, an `.exe` as Python, no quotes or control characters, and only characters of the system's ANSI code page, because Native Core receives its arguments in it. A failed check refuses the start with a message that names the variable but never its value. Last, it checks the MediaPipe package. Passing all of this is no proof of function: whether Python, MediaPipe, the model, and the camera work shows when frames arrive.
 
-Everything else is fixed: camera index 0, 640x480, nominal 60 FPS. The webview can name only the route (`dummy`, `camera`, or `cameraUpperBody`), never a path, argument, or environment value.
+The webview can name only the route (`dummy`, `camera`, or `cameraUpperBody`), the four numbers of the [camera settings](#camera-settings), and whether to open the OBS output; never a path, argument, or environment value. Everything else is fixed.
+
+### Camera settings
+
+Settings > Camera holds what the next camera session requests from the camera, for both camera sources:
+
+| Setting               | Accepted values      | Default |
+| --------------------- | -------------------- | ------- |
+| Camera number (index) | whole number, 0-16   | 0       |
+| Requested width       | whole number, 1-7680 | 640     |
+| Requested height      | whole number, 1-4320 | 480     |
+| Requested capture FPS | number, 1-240        | 60      |
+
+- These are requests. The camera or its driver may deliver another size or frame rate, and the app does not measure it. The preview FPS is a separate setting.
+- LVK Studio does not search for cameras or test them, and editing a value opens nothing.
+- An invalid value is shown as such and is not saved or corrected. Until it is fixed, the camera sources cannot be started.
+- Each Start sends the values shown at that moment. Rust checks them again before it opens a port, prepares a tracker, or launches anything, and refuses the start if one is invalid (`cameraConfigInvalid`). Nothing else is tried instead.
+- A session keeps the values it was started with, and the session panel shows those. While a session exists or may exist, the settings can be neither edited nor reset.
+- The MediaPipe helper takes frames of up to 32 MiB (width x height x 3 bytes). No face can be tracked in larger ones, such as 7680x4320, although the setting allows them.
 
 ### Native Core (Camera + Upper Body, experimental)
 
@@ -199,6 +217,21 @@ What to expect:
 
 In Rust, the native runtime (`native_runtime/supervisor.rs`) owns the only bridge (`motion_bridge/`), opens it for a session before it launches Native Core, and passes it each frame that the session has just accepted. The contract, the limits, and the exact order are in [`docs/MOTION_PROTOCOL.md`](../../docs/MOTION_PROTOCOL.md) §10.16 and [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 
+## Face-following calibration
+
+Settings > Calibration sets how the avatar in LVK Studio moves with the position of the face, with the bounds and the calculation of the Web Preview. Per axis: subtract the center, clamp to -1..1, take off the deadzone, multiply by the sensitivity.
+
+| Value            | Range   | Default (x / y / z) |
+| ---------------- | ------- | ------------------- |
+| Neutral position | -1..1   | 0 / 0 / 0           |
+| Sensitivity      | 0..8    | 3.2 / 2.4 / 0.9     |
+| Deadzone         | 0..0.45 | 0 / 0 / 0           |
+
+- "Use current position" takes the neutral position once, from the latest frame of a running camera session, and only if that frame is fresh and has a tracked face. It is not available for the simulation, the dummy source, or a session whose state is not known.
+- Only the resulting numbers are saved, never frames or other tracking data.
+- It applies only where the app draws its own avatar. The tracking, the MotionFrames, the OBS output, head rotation, expression, and the upper body do not change, and without a tracked face the avatar is neutral as before.
+- The Web Preview, also in OBS, has its own calibration and does not receive this one.
+
 ## Settings
 
 Settings are stored as `settings.json` in the platform config directory under the app identifier `io.github.yt-techdev.lvk-studio`:
@@ -209,7 +242,8 @@ Settings are stored as `settings.json` in the platform config directory under th
 | Linux    | `$XDG_CONFIG_HOME/io.github.yt-techdev.lvk-studio/settings.json` (`~/.config`) |
 | macOS    | `~/Library/Application Support/io.github.yt-techdev.lvk-studio/settings.json`  |
 
-- The document is `{ "schemaVersion": 1, "settings": { ... } }`; the defaults are in `fixtures/settings/default-settings.v1.json`.
+- The document is `{ "schemaVersion": 2, "settings": { ... } }`; the defaults are in `fixtures/settings/default-settings.v2.json`.
+- A valid version 1 file is read with all its values, and the camera and calibration settings, which it does not have, get their defaults. The file itself stays as it is until the next change is saved as version 2. App versions before this one do not read version 2 files.
 - Rust validates every load and save (unknown fields, out-of-range values, and unsupported versions are rejected).
 - Writes are atomic: a temporary file in the same directory is flushed and then renamed over `settings.json`.
 - A malformed, invalid, or unsupported file is kept as `settings.rejected-<timestamp>.json` and defaults are used.
@@ -229,7 +263,7 @@ Settings are stored as `settings.json` in the platform config directory under th
 
 ## Known limitations
 
-- Camera selection and calibration are not implemented.
+- Cameras are selected by number. The app does not list them or show their names.
 - The OBS output has not been validated with OBS, on a Windows desktop, or with a real camera. CI runs it with the real Native Core dummy source and the Web Preview's connection module in Node.js, on Linux and Windows Server.
 - The OBS workflow needs a repository checkout, because the Web Preview runs from its development server.
 - Only the built-in dummy avatar is available.

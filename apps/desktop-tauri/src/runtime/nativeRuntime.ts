@@ -10,13 +10,15 @@ import {
   type UpperBodyRegion,
 } from "@lvk/motion-protocol";
 import type { InvokeFn } from "../settings/tauriAdapter";
+import type { CameraSettings } from "../settings/types";
+import { parseCameraSettings } from "../settings/validate";
 
 /**
  * Typed client for the Native Core runtime IPC commands. The only arguments
- * are the closed route of a start and whether it opens the OBS output: the
- * executable, its arguments, its environment, local files, and the address of
- * the output are decided in the Rust backend and cannot be chosen by the
- * webview.
+ * are the closed route of a start, the four numbers a camera route requests
+ * from the camera, and whether the start opens the OBS output: the executable,
+ * its arguments, its environment, local files, and the address of the output
+ * are decided in the Rust backend and cannot be chosen by the webview.
  */
 export const NATIVE_RUNTIME_COMMANDS = {
   start: "native_runtime_start",
@@ -31,6 +33,14 @@ export const NATIVE_RUNTIME_COMMANDS = {
  */
 export const NATIVE_ROUTES = ["dummy", "camera", "cameraUpperBody"] as const;
 export type NativeRoute = (typeof NATIVE_ROUTES)[number];
+/** The routes that open a camera. */
+export type NativeCameraRoute = Exclude<NativeRoute, "dummy">;
+
+export function isCameraRoute(
+  route: NativeRoute | null,
+): route is NativeCameraRoute {
+  return route === "camera" || route === "cameraUpperBody";
+}
 
 /** The MotionFrame version of a route, fixed for each of its sessions. */
 const ROUTE_FRAME_VERSIONS = {
@@ -65,6 +75,7 @@ export const NATIVE_ERROR_CODES = [
   "helperUnavailable",
   "mediapipeUnverified",
   "upperBodyNotEnabled",
+  "cameraConfigInvalid",
   "poseModelNotConfigured",
   "poseModelInvalid",
   "poseHelperUnavailable",
@@ -144,6 +155,11 @@ export interface NativeRuntimeSnapshot {
    * session is live, or its end is unconfirmed, it is that session's route.
    */
   readonly route: NativeRoute | null;
+  /**
+   * What the session of a camera route was started to request from the camera,
+   * whatever the preferences are by now. Not what the camera delivers.
+   */
+  readonly requestedCapture: CameraSettings | null;
   /** Whether this build can start a camera route; not whether it works. */
   readonly cameraSupported: boolean;
   /**
@@ -308,6 +324,7 @@ export function parseNativeRuntimeSnapshot(
   const {
     phase,
     route,
+    requestedCapture,
     cameraSupported,
     upperBodyEnabled,
     sessionId,
@@ -352,6 +369,19 @@ export function parseNativeRuntimeSnapshot(
   ) {
     return null;
   }
+  let parsedCapture: CameraSettings | null = null;
+  if (requestedCapture !== null) {
+    parsedCapture = parseCameraSettings(requestedCapture);
+    // Only a session of a camera route has one.
+    if (!parsedCapture || !isCameraRoute(route) || sessionId === null) {
+      return null;
+    }
+  } else if (
+    isCameraRoute(route) &&
+    (phase === "starting" || phase === "running")
+  ) {
+    return null;
+  }
   const parsedOutput = parseObsOutput(obsOutput, {
     phase,
     sessionId,
@@ -384,6 +414,7 @@ export function parseNativeRuntimeSnapshot(
   return {
     phase,
     route,
+    requestedCapture: parsedCapture,
     cameraSupported,
     upperBodyEnabled,
     sessionId,
@@ -405,10 +436,24 @@ export function parseNativeRuntimeSnapshot(
 
 /** Everything the webview may say about a start. */
 export type NativeStartRequest = {
-  readonly route: NativeRoute;
   /** Opens the OBS output for this session; fixed until it ends. */
   readonly obsOutput: boolean;
-};
+} & (
+  | { readonly route: "dummy" }
+  | {
+      readonly route: NativeCameraRoute;
+      /** Requested from the camera; fixed until the session ends. */
+      readonly camera: CameraSettings;
+    }
+);
+
+/** The request as sent, without anything else a caller may have added. */
+function startArguments(request: NativeStartRequest): Record<string, unknown> {
+  const { route, obsOutput } = request;
+  if (route === "dummy") return { route, obsOutput };
+  const { index, width, height, fps } = request.camera;
+  return { route, obsOutput, camera: { index, width, height, fps } };
+}
 
 export interface NativeRuntimeClient {
   start(request: NativeStartRequest): Promise<NativeRuntimeSnapshot>;
@@ -421,7 +466,7 @@ export function createNativeRuntimeClient(
 ): NativeRuntimeClient {
   const call = async (
     command: string,
-    args?: NativeStartRequest,
+    args?: Record<string, unknown>,
   ): Promise<NativeRuntimeSnapshot> => {
     let response: unknown;
     try {
@@ -435,8 +480,8 @@ export function createNativeRuntimeClient(
     return snapshot;
   };
   return {
-    start: ({ route, obsOutput }) =>
-      call(NATIVE_RUNTIME_COMMANDS.start, { route, obsOutput }),
+    start: (request) =>
+      call(NATIVE_RUNTIME_COMMANDS.start, startArguments(request)),
     stop: () => call(NATIVE_RUNTIME_COMMANDS.stop),
     snapshot: () => call(NATIVE_RUNTIME_COMMANDS.snapshot),
   };

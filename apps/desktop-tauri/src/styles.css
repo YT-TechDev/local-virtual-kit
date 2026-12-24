@@ -511,6 +511,11 @@ small {
   font-size: 12px;
   line-height: 1.6;
 }
+/* Next to the disabled Start button, also when the page is scrolled. */
+.start-blocked {
+  align-items: center;
+  margin: 12px 24px 0;
+}
 .notice svg {
   flex: none;
   margin-top: 1px;
@@ -770,6 +775,34 @@ input[type="range"] {
   transform: translateY(-50%);
   pointer-events: none;
   color: var(--muted);
+}
+.text-input {
+  flex: none;
+  width: 170px;
+  max-width: 50%;
+}
+.text-input input {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 7px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.text-input input[aria-invalid="true"] {
+  border-color: var(--warning);
+}
+.text-input input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.field-error {
+  margin-top: 5px;
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .toggle {
   width: 34px;

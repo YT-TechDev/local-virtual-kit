@@ -161,7 +161,9 @@ export function Character({
     state.camera.lookAt(0, 1.65, 0);
 
     if (driver.kind === "native") {
-      const pose = nativePoseAt(driver.readFrame(), now) ?? NEUTRAL_FACE_POSE;
+      const pose =
+        nativePoseAt(driver.readFrame(), now, settings.calibration) ??
+        NEUTRAL_FACE_POSE;
       const [x, y, z] = pose.rootPosition;
       root.current.position.set(
         damp(root.current.position.x, x),

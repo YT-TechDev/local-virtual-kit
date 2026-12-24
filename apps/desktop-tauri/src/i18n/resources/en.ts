@@ -98,7 +98,7 @@ export const en = {
   sourceNativeDummyDesc:
     "The local Native Core with its built-in dummy camera. Not real camera tracking.",
   sourceNativeCameraDesc:
-    "Tracks your face with the default webcam and your local MediaPipe setup. The camera opens only after you press Start.",
+    "Tracks your face with a webcam and your local MediaPipe setup. The camera opens only after you press Start.",
   sourceNativeCameraUpperBodyDesc:
     "Also tracks your shoulders and arms. Needs a Pose model and a supported Windows 11 version. The camera opens only after you press Start.",
   sourceLocked: "Stop the active session to change the runtime source.",
@@ -129,7 +129,10 @@ export const en = {
   nativeUnknownNotice:
     "Checking whether a Native Core session is running. It may be using the camera until this is known; Stop ends it.",
   nativeInput: "Native Core dummy camera",
-  nativeCameraInput: "Default webcam",
+  nativeCameraInput: "Local webcam",
+  requestedCapture: "Requested capture",
+  requestedCaptureValue:
+    "Camera {{index}} · {{width}}×{{height}} · {{fps}} FPS",
   nativeFrames: "MotionFrames",
   nativeReceiving: "Receiving",
   nativeWaiting: "Waiting for the first frame",
@@ -188,6 +191,8 @@ export const en = {
     "The configured Python is not a Python 3.11 virtual environment with the MediaPipe version that LVK has verified (0.10.33), or PYTHONPATH or PYTHONHOME is set. Set it up as described in the LVK Studio README. Nothing was started.",
   nativeErrorUpperBodyNotEnabled:
     "Upper-body tracking is not enabled. Set LVK_DEV_UPPER_BODY_TRACKING=1 and restart LVK Studio. Nothing was started.",
+  nativeErrorCameraConfigInvalid:
+    "The camera settings for this start are not valid. Check them under Settings > Camera. Nothing was started.",
   nativeErrorPoseModelNotConfigured:
     "No pose model is configured. Set LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH to your local Pose Landmarker model file and restart LVK Studio. Nothing was started.",
   nativeErrorPoseModelInvalid:
@@ -304,11 +309,55 @@ export const en = {
   fpsOption: "{{value}} FPS",
   fpsDesc: "Rendering only, not tracking throughput.",
 
-  // Not implemented categories
-  notImplementedDesc:
-    "Choosing a camera and calibration are not implemented. The Native Core camera sources use the default webcam with fixed settings.",
-  device: "Physical device",
-  deviceDefault: "Default webcam, only during a camera session",
+  // Camera settings
+  cameraDesc:
+    "When you start a Native Core camera source, it asks the camera for these values. They are requests, not measurements: the camera may deliver another size or frame rate. LVK Studio does not search for cameras, and nothing on this page opens one.",
+  cameraIndex: "Camera number",
+  cameraIndexDesc:
+    "0 is usually the default webcam. If you have several, try 1, 2 and so on.",
+  cameraWidth: "Requested width",
+  cameraHeight: "Requested height",
+  cameraPixels: "In pixels.",
+  cameraFps: "Requested capture FPS",
+  cameraFpsDesc:
+    "For the camera only. The preview FPS is a separate setting under Performance.",
+  cameraInvalidInteger: "Enter a whole number from {{min}} to {{max}}.",
+  cameraInvalidNumber: "Enter a number from {{min}} to {{max}}.",
+  cameraLocked:
+    "Stop the session to change these settings. A session keeps the values it was started with.",
+  cameraLockedChecking:
+    "These settings cannot be changed while LVK Studio is starting, stopping or checking a Native Core session.",
+  cameraInputBlocksStart:
+    "A camera setting is not valid, so camera tracking cannot start.",
+  cameraOpenSettings: "Open camera settings",
+
+  // Calibration
+  calibrationDesc:
+    "Sets how the avatar in LVK Studio moves when your head changes position. It does not change head rotation, expressions, the upper body or the tracking itself.",
+  calibrationScope:
+    "The Web Preview, also when it is shown in OBS, has its own calibration. These settings are not sent to it.",
+  neutralPosition: "Neutral position",
+  neutralDesc:
+    "Where your head is when the avatar stands in the middle. Sit as you normally do, then use the button. Only the resulting position is saved.",
+  neutralCapture: "Use current position",
+  neutralCaptured: "Your current position is now the neutral position.",
+  neutralUnknown: "Checking the Native Core session…",
+  neutralNoCameraSession:
+    "To use your current position, start a Native Core camera source first. The simulation and the dummy camera do not track you.",
+  neutralNoFrame: "The camera session has no current motion data.",
+  neutralNoFace: "No face is tracked at the moment.",
+  calibrationSensitivity: "Position sensitivity",
+  calibrationDeadzone: "Deadzone",
+  calibrationDeadzoneDesc:
+    "Movements away from the neutral position up to this size are ignored.",
+  axisX: "Left and right",
+  axisY: "Up and down",
+  axisZ: "Forward and back",
+  calibrationReset: "Reset calibration",
+  calibrationResetDesc:
+    "Restores the neutral position, sensitivity and deadzone.",
+
+  // Status bar
   notConnected: "Not connected",
 
   // Diagnostics

@@ -1,6 +1,8 @@
 import type { UpperBodyRegion } from "@lvk/motion-protocol";
+import type { CameraSettings } from "../settings/types";
 import {
   NativeRuntimeIpcError,
+  isCameraRoute,
   type NativeContainment,
   type NativeErrorCode,
   type NativeMotionFrame,
@@ -9,6 +11,7 @@ import {
   type NativeRuntimeClient,
   type NativeRuntimeIpcErrorCode,
   type NativeRuntimeSnapshot,
+  type NativeStartRequest,
   type ObsOutputPhase,
 } from "./nativeRuntime";
 import {
@@ -54,6 +57,8 @@ import {
  *   how long the latest one may be shown without a new snapshot. While
  *   attached, one timer moves the status on at that deadline, since a poll
  *   may stay unanswered.
+ * - The requested capture of a camera session is what the backend reports for
+ *   it, never the current preferences or what was requested here.
  * - The OBS output is part of the same snapshots and passes the same fences.
  *   Its status is what the backend reported, never what was requested here;
  *   `obsOutput.ts` says when it may be shown.
@@ -79,6 +84,11 @@ export interface NativeSessionStatus {
    * in flight, or its result was lost and nothing has settled it since.
    */
   readonly requestedRoute: NativeRoute | null;
+  /**
+   * What the camera session of `route` requested when it started, as reported
+   * by the backend. The object stays the same until its values change.
+   */
+  readonly requestedCapture: CameraSettings | null;
   /** Null until the backend has answered once. */
   readonly cameraSupported: boolean | null;
   /** The upper-body route was opted in to; null as above. */
@@ -132,7 +142,11 @@ export interface NativeCounters {
 export interface NativeFrameSample {
   readonly frame: NativeMotionFrame;
   readonly sessionId: number;
-  /** Frame age reported by the backend when the snapshot was taken. */
+  /**
+   * The most that the frame can have aged until `receivedAtMs`: its age when
+   * the backend took the snapshot, and the whole duration of the request,
+   * because it is not known when during the request that was.
+   */
   readonly ageMs: number;
   /** Local monotonic time (ms) at which that snapshot was received. */
   readonly receivedAtMs: number;
@@ -229,6 +243,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     phase: "idle",
     route: null,
     requestedRoute: null,
+    requestedCapture: null,
     cameraSupported: null,
     upperBodyEnabled: null,
     sessionId: null,
@@ -255,6 +270,24 @@ function shallowEqual<T extends object>(a: T, b: T): boolean {
   return (Object.keys(a) as (keyof T)[]).every((key) => a[key] === b[key]);
 }
 
+/** `next`, or `current` if it says the same. */
+function settledCapture(
+  current: CameraSettings | null,
+  next: CameraSettings | null,
+): CameraSettings | null {
+  return current && next && shallowEqual(current, next) ? current : next;
+}
+
+/** The request for a start; null without the capture that a camera needs. */
+function startRequest(
+  route: NativeRoute,
+  obsOutput: boolean,
+  camera: CameraSettings | undefined,
+): NativeStartRequest | null {
+  if (!isCameraRoute(route)) return { route, obsOutput };
+  return camera ? { route, obsOutput, camera } : null;
+}
+
 export interface NativeSessionOptions {
   readonly now?: () => number;
   readonly setTimer?: (callback: () => void, ms: number) => unknown;
@@ -272,8 +305,16 @@ export interface NativeSession {
   latestUpperBody(): NativeUpperBodySample | null;
   /** Enables polling while mounted; returns the matching detach. */
   attach(): () => void;
-  /** `obsOutput` (default: off) is for this session only, until it ends. */
-  start(route: NativeRoute, obsOutput?: boolean): Promise<void>;
+  /**
+   * `obsOutput` (default: off) and `camera` are for this session only, until
+   * it ends. A camera route needs `camera`; the dummy route does not send it.
+   */
+  start(route: "dummy", obsOutput?: boolean): Promise<void>;
+  start(
+    route: NativeRoute,
+    obsOutput: boolean,
+    camera: CameraSettings,
+  ): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -374,7 +415,8 @@ export function createNativeSession(
         ? {
             frame: snapshot.frame,
             sessionId: id,
-            ageMs: snapshot.frameAgeMs,
+            ageMs:
+              snapshot.frameAgeMs + Math.max(0, receivedAtMs - requestedAtMs),
             receivedAtMs,
           }
         : null;
@@ -387,6 +429,10 @@ export function createNativeSession(
       phase: snapshot.phase,
       route: snapshot.route,
       requestedRoute: snapshot.operationPending ? status.requestedRoute : null,
+      requestedCapture: settledCapture(
+        status.requestedCapture,
+        snapshot.requestedCapture,
+      ),
       cameraSupported: snapshot.cameraSupported,
       upperBodyEnabled: snapshot.upperBodyEnabled,
       sessionId: id,
@@ -526,9 +572,15 @@ export function createNativeSession(
         cancelExpiry();
       };
     },
-    async start(route, obsOutput = false) {
+    async start(
+      route: NativeRoute,
+      obsOutput = false,
+      camera?: CameraSettings,
+    ) {
       if (!client || !canStartNative(status, route)) return;
-      await run("start", () => client.start({ route, obsOutput }), route);
+      const request = startRequest(route, obsOutput, camera);
+      if (!request) return;
+      await run("start", () => client.start(request), route);
     },
     async stop() {
       if (!client || !canStopNative(status)) return;

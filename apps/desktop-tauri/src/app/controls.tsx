@@ -1,5 +1,5 @@
 import { ChevronDown, type LucideIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
 export function Field({
   label,
@@ -54,6 +54,49 @@ export function Select<T extends string>({
         ))}
       </select>
       <ChevronDown size={14} />
+    </div>
+  );
+}
+
+/** A text field whose invalid text stays as typed, with the reason below. */
+export function TextInput({
+  label,
+  value,
+  onChange,
+  onBlur,
+  inputMode,
+  error,
+  disabled = false,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  onBlur?: () => void;
+  inputMode: "numeric" | "decimal";
+  error: string | null;
+  disabled?: boolean;
+}) {
+  const errorId = useId();
+  return (
+    <div className="text-input">
+      <input
+        type="text"
+        inputMode={inputMode}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={label}
+        aria-invalid={error !== null}
+        aria-describedby={error === null ? undefined : errorId}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        onBlur={onBlur}
+        disabled={disabled}
+      />
+      {error !== null && (
+        <p className="field-error" id={errorId} role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

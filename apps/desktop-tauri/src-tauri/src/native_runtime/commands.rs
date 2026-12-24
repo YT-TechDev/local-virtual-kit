@@ -2,15 +2,18 @@
 //!
 //! Each command is callable only through its explicit capability permission
 //! (see `build.rs` and `capabilities/main-window.json`). The only arguments
-//! are the closed [`NativeRoute`] of a start and whether it opens the OBS
-//! output: the executable, its arguments, working directory, environment and
-//! local files, and the address of the output, are decided in Rust, never
-//! supplied by the renderer. Start and stop wait (bounded) on a blocking
+//! are the closed [`NativeRoute`] of a start, the four numbers that a camera
+//! route requests from the camera, and whether it opens the OBS output: the
+//! executable, its arguments, working directory, environment and local files,
+//! and the address of the output, are decided in Rust, never supplied by the
+//! renderer. Start and stop wait (bounded) on a blocking
 //! thread; the snapshot never waits.
 
+use super::capture::CameraCapture;
 use super::route::NativeRoute;
 use super::supervisor::{NativeRuntime, NativeRuntimeSnapshot, PendingOperation, ShutdownOutcome};
 use serde::Serialize;
+use serde_json::Value;
 use tauri::State;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -41,14 +44,18 @@ async fn blocking<T: Send + 'static>(
         })
 }
 
+/// `camera` is untyped so that every invalid request is refused with the
+/// runtime's own code. The dummy route has none.
 #[tauri::command]
 pub async fn native_runtime_start(
     runtime: State<'_, NativeRuntime>,
     route: NativeRoute,
+    camera: Option<Value>,
     obs_output: bool,
 ) -> Result<NativeRuntimeSnapshot, NativeRuntimeCommandError> {
+    let capture = camera.and_then(CameraCapture::parse);
     blocking(&runtime, move |runtime, pending| {
-        runtime.start_registered(pending, route, obs_output)
+        runtime.start_registered(pending, route, capture, obs_output)
     })
     .await
 }

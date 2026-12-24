@@ -80,7 +80,8 @@ export function AvatarFallback(props: AvatarViewProps) {
       const upper = running && mode === "faceUpperBody";
       const pose =
         p.driver.kind === "native"
-          ? (nativePoseAt(p.driver.readFrame(), now) ?? NEUTRAL_FACE_POSE)
+          ? (nativePoseAt(p.driver.readFrame(), now, p.settings.calibration) ??
+            NEUTRAL_FACE_POSE)
           : null;
       // The canvas y axis points down, so roll and vertical values flip.
       const headTarget = pose

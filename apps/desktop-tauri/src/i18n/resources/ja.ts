@@ -98,7 +98,7 @@ export const ja: Record<TranslationKey, string> = {
   sourceNativeDummyDesc:
     "ローカルの Native Core を内蔵ダミーカメラで実行します。実際のカメラトラッキングではありません。",
   sourceNativeCameraDesc:
-    "既定の Web カメラとローカルの MediaPipe 環境で顔をトラッキングします。カメラは開始を押したときだけ開きます。",
+    "Web カメラとローカルの MediaPipe 環境で顔をトラッキングします。カメラは開始を押したときだけ開きます。",
   sourceNativeCameraUpperBodyDesc:
     "顔に加えて肩と腕もトラッキングします。Pose モデルと対応する Windows 11 が必要です。カメラは開始を押したときだけ開きます。",
   sourceLocked:
@@ -130,7 +130,10 @@ export const ja: Record<TranslationKey, string> = {
   nativeUnknownNotice:
     "Native Core セッションが実行中かどうかを確認しています。確認できるまではカメラを使用中の可能性があります。停止で終了できます。",
   nativeInput: "Native Core ダミーカメラ",
-  nativeCameraInput: "既定の Web カメラ",
+  nativeCameraInput: "ローカルの Web カメラ",
+  requestedCapture: "カメラへの要求値",
+  requestedCaptureValue:
+    "カメラ {{index}} · {{width}}×{{height}} · {{fps}} FPS",
   nativeFrames: "MotionFrame",
   nativeReceiving: "受信中",
   nativeWaiting: "最初のフレームを待機中",
@@ -189,6 +192,8 @@ export const ja: Record<TranslationKey, string> = {
     "設定された Python が、LVK で検証済みの MediaPipe（0.10.33）を含む Python 3.11 の仮想環境ではないか、PYTHONPATH または PYTHONHOME が設定されています。LVK Studio の README に従って環境を準備してください。何も起動していません。",
   nativeErrorUpperBodyNotEnabled:
     "上半身トラッキングが有効になっていません。LVK_DEV_UPPER_BODY_TRACKING=1 を設定し、LVK Studio を再起動してください。何も起動していません。",
+  nativeErrorCameraConfigInvalid:
+    "今回の開始に使うカメラ設定が正しくありません。「設定 > カメラ」で確認してください。何も起動していません。",
   nativeErrorPoseModelNotConfigured:
     "Pose モデルが設定されていません。LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH にローカルの Pose Landmarker モデルファイルを設定し、LVK Studio を再起動してください。何も起動していません。",
   nativeErrorPoseModelInvalid:
@@ -306,11 +311,55 @@ export const ja: Record<TranslationKey, string> = {
   fpsOption: "{{value}} FPS",
   fpsDesc: "描画性能のみ。トラッキング性能ではありません。",
 
-  // Not implemented categories
-  notImplementedDesc:
-    "カメラの選択とキャリブレーションは未実装です。Native Core のカメラソースは既定の Web カメラを固定設定で使用します。",
-  device: "物理デバイス",
-  deviceDefault: "既定の Web カメラ（カメラセッション中のみ）",
+  // Camera settings
+  cameraDesc:
+    "Native Core のカメラソースを開始するときに、この値をカメラに要求します。測定値ではなく要求値のため、実際のサイズやフレームレートは異なることがあります。LVK Studio はカメラを検索せず、この画面の操作でカメラが開くこともありません。",
+  cameraIndex: "カメラ番号",
+  cameraIndexDesc:
+    "通常は 0 が既定の Web カメラです。複数ある場合は 1、2 と順に試してください。",
+  cameraWidth: "要求する幅",
+  cameraHeight: "要求する高さ",
+  cameraPixels: "ピクセル単位です。",
+  cameraFps: "要求する撮影 FPS",
+  cameraFpsDesc:
+    "カメラだけの設定です。プレビューの FPS は「パフォーマンス」で別に設定します。",
+  cameraInvalidInteger: "{{min}} から {{max}} までの整数を入力してください。",
+  cameraInvalidNumber: "{{min}} から {{max}} までの数値を入力してください。",
+  cameraLocked:
+    "変更するにはセッションを停止してください。セッション中は開始時の値が使われます。",
+  cameraLockedChecking:
+    "Native Core セッションの開始・停止・確認中は変更できません。",
+  cameraInputBlocksStart:
+    "カメラ設定に正しくない値があるため、カメラトラッキングを開始できません。",
+  cameraOpenSettings: "カメラ設定を開く",
+
+  // Calibration
+  calibrationDesc:
+    "頭の位置が変わったときの、LVK Studio 内のアバターの動き方を設定します。頭の回転、表情、上半身、トラッキング自体は変わりません。",
+  calibrationScope:
+    "Web Preview（OBS で表示する場合も含む）には独自のキャリブレーションがあり、ここでの設定は送られません。",
+  neutralPosition: "中立位置",
+  neutralDesc:
+    "アバターが中央に立つときの頭の位置です。普段の姿勢で座ってからボタンを押してください。保存されるのは結果の位置だけです。",
+  neutralCapture: "現在の位置を使う",
+  neutralCaptured: "現在の位置を中立位置にしました。",
+  neutralUnknown: "Native Core セッションを確認中…",
+  neutralNoCameraSession:
+    "現在の位置を使うには、先に Native Core のカメラソースを開始してください。シミュレーションとダミーカメラでは利用者の位置を取得しません。",
+  neutralNoFrame:
+    "カメラセッションから現在のモーションデータが届いていません。",
+  neutralNoFace: "現在、顔を検出していません。",
+  calibrationSensitivity: "位置の感度",
+  calibrationDeadzone: "デッドゾーン",
+  calibrationDeadzoneDesc:
+    "中立位置からの動きがこの大きさ以下の場合は無視します。",
+  axisX: "左右",
+  axisY: "上下",
+  axisZ: "前後",
+  calibrationReset: "キャリブレーションをリセット",
+  calibrationResetDesc: "中立位置、感度、デッドゾーンを既定値に戻します。",
+
+  // Status bar
   notConnected: "未接続",
 
   // Diagnostics

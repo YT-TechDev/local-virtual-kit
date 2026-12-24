@@ -9,7 +9,11 @@ import {
   createNativeRuntimeClient,
 } from "../runtime/nativeRuntime";
 import { createNativeSession } from "../runtime/nativeSession";
-import { DEFAULT_SETTINGS } from "../settings/types";
+import {
+  DEFAULT_CALIBRATION,
+  DEFAULT_SETTINGS,
+  type CalibrationSettings,
+} from "../settings/types";
 import { Character } from "./Character";
 import { DEFAULT_ZOOM, type AvatarDriver } from "./types";
 
@@ -38,7 +42,11 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount(initial: AvatarDriver, mode: "face" | "faceUpperBody") {
+async function mount(
+  initial: AvatarDriver,
+  mode: "face" | "faceUpperBody",
+  calibration: CalibrationSettings = DEFAULT_CALIBRATION,
+) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const canvas = { addEventListener() {}, removeEventListener() {} };
   const gl = {
@@ -62,6 +70,7 @@ async function mount(initial: AvatarDriver, mode: "face" | "faceUpperBody") {
       settings: {
         ...DEFAULT_SETTINGS,
         tracking: { mode, smoothing: 0, amplitude: 100 },
+        calibration,
       },
       driver,
       angle: 0,
@@ -73,7 +82,8 @@ async function mount(initial: AvatarDriver, mode: "face" | "faceUpperBody") {
   unmounts.push(() => act(async () => root.unmount()));
 
   const { scene } = store.getState();
-  const [torso, , head] = scene.children[0].children;
+  const avatar = scene.children[0];
+  const [torso, , head] = avatar.children;
   // The avatar faces +Z: the arm at -X is its right one.
   const [rightArm, leftArm] = torso.children.slice(2);
   const upperArm = (arm: THREE.Object3D) => arm.children[0];
@@ -85,6 +95,7 @@ async function mount(initial: AvatarDriver, mode: "face" | "faceUpperBody") {
   const hand = (arm: THREE.Object3D) => forearm(arm).children[2];
 
   return {
+    root: avatar,
     head,
     leftArm,
     rightArm,
@@ -133,7 +144,10 @@ type Snapshot = Omit<typeof STARTED, "frame" | "frameAgeMs"> & {
 };
 
 /** A started native session whose backend answers with `answer`. */
-async function studio(mode: "face" | "faceUpperBody" = "face") {
+async function studio(
+  mode: "face" | "faceUpperBody" = "face",
+  calibration?: CalibrationSettings,
+) {
   let nowMs = 1000;
   let answer: Snapshot | null = STARTED;
   const timers: (() => void)[] = [];
@@ -153,7 +167,7 @@ async function studio(mode: "face" | "faceUpperBody" = "face") {
     readFrame: session.latestFrame,
     readUpperBody: session.latestUpperBody,
   };
-  const avatar = await mount(native, mode);
+  const avatar = await mount(native, mode, calibration);
   // Long enough for the arms to come to rest.
   avatar.render(0);
   avatar.render(1000);
@@ -337,6 +351,57 @@ describe("avatar in a native v2 session", () => {
     }
     expect(avatar.leftArm.rotation.z).toBeGreaterThan(0.3);
     expect(avatar.rightArm.rotation.z).toBeLessThan(-0.3);
+  });
+});
+
+describe("avatar with a face-following calibration", () => {
+  // The face of the shared session is at (0.1, -0.05, 0).
+  const calibration: CalibrationSettings = {
+    center: { x: -0.4, y: -0.05, z: 0 },
+    sensitivity: { x: 2, y: 8, z: 8 },
+    deadzone: { x: 0.1, y: 0, z: 0 },
+  };
+  const expectRoot = (avatar: Avatar, expected: number[]) =>
+    avatar.root.position
+      .toArray()
+      .forEach((value, i) => expect(value).toBeCloseTo(expected[i], 3));
+
+  it("moves only the root of the avatar", async () => {
+    const plain = await studio();
+    const calibrated = await studio("face", calibration);
+    for (const { poll, elapse } of [plain, calibrated]) {
+      await poll(ALL);
+      elapse(100);
+    }
+    expectShown(calibrated.avatar, ALL_PARTS);
+    // The head and the root settle later than the upper body.
+    for (const { elapse } of [plain, calibrated]) elapse(900);
+    expectRoot(plain.avatar, [0.1 * 3.2, -0.05 * 2.4, 0]);
+    expectRoot(calibrated.avatar, [(0.5 - 0.1) * 2, 0, 0]);
+    expect(calibrated.avatar.head.rotation.toArray()).toEqual(
+      plain.avatar.head.rotation.toArray(),
+    );
+    expectShown(calibrated.avatar, REST);
+  });
+
+  it("still returns to the middle when the face is lost", async () => {
+    const { avatar, elapse, poll } = await studio("face", calibration);
+    await poll(ALL);
+    elapse(1000);
+    expectRoot(avatar, [0.8, 0, 0]);
+    const lost = { tracking: { status: "lost", confidence: 0 } };
+    await poll({ ...ALL, frame: { ...(ALL.frame as object), ...lost } });
+    elapse(1000);
+    expectRoot(avatar, [0, 0, 0]);
+    expect(avatar.head.rotation.y).toBeCloseTo(0, 3);
+  });
+
+  it("does not apply to the simulation", async () => {
+    const driver = { kind: "simulation", running: false } as const;
+    const avatar = await mount(driver, "face", calibration);
+    avatar.render(0);
+    avatar.render(5000);
+    expect(avatar.root.position.toArray()).toEqual([0, 0, 0]);
   });
 });
 

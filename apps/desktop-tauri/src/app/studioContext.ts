@@ -5,8 +5,9 @@ import type {
 } from "../runtime/nativeSession";
 import type { RuntimeSource, ShownSource } from "../runtime/runtimeSource";
 import type { LoadIssue, SettingsAdapterKind } from "../settings/adapter";
+import type { CameraDraft } from "../settings/cameraInput";
 import type { PersistenceState } from "../settings/persistence";
-import type { Settings } from "../settings/types";
+import type { CameraField, Settings } from "../settings/types";
 import type { FpsStore } from "../simulation/fpsStore";
 import type {
   SimulationAction,
@@ -26,6 +27,14 @@ export interface StudioContextValue {
   readonly loadIssue: LoadIssue | null;
   readonly adapterKind: SettingsAdapterKind;
   readonly settingsWritable: boolean;
+  /**
+   * Texts of the camera settings that are not (yet) the preference behind
+   * them. While one is invalid, no camera session can be started.
+   */
+  readonly cameraDraft: CameraDraft;
+  /** Changes nothing while a Native Core session exists or may exist. */
+  readonly editCamera: (field: CameraField, text: string) => void;
+  readonly leaveCameraField: (field: CameraField) => void;
   readonly simulation: SimulationState;
   readonly dispatchSimulation: Dispatch<SimulationAction>;
   /**

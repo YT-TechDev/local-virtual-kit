@@ -1,10 +1,12 @@
-import { Camera, Globe, Info, SunMoon, TriangleAlert } from "lucide-react";
+import { Globe, Info, SunMoon, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
 import { engagedRoute, isNativeEngaged } from "../runtime/nativeSession";
 import { obsOutputState } from "../runtime/obsOutput";
 import { routeSource } from "../runtime/runtimeSource";
 import { PREVIEW_FPS_VALUES, THEME_PREFERENCES } from "../settings/types";
+import { CalibrationPanel } from "./CalibrationPanel";
+import { CameraPanel } from "./CameraPanel";
 import { Field, Panel, Select } from "./controls";
 import { SETTINGS_CATEGORIES, type Category } from "./navigation";
 import {
@@ -122,7 +124,8 @@ function CategoryContent({ category }: { category: Category }) {
             <Button
               variant="outline"
               size="sm"
-              // A reset changes the tracking mode, which a session fixes.
+              // A reset changes the tracking mode and the camera settings,
+              // which a session fixes.
               disabled={
                 simulation.running ||
                 isNativeEngaged(nativeStatus) ||
@@ -244,22 +247,9 @@ function CategoryContent({ category }: { category: Category }) {
         </Panel>
       );
     case "camera":
+      return <CameraPanel />;
     case "calibration":
-      return (
-        <Panel title={t(category)}>
-          <p className="notice">
-            <Info size={16} />
-            {t("notImplementedDesc")}
-          </p>
-          <Field label={t("device")}>
-            <span className="muted">{t("deviceDefault")}</span>
-          </Field>
-          <Button variant="outline" disabled>
-            <Camera size={16} />
-            {t("unavailable")}
-          </Button>
-        </Panel>
-      );
+      return <CalibrationPanel />;
   }
 }
 

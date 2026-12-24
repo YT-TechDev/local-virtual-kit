@@ -1,0 +1,595 @@
+{
+  "description": "Patches of the default settings, shared by the Rust and TypeScript tests. `set` and `remove` take dotted paths. v2 cases start from default-settings.v2.json. v1 cases start from default-settings.v1.json; a migrated document equals the version 2 defaults with the same patch.",
+  "v2": {
+    "valid": [
+      {
+        "name": "defaults",
+        "set": {}
+      },
+      {
+        "name": "camera minima",
+        "set": {
+          "camera.index": 0,
+          "camera.width": 1,
+          "camera.height": 1,
+          "camera.fps": 1
+        }
+      },
+      {
+        "name": "camera maxima",
+        "set": {
+          "camera.index": 16,
+          "camera.width": 7680,
+          "camera.height": 4320,
+          "camera.fps": 240
+        }
+      },
+      {
+        "name": "fractional camera fps",
+        "set": {
+          "camera.fps": 29.97
+        }
+      },
+      {
+        "name": "center minima",
+        "set": {
+          "calibration.center.x": -1,
+          "calibration.center.y": -1,
+          "calibration.center.z": -1
+        }
+      },
+      {
+        "name": "center maxima",
+        "set": {
+          "calibration.center.x": 1,
+          "calibration.center.y": 1,
+          "calibration.center.z": 1
+        }
+      },
+      {
+        "name": "center with every digit of a double",
+        "set": {
+          "calibration.center.x": 0.12345678901234568,
+          "calibration.center.y": -0.30000000000000004
+        }
+      },
+      {
+        "name": "sensitivity minima",
+        "set": {
+          "calibration.sensitivity.x": 0,
+          "calibration.sensitivity.y": 0,
+          "calibration.sensitivity.z": 0
+        }
+      },
+      {
+        "name": "sensitivity maxima",
+        "set": {
+          "calibration.sensitivity.x": 8,
+          "calibration.sensitivity.y": 8,
+          "calibration.sensitivity.z": 8
+        }
+      },
+      {
+        "name": "deadzone maxima",
+        "set": {
+          "calibration.deadzone.x": 0.45,
+          "calibration.deadzone.y": 0.45,
+          "calibration.deadzone.z": 0.45
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "name": "camera.index = -1",
+        "set": {
+          "camera.index": -1
+        }
+      },
+      {
+        "name": "camera.index = 17",
+        "set": {
+          "camera.index": 17
+        }
+      },
+      {
+        "name": "camera.index = 0.5",
+        "set": {
+          "camera.index": 0.5
+        }
+      },
+      {
+        "name": "camera.index = \"0\"",
+        "set": {
+          "camera.index": "0"
+        }
+      },
+      {
+        "name": "camera.index = null",
+        "set": {
+          "camera.index": null
+        }
+      },
+      {
+        "name": "camera.index = true",
+        "set": {
+          "camera.index": true
+        }
+      },
+      {
+        "name": "camera.width = 0",
+        "set": {
+          "camera.width": 0
+        }
+      },
+      {
+        "name": "camera.width = -1",
+        "set": {
+          "camera.width": -1
+        }
+      },
+      {
+        "name": "camera.width = 7681",
+        "set": {
+          "camera.width": 7681
+        }
+      },
+      {
+        "name": "camera.width = 70000",
+        "set": {
+          "camera.width": 70000
+        }
+      },
+      {
+        "name": "camera.width = 640.5",
+        "set": {
+          "camera.width": 640.5
+        }
+      },
+      {
+        "name": "camera.width = \"640\"",
+        "set": {
+          "camera.width": "640"
+        }
+      },
+      {
+        "name": "camera.width = null",
+        "set": {
+          "camera.width": null
+        }
+      },
+      {
+        "name": "camera.height = 0",
+        "set": {
+          "camera.height": 0
+        }
+      },
+      {
+        "name": "camera.height = -1",
+        "set": {
+          "camera.height": -1
+        }
+      },
+      {
+        "name": "camera.height = 4321",
+        "set": {
+          "camera.height": 4321
+        }
+      },
+      {
+        "name": "camera.height = 70000",
+        "set": {
+          "camera.height": 70000
+        }
+      },
+      {
+        "name": "camera.height = 480.5",
+        "set": {
+          "camera.height": 480.5
+        }
+      },
+      {
+        "name": "camera.height = \"480\"",
+        "set": {
+          "camera.height": "480"
+        }
+      },
+      {
+        "name": "camera.height = null",
+        "set": {
+          "camera.height": null
+        }
+      },
+      {
+        "name": "camera.fps = 0",
+        "set": {
+          "camera.fps": 0
+        }
+      },
+      {
+        "name": "camera.fps = 0.999",
+        "set": {
+          "camera.fps": 0.999
+        }
+      },
+      {
+        "name": "camera.fps = -60",
+        "set": {
+          "camera.fps": -60
+        }
+      },
+      {
+        "name": "camera.fps = 240.001",
+        "set": {
+          "camera.fps": 240.001
+        }
+      },
+      {
+        "name": "camera.fps = \"60\"",
+        "set": {
+          "camera.fps": "60"
+        }
+      },
+      {
+        "name": "camera.fps = null",
+        "set": {
+          "camera.fps": null
+        }
+      },
+      {
+        "name": "calibration.center.x = -1.001",
+        "set": {
+          "calibration.center.x": -1.001
+        }
+      },
+      {
+        "name": "calibration.center.x = 1.001",
+        "set": {
+          "calibration.center.x": 1.001
+        }
+      },
+      {
+        "name": "calibration.center.x = \"0\"",
+        "set": {
+          "calibration.center.x": "0"
+        }
+      },
+      {
+        "name": "calibration.center.x = null",
+        "set": {
+          "calibration.center.x": null
+        }
+      },
+      {
+        "name": "calibration.center.y = -1.001",
+        "set": {
+          "calibration.center.y": -1.001
+        }
+      },
+      {
+        "name": "calibration.center.y = 1.001",
+        "set": {
+          "calibration.center.y": 1.001
+        }
+      },
+      {
+        "name": "calibration.center.z = -1.001",
+        "set": {
+          "calibration.center.z": -1.001
+        }
+      },
+      {
+        "name": "calibration.center.z = 1.001",
+        "set": {
+          "calibration.center.z": 1.001
+        }
+      },
+      {
+        "name": "calibration.sensitivity.x = -0.001",
+        "set": {
+          "calibration.sensitivity.x": -0.001
+        }
+      },
+      {
+        "name": "calibration.sensitivity.x = 8.001",
+        "set": {
+          "calibration.sensitivity.x": 8.001
+        }
+      },
+      {
+        "name": "calibration.sensitivity.x = \"3.2\"",
+        "set": {
+          "calibration.sensitivity.x": "3.2"
+        }
+      },
+      {
+        "name": "calibration.sensitivity.x = null",
+        "set": {
+          "calibration.sensitivity.x": null
+        }
+      },
+      {
+        "name": "calibration.sensitivity.y = -0.001",
+        "set": {
+          "calibration.sensitivity.y": -0.001
+        }
+      },
+      {
+        "name": "calibration.sensitivity.y = 8.001",
+        "set": {
+          "calibration.sensitivity.y": 8.001
+        }
+      },
+      {
+        "name": "calibration.sensitivity.z = -0.001",
+        "set": {
+          "calibration.sensitivity.z": -0.001
+        }
+      },
+      {
+        "name": "calibration.sensitivity.z = 8.001",
+        "set": {
+          "calibration.sensitivity.z": 8.001
+        }
+      },
+      {
+        "name": "calibration.deadzone.x = -0.001",
+        "set": {
+          "calibration.deadzone.x": -0.001
+        }
+      },
+      {
+        "name": "calibration.deadzone.x = 0.451",
+        "set": {
+          "calibration.deadzone.x": 0.451
+        }
+      },
+      {
+        "name": "calibration.deadzone.x = \"0\"",
+        "set": {
+          "calibration.deadzone.x": "0"
+        }
+      },
+      {
+        "name": "calibration.deadzone.x = null",
+        "set": {
+          "calibration.deadzone.x": null
+        }
+      },
+      {
+        "name": "calibration.deadzone.y = -0.001",
+        "set": {
+          "calibration.deadzone.y": -0.001
+        }
+      },
+      {
+        "name": "calibration.deadzone.y = 0.451",
+        "set": {
+          "calibration.deadzone.y": 0.451
+        }
+      },
+      {
+        "name": "calibration.deadzone.z = -0.001",
+        "set": {
+          "calibration.deadzone.z": -0.001
+        }
+      },
+      {
+        "name": "calibration.deadzone.z = 0.451",
+        "set": {
+          "calibration.deadzone.z": 0.451
+        }
+      },
+      {
+        "name": "camera = null",
+        "set": {
+          "camera": null
+        }
+      },
+      {
+        "name": "camera = []",
+        "set": {
+          "camera": []
+        }
+      },
+      {
+        "name": "camera = {}",
+        "set": {
+          "camera": {}
+        }
+      },
+      {
+        "name": "calibration = null",
+        "set": {
+          "calibration": null
+        }
+      },
+      {
+        "name": "calibration = []",
+        "set": {
+          "calibration": []
+        }
+      },
+      {
+        "name": "calibration = {}",
+        "set": {
+          "calibration": {}
+        }
+      },
+      {
+        "name": "calibration.center = null",
+        "set": {
+          "calibration.center": null
+        }
+      },
+      {
+        "name": "calibration.center = [0, 0, 0]",
+        "set": {
+          "calibration.center": [0, 0, 0]
+        }
+      },
+      {
+        "name": "calibration.center = 0",
+        "set": {
+          "calibration.center": 0
+        }
+      },
+      {
+        "name": "unknown field camera.device",
+        "set": {
+          "camera.device": "Webcam"
+        }
+      },
+      {
+        "name": "unknown field camera.backend",
+        "set": {
+          "camera.backend": "opencv"
+        }
+      },
+      {
+        "name": "unknown field camera.args",
+        "set": {
+          "camera.args": ["--camera-index", "1"]
+        }
+      },
+      {
+        "name": "unknown field calibration.enabled",
+        "set": {
+          "calibration.enabled": true
+        }
+      },
+      {
+        "name": "unknown field calibration.center.w",
+        "set": {
+          "calibration.center.w": 0
+        }
+      },
+      {
+        "name": "unknown field calibration.samples",
+        "set": {
+          "calibration.samples": []
+        }
+      },
+      {
+        "name": "unknown field nativeRoute",
+        "set": {
+          "nativeRoute": "camera"
+        }
+      },
+      {
+        "name": "unknown field obsOutput",
+        "set": {
+          "obsOutput": true
+        }
+      },
+      {
+        "name": "missing camera",
+        "remove": ["camera"]
+      },
+      {
+        "name": "missing camera.index",
+        "remove": ["camera.index"]
+      },
+      {
+        "name": "missing camera.width",
+        "remove": ["camera.width"]
+      },
+      {
+        "name": "missing camera.height",
+        "remove": ["camera.height"]
+      },
+      {
+        "name": "missing camera.fps",
+        "remove": ["camera.fps"]
+      },
+      {
+        "name": "missing calibration",
+        "remove": ["calibration"]
+      },
+      {
+        "name": "missing calibration.center",
+        "remove": ["calibration.center"]
+      },
+      {
+        "name": "missing calibration.sensitivity",
+        "remove": ["calibration.sensitivity"]
+      },
+      {
+        "name": "missing calibration.deadzone",
+        "remove": ["calibration.deadzone"]
+      },
+      {
+        "name": "missing calibration.center.z",
+        "remove": ["calibration.center.z"]
+      }
+    ]
+  },
+  "v1": {
+    "migrates": [
+      {
+        "name": "defaults",
+        "set": {}
+      },
+      {
+        "name": "every preference customized",
+        "set": {
+          "language": "ja",
+          "theme": "light",
+          "tracking.mode": "faceUpperBody",
+          "tracking.smoothing": 10,
+          "tracking.amplitude": 100,
+          "avatar.color": "#112233",
+          "avatar.grid": false,
+          "avatar.stage": "black",
+          "output.resolution": "1080x1080",
+          "output.background": "solid",
+          "performance.previewFps": 30
+        }
+      }
+    ],
+    "rejects": [
+      {
+        "name": "a camera section, which version 1 never had",
+        "set": {
+          "camera": {
+            "index": 0,
+            "width": 640,
+            "height": 480,
+            "fps": 60
+          }
+        }
+      },
+      {
+        "name": "a calibration section, which version 1 never had",
+        "set": {
+          "calibration": {}
+        }
+      },
+      {
+        "name": "an unknown field",
+        "set": {
+          "running": true
+        }
+      },
+      {
+        "name": "an out-of-range value",
+        "set": {
+          "tracking.smoothing": 101
+        }
+      },
+      {
+        "name": "an unknown theme",
+        "set": {
+          "theme": "sepia"
+        }
+      },
+      {
+        "name": "a missing section",
+        "remove": ["output"]
+      },
+      {
+        "name": "a missing field",
+        "remove": ["avatar.grid"]
+      }
+    ]
+  }
+}

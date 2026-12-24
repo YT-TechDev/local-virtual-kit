@@ -18,6 +18,9 @@
 //! IPC boundary through three narrowly scoped commands. Camera frames, raw
 //! helper output, local paths and anything about the admission never do.
 //!
+//! A start of a camera route carries the requested capture (`capture.rs`): four
+//! bounded numbers, validated in Rust and fixed for that session.
+//!
 //! A start may ask for the OBS output (`obs_output.rs`). Only then, and only
 //! for that session, the runtime opens its [`motion_bridge`], which offers the
 //! accepted projected frames to local clients at one fixed loopback address.
@@ -28,6 +31,7 @@
 //! body, whose observations `upper_body.rs` decides on, and v1 for the others.
 
 mod camera;
+mod capture;
 #[cfg(not(windows))]
 mod child;
 pub mod commands;

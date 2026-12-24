@@ -8,6 +8,7 @@
 //! Windows installation may run the upper-body route.
 
 use super::camera::test_files::Fixture;
+use super::capture::RouteLaunch;
 use super::executable::{resolve_from, ResolvedTracker};
 use super::process::{
     Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker, ResumeGate,
@@ -221,7 +222,7 @@ fn pass(gate: AdmissionGate, observed: bool) -> Result<(), &'static str> {
 fn a_prepared_tracker_runs_only_when_resumed_and_with_exact_arguments() {
     let fixture = Fixture::new("admitted arguments");
     let mut arguments = LaunchPlan::for_route(
-        NativeRoute::CameraUpperBody,
+        RouteLaunch::with_defaults(NativeRoute::CameraUpperBody),
         &fixture.tracker(),
         &fixture.upper_body_env(),
         &Fixture::verified,
@@ -696,7 +697,7 @@ fn a_shutdown_is_ordered_before_or_after_the_final_admission() {
         let runtime = NativeRuntime::new(
             launcher.clone(),
             EVERY_ROUTE,
-            Box::new(|route| Ok(tree_plan(route))),
+            Box::new(|launch| Ok(tree_plan(launch.route()))),
             Arc::new(Instant::now),
             Timeouts::default(),
         );
@@ -896,7 +897,7 @@ fn real_native_core_production_refuses_the_upper_body_route() {
     let tracker = native_core();
     let env = fixture.upper_body_env();
     let plan = LaunchPlan::for_route(
-        NativeRoute::CameraUpperBody,
+        RouteLaunch::with_defaults(NativeRoute::CameraUpperBody),
         &tracker,
         &env,
         &Fixture::verified,

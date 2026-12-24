@@ -4,9 +4,10 @@ import type {
   NativeErrorCode,
   NativePhase,
 } from "../runtime/nativeRuntime";
-import type {
-  NativeSessionStatus,
-  NativeUpperBodyState,
+import {
+  isNativeEngaged,
+  type NativeSessionStatus,
+  type NativeUpperBodyState,
 } from "../runtime/nativeSession";
 import { obsOutputState, type ObsOutputState } from "../runtime/obsOutput";
 import type { ShownSource } from "../runtime/runtimeSource";
@@ -15,6 +16,7 @@ import type {
   SettingsAdapterKind,
   SettingsErrorCode,
 } from "../settings/adapter";
+import type { NeutralCaptureBlock } from "../avatar/neutralCapture";
 import type { PersistenceState } from "../settings/persistence";
 
 export type StatusTone = "ok" | "neutral" | "warning";
@@ -149,6 +151,7 @@ const NATIVE_ERROR_KEYS = {
   helperUnavailable: "nativeErrorHelperUnavailable",
   mediapipeUnverified: "nativeErrorMediapipeUnverified",
   upperBodyNotEnabled: "nativeErrorUpperBodyNotEnabled",
+  cameraConfigInvalid: "nativeErrorCameraConfigInvalid",
   poseModelNotConfigured: "nativeErrorPoseModelNotConfigured",
   poseModelInvalid: "nativeErrorPoseModelInvalid",
   poseHelperUnavailable: "nativeErrorPoseHelperUnavailable",
@@ -188,6 +191,14 @@ const UPPER_BODY_KEYS = {
   failed: "upperBodyFailed",
 } as const satisfies Record<NativeUpperBodyState, TranslationKey>;
 
+const NEUTRAL_BLOCK_KEYS = {
+  unavailable: "sourceDesktopOnly",
+  unknown: "neutralUnknown",
+  noCameraSession: "neutralNoCameraSession",
+  noFrame: "neutralNoFrame",
+  noFace: "neutralNoFace",
+} as const satisfies Record<NeutralCaptureBlock, TranslationKey>;
+
 export function sourceLabelKey(source: ShownSource) {
   return SOURCE_KEYS[source];
 }
@@ -220,6 +231,20 @@ export function obsOutputKey(state: ObsOutputState) {
 export function obsOutputTone(state: ObsOutputState): StatusTone {
   if (state === "failed" || state === "cleanupUnresolved") return "warning";
   return state === "listening" ? "ok" : "neutral";
+}
+
+/** Why no neutral position can be taken. */
+export function neutralBlockKey(block: NeutralCaptureBlock) {
+  return NEUTRAL_BLOCK_KEYS[block];
+}
+
+/** Why the requested capture cannot be changed now, if it cannot. */
+export function cameraLockKey(status: NativeSessionStatus) {
+  if (!isNativeEngaged(status)) return null;
+  if (status.cleanupPending) return "nativeCleanupPending" as const;
+  return status.busy !== null || status.uncertain
+    ? ("cameraLockedChecking" as const)
+    : ("cameraLocked" as const);
 }
 
 export function containmentKey(containment: NativeContainment) {
