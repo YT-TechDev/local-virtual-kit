@@ -108,6 +108,7 @@ export function Character({
   const rightUpperArm = useRef<Group>(null!);
   const rightForearm = useRef<Group>(null!);
   const upperBody = useRef<UpperBodyPresentation>(null);
+  const lastFrameMs = useRef<number>(null);
   const eye1 = useRef<Mesh>(null!);
   const eye2 = useRef<Mesh>(null!);
   const mouth = useRef<Mesh>(null!);
@@ -127,7 +128,8 @@ export function Character({
 
   /**
    * Applies the tracked upper body on top of the arms' current rest rotation.
-   * Without one, every joint returns to (or stays at) the identity.
+   * Without one, every joint returns to (or stays at) the identity. Called at
+   * every rendered frame of either driver, so blends start at the last one.
    */
   const poseUpperBody = (now: number) => {
     const body = driver.kind === "native" ? driver.readUpperBody() : null;
@@ -138,7 +140,9 @@ export function Character({
       // The avatar faces the viewer: its left arm is on their right.
       { left: right.current.rotation.z, right: left.current.rotation.z },
       now,
+      lastFrameMs.current ?? now,
     );
+    lastFrameMs.current = now;
     torso.current.quaternion.copy(pose.torso);
     leftUpperArm.current.quaternion.copy(pose.leftUpperArm);
     leftForearm.current.quaternion.copy(pose.leftForearm);

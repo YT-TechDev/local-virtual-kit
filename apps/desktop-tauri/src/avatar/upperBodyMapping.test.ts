@@ -212,6 +212,7 @@ describe("upper-body mapping", () => {
 
 describe("upper-body presentation", () => {
   const ARM_SIDE = { leftUpperArm: { x: 1, y: 0, z: 0 } };
+  const ARM_DOWN = { leftUpperArm: { x: 0, y: -1, z: 0 } };
   const ARM_FORWARD = { leftUpperArm: { x: 0, y: 0, z: 1 } };
   const partial = (
     observationId: number,
@@ -219,21 +220,39 @@ describe("upper-body presentation", () => {
     ageMs = 0,
   ): UpperBodyRegion => ({ state: "partial", observationId, ageMs, parts });
 
+  type Step = readonly [
+    atMs: number,
+    owner: number | null,
+    region: UpperBodyRegion | null,
+  ];
+
   /** Rotation of the left upper arm (rad) at each time. */
-  const run = (
-    steps: readonly (readonly [
-      atMs: number,
-      owner: number | null,
-      region: UpperBodyRegion | null,
-    ])[],
-  ) => {
+  const run = (steps: readonly Step[]) => {
     const presentation = new UpperBodyPresentation();
     return steps.map(([atMs, owner, region]) => {
       const pose = presentation.update(owner, region, NO_SPREAD, atMs);
       return pose.leftUpperArm.angleTo(new Quaternion());
     });
   };
+
+  /** The same at rendered frames, with the time of the last one. */
+  const runFrames = (steps: readonly Step[]) => {
+    const presentation = new UpperBodyPresentation();
+    let lastFrameMs = steps[0][0];
+    return steps.map(([atMs, owner, region]) => {
+      const pose = presentation.update(
+        owner,
+        region,
+        NO_SPREAD,
+        atMs,
+        lastFrameMs,
+      );
+      lastFrameMs = atMs;
+      return pose.leftUpperArm.angleTo(new Quaternion());
+    });
+  };
   const FULL = Math.PI / 2;
+  const smoothstep = (t: number) => t * t * (3 - 2 * t);
 
   it("eases to a new observation once; repeats do not restart it", () => {
     const [start, half, almost, end, later] = run([
@@ -294,7 +313,92 @@ describe("upper-body presentation", () => {
     expect(half).toBeCloseTo(FULL / 2, 6);
   });
 
-  it("moves like the Web Preview through random sessions", () => {
+  it.each([
+    ["5 Hz, rendered every 200 ms", 200, 200],
+    ["5 Hz, rendered every 250 ms", 200, 250],
+    ["5 Hz, rendered every 16 ms", 200, 16],
+    ["12 Hz, rendered every 85 ms", 85, 85],
+    ["12 Hz, rendered every 125 ms", 85, 125],
+    ["30 Hz, rendered every 33 ms", 33, 33],
+    ["30 Hz, rendered every 100 ms", 33, 100],
+  ])("follows fresh observations at %s", (_, observedMs, renderedMs) => {
+    // The arm swings between hanging and horizontal, once per 3 s.
+    const periodMs = 3000;
+    const steps: Step[] = [];
+    for (let atMs = 0; atMs <= 4 * periodMs; atMs += renderedMs) {
+      const index = Math.floor(atMs / observedMs);
+      const capturedMs = index * observedMs;
+      const swing =
+        (FULL / 2) * (1 - Math.cos((2 * Math.PI * capturedMs) / periodMs));
+      const arm = { x: Math.sin(swing), y: -Math.cos(swing), z: 0 };
+      const ageMs = atMs - capturedMs;
+      steps.push([atMs, 1, partial(index + 1, { leftUpperArm: arm }, ageMs)]);
+    }
+    const shown = runFrames(steps).slice(Math.ceil(periodMs / renderedMs));
+    const travel = Math.max(...shown) - Math.min(...shown);
+    expect(travel).toBeGreaterThan(FULL * 0.75);
+    expect(travel).toBeLessThan(FULL + 1e-6);
+  });
+
+  it("advances by the time since the last frame, whatever is new", () => {
+    // One target under a new id at every frame: each frame covers its share
+    // of what is left.
+    const frames = Array.from({ length: 9 }, (_, index) => index);
+    const shown = runFrames(
+      frames.map((index) => [index * 40, 1, partial(index + 1)]),
+    );
+    for (const index of frames) {
+      const left = (1 - smoothstep(0.4)) ** index;
+      expect(shown[index], `frame ${index}`).toBeCloseTo(FULL * (1 - left), 6);
+    }
+    // A blend ends 100 ms after the last frame with the pose it leaves.
+    const [, settled, begun, almost, ended] = runFrames([
+      [0, 1, partial(1)],
+      [100, 1, partial(1)],
+      [116, 1, partial(2, ARM_DOWN)],
+      [199, 1, partial(2, ARM_DOWN, 83)],
+      [200, 1, partial(2, ARM_DOWN, 84)],
+    ]);
+    expect(settled).toBeCloseTo(FULL, 6);
+    expect(begun).toBeCloseTo(FULL * (1 - smoothstep(0.16)), 6);
+    expect(almost).toBeGreaterThan(0);
+    expect(ended).toBeCloseTo(0, 6);
+  });
+
+  it("shows only what is current when a blend fits between two frames", () => {
+    const missing = partial(3, { rightUpperArm: { x: -1, y: 0, z: 0 } });
+    const steps: (readonly [...Step, expected: number])[] = [
+      [0, 1, partial(1), 0],
+      [100, 1, partial(2), FULL],
+      // The arm is lost, returns, and is lost with the whole observation.
+      [200, 1, missing, 0],
+      [300, 1, partial(4), FULL],
+      [400, 1, { state: "unobserved" }, 0],
+      [500, 1, { state: "unobserved" }, 0],
+      // An interrupted observation is back on its own timeline.
+      [600, 1, partial(4), FULL],
+      [700, 1, { state: "failed" }, 0],
+      // Sessions with the same id, without and with a frame between them.
+      [800, 2, partial(1), FULL],
+      [900, 3, partial(1, ARM_DOWN), 0],
+      [1000, 4, partial(1), FULL],
+      [1100, null, null, 0],
+      [1200, 5, partial(1), FULL],
+    ];
+    const shown = runFrames(
+      steps.map(([at, owner, region]) => [at, owner, region]),
+    );
+    steps.forEach(([atMs, , , expected], index) => {
+      expect(shown[index], `at ${atMs} ms`).toBeCloseTo(expected, 6);
+    });
+  });
+
+  it.each([
+    ["without frame times", 40, 0.25, false],
+    ["at the usual cadence", 40, 0.25, true],
+    ["rendered as slowly as observed", 40, 0.9, true],
+    ["rendered slower than a blend", 250, 0.9, true],
+  ])("moves like the Web Preview %s", (_, maxFrameMs, observed, timed) => {
     const next = random(3);
     const actual = new UpperBodyPresentation();
     const reference = new ReferencePresentation();
@@ -306,12 +410,14 @@ describe("upper-body presentation", () => {
     let nowMs = 0;
     let moved = 0;
     for (let i = 0; i < 5000; i++) {
-      nowMs += 40 * next();
+      const lastFrameMs = nowMs;
+      nowMs += maxFrameMs * next();
+      const displayedMs = timed ? lastFrameMs : undefined;
       const event = next();
       if (event < 0.03) owner = [null, 0, 1][Math.floor(3 * next())];
-      else if (event < 0.25) region = partial(++id, randomParts(next, 0.6));
-      else if (event < 0.3) region = { state: "unobserved" };
-      else if (event < 0.35) region = partial(id, ARM_FORWARD);
+      else if (event < observed) region = partial(++id, randomParts(next, 0.6));
+      else if (event < observed + 0.05) region = { state: "unobserved" };
+      else if (event < observed + 0.1) region = partial(id, ARM_FORWARD);
       // The Web Preview always has a parts region with at least one part.
       if ("parts" in region && Object.keys(region.parts).length === 0) {
         region = { state: "no_detection", observationId: id, ageMs: 0 };
@@ -321,6 +427,7 @@ describe("upper-body presentation", () => {
         owner === null ? null : region,
         NO_SPREAD,
         nowMs,
+        displayedMs,
       );
       const expected = reference.update(
         owner === null
@@ -330,6 +437,7 @@ describe("upper-body presentation", () => {
               body: region,
             } as unknown as Session),
         nowMs,
+        displayedMs,
       ).pose;
       for (const joint of UPPER_BODY_JOINTS) {
         expect(angle(pose[joint], expected[joint])).toBeLessThan(1e-4);

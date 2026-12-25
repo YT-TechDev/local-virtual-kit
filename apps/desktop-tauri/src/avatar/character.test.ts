@@ -3,6 +3,7 @@ import { act, createRoot, extend } from "@react-three/fiber";
 import { createElement } from "react";
 import * as THREE from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { UpperBodyPresentation as ReferencePresentation } from "../../../web-preview/src/motion/upperBodyPresentation";
 import fixture from "../../fixtures/motion-frames/native-v2-session.json";
 import {
   NATIVE_RUNTIME_COMMANDS,
@@ -137,7 +138,10 @@ function expectShown(avatar: Avatar, expected: Required<UpperBodyParts>) {
 }
 
 const STARTED = fixture.steps[0].snapshot;
-type Snapshot = Omit<typeof STARTED, "frame" | "frameAgeMs"> & {
+type Snapshot = Omit<
+  typeof STARTED,
+  "frame" | "frameAgeMs" | "effectiveUpperBody"
+> & {
   frame: unknown;
   frameAgeMs: number | null;
   effectiveUpperBody: unknown;
@@ -179,16 +183,17 @@ async function studio(
     avatar,
     native,
     now: () => nowMs,
-    /** Renders every 5 ms for `ms`. No snapshot arrives meanwhile. */
-    elapse(ms: number) {
+    /** Renders every `frameMs` for `ms`. No snapshot arrives meanwhile. */
+    elapse(ms: number, frameMs = 5) {
       const until = nowMs + ms;
       while (nowMs < until) {
-        nowMs = Math.min(nowMs + 5, until);
+        nowMs = Math.min(nowMs + frameMs, until);
         avatar.render(nowMs);
       }
     },
-    /** Answers one poll, then renders. */
-    async poll(next: Snapshot | null) {
+    /** Answers one poll, `afterMs` after the last frame, then renders. */
+    async poll(next: Snapshot | null, afterMs = 0) {
+      nowMs += afterMs;
       answer = next;
       timers.splice(0).forEach((timer) => timer());
       await settle();
@@ -351,6 +356,172 @@ describe("avatar in a native v2 session", () => {
     }
     expect(avatar.leftArm.rotation.z).toBeGreaterThan(0.3);
     expect(avatar.rightArm.rotation.z).toBeLessThan(-0.3);
+  });
+});
+
+describe("avatar rendered no more often than it is observed", () => {
+  /** A snapshot of session 1 with this observation, taken at `ageMs`. */
+  const observed = (
+    observationId: number,
+    parts: UpperBodyParts,
+    ageMs = 0,
+  ): Snapshot => ({
+    ...ALL,
+    effectiveUpperBody: {
+      region: {
+        state: Object.keys(parts).length === 5 ? "observed" : "partial",
+        observationId,
+        ageMs,
+        parts,
+      },
+      remainingMs: 400 - ageMs,
+    },
+  });
+  /** Torso and arms at a moment of a synthetic movement. */
+  const moving = (atMs: number): Required<UpperBodyParts> => {
+    const phase = (2 * Math.PI * atMs) / 3000;
+    const raise = (Math.PI / 4) * (1 - Math.cos(phase));
+    const turn = 0.6 * Math.sin(phase);
+    const [x, y] = [Math.sin(raise), -Math.cos(raise)];
+    return {
+      shoulderLine: { x: Math.cos(turn), y: 0, z: Math.sin(turn) },
+      leftUpperArm: { x, y, z: 0 },
+      leftForearm: { x, y: 0, z: -y },
+      rightUpperArm: { x: -x, y, z: 0 },
+      rightForearm: { x: -x, y: 0, z: -y },
+    };
+  };
+  const RAISED = moving(1500);
+
+  it.each([
+    ["5 Hz, rendered every 200 ms", 200, 200],
+    ["5 Hz, rendered every 250 ms", 200, 250],
+    ["12 Hz, rendered every 100 ms", 85, 100],
+  ])("shows every fresh observation at %s", async (_, observedMs, frameMs) => {
+    const { avatar, poll } = await studio();
+    for (let atMs = frameMs; atMs <= 6000; atMs += frameMs) {
+      const index = Math.floor(atMs / observedMs);
+      const parts = moving(index * observedMs);
+      const ageMs = atMs - index * observedMs;
+      await poll(observed(index, parts, ageMs), frameMs);
+      expectShown(avatar, parts);
+    }
+  });
+
+  it("advances at every frame of a new observation", async () => {
+    const { avatar, poll } = await studio();
+    const { x, y, z } = RAISED.leftUpperArm;
+    const target = new THREE.Vector3(x, y, z);
+    const left = () => avatar.directions().leftUpperArm.angleTo(target);
+    const whole = left();
+    expect(whole).toBeGreaterThan(1);
+    for (let frame = 1; frame <= 8; frame++) {
+      await poll(observed(frame, RAISED), 40);
+      // smoothstep(40 / 100) = 0.352 of what was left
+      expect(left(), `frame ${frame}`).toBeCloseTo(whole * 0.648 ** frame, 5);
+    }
+  });
+
+  it("turns the torso like the Web Preview at the same frames", async () => {
+    // The torso is the joint that both avatars rest at the identity.
+    const { avatar, poll, now } = await studio();
+    const reference = new ReferencePresentation();
+    type Session = NonNullable<Parameters<typeof reference.update>[0]>;
+    const connection = {} as Session["connection"];
+    const torso = avatar.joints[0].quaternion;
+    let lastFrameMs = now();
+    let id = 0;
+    let turned = 0;
+    const cadence = [16, 200, 33, 5, 90, 250, 40, 120];
+    for (let frame = 0; frame < 200; frame++) {
+      // Mostly a new observation, sometimes a repeated one or none.
+      if (frame % 5 !== 3) id++;
+      const next = observed(id, moving(id * 85));
+      const lost = { region: { state: "unobserved" }, remainingMs: null };
+      if (frame % 11 === 7) next.effectiveUpperBody = lost;
+      await poll(next, cadence[frame % cadence.length]);
+      const { region } = next.effectiveUpperBody as { region: unknown };
+      const { pose } = reference.update(
+        { connection, body: region } as unknown as Session,
+        now(),
+        lastFrameMs,
+      );
+      lastFrameMs = now();
+      const expected = new THREE.Quaternion(...pose.torso);
+      expect(torso.angleTo(expected), `frame ${frame}`).toBeLessThan(1e-6);
+      if (torso.angleTo(new THREE.Quaternion()) > 0.1) turned++;
+    }
+    expect(turned).toBeGreaterThan(100);
+  });
+
+  it("keeps partial data, deadlines and sessions apart", async () => {
+    const { avatar, elapse, poll, start, stop } = await studio();
+    await poll(ALL, 200);
+    expectShown(avatar, ALL_PARTS);
+    const { rightUpperArm } = RIGHT_ARM;
+    await poll(observed(2, { rightUpperArm }), 200);
+    expectShown(avatar, RIGHT_ARM);
+
+    // Usable for 400 ms, whatever the frames: here up to the second one.
+    await poll(observed(3, RAISED), 200);
+    elapse(400, 200);
+    expectShown(avatar, RAISED);
+    elapse(200, 200);
+    expectShown(avatar, REST);
+    await poll(observed(3, RAISED, 399), 200);
+    expectShown(avatar, REST);
+
+    await poll(observed(4, RAISED), 200);
+    expectShown(avatar, RAISED);
+    await poll(step("failure hidden behind a later frame"), 200);
+    expectShown(avatar, REST);
+
+    await poll(observed(5, RAISED), 200);
+    await poll(null, 200);
+    expectShown(avatar, REST);
+
+    await poll(observed(6, RAISED), 200);
+    await stop();
+    elapse(200, 200);
+    expectShown(avatar, REST);
+    await start({ ...observed(6, ALL_PARTS), sessionId: 2 });
+    elapse(200, 200);
+    expectShown(avatar, ALL_PARTS);
+  });
+
+  it("keeps the arms at rest with a face alone", async () => {
+    const { avatar, poll } = await studio();
+    const frame = { ...(ALL.frame as object), schemaVersion: 1 };
+    delete (frame as { upperBody?: unknown }).upperBody;
+    const v1 = { ...ALL, route: "camera", frame, effectiveUpperBody: null };
+    for (let i = 0; i < 10; i++) {
+      await poll(v1, 200);
+      for (const joint of avatar.joints) {
+        expect(joint.quaternion.toArray()).toEqual([0, 0, 0, 1]);
+      }
+    }
+    expect(avatar.head.rotation.y).toBeCloseTo(0.2, 3);
+  });
+
+  it("counts the frames of the simulation too", async () => {
+    const { avatar, elapse, native, poll } = await studio();
+    await poll(observed(1, RAISED), 200);
+    expectShown(avatar, RAISED);
+    // The first simulated frame already leaves the tracked pose.
+    await avatar.setDriver({ kind: "simulation", running: false });
+    elapse(200, 200);
+    expectShown(avatar, REST);
+    // The simulation goes on; it is the last frame that counts afterwards.
+    elapse(1000);
+    await avatar.setDriver(native);
+    const { x, y, z } = RAISED.leftUpperArm;
+    const target = new THREE.Vector3(x, y, z);
+    const left = () => avatar.directions().leftUpperArm.angleTo(target);
+    const whole = left();
+    await poll(observed(2, RAISED), 50);
+    expect(left()).toBeCloseTo(whole / 2, 5);
+    await poll(observed(3, RAISED), 100);
+    expectShown(avatar, RAISED);
   });
 });
 

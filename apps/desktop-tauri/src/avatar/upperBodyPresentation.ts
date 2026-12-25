@@ -46,6 +46,9 @@ function observedParts(
  *   on its original timeline.
  * - A joint without data blends to neutral once, from the first frame on
  *   which it has none.
+ * - A blend starts at `displayedMs`, the time of the last rendered frame,
+ *   because the pose it leaves was displayed until then. Started at `nowMs`,
+ *   it would never advance while every rendered frame finds a new observation.
  */
 export class UpperBodyPresentation {
   private owner: number | null = null;
@@ -65,6 +68,7 @@ export class UpperBodyPresentation {
     region: UpperBodyRegion | null,
     spread: ShoulderSpread,
     nowMs: number,
+    displayedMs: number = nowMs,
   ): UpperBodyPose {
     if (owner !== this.owner) {
       this.owner = owner;
@@ -73,7 +77,7 @@ export class UpperBodyPresentation {
     }
     const observed = observedParts(region);
     if (observed && observed.id !== this.observation?.id) {
-      this.observation = { id: observed.id, startMs: nowMs };
+      this.observation = { id: observed.id, startMs: displayedMs };
     }
     const target = upperBodyTarget(observed?.parts ?? null, spread);
     for (const joint of UPPER_BODY_JOINTS) {
@@ -85,7 +89,7 @@ export class UpperBodyPresentation {
         transition = {
           key,
           from: this.pose[joint].clone(),
-          startMs: followed?.startMs ?? nowMs,
+          startMs: followed?.startMs ?? displayedMs,
         };
         this.transitions[joint] = transition;
       }
