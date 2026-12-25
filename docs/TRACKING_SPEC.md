@@ -196,7 +196,7 @@ There are 21 private diagnostic counters:
 - **Publication:** `completedObserved`, `completedPartial`, `completedNoDetection`, `onTime`, `lateAccepted`, `expiredAtPublication`, `publishRejectedAfterStop`, `rejectedPreviousGeneration`, `rejectedDuplicateOrOlder`.
 - **Consumption:** `expiredAtConsumption`.
 
-Every counter saturates at 999,999,999 (the #616 cap) and never wraps. The counters produce no logs, public statistics, or MotionFrame fields.
+Every counter saturates at 999,999,999 (the #616 cap) and never wraps. The counters produce no MotionFrame fields and no logs, except that the bounded Pose report of the experimental route shows some of them in LVK Studio (#673, `POSE_RUNTIME_DIAGNOSTICS.md`).
 
 Deadline-miss ratio:
 

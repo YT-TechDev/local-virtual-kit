@@ -11,6 +11,8 @@ import {
   clockedSessionWith,
   idleSnapshot,
   ipcDown,
+  poseReport,
+  upperBodySnapshot,
 } from "../runtime/clockedSession.testkit";
 import { NATIVE_FRAME_STALE_MS } from "../runtime/nativeRuntime";
 import {
@@ -140,6 +142,71 @@ describe("Diagnostics settings", () => {
     expect(page.rows[en.requestedCapture]).toContain("640");
     // Nothing is copied or asked for by looking at the page.
     expect(env.sent("snapshot")).toBe(1);
+  });
+
+  it.each([
+    ["en", en],
+    ["ja", ja],
+  ] as const)(
+    "shows the Pose report of an upper-body session (%s)",
+    async (language, texts) => {
+      const env = await clockedSessionWith(
+        upperBodySnapshot(1, 300, { poseDiagnostics: poseReport("failed") }),
+      );
+      const page = show(env.session, {}, language);
+      expect(page.shows("poseDiagnostics", "poseNote")).toBe(true);
+      expect(page.rows).toMatchObject({
+        [texts.poseLane]: texts.poseLaneFailed,
+        [texts.poseFailure]: texts.poseFailureResultTimeout,
+        [texts.poseInference]: texts.poseNotMeasured,
+        [texts.poseExchanges]: texts.poseExchangesValue
+          .replace("{{dispatched}}", "7")
+          .replace("{{completed}}", "8"),
+        [texts.poseCaptureSubmit]: texts.poseTimingValue
+          .replace("{{last}}", "0")
+          .replace("{{mean}}", "0")
+          .replace("{{max}}", "0"),
+        [texts.poseObservationAge]: texts.poseTimingValue
+          .replace("{{last}}", "—")
+          .replace("{{mean}}", "150")
+          .replace("{{max}}", "250"),
+      });
+      // Every value of the report is on the page, under a label of its own.
+      const labels = Object.keys(page.rows).filter((label) =>
+        Object.entries(texts).some(
+          ([key, text]) => key.startsWith("pose") && text === label,
+        ),
+      );
+      expect(labels).toHaveLength(20);
+      expect(page.html).not.toContain("{{");
+      expect(page.preview).toBe(page.expected);
+      expect(page.preview).toContain("pose.failureReason: resultTimeout");
+    },
+  );
+
+  it("does not claim a Pose state that was not reported", async () => {
+    const env = await clockedSessionWith(upperBodySnapshot(1, 300));
+    const waiting = show(env.session);
+    expect(waiting.rows[en.poseReport]).toBe(en.poseReportNone);
+    expect(waiting.rows).not.toHaveProperty([en.poseLane]);
+
+    await env.poll(
+      upperBodySnapshot(2, 300, { poseDiagnostics: poseReport("running") }),
+    );
+    expect(show(env.session).rows).toMatchObject({
+      [en.poseReport]: "Received; 412 ms old",
+      [en.poseLane]: en.poseLaneAvailable,
+      [en.poseFailure]: en.none,
+      [en.poseResults]: "40 observed, 5 partial, 3 without a body",
+    });
+    env.advance(NATIVE_FRAME_STALE_MS + 1);
+    expect(show(env.session).rows[en.poseLane]).toBe(
+      `Last reported: ${en.poseLaneAvailable}`,
+    );
+
+    // The Face-only route has no such section.
+    const face = await clockedSessionWith(cameraSnapshot());
+    expect(show(face.session).shows("poseDiagnostics")).toBe(false);
   });
 
   it.each(["en", "ja"] as const)(

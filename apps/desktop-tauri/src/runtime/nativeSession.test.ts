@@ -72,6 +72,7 @@ function snapshot(
     frame: null,
     frameAgeMs: null,
     effectiveUpperBody: null,
+    poseDiagnostics: null,
     framesAccepted: 0,
     framesRejected: 0,
     noFrameWarning: false,
@@ -266,6 +267,7 @@ describe("native session", () => {
       framesAccepted: 3,
       framesRejected: 0,
       obsFramesPublished: 0,
+      pose: null,
     });
     expect(session.latestFrame()).toEqual({
       frame: FRAME,

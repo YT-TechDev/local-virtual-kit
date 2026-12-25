@@ -13,6 +13,9 @@ import {
   type NativeRuntimeIpcErrorCode,
   type NativeRuntimeSnapshot,
   type NativeStartRequest,
+  type PoseDiagnostics,
+  type PoseFailureReason,
+  type PoseLane,
   type ObsOutputPhase,
 } from "./nativeRuntime";
 import {
@@ -127,6 +130,13 @@ export interface NativeSessionStatus {
    * has none (yet), so always for a route other than the upper-body one.
    */
   readonly upperBody: NativeUpperBodyState | null;
+  /**
+   * Lane and failure of the Pose report in `NativeCounters.pose`, null without
+   * one. They are part of the status so that a change of either is one, and
+   * whoever takes the counts with the status takes the report that says so.
+   */
+  readonly poseLane: PoseLane | null;
+  readonly poseFailureReason: PoseFailureReason | null;
   readonly noFrameWarning: boolean;
   /**
    * OBS output of the session as last reported. While the backend state is
@@ -164,6 +174,8 @@ export interface NativeCounters {
   readonly framesRejected: number;
   /** Frames handed to the open OBS output. */
   readonly obsFramesPublished: number;
+  /** The latest Pose report of the live session, if there is one. */
+  readonly pose: PoseDiagnostics | null;
 }
 
 /**
@@ -294,6 +306,7 @@ const INITIAL_COUNTERS: NativeCounters = Object.freeze({
   framesAccepted: 0,
   framesRejected: 0,
   obsFramesPublished: 0,
+  pose: null,
 });
 
 function initialStatus(available: boolean): NativeSessionStatus {
@@ -311,6 +324,8 @@ function initialStatus(available: boolean): NativeSessionStatus {
     receiving: false,
     tracking: null,
     upperBody: null,
+    poseLane: null,
+    poseFailureReason: null,
     noFrameWarning: false,
     obsPhase: "disabled",
     obsClients: 0,
@@ -523,6 +538,7 @@ export function createNativeSession(
       framesAccepted: snapshot.framesAccepted,
       framesRejected: snapshot.framesRejected,
       obsFramesPublished: snapshot.obsOutput.framesPublished,
+      pose: snapshot.poseDiagnostics,
     });
     setStatus({
       phase: snapshot.phase,
@@ -537,6 +553,8 @@ export function createNativeSession(
       sessionId: id,
       containment: snapshot.containment,
       ...statusAt(receivedAtMs),
+      poseLane: snapshot.poseDiagnostics?.lane ?? null,
+      poseFailureReason: snapshot.poseDiagnostics?.failureReason ?? null,
       noFrameWarning: snapshot.noFrameWarning,
       obsPhase: snapshot.obsOutput.phase,
       obsClients: snapshot.obsOutput.clients,

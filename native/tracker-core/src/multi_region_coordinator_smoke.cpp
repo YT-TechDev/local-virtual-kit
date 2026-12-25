@@ -39,6 +39,7 @@
 #include "motion_frame_writer.h"
 #include "multi_region_coordinator.h"
 #include "pose_lane_worker.h"
+#include "pose_runtime_diagnostics.h"
 #include "region_fusion.h"
 #include "windows_multi_region_prerequisite.h"
 
@@ -1283,6 +1284,7 @@ struct RunSetup {
   bool faceValid = true;
   int frames = 20;
   bool poseUnverified = false;  // compromise on the Pose launch
+  PoseDiagnosticsSink* poseDiagnostics = nullptr;
 };
 
 struct RunResult {
@@ -1329,6 +1331,7 @@ RunResult runCoordinator(const RunSetup& setup, SessionFace& face,
   inputs.faceBackendLabel = "synthetic-face";
   inputs.cameraSourceLabel = "synthetic";
   if (pose) inputs.poseRouteConfig = *pose;
+  inputs.poseDiagnostics = setup.poseDiagnostics;
   inputs.out = &out;
   inputs.err = &err;
   MultiRegionCoordinatorOptions options;
@@ -2628,6 +2631,105 @@ int caseV2PoseFailure() {
   return report(name, countsText(r));
 }
 
+// #673: the bounded Pose report of the integrated route.
+class RecordingDiagnosticsSink final : public PoseDiagnosticsSink {
+ public:
+  explicit RecordingDiagnosticsSink(bool accept) : accept_(accept) {}
+  bool tryWriteLine(const char* line, std::size_t length) noexcept override {
+    lines.emplace_back(line, length);
+    at.push_back(Clock::now());
+    return accept_;
+  }
+  std::vector<std::string> lines;
+  std::vector<Clock::time_point> at;
+
+ private:
+  const bool accept_;
+};
+
+bool contains(const std::string& text, const std::string& part) {
+  return text.find(part) != std::string::npos;
+}
+
+int casePoseDiagnostics() {
+  const char* name = "pose-diagnostics";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 25;
+  capture.awaitPoseAvailable = true;
+  RecordingDiagnosticsSink sink(true);
+  RunSetup setup;
+  setup.frames = 100;  // at least 2.5 s
+  setup.poseDiagnostics = &sink;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames &&
+             allLinesComplete(r.lines) && r.err.empty(),
+         "pose-diagnostics: MotionFrame output and stderr are unchanged");
+  expect(sink.lines.size() >= 3, "pose-diagnostics: a report while running");
+  bool spaced = true;
+  for (std::size_t i = 1; i < sink.at.size(); ++i) {
+    spaced = spaced && sink.at[i] - sink.at[i - 1] >= milliseconds(990);
+  }
+  expect(spaced, "pose-diagnostics: at most one report per second");
+  bool safe = true;
+  for (const std::string& line : sink.lines) {
+    safe = safe && line.rfind("[pose-diag] v=1 lane=", 0) == 0 &&
+           endsWith(line, " end\n") && line.find('\n') == line.size() - 1 &&
+           line.size() <= kPoseDiagnosticsMaxLineBytes &&
+           !contains(line, LVK_E6_MARKER_ROOT) && !contains(line, "\"");
+  }
+  expect(safe, "pose-diagnostics: every report is one bounded grammar line");
+  const std::string first = sink.lines.empty() ? "" : sink.lines.front();
+  expect(contains(first, " lane=available reason=none frames=1 ") &&
+             contains(first, " frame-interval=-/-/- ") &&
+             contains(first, " observation-interval=-/-/- "),
+         "pose-diagnostics: the first report leaves unmeasured values "
+         "unavailable");
+  const std::string last = sink.lines.empty() ? "" : sink.lines.back();
+  expect(!contains(last, " observed=0 ") && !contains(last, " offered=0 ") &&
+             contains(last, " partial=0 no-detection=0 "),
+         "pose-diagnostics: observations are counted");
+  expect(!last.empty() && !contains(last, "-/"),
+         "pose-diagnostics: every duration was measured in a healthy run");
+  return report(name, "reports=" + std::to_string(sink.lines.size()));
+}
+
+int casePoseDiagnosticsFailure() {
+  const char* name = "pose-diagnostics-failure";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 25;
+  RecordingDiagnosticsSink sink(false);  // the reader never keeps up
+  RunSetup setup;
+  setup.frames = 90;
+  setup.poseDiagnostics = &sink;
+  const RunResult r =
+      runCoordinator(setup, face, capture, poseRoute(kScriptExitBeforeReady));
+  expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames &&
+             face.faceOk == setup.frames,
+         "pose-diagnostics-failure: Face output continues for every frame");
+  bool spaced = sink.lines.size() >= 2;
+  for (std::size_t i = 1; i < sink.at.size(); ++i) {
+    spaced = spaced && sink.at[i] - sink.at[i - 1] >= milliseconds(990);
+  }
+  expect(spaced,
+         "pose-diagnostics-failure: a refused report is not retried per frame");
+  // This fixture's exiting child prints its static-teardown event before EOF,
+  // which is not a protocol line: exactly that is the session's category.
+  const std::string last = sink.lines.empty() ? "" : sink.lines.back();
+  expect(contains(last, " lane=failed reason=malformed-message ") &&
+             contains(last, " dispatched=0 completed=0 ") &&
+             contains(last,
+                      " exchange=-/-/- result-wait=-/-/- inference=-/-/- ") &&
+             contains(last, " observation-age=-/-/- end"),
+         "pose-diagnostics-failure: the failed lane, its reason, and no "
+         "measured value");
+  return report(name, "reports=" + std::to_string(sink.lines.size()));
+}
+
 int usage() {
   std::cerr << "usage: lvk-multi-region-coordinator-smoke <synthetic-helper> "
                "--case <name>\n";
@@ -2768,6 +2870,9 @@ int main(int argc, char** argv) {
   else if (name == "v2-mapping") status = caseV2Mapping();
   else if (name == "v2-output") status = caseV2Output();
   else if (name == "v2-pose-failure") status = caseV2PoseFailure();
+  else if (name == "pose-diagnostics") status = casePoseDiagnostics();
+  else if (name == "pose-diagnostics-failure")
+    status = casePoseDiagnosticsFailure();
   else if (name == "v2-pose-compromise")
     status = casePoseCompromise(name.c_str());
   else if (name == "v2-lp-int-before-p1")

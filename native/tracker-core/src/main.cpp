@@ -7,6 +7,7 @@
 #include "mediapipe_helper_route_config.h"
 #include "motion_frame_writer.h"
 #include "multi_region_coordinator.h"
+#include "pose_runtime_diagnostics.h"
 #include "tracker.h"
 #include "tracking_backend.h"
 
@@ -1087,6 +1088,8 @@ int runDevMultiRegion(int argc, char *argv[],
   inputs.poseRouteConfig = std::move(*poseConfig);
   inputs.out = &std::cout;
   inputs.err = &std::cerr;
+  lvk::tracker::StderrPoseDiagnosticsSink poseDiagnostics;
+  inputs.poseDiagnostics = &poseDiagnostics;
   lvk::tracker::MultiRegionCoordinatorOptions run;
   run.frameCount = options.frameCount;
   run.continuous = options.continuous;

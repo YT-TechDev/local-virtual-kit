@@ -104,6 +104,7 @@ describe("native pose mapping", () => {
       frame,
       frameAgeMs: 10,
       effectiveUpperBody: null,
+      poseDiagnostics: null,
       framesAccepted: 1,
       framesRejected: 0,
       noFrameWarning: false,

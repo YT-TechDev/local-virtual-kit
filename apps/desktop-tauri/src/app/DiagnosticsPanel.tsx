@@ -9,7 +9,12 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../components/ui/button";
-import { isCameraRoute, type NativeRoute } from "../runtime/nativeRuntime";
+import {
+  POSE_TIMINGS,
+  isCameraRoute,
+  type NativeRoute,
+  type PoseDiagnostics,
+} from "../runtime/nativeRuntime";
 import {
   canRefreshNative,
   hasNativeReport,
@@ -32,6 +37,9 @@ import {
   nativePhaseKey,
   obsOutputKey,
   persistenceStatus,
+  poseFailureKey,
+  poseLaneKey,
+  poseTimingKey,
   refreshOutcomeKey,
   reportBasisKey,
   sourceLabelKey,
@@ -40,9 +48,9 @@ import {
 import { useStudio } from "./studioContext";
 
 /**
- * The frame counts as of the latest change or refresh of the status. They
- * change with every poll, and a text that did so could be neither selected
- * nor compared with what was copied.
+ * The counts and the Pose report as of the latest change or refresh of the
+ * status. They change with every poll, and a text that did so could be neither
+ * selected nor compared with what was copied.
  */
 function useCountersOfStatus(
   native: NativeSession,
@@ -131,6 +139,63 @@ function Rows({ title, rows }: { title: string; rows: readonly Row[] }) {
 const Code = ({ children }: { children: string }) => (
   <span className="mono">{children}</span>
 );
+
+/** The Pose report of an upper-body session, or that there is none. */
+function PoseRows({
+  pose,
+  reported,
+}: {
+  pose: PoseDiagnostics | null;
+  reported: (value: string) => string;
+}) {
+  const { t } = useTranslation();
+  const rows: (readonly [label: string, value: string])[] = [];
+  if (pose === null) {
+    rows.push([t("poseReport"), t("poseReportNone")]);
+  } else {
+    const { counts, timings } = pose;
+    rows.push(
+      [t("poseReport"), t("poseReportAge", { ms: pose.ageMs })],
+      [t("poseLane"), t(poseLaneKey(pose.lane))],
+      [
+        t("poseFailure"),
+        pose.failureReason === null
+          ? t("none")
+          : t(poseFailureKey(pose.failureReason)),
+      ],
+      [t("poseResults"), t("poseResultsValue", { ...counts })],
+      [t("poseExpired"), t("poseExpiredValue", { ...counts })],
+      [t("poseTimeliness"), t("poseTimelinessValue", { ...counts })],
+      [t("poseExchanges"), t("poseExchangesValue", { ...counts })],
+      [t("poseOffers"), t("poseOffersValue", { ...counts })],
+      [t("poseSkipped"), t("poseSkippedValue", { ...counts })],
+      [t("poseContention"), String(counts.snapshotContention)],
+      [t("poseOutputFrames"), String(counts.frames)],
+    );
+    for (const name of POSE_TIMINGS) {
+      const timing = timings[name];
+      rows.push([
+        t(poseTimingKey(name)),
+        timing === null
+          ? t("poseNotMeasured")
+          : t("poseTimingValue", {
+              last: timing.lastMs ?? "—",
+              mean: timing.meanMs,
+              max: timing.maxMs,
+            }),
+      ]);
+    }
+  }
+  return (
+    <>
+      <Rows
+        title={t("poseDiagnostics")}
+        rows={rows.map(([label, value]) => [label, reported(value)])}
+      />
+      <p className="muted small">{t("poseNote")}</p>
+    </>
+  );
+}
 
 /** The diagnostic text as it is copied, and the button that copies it. */
 function DiagnosticsPreview({ text }: { text: string }) {
@@ -319,6 +384,9 @@ export function DiagnosticsPanel() {
           <>
             <Rows title="Native Core" rows={nativeRows} />
             <Rows title={t("tracking")} rows={trackingRows} />
+            {status.route === "cameraUpperBody" && (
+              <PoseRows pose={counters.pose} reported={reported} />
+            )}
             <Rows title={t("obs")} rows={obsRows} />
             <p className="muted small">{t("diagCountsNote")}</p>
           </>

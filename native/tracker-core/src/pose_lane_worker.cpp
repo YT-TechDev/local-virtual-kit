@@ -195,6 +195,31 @@ LaneStopDisposition laneStopDispositionFromCleanup(
   return LaneStopDisposition::Unknown;
 }
 
+PoseFailureReason poseFailureReasonFromSession(
+    HelperDiagnosticCategory category, bool stderrLimitExceeded) noexcept {
+  switch (category) {
+    case HelperDiagnosticCategory::LaunchFailure:
+      return PoseFailureReason::LaunchFailure;
+    case HelperDiagnosticCategory::ReadyTimeout:
+      return PoseFailureReason::ReadyTimeout;
+    case HelperDiagnosticCategory::MalformedMessage:
+      return stderrLimitExceeded ? PoseFailureReason::StderrLimit
+                                 : PoseFailureReason::MalformedMessage;
+    case HelperDiagnosticCategory::ResultTimeout:
+      return PoseFailureReason::ResultTimeout;
+    case HelperDiagnosticCategory::ChildExit:
+      return PoseFailureReason::ChildExit;
+    case HelperDiagnosticCategory::FrameWriteTimeout:
+      return PoseFailureReason::FrameWriteTimeout;
+    case HelperDiagnosticCategory::FrameAckMismatch:
+      return PoseFailureReason::FrameAckMismatch;
+    case HelperDiagnosticCategory::None:
+    case HelperDiagnosticCategory::ShutdownTimeout:
+      return PoseFailureReason::Unknown;
+  }
+  return PoseFailureReason::Unknown;
+}
+
 // ---------------------------------------------------------------------------
 // Worker.
 //
@@ -218,6 +243,10 @@ struct PoseLaneWorker::State {
   void run() noexcept;
   void runSession(HelperProcessSession& session);
   void signalCompletion() noexcept;
+  // Worker (#673): copies the worker's diagnostics out, and latches the first
+  // failure reason. Always before the matching slot_.fail().
+  void publishDiagnostics() noexcept;
+  void publishFailureReason(PoseFailureReason reason) noexcept;
   std::int64_t now() noexcept { return clock_(clockContext_); }
   // Coordinator: one native termination confirmation with a deadline.
   PoseLaneJoinResult join(std::chrono::milliseconds remaining) noexcept;
@@ -233,6 +262,12 @@ struct PoseLaneWorker::State {
 
   // Worker-thread state.
   UpperBodyRegionCounters workerCounters_;
+  PoseWorkerDiagnostics workerDiagnostics_;  // counters filled on publication
+
+  // Published diagnostics: the worker writes and the capture thread copies,
+  // both holding this mutex for one value copy only.
+  std::mutex diagnosticsMutex_;
+  PoseWorkerDiagnostics publishedDiagnostics_;
 
   // Completion notification (worker sets, coordinator waits).
   std::mutex completionMutex_;
@@ -415,6 +450,7 @@ void PoseLaneWorker::State::run() noexcept {
     // ContainmentIntegrityFailure exactly as on the non-exceptional path;
     // everything else (no session, a contained-and-verified, released, or
     // uncontained launch) stays an ordinary failure.
+    publishFailureReason(PoseFailureReason::Unknown);  // no category names it
     slot_.fail(session && isContainmentCompromise(session->launchIntegrity())
                    ? LaneFailureKind::ContainmentIntegrityFailure
                    : LaneFailureKind::OrdinaryFailure,
@@ -453,6 +489,8 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
     // this exact launch decides the lane-local kind. For a compromise, start()
     // already stored the process integrity latch before returning, so P
     // precedes this lane marking; the lane latch never substitutes for P.
+    publishFailureReason(poseFailureReasonFromSession(
+        session.lastDiagnostic(), session.stderrLimitExceeded()));
     slot_.fail(isContainmentCompromise(session.launchIntegrity())
                    ? LaneFailureKind::ContainmentIntegrityFailure
                    : LaneFailureKind::OrdinaryFailure,
@@ -468,6 +506,8 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
 #endif
   slot_.markAvailable();
 
+  // Completion time of the latest accepted observation (diagnostic only).
+  std::optional<std::int64_t> lastAcceptedNs;
   for (;;) {
     FrameRef inflight = mailbox_.take();
     if (!inflight) {
@@ -487,13 +527,19 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
     // Dispatch linearization (Phase C-R2 section 7.3): stopRequested is
     // observed (acquire) immediately before the exchange; a frame is dispatched
     // only if it was false.
+    const std::int64_t dispatchNs = now();
     const DispatchDecision decision = decideUpperBodyDispatch(
-        policy_, captureReadDoneNs, now(),
+        policy_, captureReadDoneNs, dispatchNs,
         stopRequested_.load(std::memory_order_acquire), workerCounters_);
     if (decision == DispatchDecision::UnfinishedAtStop) {
       inflight.reset();
       return;
     }
+    // Every judged frame, dispatched or already expired: the delay that
+    // expired a frame is evidence too.
+    workerDiagnostics_.captureToDispatch.recordBetweenNs(captureReadDoneNs,
+                                                         dispatchNs);
+    publishDiagnostics();
     if (decision != DispatchDecision::Dispatch) {
       inflight.reset();  // expired before dispatch, or inconsistent time
       continue;
@@ -518,6 +564,8 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
     }
 #endif
     if (!outcome.ok) {
+      publishFailureReason(poseFailureReasonFromSession(
+          session.lastDiagnostic(), session.stderrLimitExceeded()));
       slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
       return;
     }
@@ -529,8 +577,43 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
     observation.completedNs = completedNs;
     observation.detection = outcome.result.detection;
     observation.parts = outcome.result.parts;
-    slot_.publish(observation, clock_, clockContext_, workerCounters_);
+    const PublishResult published =
+        slot_.publish(observation, clock_, clockContext_, workerCounters_);
+
+    if (workerDiagnostics_.completed < kPoseDiagnosticsCap) {
+      ++workerDiagnostics_.completed;
+    }
+    workerDiagnostics_.exchange.recordBetweenNs(dispatchNs, completedNs);
+    workerDiagnostics_.captureToResult.recordBetweenNs(captureReadDoneNs,
+                                                       completedNs);
+    workerDiagnostics_.resultWait.recordMs(
+        static_cast<double>(session.timingSnapshot().lastWaitMs));
+    if (outcome.result.inferenceMs) {  // absent is never recorded as 0
+      workerDiagnostics_.inference.recordMs(*outcome.result.inferenceMs);
+    }
+    if (published == PublishResult::Replaced) {
+      if (lastAcceptedNs) {
+        workerDiagnostics_.observationInterval.recordBetweenNs(*lastAcceptedNs,
+                                                               completedNs);
+      }
+      lastAcceptedNs = completedNs;
+    }
+    publishDiagnostics();
   }
+}
+
+void PoseLaneWorker::State::publishDiagnostics() noexcept {
+  workerDiagnostics_.counters = workerCounters_;
+  std::lock_guard<std::mutex> lock(diagnosticsMutex_);
+  publishedDiagnostics_ = workerDiagnostics_;
+}
+
+void PoseLaneWorker::State::publishFailureReason(
+    PoseFailureReason reason) noexcept {
+  if (workerDiagnostics_.failureReason == PoseFailureReason::None) {
+    workerDiagnostics_.failureReason = reason;
+  }
+  publishDiagnostics();
 }
 
 void PoseLaneWorker::State::signalCompletion() noexcept {
@@ -568,6 +651,15 @@ std::optional<UpperBodyConsumption> PoseLaneWorker::trySnapshot() noexcept {
     ++snapshotContention_;
   }
   return snapshot;
+}
+
+std::optional<PoseWorkerDiagnostics> PoseLaneWorker::tryDiagnostics() noexcept {
+  std::unique_lock<std::mutex> lock(state_->diagnosticsMutex_,
+                                    std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return std::nullopt;
+  }
+  return state_->publishedDiagnostics_;
 }
 
 LaneStatus PoseLaneWorker::statusMirror() const noexcept {

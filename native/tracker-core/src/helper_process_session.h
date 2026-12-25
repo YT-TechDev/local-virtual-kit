@@ -537,6 +537,11 @@ class HelperProcessSession {
 
   HelperSessionState state() const { return state_; }
   HelperDiagnosticCategory lastDiagnostic() const { return lastDiagnostic_; }
+  // #673: diagnostic only. True once a BoundedOpaqueDiscard session's child
+  // exceeded kHelperOpaqueStderrMaxBytes, which lastDiagnostic() reports as
+  // MalformedMessage like every other stdout/stderr contract violation. Set
+  // before that category; never changes the category or any control flow.
+  bool stderrLimitExceeded() const noexcept { return stderrLimitExceeded_; }
   // v0.16.0 Phase E / E6-D: see HelperLaunchIntegrity.
   HelperLaunchIntegrity launchIntegrity() const { return launchIntegrity_; }
 
@@ -723,6 +728,7 @@ class HelperProcessSession {
   // forwarded. Invariantly <= kHelperOpaqueStderrMaxBytes. Never exposed
   // publicly or in MotionFrame.
   unsigned long long opaqueStderrByteTotal_ = 0;
+  bool stderrLimitExceeded_ = false;  // see stderrLimitExceeded()
 
   // v0.13.0 (#616): diagnostic-only per-generation timing state behind
   // timingSnapshot(). Raw steady-clock millisecond values; saturated only when

@@ -53,6 +53,7 @@
 
 namespace lvk::tracker {
 
+class PoseDiagnosticsSink;
 class PoseLaneWorker;
 
 // ---------------------------------------------------------------------------
@@ -168,6 +169,10 @@ struct MultiRegionCoordinatorInputs {
   UpperBodySchedulePolicy posePolicy = UpperBodySchedulePolicy::nominal();
   std::ostream* out = nullptr;  // MotionFrame lines (outputVersion)
   std::ostream* err = nullptr;  // existing fixed diagnostics
+  // #673: receives one aggregate Pose report about once per second, on the
+  // coordinator thread, after an admitted frame was written. Null (the
+  // default) reports nothing.
+  PoseDiagnosticsSink* poseDiagnostics = nullptr;
 };
 
 // Runs contained multi-region execution and returns the exit status for a

@@ -1,0 +1,189 @@
+{
+  "reports": [
+    {
+      "name": "nothing measured",
+      "line": "[pose-diag] v=1 lane=not-started reason=none frames=0 offered=0 superseded=0 skipped-lane=0 skipped-contention=0 missed-ticks=0 dispatched=0 completed=0 observed=0 partial=0 no-detection=0 on-time=0 late=0 expired-dispatch=0 expired-publish=0 expired-output=0 snapshot-contention=0 frame-interval=-/-/- capture-submit=-/-/- capture-dispatch=-/-/- exchange=-/-/- result-wait=-/-/- inference=-/-/- capture-result=-/-/- observation-interval=-/-/- observation-age=-/-/- end",
+      "snapshot": {
+        "ageMs": 0,
+        "lane": "notStarted",
+        "failureReason": null,
+        "counts": {
+          "frames": 0,
+          "offered": 0,
+          "superseded": 0,
+          "skippedLane": 0,
+          "skippedContention": 0,
+          "missedTicks": 0,
+          "dispatched": 0,
+          "completed": 0,
+          "observed": 0,
+          "partial": 0,
+          "noDetection": 0,
+          "onTime": 0,
+          "late": 0,
+          "expiredDispatch": 0,
+          "expiredPublish": 0,
+          "expiredOutput": 0,
+          "snapshotContention": 0
+        },
+        "timings": {
+          "frameInterval": null,
+          "captureSubmit": null,
+          "captureDispatch": null,
+          "exchange": null,
+          "resultWait": null,
+          "inference": null,
+          "captureResult": null,
+          "observationInterval": null,
+          "observationAge": null
+        }
+      }
+    },
+    {
+      "name": "running",
+      "line": "[pose-diag] v=1 lane=available reason=none frames=300 offered=50 superseded=0 skipped-lane=20 skipped-contention=0 missed-ticks=1 dispatched=50 completed=49 observed=40 partial=5 no-detection=3 on-time=46 late=2 expired-dispatch=0 expired-publish=1 expired-output=12 snapshot-contention=0 frame-interval=33/34/60 capture-submit=18/19/40 capture-dispatch=19/20/45 exchange=70/75/380 result-wait=68/73/378 inference=60/62/350 capture-result=90/96/420 observation-interval=200/205/900 observation-age=120/160/900 end",
+      "snapshot": {
+        "ageMs": 412,
+        "lane": "available",
+        "failureReason": null,
+        "counts": {
+          "frames": 300,
+          "offered": 50,
+          "superseded": 0,
+          "skippedLane": 20,
+          "skippedContention": 0,
+          "missedTicks": 1,
+          "dispatched": 50,
+          "completed": 49,
+          "observed": 40,
+          "partial": 5,
+          "noDetection": 3,
+          "onTime": 46,
+          "late": 2,
+          "expiredDispatch": 0,
+          "expiredPublish": 1,
+          "expiredOutput": 12,
+          "snapshotContention": 0
+        },
+        "timings": {
+          "frameInterval": {
+            "lastMs": 33,
+            "meanMs": 34,
+            "maxMs": 60
+          },
+          "captureSubmit": {
+            "lastMs": 18,
+            "meanMs": 19,
+            "maxMs": 40
+          },
+          "captureDispatch": {
+            "lastMs": 19,
+            "meanMs": 20,
+            "maxMs": 45
+          },
+          "exchange": {
+            "lastMs": 70,
+            "meanMs": 75,
+            "maxMs": 380
+          },
+          "resultWait": {
+            "lastMs": 68,
+            "meanMs": 73,
+            "maxMs": 378
+          },
+          "inference": {
+            "lastMs": 60,
+            "meanMs": 62,
+            "maxMs": 350
+          },
+          "captureResult": {
+            "lastMs": 90,
+            "meanMs": 96,
+            "maxMs": 420
+          },
+          "observationInterval": {
+            "lastMs": 200,
+            "meanMs": 205,
+            "maxMs": 900
+          },
+          "observationAge": {
+            "lastMs": 120,
+            "meanMs": 160,
+            "maxMs": 900
+          }
+        }
+      }
+    },
+    {
+      "name": "failed",
+      "line": "[pose-diag] v=1 lane=failed reason=result-timeout frames=1 offered=2 superseded=3 skipped-lane=4 skipped-contention=5 missed-ticks=6 dispatched=7 completed=8 observed=9 partial=10 no-detection=11 on-time=12 late=13 expired-dispatch=14 expired-publish=15 expired-output=16 snapshot-contention=17 frame-interval=33/35/36 capture-submit=0/0/0 capture-dispatch=40/40/40 exchange=50/50/50 result-wait=49/49/49 inference=-/-/- capture-result=90/90/90 observation-interval=200/200/200 observation-age=-/150/250 end",
+      "snapshot": {
+        "ageMs": 7,
+        "lane": "failed",
+        "failureReason": "resultTimeout",
+        "counts": {
+          "frames": 1,
+          "offered": 2,
+          "superseded": 3,
+          "skippedLane": 4,
+          "skippedContention": 5,
+          "missedTicks": 6,
+          "dispatched": 7,
+          "completed": 8,
+          "observed": 9,
+          "partial": 10,
+          "noDetection": 11,
+          "onTime": 12,
+          "late": 13,
+          "expiredDispatch": 14,
+          "expiredPublish": 15,
+          "expiredOutput": 16,
+          "snapshotContention": 17
+        },
+        "timings": {
+          "frameInterval": {
+            "lastMs": 33,
+            "meanMs": 35,
+            "maxMs": 36
+          },
+          "captureSubmit": {
+            "lastMs": 0,
+            "meanMs": 0,
+            "maxMs": 0
+          },
+          "captureDispatch": {
+            "lastMs": 40,
+            "meanMs": 40,
+            "maxMs": 40
+          },
+          "exchange": {
+            "lastMs": 50,
+            "meanMs": 50,
+            "maxMs": 50
+          },
+          "resultWait": {
+            "lastMs": 49,
+            "meanMs": 49,
+            "maxMs": 49
+          },
+          "inference": null,
+          "captureResult": {
+            "lastMs": 90,
+            "meanMs": 90,
+            "maxMs": 90
+          },
+          "observationInterval": {
+            "lastMs": 200,
+            "meanMs": 200,
+            "maxMs": 200
+          },
+          "observationAge": {
+            "lastMs": null,
+            "meanMs": 150,
+            "maxMs": 250
+          }
+        }
+      }
+    }
+  ]
+}

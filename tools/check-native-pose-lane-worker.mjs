@@ -212,6 +212,18 @@ const CASES = [
     covers: ["E5-N01", "FAILURE"],
   },
   {
+    name: "diagnostics",
+    level: "integrated",
+    minChecks: 30,
+    covers: ["DIAGNOSTICS"],
+  },
+  {
+    name: "diagnostics-failure",
+    level: "integrated",
+    minChecks: 60,
+    covers: ["DIAGNOSTICS", "FAILURE"],
+  },
+  {
     name: "containment-legacy",
     level: "integrated",
     minChecks: 4,
@@ -264,6 +276,8 @@ const REQUIRED = {
     "state destroyed only after confirmed termination; no unbounded join fallback, no detach",
   "E5-N01":
     "natural exchange failure: the pending frame is released at worker finish; no stale offer",
+  DIAGNOSTICS:
+    "#673: a coherent copy of worker-owned evidence; closed failure reasons; unavailable is never 0",
 };
 
 // ---------------------------------------------------------------------------

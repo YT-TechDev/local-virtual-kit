@@ -21,6 +21,7 @@
         "frame": null,
         "frameAgeMs": null,
         "effectiveUpperBody": null,
+        "poseDiagnostics": null,
         "framesAccepted": 0,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -128,6 +129,7 @@
           },
           "remainingMs": 380
         },
+        "poseDiagnostics": null,
         "framesAccepted": 1,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -235,6 +237,7 @@
           },
           "remainingMs": 273
         },
+        "poseDiagnostics": null,
         "framesAccepted": 2,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -324,6 +327,7 @@
           },
           "remainingMs": 390
         },
+        "poseDiagnostics": null,
         "framesAccepted": 3,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -390,6 +394,7 @@
           },
           "remainingMs": 0
         },
+        "poseDiagnostics": null,
         "framesAccepted": 3,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -451,6 +456,7 @@
           "region": { "state": "unobserved" },
           "remainingMs": null
         },
+        "poseDiagnostics": null,
         "framesAccepted": 3,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -558,6 +564,7 @@
           },
           "remainingMs": 400
         },
+        "poseDiagnostics": null,
         "framesAccepted": 4,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -671,6 +678,7 @@
           "region": { "state": "failed" },
           "remainingMs": null
         },
+        "poseDiagnostics": null,
         "framesAccepted": 6,
         "framesRejected": 0,
         "noFrameWarning": false,
@@ -711,6 +719,7 @@
           "region": { "state": "failed" },
           "remainingMs": null
         },
+        "poseDiagnostics": null,
         "framesAccepted": 6,
         "framesRejected": 0,
         "noFrameWarning": false,

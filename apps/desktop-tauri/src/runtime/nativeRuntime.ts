@@ -143,6 +143,88 @@ export interface EffectiveUpperBody {
 }
 
 /**
+ * What Native Core reports about the Pose half of an upper-body session, at
+ * most once per second. It is evidence for the diagnostics only and decides
+ * nothing. `docs/POSE_RUNTIME_DIAGNOSTICS.md` defines every value.
+ */
+export const POSE_LANES = [
+  "notStarted",
+  "starting",
+  "available",
+  "failed",
+  "stopping",
+  "stopped",
+] as const;
+export type PoseLane = (typeof POSE_LANES)[number];
+
+export const POSE_FAILURE_REASONS = [
+  "launchFailure",
+  "readyTimeout",
+  "resultTimeout",
+  "frameWriteTimeout",
+  "frameAckMismatch",
+  "malformedMessage",
+  "childExit",
+  "stderrLimit",
+  "unknown",
+] as const;
+export type PoseFailureReason = (typeof POSE_FAILURE_REASONS)[number];
+
+/** Counts since the session began. */
+export const POSE_COUNTS = [
+  "frames",
+  "offered",
+  "superseded",
+  "skippedLane",
+  "skippedContention",
+  "missedTicks",
+  "dispatched",
+  "completed",
+  "observed",
+  "partial",
+  "noDetection",
+  "onTime",
+  "late",
+  "expiredDispatch",
+  "expiredPublish",
+  "expiredOutput",
+  "snapshotContention",
+] as const;
+export type PoseCount = (typeof POSE_COUNTS)[number];
+
+export const POSE_TIMINGS = [
+  "frameInterval",
+  "captureSubmit",
+  "captureDispatch",
+  "exchange",
+  "resultWait",
+  "inference",
+  "captureResult",
+  "observationInterval",
+  "observationAge",
+] as const;
+export type PoseTimingName = (typeof POSE_TIMINGS)[number];
+
+/** A duration over the session in whole milliseconds; zero is a value. */
+export interface PoseTiming {
+  /** Null when the newest event of this kind had no value. */
+  readonly lastMs: number | null;
+  readonly meanMs: number;
+  readonly maxMs: number;
+}
+
+export interface PoseDiagnostics {
+  /** Time from the arrival of the report until the backend's snapshot. */
+  readonly ageMs: number;
+  readonly lane: PoseLane;
+  /** Present exactly when the lane failed. */
+  readonly failureReason: PoseFailureReason | null;
+  readonly counts: Readonly<Record<PoseCount, number>>;
+  /** Null: never measured in this session. */
+  readonly timings: Readonly<Record<PoseTimingName, PoseTiming | null>>;
+}
+
+/**
  * Same staleness threshold as the Rust supervisor and the Web Preview: a
  * frame older than this is never rendered.
  */
@@ -175,6 +257,8 @@ export interface NativeRuntimeSnapshot {
   readonly frameAgeMs: number | null;
   /** Null without a v2 frame, so for every route but the upper-body one. */
   readonly effectiveUpperBody: EffectiveUpperBody | null;
+  /** The live session's latest Pose report; null until one has arrived. */
+  readonly poseDiagnostics: PoseDiagnostics | null;
   readonly framesAccepted: number;
   readonly framesRejected: number;
   readonly noFrameWarning: boolean;
@@ -266,6 +350,55 @@ function parseEffectiveUpperBody(value: unknown): EffectiveUpperBody | null {
     : null;
 }
 
+/** The timing, null if it was never measured, or undefined if invalid. */
+function parsePoseTiming(value: unknown): PoseTiming | null | undefined {
+  if (value === null) return null;
+  if (!isRecord(value)) return undefined;
+  const { lastMs, meanMs, maxMs } = value;
+  return isNullableCount(lastMs) &&
+    isCount(meanMs) &&
+    isCount(maxMs) &&
+    meanMs <= maxMs &&
+    (lastMs ?? 0) <= maxMs
+    ? { lastMs, meanMs, maxMs }
+    : undefined;
+}
+
+/** A fresh projection of a report, or null when anything is unexpected. */
+function parsePoseDiagnostics(value: unknown): PoseDiagnostics | null {
+  if (!isRecord(value)) return null;
+  const { ageMs, lane, failureReason, counts, timings } = value;
+  if (
+    !isCount(ageMs) ||
+    !isOneOf(POSE_LANES, lane) ||
+    !(failureReason === null || isOneOf(POSE_FAILURE_REASONS, failureReason)) ||
+    (lane === "failed") !== (failureReason !== null) ||
+    !isRecord(counts) ||
+    !isRecord(timings)
+  ) {
+    return null;
+  }
+  const parsedCounts = {} as Record<PoseCount, number>;
+  for (const name of POSE_COUNTS) {
+    const count = counts[name];
+    if (!isCount(count)) return null;
+    parsedCounts[name] = count;
+  }
+  const parsedTimings = {} as Record<PoseTimingName, PoseTiming | null>;
+  for (const name of POSE_TIMINGS) {
+    const timing = parsePoseTiming(timings[name]);
+    if (timing === undefined) return null;
+    parsedTimings[name] = timing;
+  }
+  return {
+    ageMs,
+    lane,
+    failureReason,
+    counts: parsedCounts,
+    timings: parsedTimings,
+  };
+}
+
 /** What a phase of the output says about its session's phase. */
 const OBS_SESSION_PHASES: Partial<
   Record<ObsOutputPhase, readonly NativePhase[]>
@@ -332,6 +465,7 @@ export function parseNativeRuntimeSnapshot(
     frame,
     frameAgeMs,
     effectiveUpperBody,
+    poseDiagnostics,
     framesAccepted,
     framesRejected,
     noFrameWarning,
@@ -411,6 +545,12 @@ export function parseNativeRuntimeSnapshot(
   ) {
     return null;
   }
+  let parsedPose: PoseDiagnostics | null = null;
+  if (poseDiagnostics !== null) {
+    parsedPose = parsePoseDiagnostics(poseDiagnostics);
+    // Only the upper-body route has a Pose half.
+    if (!parsedPose || sessionId === null || version !== 2) return null;
+  }
   return {
     phase,
     route,
@@ -422,6 +562,7 @@ export function parseNativeRuntimeSnapshot(
     frame: parsedFrame,
     frameAgeMs,
     effectiveUpperBody: parsedBody,
+    poseDiagnostics: parsedPose,
     framesAccepted,
     framesRejected,
     noFrameWarning,
