@@ -469,15 +469,12 @@ void Coordinator::reportPoseDiagnostics() noexcept {
     // published before its outcome, and its outcome before any later status.
     const LaneStatus status = pose_->statusMirror();
     const LaneTerminalOutcome terminal = pose_->terminalOutcomeMirror();
-    const std::optional<PoseWorkerDiagnostics> worker = pose_->tryDiagnostics();
-    if (!worker) {
-      return;  // being published right now; the next frame tries again
-    }
+    const PoseWorkerDiagnostics worker = pose_->latestDiagnostics();
     report.lane = poseDiagnosticsLane(status, terminal);
     if (report.lane == PoseDiagnosticsLane::Failed) {
-      report.failureReason = worker->failureReason == PoseFailureReason::None
+      report.failureReason = worker.failureReason == PoseFailureReason::None
                                  ? PoseFailureReason::Unknown
-                                 : worker->failureReason;
+                                 : worker.failureReason;
     }
     const UpperBodyRegionCounters& capture = pose_->captureCounters();
     report.offered = capture.offered;
@@ -487,21 +484,21 @@ void Coordinator::reportPoseDiagnostics() noexcept {
     report.missedTicks = capture.missedTicks;
     report.expiredAtOutput = capture.expiredAtConsumption;
     report.snapshotContention = pose_->snapshotContention();
-    report.dispatched = worker->counters.dispatched;
-    report.completed = worker->completed;
-    report.observed = worker->counters.completedObserved;
-    report.partial = worker->counters.completedPartial;
-    report.noDetection = worker->counters.completedNoDetection;
-    report.onTime = worker->counters.onTime;
-    report.late = worker->counters.lateAccepted;
-    report.expiredBeforeDispatch = worker->counters.expiredBeforeDispatch;
-    report.expiredAtPublication = worker->counters.expiredAtPublication;
-    report.captureToDispatch = worker->captureToDispatch;
-    report.exchange = worker->exchange;
-    report.resultWait = worker->resultWait;
-    report.inference = worker->inference;
-    report.captureToResult = worker->captureToResult;
-    report.observationInterval = worker->observationInterval;
+    report.dispatched = worker.counters.dispatched;
+    report.completed = worker.completed;
+    report.observed = worker.counters.completedObserved;
+    report.partial = worker.counters.completedPartial;
+    report.noDetection = worker.counters.completedNoDetection;
+    report.onTime = worker.counters.onTime;
+    report.late = worker.counters.lateAccepted;
+    report.expiredBeforeDispatch = worker.counters.expiredBeforeDispatch;
+    report.expiredAtPublication = worker.counters.expiredAtPublication;
+    report.captureToDispatch = worker.captureToDispatch;
+    report.exchange = worker.exchange;
+    report.resultWait = worker.resultWait;
+    report.inference = worker.inference;
+    report.captureToResult = worker.captureToResult;
+    report.observationInterval = worker.observationInterval;
   }
   lastPoseReportNs_ = now;
   char line[kPoseDiagnosticsMaxLineBytes];

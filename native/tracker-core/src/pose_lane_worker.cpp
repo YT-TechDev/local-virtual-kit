@@ -1,5 +1,6 @@
 #include "pose_lane_worker.h"
 
+#include <array>
 #include <cerrno>
 #include <ctime>
 #include <limits>
@@ -243,8 +244,9 @@ struct PoseLaneWorker::State {
   void run() noexcept;
   void runSession(HelperProcessSession& session);
   void signalCompletion() noexcept;
-  // Worker (#673): copies the worker's diagnostics out, and latches the first
-  // failure reason. Always before the matching slot_.fail().
+  // Worker (#673): copies the worker's diagnostics out without ever waiting,
+  // and latches the first failure reason. Always before the matching
+  // slot_.fail().
   void publishDiagnostics() noexcept;
   void publishFailureReason(PoseFailureReason reason) noexcept;
   std::int64_t now() noexcept { return clock_(clockContext_); }
@@ -264,10 +266,17 @@ struct PoseLaneWorker::State {
   UpperBodyRegionCounters workerCounters_;
   PoseWorkerDiagnostics workerDiagnostics_;  // counters filled on publication
 
-  // Published diagnostics: the worker writes and the capture thread copies,
-  // both holding this mutex for one value copy only.
-  std::mutex diagnosticsMutex_;
-  PoseWorkerDiagnostics publishedDiagnostics_;
+  // Published diagnostics (#673): the worker owns one of three copies, the
+  // capture thread another, and each swaps its own for the third with a single
+  // atomic exchange. Neither side ever waits for the other, no copy is written
+  // while it is read, and the newest publication is never lost.
+  static constexpr unsigned kDiagnosticsUnread = 4;  // flag beside the index
+  static_assert(std::atomic<unsigned>::is_always_lock_free,
+                "publishing diagnostics must never wait");
+  std::array<PoseWorkerDiagnostics, 3> diagnosticsCopies_;
+  unsigned diagnosticsWorkerCopy_ = 0;            // worker thread
+  std::atomic<unsigned> diagnosticsSharedCopy_{1};
+  unsigned diagnosticsCaptureCopy_ = 2;           // capture thread
 
   // Completion notification (worker sets, coordinator waits).
   std::mutex completionMutex_;
@@ -604,8 +613,12 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
 
 void PoseLaneWorker::State::publishDiagnostics() noexcept {
   workerDiagnostics_.counters = workerCounters_;
-  std::lock_guard<std::mutex> lock(diagnosticsMutex_);
-  publishedDiagnostics_ = workerDiagnostics_;
+  diagnosticsCopies_[diagnosticsWorkerCopy_] = workerDiagnostics_;
+  diagnosticsWorkerCopy_ =
+      diagnosticsSharedCopy_.exchange(
+          diagnosticsWorkerCopy_ | kDiagnosticsUnread,
+          std::memory_order_acq_rel) &
+      ~kDiagnosticsUnread;
 }
 
 void PoseLaneWorker::State::publishFailureReason(
@@ -653,13 +666,19 @@ std::optional<UpperBodyConsumption> PoseLaneWorker::trySnapshot() noexcept {
   return snapshot;
 }
 
-std::optional<PoseWorkerDiagnostics> PoseLaneWorker::tryDiagnostics() noexcept {
-  std::unique_lock<std::mutex> lock(state_->diagnosticsMutex_,
-                                    std::try_to_lock);
-  if (!lock.owns_lock()) {
-    return std::nullopt;
+PoseWorkerDiagnostics PoseLaneWorker::latestDiagnostics() noexcept {
+  State& s = *state_;
+  if ((s.diagnosticsSharedCopy_.load(std::memory_order_relaxed) &
+       State::kDiagnosticsUnread) != 0) {
+    s.diagnosticsCaptureCopy_ =
+        s.diagnosticsSharedCopy_.exchange(s.diagnosticsCaptureCopy_,
+                                          std::memory_order_acq_rel) &
+        ~State::kDiagnosticsUnread;
   }
-  return state_->publishedDiagnostics_;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  s.hit(PoseLaneTestPoint::DiagnosticsTaken, PoseLaneTestContext{});
+#endif
+  return s.diagnosticsCopies_[s.diagnosticsCaptureCopy_];
 }
 
 LaneStatus PoseLaneWorker::statusMirror() const noexcept {

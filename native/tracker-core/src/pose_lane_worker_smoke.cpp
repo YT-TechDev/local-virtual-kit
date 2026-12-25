@@ -2525,10 +2525,169 @@ int caseContainmentRoute(const Harness& h) {
 // #673: the worker's published diagnostics.
 
 std::optional<PoseWorkerDiagnostics> diagnosticsOf(PoseLaneWorker& worker) {
-  std::optional<PoseWorkerDiagnostics> copy;
-  waitUntil([&] { return (copy = worker.tryDiagnostics()).has_value(); },
-            kShortWaitMs);
-  return copy;
+  return worker.latestDiagnostics();
+}
+
+// One worker on a fixed clock whose diagnostics reader can be held between
+// taking the published copy and reading it, as if the capture thread had been
+// descheduled there. While it is held, nothing else reads the diagnostics.
+class DiagnosticsReaderFixture {
+ public:
+  DiagnosticsReaderFixture(const ContainmentDecision& decision,
+                           const Harness& h, const char* script,
+                           std::string label)
+      : label_(std::move(label)),
+        worker_(createWorker(decision, h, script, label_)) {
+    if (!worker_) return;
+    worker_->testOnlyInstallClock(&testClockNow, &clock_);
+    worker_->testOnlyInstallHook(
+        [this](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+          if (point == PoseLaneTestPoint::AfterExchange) {
+            exchanges_.fetch_add(1);
+          } else if (point == PoseLaneTestPoint::DiagnosticsTaken &&
+                     holdNext_.exchange(false)) {
+            held_.store(true);
+            waitUntil([this] { return !held_.load(); }, 3 * kWaitMs);
+          }
+        });
+    expect(worker_->start(), label_ + ": started");
+    waitStatus(*worker_, LaneStatus::Available, label_ + ": Available");
+  }
+  ~DiagnosticsReaderFixture() {
+    if (reader_.joinable()) releaseReader();
+  }
+
+  bool ready() const {
+    return worker_ && worker_->statusMirror() == LaneStatus::Available;
+  }
+  PoseLaneWorker& worker() { return *worker_; }
+
+  void offer() {
+    captureNs_ += 4 * worker_->policy().periodNs();
+    clock_.now.store(captureNs_);
+    offerWhenIdle(*worker_, makeFrame(++offered_, captureNs_, kTsObserved),
+                  label_);
+  }
+  // Every offered frame's exchange has returned.
+  bool exchanged() {
+    return waitUntil([this] { return exchanges_.load() == offered_; },
+                     kShortWaitMs);
+  }
+  // ... and the worker is waiting for the next one.
+  bool processed() {
+    return exchanged() &&
+           waitUntil(
+               [this] {
+                 return worker_->testOnlyMailbox().testOnlyWaitingTakers() == 1;
+               },
+               kShortWaitMs);
+  }
+  void holdReader() {
+    holdNext_.store(true);
+    reader_ = std::thread([this] { copy_ = worker_->latestDiagnostics(); });
+    expect(waitUntil([this] { return held_.load(); }, kWaitMs),
+           label_ + ": fixture: the diagnostics reader is held");
+  }
+  PoseWorkerDiagnostics releaseReader() {
+    held_.store(false);
+    reader_.join();
+    return copy_;
+  }
+
+ private:
+  const std::string label_;
+  TestClock clock_;
+  std::int64_t captureNs_ = 1000000000000LL;
+  std::uint64_t offered_ = 0;
+  std::atomic<std::uint64_t> exchanges_{0};
+  std::atomic<bool> holdNext_{false};
+  std::atomic<bool> held_{false};
+  PoseWorkerDiagnostics copy_;
+  std::thread reader_;
+  std::unique_ptr<PoseLaneWorker> worker_;
+};
+
+bool isWholeCopy(const PoseWorkerDiagnostics& d, std::uint64_t exchanges) {
+  return d.completed == exchanges && d.counters.dispatched == exchanges &&
+         d.counters.completedObserved == exchanges &&
+         d.captureToDispatch.samples == exchanges &&
+         d.exchange.samples == exchanges &&
+         d.captureToResult.samples == exchanges &&
+         d.failureReason == PoseFailureReason::None;
+}
+
+// R1 F01: a held diagnostics reader never delays the worker.
+void diagnosticsReaderContention(const ContainmentDecision& decision,
+                                 const Harness& h) {
+  {
+    const std::string label = "diagnostics contention";
+    DiagnosticsReaderFixture f(decision, h, kScriptNormal, label);
+    if (!f.ready()) return;
+    f.offer();
+    expect(f.processed(), label + ": one exchange before the contention");
+    f.holdReader();
+    bool processed = true;
+    for (int i = 0; processed && i < 3; ++i) {
+      f.offer();
+      processed = f.processed();
+    }
+    expect(processed, label + ": dispatch and processing continue while the "
+                              "reader is held");
+    const std::optional<UpperBodyConsumption> s = f.worker().trySnapshot();
+    expect(s && s->record && s->record->captureSequence == 4,
+           label + ": observations are published while the reader is held");
+    expect(isWholeCopy(f.releaseReader(), 1),
+           label + ": the held copy is whole and was not overwritten");
+    expect(isWholeCopy(f.worker().latestDiagnostics(), 4),
+           label + ": the newest publication is read once the reader resumes");
+    f.offer();
+    expect(f.processed() && isWholeCopy(f.worker().latestDiagnostics(), 5),
+           label + ": later publications arrive as before");
+    stopAndJoin(f.worker(), label);
+  }
+  {
+    const std::string label = "diagnostics contention stop";
+    DiagnosticsReaderFixture f(decision, h, kScriptNormal, label);
+    if (!f.ready()) return;
+    f.holdReader();
+    f.offer();
+    expect(f.exchanged(), label + ": the frame is dispatched");
+    f.worker().requestStop();
+    expect(f.worker().waitForCompletion(Clock::now() +
+                                        milliseconds(kShortWaitMs)),
+           label + ": the worker stops while the reader is held");
+    expect(isWholeCopy(f.releaseReader(), 0),
+           label + ": the held copy is the one taken");
+    stopAndJoin(f.worker(), label);
+    expect(f.worker().latestDiagnostics().counters.dispatched == 1,
+           label + ": the last publication is read after the stop");
+  }
+  {
+    const std::string label = "diagnostics contention failure";
+    DiagnosticsReaderFixture f(decision, h, kScriptFailOnSecond, label);
+    if (!f.ready()) return;
+    f.offer();
+    expect(f.processed(), label + ": one exchange before the contention");
+    f.holdReader();
+    f.offer();
+    expect(waitUntil(
+               [&] {
+                 return f.worker().terminalOutcomeMirror() ==
+                        LaneTerminalOutcome::OrdinaryFailure;
+               },
+               kShortWaitMs),
+           label + ": the failure is terminal while the reader is held");
+    expect(f.worker().waitForCompletion(Clock::now() +
+                                        milliseconds(kShortWaitMs)),
+           label + ": cleanup completes while the reader is held");
+    expect(isWholeCopy(f.releaseReader(), 1),
+           label + ": the held copy is the one taken");
+    const PoseWorkerDiagnostics last = f.worker().latestDiagnostics();
+    expect(last.failureReason == PoseFailureReason::ChildExit &&
+               last.counters.dispatched == 2 && last.completed == 1,
+           label + ": the reason and the final counts are kept for the reader");
+    stopAndJoin(f.worker(), label);
+  }
 }
 
 int caseDiagnostics(const Harness& h) {
@@ -2576,7 +2735,7 @@ int caseDiagnostics(const Harness& h) {
     // Concurrent reads while the worker publishes (the TSan build's subject).
     waitUntil(
         [&] {
-          worker->tryDiagnostics();
+          worker->latestDiagnostics();
           UpperBodyFrameMailbox& box = worker->testOnlyMailbox();
           return !box.testOnlyHasPending() && box.testOnlyWaitingTakers() == 1;
         },
@@ -2636,6 +2795,7 @@ int caseDiagnostics(const Harness& h) {
          "diagnostics: the copy equals the worker's own counters; a stop is "
          "not a failure");
   worker.reset();
+  diagnosticsReaderContention(*decision, h);
   expect(gFramesLive.load() == 0, "diagnostics: no frame leaked");
   return report(name, "exchanges=5");
 }

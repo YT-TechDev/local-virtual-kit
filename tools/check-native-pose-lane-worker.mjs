@@ -214,7 +214,7 @@ const CASES = [
   {
     name: "diagnostics",
     level: "integrated",
-    minChecks: 30,
+    minChecks: 80,
     covers: ["DIAGNOSTICS"],
   },
   {

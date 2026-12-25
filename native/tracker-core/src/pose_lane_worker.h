@@ -116,6 +116,7 @@ enum class PoseLaneTestPoint : std::uint8_t {
   SnapshotReleased,   // capture: slot unlocked after a snapshot
   BeforeCleanup,      // worker: after Stopping, before resolveChildCleanup
   AfterCompletion,    // worker: completion signaled, before thread return
+  DiagnosticsTaken,   // capture: diagnostics copy taken, not yet read
 };
 
 struct PoseLaneTestContext {
@@ -249,15 +250,15 @@ enum class PoseLaneJoinResult : std::uint8_t {
 //   coordinator  create, start, requestStop, waitForCompletion, timedJoin,
 //                workerCountersAfterJoin, destruction
 //   capture      offerCapturedFrame, trySnapshot, captureCounters,
-//                tryDiagnostics
+//                latestDiagnostics
 //   any          statusMirror, terminalOutcomeMirror, completionSignaled
 //
 // Counter ownership (Phase C-R1 section 7.1): capture counters are written only
 // by the capture thread (gate, mailbox offer, consumption); worker counters
 // only by the worker thread (dispatch, failure, publication). Worker counters
 // are readable only after a confirmed join. While it runs, the worker itself
-// copies them into a mutex-guarded value (tryDiagnostics); the counters are
-// never read by another thread.
+// publishes copies of them, never waiting (latestDiagnostics); the counters
+// are never read by another thread.
 //
 // Ownership (Phase C-R2 section 6.4; E5-R1):
 //   - The worker thread exclusively owns its HelperProcessSession and its
@@ -332,11 +333,11 @@ class PoseLaneWorker {
     return snapshotContention_;
   }
 
-  // Capture (#673): the worker's latest published diagnostics copy, or empty
-  // when the worker is publishing right now (never waits). A failure reason
-  // is published before the lane's terminal outcome, so a caller that has
-  // seen the outcome also sees its reason.
-  std::optional<PoseWorkerDiagnostics> tryDiagnostics() noexcept;
+  // Capture (#673): the worker's latest published diagnostics. Neither this
+  // call nor the worker's publication ever waits for the other. A failure
+  // reason is published before the lane's terminal outcome, so a caller that
+  // has seen the outcome also sees its reason.
+  PoseWorkerDiagnostics latestDiagnostics() noexcept;
 
   LaneStatus statusMirror() const noexcept;
   LaneTerminalOutcome terminalOutcomeMirror() const noexcept;

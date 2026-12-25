@@ -10,7 +10,7 @@ LVK Studio shows a small aggregate report about the Pose half of the experimenta
 Pose worker thread            capture / coordinator thread          LVK Studio
 ------------------            ----------------------------          ----------
 own counters and durations
-  -> copy under a mutex  ---> try_lock copy (never waits)
+  -> published copy      ---> newest published copy
      (after each decision       + own counters and durations
       and exchange)             = one report, at most 1 per second
                                 -> one line on stderr if it can    -> Rust stderr observer
@@ -19,7 +19,7 @@ own counters and durations
                                                                    -> Diagnostics page and copied text
 ```
 
-- **Ownership.** A counter is written only by the thread that owns it. The worker's values cross threads only as a complete copy behind a mutex; the capture thread uses `try_lock` and, if the copy is being written, tries again with the next frame.
+- **Ownership.** A counter is written only by the thread that owns it. The worker's values cross threads only as a complete copy. There are three copies: the worker owns one, the capture thread another, and each swaps its own for the third with one atomic exchange. So neither thread ever waits for the other, a copy is never written while it is read, and the newest publication, such as that of a terminal failure, is never lost.
 - **No backpressure.** The line is written only if stderr is a pipe and only in a way that cannot wait for the reader. Otherwise that report is dropped and the next one, a second later, replaces it. The coordinator thread writes it, so there is no new thread and no new channel.
 - **Failure first.** The worker publishes the reason before it marks the lane as failed, so a report that says `failed` always carries its reason.
 - **Receiver.** Rust reads the report only in sessions of the upper-body route. Every other stderr line is discarded, as before, and no text of the stream reaches the webview: each value is rebuilt from a closed label or a bounded number. One report is kept. It is dropped when its session is stopped, exits, or is replaced, and a late line of an earlier session changes nothing.
