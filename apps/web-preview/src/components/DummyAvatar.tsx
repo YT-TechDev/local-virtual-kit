@@ -151,6 +151,7 @@ export function DummyAvatar({
   // Presentation state lives only as long as this primitive avatar is mounted,
   // so unmounting or switching to a GLB discards it.
   const presentationRef = useRef<UpperBodyPresentation | null>(null);
+  const lastFrameMsRef = useRef<number | null>(null);
   const [upperBody, setUpperBody] = useState(
     createNeutralUpperBodyPresentationFrame,
   );
@@ -160,7 +161,12 @@ export function DummyAvatar({
     // P4 evaluates freshness on its monotonic clock inside this read, at
     // every rendered frame, including when no new message has arrived.
     const session = readUpperBodySession?.() ?? null;
-    setUpperBody(presentationRef.current.update(session, performance.now()));
+    const nowMs = performance.now();
+    // Blends start at the previous frame, so they advance at every frame even
+    // when each one finds a new observation.
+    const lastFrameMs = lastFrameMsRef.current ?? nowMs;
+    lastFrameMsRef.current = nowMs;
+    setUpperBody(presentationRef.current.update(session, nowMs, lastFrameMs));
   });
 
   return <DummyAvatarModel motion={motion} upperBodyPose={upperBody.pose} />;
