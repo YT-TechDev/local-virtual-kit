@@ -5,6 +5,7 @@ import {
   cameraSnapshot,
   clockedSessionWith,
   ipcDown,
+  poseReport,
   upperBodySnapshot,
   type ClockedSession,
 } from "../runtime/clockedSession.testkit";
@@ -35,6 +36,7 @@ const COUNTERS = {
   framesAccepted: 12,
   framesRejected: 3,
   obsFramesPublished: 9,
+  pose: null,
 };
 /** Idle, as answered by the backend. */
 const IDLE: NativeSessionStatus = {
@@ -81,16 +83,18 @@ const ofSession = ({ session }: ClockedSession) =>
 
 /** Everything a line can look like: fixed words, plain numbers, a size. */
 const WORD = "[a-z][A-Za-z_]*";
-const VALUE = `(?:${WORD}|-?\\d+|camera \\d+, \\d+x\\d+, [\\d.]+ fps)`;
+/** Of a Pose report: named counts, or a duration. */
+const NAMED = `${WORD} (?:\\d+|unavailable|unrecognized)`;
+const VALUE = `(?:${WORD}|-?\\d+|camera \\d+, \\d+x\\d+, [\\d.]+ fps|${NAMED}(?:, ${NAMED})+)`;
 const LINE = new RegExp(
   `^[a-z][A-Za-z]+\\.${WORD}: (?:\\d+\\.\\d+\\.\\d+|${VALUE}(?: \\[last reported(?:: ${VALUE})?\\])?)$`,
 );
-function expectAllowlisted(text: string) {
+function expectAllowlisted(text: string, maxLines = 40) {
   const [title, ...lines] = text.split("\n");
   expect(title).toBe("LVK Studio diagnostics");
   for (const line of lines) expect(line).toMatch(LINE);
   // The page has room for it, and it is one block of plain ASCII.
-  expect(lines.length).toBeLessThan(40);
+  expect(lines.length).toBeLessThan(maxLines);
   expect(text).not.toMatch(/[^\x20-\x7e\n]/);
 }
 
@@ -415,6 +419,122 @@ settings.loadIssue: none`);
   });
 });
 
+describe("the Pose report in the diagnostic text", () => {
+  const UPPER_BODY: NativeSessionStatus = {
+    ...RUNNING,
+    route: "cameraUpperBody",
+    upperBody: "observed",
+    poseLane: "available",
+  };
+  const poseText = (
+    pose: DiagnosticsInput["counters"]["pose"],
+    status: Partial<NativeSessionStatus> = {},
+  ) =>
+    textOf({
+      status: { ...UPPER_BODY, ...status },
+      counters: { ...COUNTERS, pose },
+    });
+  const poseLinesOf = (text: string) =>
+    text
+      .split("\n")
+      .filter((line) => line.startsWith("pose."))
+      .join("\n");
+
+  it("is this for a running session", () => {
+    const text = poseText(poseReport("running"));
+    expectAllowlisted(text, 55);
+    expect(poseLinesOf(text)).toBe(`pose.report: received
+pose.reportAgeMs: 412
+pose.lane: available
+pose.failureReason: none
+pose.outputFrames: 300
+pose.offers: offered 50, superseded 0
+pose.skipped: laneNotReady 20, handoverBusy 0, missedTicks 1
+pose.exchanges: dispatched 50, completed 49
+pose.results: observed 40, partial 5, noDetection 3
+pose.timeliness: onTime 46, late 2
+pose.expired: beforeDispatch 0, atPublication 1, outputFrames 12
+pose.snapshotContention: 0
+pose.frameIntervalMs: last 33, mean 34, max 60
+pose.captureToSubmitMs: last 18, mean 19, max 40
+pose.captureToDispatchMs: last 19, mean 20, max 45
+pose.exchangeMs: last 70, mean 75, max 380
+pose.resultWaitMs: last 68, mean 73, max 378
+pose.inferenceMs: last 60, mean 62, max 350
+pose.captureToResultMs: last 90, mean 96, max 420
+pose.observationIntervalMs: last 200, mean 205, max 900
+pose.observationAgeMs: last 120, mean 160, max 900`);
+  });
+
+  it("names the failure, and tells a zero from what was not measured", () => {
+    const failed = valuesOf(
+      poseText(poseReport("failed"), { upperBody: "failed" }),
+    );
+    expect(failed).toMatchObject({
+      "upperBody.state": "failed",
+      "pose.lane": "failed",
+      "pose.failureReason": "resultTimeout",
+      "pose.captureToSubmitMs": "last 0, mean 0, max 0",
+      "pose.inferenceMs": "notMeasured",
+      "pose.observationAgeMs": "last unavailable, mean 150, max 250",
+    });
+    const unmeasured = valuesOf(poseText(poseReport("nothing measured")));
+    expect(unmeasured["pose.lane"]).toBe("notStarted");
+    expect(unmeasured["pose.outputFrames"]).toBe("0");
+    expect(
+      Object.entries(unmeasured).filter(([, v]) => v === "notMeasured"),
+    ).toHaveLength(9);
+  });
+
+  it("is said to be missing, outdated or unknown when it is", async () => {
+    expect(poseLinesOf(poseText(null))).toBe("pose.report: none");
+    const outdated = poseText(poseReport("running"), { answerOverdue: true });
+    expectAllowlisted(outdated, 55);
+    expect(valuesOf(outdated)).toMatchObject({
+      "pose.lane": "available [last reported]",
+      "pose.exchanges": "dispatched 50, completed 49 [last reported]",
+    });
+    const unknown = poseText(poseReport("running"), { uncertain: true });
+    expectAllowlisted(unknown, 55);
+    expect(valuesOf(unknown)["pose.lane"]).toBe(
+      "unknown [last reported: available]",
+    );
+  });
+
+  it("is not mentioned for a route without a Pose half", () => {
+    for (const route of [null, "dummy", "camera"] as const) {
+      expect(poseLinesOf(poseText(null, { route }))).toBe("");
+      expect(poseLinesOf(poseText(poseReport("running"), { route }))).toBe("");
+    }
+  });
+
+  it("holds only listed words and numbers, whatever the report holds", () => {
+    const sentinel = "/home/someone/pose_landmarker.task" as never;
+    const report = poseReport("running");
+    const every = <T extends object>(values: T) =>
+      Object.fromEntries(
+        Object.keys(values).map((key) => [key, sentinel]),
+      ) as never;
+    const text = poseText({
+      ageMs: sentinel,
+      lane: sentinel,
+      failureReason: sentinel,
+      counts: every(report.counts),
+      timings: {
+        ...report.timings,
+        exchange: { lastMs: sentinel, meanMs: sentinel, maxMs: sentinel },
+      },
+    });
+    expectAllowlisted(text, 55);
+    expect(text).not.toMatch(/someone|landmarker/);
+    expect(valuesOf(text)).toMatchObject({
+      "pose.lane": "unrecognized",
+      "pose.exchangeMs":
+        "last unrecognized, mean unrecognized, max unrecognized",
+    });
+  });
+});
+
 describe("what never gets into the diagnostic text", () => {
   const SENTINELS = [
     "C:\\Users\\someone\\AppData\\Roaming\\LVK\\settings.json",
@@ -490,6 +610,7 @@ describe("what never gets into the diagnostic text", () => {
           framesAccepted: value,
           framesRejected: value,
           obsFramesPublished: value,
+          pose: null,
         },
       });
       expect(text.match(/: unrecognized$/gm)).toHaveLength(4);

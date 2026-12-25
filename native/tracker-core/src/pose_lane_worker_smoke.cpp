@@ -47,6 +47,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -289,6 +290,13 @@ constexpr const char* kScriptExitBeforeReady =
 constexpr const char* kScriptFailOnSecond =
     LVK_E5_MARKER_ROOT "e5-fail-on-second.py";
 constexpr const char* kScriptIgnoreStop = LVK_E5_MARKER_ROOT "e5-ignore-stop.py";
+// #673: one unsuccessful first exchange each.
+constexpr const char* kScriptNoResult = LVK_E5_MARKER_ROOT "e5-no-result.py";
+constexpr const char* kScriptMalformed = LVK_E5_MARKER_ROOT "e5-malformed.py";
+constexpr const char* kScriptAckMismatch =
+    LVK_E5_MARKER_ROOT "e5-ack-mismatch.py";
+constexpr const char* kScriptStderrFlood =
+    LVK_E5_MARKER_ROOT "e5-stderr-flood.py";
 constexpr const char* kModelMarker = LVK_E5_MARKER_ROOT "pose.task";
 
 constexpr int kSlowResultMs = 500;
@@ -298,6 +306,7 @@ constexpr int kIgnoreStopMaxLingerMs = 120000;
 constexpr long long kTsObserved = 5000001;
 constexpr long long kTsPartial = 5000002;
 constexpr long long kTsNoDetection = 5000003;
+constexpr long long kTsNoInference = 5000004;  // observed, no inferenceMs
 
 #ifdef _WIN32
 using FrameHandle = HANDLE;
@@ -413,7 +422,12 @@ int runChild(char** argv) {
   if (script == kScriptExitBeforeReady) {
     return 1;
   }
-  if (!slow && !failOnSecond && !ignoreStop && script != kScriptNormal) {
+  const bool noResult = script == kScriptNoResult;
+  const bool malformed = script == kScriptMalformed;
+  const bool ackMismatch = script == kScriptAckMismatch;
+  const bool stderrFlood = script == kScriptStderrFlood;
+  if (!slow && !failOnSecond && !ignoreStop && !noResult && !malformed &&
+      !ackMismatch && !stderrFlood && script != kScriptNormal) {
     return 2;
   }
   const FrameHandle frameHandle = resolveFrameHandle();
@@ -480,7 +494,20 @@ int runChild(char** argv) {
     if (slow) {
       std::this_thread::sleep_for(milliseconds(kSlowResultMs));
     }
-    const std::uint32_t checksum = fnv1a32(payload.data(), payload.size());
+    if (noResult) {
+      continue;
+    }
+    if (malformed) {
+      writeLine("not a pose result");
+      continue;
+    }
+    if (stderrFlood) {
+      std::cerr << std::string(kHelperOpaqueStderrMaxBytes + 1, 's');
+      std::cerr.flush();
+      continue;
+    }
+    const std::uint32_t checksum =
+        fnv1a32(payload.data(), payload.size()) + (ackMismatch ? 1u : 0u);
     const std::string ack = "{\"sequence\":" + std::to_string(requestId) +
                             ",\"payloadBytes\":" +
                             std::to_string(payload.size()) +
@@ -502,8 +529,12 @@ int runChild(char** argv) {
     if (!parts.empty()) {
       response += ",\"parts\":" + parts;
     }
-    response += ",\"frameAck\":" + ack + ",\"diag\":{\"inferenceMs\":" +
-                std::to_string(received) + ".000}}";
+    response += ",\"frameAck\":" + ack;
+    if (ts % 10 != 4) {
+      response += ",\"diag\":{\"inferenceMs\":" + std::to_string(received) +
+                  ".000}";
+    }
+    response += "}";
     writeLine(response);
   }
   return 0;
@@ -2490,6 +2521,388 @@ int caseContainmentRoute(const Harness& h) {
   return report("containment-route", "refusals=2");
 }
 
+// ===========================================================================
+// #673: the worker's published diagnostics.
+
+std::optional<PoseWorkerDiagnostics> diagnosticsOf(PoseLaneWorker& worker) {
+  return worker.latestDiagnostics();
+}
+
+// One worker on a fixed clock whose diagnostics reader can be held between
+// taking the published copy and reading it, as if the capture thread had been
+// descheduled there. While it is held, nothing else reads the diagnostics.
+class DiagnosticsReaderFixture {
+ public:
+  DiagnosticsReaderFixture(const ContainmentDecision& decision,
+                           const Harness& h, const char* script,
+                           std::string label)
+      : label_(std::move(label)),
+        worker_(createWorker(decision, h, script, label_)) {
+    if (!worker_) return;
+    worker_->testOnlyInstallClock(&testClockNow, &clock_);
+    worker_->testOnlyInstallHook(
+        [this](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+          if (point == PoseLaneTestPoint::AfterExchange) {
+            exchanges_.fetch_add(1);
+          } else if (point == PoseLaneTestPoint::DiagnosticsTaken &&
+                     holdNext_.exchange(false)) {
+            held_.store(true);
+            waitUntil([this] { return !held_.load(); }, 3 * kWaitMs);
+          }
+        });
+    expect(worker_->start(), label_ + ": started");
+    waitStatus(*worker_, LaneStatus::Available, label_ + ": Available");
+  }
+  ~DiagnosticsReaderFixture() {
+    if (reader_.joinable()) releaseReader();
+  }
+
+  bool ready() const {
+    return worker_ && worker_->statusMirror() == LaneStatus::Available;
+  }
+  PoseLaneWorker& worker() { return *worker_; }
+
+  void offer() {
+    captureNs_ += 4 * worker_->policy().periodNs();
+    clock_.now.store(captureNs_);
+    offerWhenIdle(*worker_, makeFrame(++offered_, captureNs_, kTsObserved),
+                  label_);
+  }
+  // Every offered frame's exchange has returned.
+  bool exchanged() {
+    return waitUntil([this] { return exchanges_.load() == offered_; },
+                     kShortWaitMs);
+  }
+  // ... and the worker is waiting for the next one.
+  bool processed() {
+    return exchanged() &&
+           waitUntil(
+               [this] {
+                 return worker_->testOnlyMailbox().testOnlyWaitingTakers() == 1;
+               },
+               kShortWaitMs);
+  }
+  void holdReader() {
+    holdNext_.store(true);
+    reader_ = std::thread([this] { copy_ = worker_->latestDiagnostics(); });
+    expect(waitUntil([this] { return held_.load(); }, kWaitMs),
+           label_ + ": fixture: the diagnostics reader is held");
+  }
+  PoseWorkerDiagnostics releaseReader() {
+    held_.store(false);
+    reader_.join();
+    return copy_;
+  }
+
+ private:
+  const std::string label_;
+  TestClock clock_;
+  std::int64_t captureNs_ = 1000000000000LL;
+  std::uint64_t offered_ = 0;
+  std::atomic<std::uint64_t> exchanges_{0};
+  std::atomic<bool> holdNext_{false};
+  std::atomic<bool> held_{false};
+  PoseWorkerDiagnostics copy_;
+  std::thread reader_;
+  std::unique_ptr<PoseLaneWorker> worker_;
+};
+
+bool isWholeCopy(const PoseWorkerDiagnostics& d, std::uint64_t exchanges) {
+  return d.completed == exchanges && d.counters.dispatched == exchanges &&
+         d.counters.completedObserved == exchanges &&
+         d.captureToDispatch.samples == exchanges &&
+         d.exchange.samples == exchanges &&
+         d.captureToResult.samples == exchanges &&
+         d.failureReason == PoseFailureReason::None;
+}
+
+// R1 F01: a held diagnostics reader never delays the worker.
+void diagnosticsReaderContention(const ContainmentDecision& decision,
+                                 const Harness& h) {
+  {
+    const std::string label = "diagnostics contention";
+    DiagnosticsReaderFixture f(decision, h, kScriptNormal, label);
+    if (!f.ready()) return;
+    f.offer();
+    expect(f.processed(), label + ": one exchange before the contention");
+    f.holdReader();
+    bool processed = true;
+    for (int i = 0; processed && i < 3; ++i) {
+      f.offer();
+      processed = f.processed();
+    }
+    expect(processed, label + ": dispatch and processing continue while the "
+                              "reader is held");
+    const std::optional<UpperBodyConsumption> s = f.worker().trySnapshot();
+    expect(s && s->record && s->record->captureSequence == 4,
+           label + ": observations are published while the reader is held");
+    expect(isWholeCopy(f.releaseReader(), 1),
+           label + ": the held copy is whole and was not overwritten");
+    expect(isWholeCopy(f.worker().latestDiagnostics(), 4),
+           label + ": the newest publication is read once the reader resumes");
+    f.offer();
+    expect(f.processed() && isWholeCopy(f.worker().latestDiagnostics(), 5),
+           label + ": later publications arrive as before");
+    stopAndJoin(f.worker(), label);
+  }
+  {
+    const std::string label = "diagnostics contention stop";
+    DiagnosticsReaderFixture f(decision, h, kScriptNormal, label);
+    if (!f.ready()) return;
+    f.holdReader();
+    f.offer();
+    expect(f.exchanged(), label + ": the frame is dispatched");
+    f.worker().requestStop();
+    expect(f.worker().waitForCompletion(Clock::now() +
+                                        milliseconds(kShortWaitMs)),
+           label + ": the worker stops while the reader is held");
+    expect(isWholeCopy(f.releaseReader(), 0),
+           label + ": the held copy is the one taken");
+    stopAndJoin(f.worker(), label);
+    expect(f.worker().latestDiagnostics().counters.dispatched == 1,
+           label + ": the last publication is read after the stop");
+  }
+  {
+    const std::string label = "diagnostics contention failure";
+    DiagnosticsReaderFixture f(decision, h, kScriptFailOnSecond, label);
+    if (!f.ready()) return;
+    f.offer();
+    expect(f.processed(), label + ": one exchange before the contention");
+    f.holdReader();
+    f.offer();
+    expect(waitUntil(
+               [&] {
+                 return f.worker().terminalOutcomeMirror() ==
+                        LaneTerminalOutcome::OrdinaryFailure;
+               },
+               kShortWaitMs),
+           label + ": the failure is terminal while the reader is held");
+    expect(f.worker().waitForCompletion(Clock::now() +
+                                        milliseconds(kShortWaitMs)),
+           label + ": cleanup completes while the reader is held");
+    expect(isWholeCopy(f.releaseReader(), 1),
+           label + ": the held copy is the one taken");
+    const PoseWorkerDiagnostics last = f.worker().latestDiagnostics();
+    expect(last.failureReason == PoseFailureReason::ChildExit &&
+               last.counters.dispatched == 2 && last.completed == 1,
+           label + ": the reason and the final counts are kept for the reader");
+    stopAndJoin(f.worker(), label);
+  }
+}
+
+int caseDiagnostics(const Harness& h) {
+  const char* name = "diagnostics";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  std::unique_ptr<PoseLaneWorker> worker =
+      createWorker(*decision, h, kScriptNormal, name);
+  if (!worker) return report(name, "worker=none");
+  const std::int64_t p = worker->policy().periodNs();
+  const std::int64_t e = worker->policy().expiryNs();
+  constexpr std::int64_t kMs = 1000000;
+  // A fixed clock: it moves only to each frame's dispatch time and, for one
+  // frame, inside its publication.
+  TestClock clock;
+  std::atomic<std::int64_t> dispatchAt{0};
+  std::atomic<std::int64_t> publishAt{0};
+  worker->testOnlyInstallClock(&testClockNow, &clock);
+  worker->testOnlyInstallHook(
+      [&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+        if (point == PoseLaneTestPoint::AfterTake) {
+          clock.now.store(dispatchAt.load());
+        } else if (point == PoseLaneTestPoint::PublishLocked &&
+                   publishAt.load() != 0) {
+          clock.now.store(publishAt.load());
+        }
+      });
+  const std::optional<PoseWorkerDiagnostics> before = diagnosticsOf(*worker);
+  expect(before && before->completed == 0 &&
+             before->captureToDispatch.samples == 0 &&
+             before->failureReason == PoseFailureReason::None,
+         "diagnostics: nothing is measured before the first frame");
+  expect(worker->start(), "diagnostics: started");
+  waitStatus(*worker, LaneStatus::Available, "diagnostics: Available");
+
+  std::uint64_t sequence = 0;
+  std::int64_t captureNs = 1000000000000LL;
+  const auto exchange = [&](long long ts, std::int64_t dispatchAgeNs,
+                            std::int64_t publishAgeNs) {
+    captureNs += 4 * p;
+    dispatchAt.store(captureNs + dispatchAgeNs);
+    publishAt.store(publishAgeNs == 0 ? 0 : captureNs + publishAgeNs);
+    offerWhenIdle(*worker, makeFrame(++sequence, captureNs, ts), name);
+    // Concurrent reads while the worker publishes (the TSan build's subject).
+    waitUntil(
+        [&] {
+          worker->latestDiagnostics();
+          UpperBodyFrameMailbox& box = worker->testOnlyMailbox();
+          return !box.testOnlyHasPending() && box.testOnlyWaitingTakers() == 1;
+        },
+        kWaitMs);
+    return diagnosticsOf(*worker);
+  };
+
+  std::optional<PoseWorkerDiagnostics> d = exchange(kTsObserved, 30 * kMs, 0);
+  expect(d && d->counters.dispatched == 1 && d->completed == 1 &&
+             d->counters.completedObserved == 1,
+         "diagnostics: a successful observation");
+  expect(d && d->captureToDispatch.lastUs == 30000 &&
+             d->captureToResult.lastUs == 30000,
+         "diagnostics: capture-to-dispatch and capture-to-result");
+  expect(d && d->exchange.samples == 1 && d->exchange.lastUs == 0 &&
+             d->resultWait.samples == 1,
+         "diagnostics: a measured zero is a sample");
+  expect(d && d->observationInterval.samples == 0,
+         "diagnostics: one observation has no interval");
+  expect(d && d->inference.samples == 1 && d->inference.lastUs == 1000,
+         "diagnostics: the helper's inference time");
+  d = exchange(kTsPartial, 50 * kMs, 0);
+  expect(d && d->counters.completedPartial == 1 &&
+             d->observationInterval.samples == 1 &&
+             d->observationInterval.lastUs ==
+                 static_cast<std::uint64_t>((4 * p + 20 * kMs) / 1000),
+         "diagnostics: a partial observation and the observation interval");
+  d = exchange(kTsNoDetection, 10 * kMs, 0);
+  expect(d && d->counters.completedNoDetection == 1 && d->completed == 3 &&
+             d->failureReason == PoseFailureReason::None,
+         "diagnostics: no detection is an outcome, never a failure");
+  d = exchange(kTsNoInference, 0, 0);
+  expect(d && d->completed == 4 && d->inference.samples == 3 &&
+             d->inference.lastUs == 3000,
+         "diagnostics: a missing inference time is not recorded as 0");
+  d = exchange(kTsObserved, e + kMs, 0);
+  expect(d && d->counters.expiredBeforeDispatch == 1 && d->completed == 4 &&
+             d->counters.dispatched == 4 &&
+             d->captureToDispatch.lastUs ==
+                 static_cast<std::uint64_t>((e + kMs) / 1000),
+         "diagnostics: an expired frame keeps the delay that expired it");
+  d = exchange(kTsObserved, 5 * kMs, e + kMs);
+  expect(d && d->counters.expiredAtPublication == 1 && d->completed == 5 &&
+             d->observationInterval.samples == 3,
+         "diagnostics: a result expired at publication is completed, not "
+         "observed");
+  stopAndJoin(*worker, name);
+  const std::optional<UpperBodyRegionCounters> wc =
+      worker->workerCountersAfterJoin();
+  const std::optional<PoseWorkerDiagnostics> after = diagnosticsOf(*worker);
+  expect(wc && after && after->counters.dispatched == wc->dispatched &&
+             after->counters.completedObserved == wc->completedObserved &&
+             after->counters.onTime == wc->onTime &&
+             after->counters.lateAccepted == wc->lateAccepted &&
+             after->failureReason == PoseFailureReason::None &&
+             worker->terminalOutcomeMirror() == LaneTerminalOutcome::None,
+         "diagnostics: the copy equals the worker's own counters; a stop is "
+         "not a failure");
+  worker.reset();
+  diagnosticsReaderContention(*decision, h);
+  expect(gFramesLive.load() == 0, "diagnostics: no frame leaked");
+  return report(name, "exchanges=5");
+}
+
+int caseDiagnosticsFailure(const Harness& h) {
+  const char* name = "diagnostics-failure";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  Harness missing = h;
+#ifdef _WIN32
+  missing.self = "C:\\lvk-e5-synthetic\\missing\\python.exe";
+#else
+  missing.self = "/lvk-e5-synthetic/missing/python3";
+#endif
+  struct FailureCase {
+    const char* label;
+    const Harness& harness;
+    const char* script;
+    PoseFailureReason reason;
+    std::uint64_t dispatched;
+    std::uint64_t completed;
+    bool throwAfterStart;
+  };
+  const FailureCase cases[] = {
+      {"launch-failure", missing, kScriptNormal,
+       PoseFailureReason::LaunchFailure, 0, 0, false},
+      {"exit-before-ready", h, kScriptExitBeforeReady,
+       PoseFailureReason::ChildExit, 0, 0, false},
+      {"child-exit", h, kScriptFailOnSecond, PoseFailureReason::ChildExit, 2, 1,
+       false},
+      {"result-timeout", h, kScriptNoResult, PoseFailureReason::ResultTimeout,
+       1, 0, false},
+      {"malformed-message", h, kScriptMalformed,
+       PoseFailureReason::MalformedMessage, 1, 0, false},
+      {"frame-ack-mismatch", h, kScriptAckMismatch,
+       PoseFailureReason::FrameAckMismatch, 1, 0, false},
+      {"stderr-limit", h, kScriptStderrFlood, PoseFailureReason::StderrLimit, 1,
+       0, false},
+      {"exception", h, kScriptNormal, PoseFailureReason::Unknown, 0, 0, true},
+  };
+  for (const FailureCase& c : cases) {
+    const std::string label = std::string("diagnostics-failure ") + c.label;
+    std::unique_ptr<PoseLaneWorker> worker =
+        createWorker(*decision, c.harness, c.script, label);
+    if (!worker) continue;
+    if (c.throwAfterStart) {
+      worker->testOnlyInstallHook(
+          [](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+            if (point == PoseLaneTestPoint::AfterSessionStart) {
+              throw std::runtime_error("synthetic");
+            }
+          });
+    }
+    expect(worker->start(), label + ": started");
+    std::uint64_t next = 1;
+    std::optional<PoseWorkerDiagnostics> atOutcome;
+    const bool failed = waitUntil(
+        [&] {
+          if (worker->terminalOutcomeMirror() != LaneTerminalOutcome::None) {
+            atOutcome = diagnosticsOf(*worker);
+            return true;
+          }
+          worker->offerCapturedFrame(
+              makeFrame(next++, steadyNow(), kTsObserved));
+          return false;
+        },
+        kWaitMs);
+    expect(failed && worker->terminalOutcomeMirror() ==
+                         LaneTerminalOutcome::OrdinaryFailure,
+           label + ": the lane failed as an ordinary failure");
+    expect(atOutcome && atOutcome->failureReason == c.reason,
+           label + ": the reason is known as soon as the outcome is (got " +
+               (atOutcome ? std::to_string(
+                                static_cast<int>(atOutcome->failureReason))
+                          : std::string("no copy")) +
+               ")");
+    expect(atOutcome && atOutcome->counters.dispatched == c.dispatched &&
+               atOutcome->completed == c.completed &&
+               atOutcome->exchange.samples == c.completed,
+           label + ": a failed exchange is dispatched, never completed or "
+                   "timed");
+    stopAndJoin(*worker, label);
+    const std::optional<PoseWorkerDiagnostics> after = diagnosticsOf(*worker);
+    expect(after && after->failureReason == c.reason,
+           label + ": cleanup and stop keep the first reason");
+  }
+  // Categories that name no launch or exchange failure are never explained.
+  using Category = HelperDiagnosticCategory;
+  expect(poseFailureReasonFromSession(Category::None, false) ==
+                 PoseFailureReason::Unknown &&
+             poseFailureReasonFromSession(Category::ShutdownTimeout, false) ==
+                 PoseFailureReason::Unknown &&
+             poseFailureReasonFromSession(static_cast<Category>(99), true) ==
+                 PoseFailureReason::Unknown,
+         "diagnostics-failure: an ambiguous category is unknown");
+  expect(poseFailureReasonFromSession(Category::ReadyTimeout, false) ==
+                 PoseFailureReason::ReadyTimeout &&
+             poseFailureReasonFromSession(Category::FrameWriteTimeout, false) ==
+                 PoseFailureReason::FrameWriteTimeout &&
+             poseFailureReasonFromSession(Category::ResultTimeout, true) ==
+                 PoseFailureReason::ResultTimeout,
+         "diagnostics-failure: the stderr limit explains only its own "
+         "category");
+  return report(name, "reasons=8");
+}
+
 int usage() {
   std::cerr << "usage: lvk-pose-lane-worker-smoke <synthetic-helper> --case "
                "<name>\n";
@@ -2534,6 +2947,8 @@ int main(int argc, char** argv) {
   else if (name == "destroy-confirmed") status = caseDestroyConfirmed(h);
   else if (name == "exchange-failure-pending")
     status = caseExchangeFailurePending(h);
+  else if (name == "diagnostics") status = caseDiagnostics(h);
+  else if (name == "diagnostics-failure") status = caseDiagnosticsFailure(h);
   else if (name == "containment-legacy") status = caseContainmentRefusal(h, true);
   else if (name == "containment-rejected") status = caseContainmentRefusal(h, false);
   else if (name == "containment-route") status = caseContainmentRoute(h);

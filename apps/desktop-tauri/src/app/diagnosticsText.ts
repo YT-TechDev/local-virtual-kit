@@ -4,8 +4,12 @@ import {
   NATIVE_PHASES,
   NATIVE_ROUTES,
   OBS_OUTPUT_PHASES,
+  POSE_FAILURE_REASONS,
+  POSE_LANES,
   isCameraRoute,
   type NativeRuntimeIpcErrorCode,
+  type PoseDiagnostics,
+  type PoseTiming,
 } from "../runtime/nativeRuntime";
 import {
   hasNativeReport,
@@ -112,6 +116,75 @@ function operation({ busy, operationPending }: NativeSessionStatus): string {
 
 type Line = readonly [name: string, value: string];
 
+/** Named counts in one line: `sent 3, answered 2`. */
+const counts = (values: Readonly<Record<string, number>>) =>
+  Object.entries(values)
+    .map(([name, value]) => `${name} ${count(value)}`)
+    .join(", ");
+
+/** Whole milliseconds; what was not measured never reads as zero. */
+const timing = (value: PoseTiming | null) =>
+  value === null
+    ? "notMeasured"
+    : `last ${value.lastMs === null ? "unavailable" : count(value.lastMs)}, mean ${count(value.meanMs)}, max ${count(value.maxMs)}`;
+
+/** The Pose report of an upper-body session (`POSE_RUNTIME_DIAGNOSTICS.md`). */
+function poseLines(
+  pose: PoseDiagnostics | null,
+  reported: (value: string) => string,
+): Line[] {
+  if (pose === null) return [["pose.report", reported("none")]];
+  const { counts: n, timings: ms } = pose;
+  const lines: Line[] = [
+    ["pose.report", "received"],
+    ["pose.reportAgeMs", count(pose.ageMs)],
+    ["pose.lane", word(POSE_LANES, pose.lane)],
+    ["pose.failureReason", word(POSE_FAILURE_REASONS, pose.failureReason)],
+    ["pose.outputFrames", count(n.frames)],
+    ["pose.offers", counts({ offered: n.offered, superseded: n.superseded })],
+    [
+      "pose.skipped",
+      counts({
+        laneNotReady: n.skippedLane,
+        handoverBusy: n.skippedContention,
+        missedTicks: n.missedTicks,
+      }),
+    ],
+    [
+      "pose.exchanges",
+      counts({ dispatched: n.dispatched, completed: n.completed }),
+    ],
+    [
+      "pose.results",
+      counts({
+        observed: n.observed,
+        partial: n.partial,
+        noDetection: n.noDetection,
+      }),
+    ],
+    ["pose.timeliness", counts({ onTime: n.onTime, late: n.late })],
+    [
+      "pose.expired",
+      counts({
+        beforeDispatch: n.expiredDispatch,
+        atPublication: n.expiredPublish,
+        outputFrames: n.expiredOutput,
+      }),
+    ],
+    ["pose.snapshotContention", count(n.snapshotContention)],
+    ["pose.frameIntervalMs", timing(ms.frameInterval)],
+    ["pose.captureToSubmitMs", timing(ms.captureSubmit)],
+    ["pose.captureToDispatchMs", timing(ms.captureDispatch)],
+    ["pose.exchangeMs", timing(ms.exchange)],
+    ["pose.resultWaitMs", timing(ms.resultWait)],
+    ["pose.inferenceMs", timing(ms.inference)],
+    ["pose.captureToResultMs", timing(ms.captureResult)],
+    ["pose.observationIntervalMs", timing(ms.observationInterval)],
+    ["pose.observationAgeMs", timing(ms.observationAge)],
+  ];
+  return lines.map(([name, value]) => [name, reported(value)]);
+}
+
 function runtimeLines({ status, counters }: DiagnosticsInput): Line[] {
   const basis = nativeReportBasis(status);
   const known = hasNativeReport(status);
@@ -192,6 +265,10 @@ function runtimeLines({ status, counters }: DiagnosticsInput): Line[] {
             ? "noCurrentData"
             : "notApplicable",
     ],
+    // No other route has a Pose half.
+    ...(status.route === "cameraUpperBody"
+      ? poseLines(counters.pose, reported)
+      : []),
     // As requested from the camera; nothing measures what it delivers.
     ["camera.requestedCapture", reported(capture(status.requestedCapture))],
     [

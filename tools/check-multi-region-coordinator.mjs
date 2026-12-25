@@ -124,6 +124,8 @@ const REQUIRED = {
     "E6-D-R1 F02: T0 at the first end observation (stop, capture start/read failure, integrity); C1 uses the original deadline",
   "R2-F01":
     "E6-D-R2 (E6-D-R1-F01): an exception escaping the READY wait keeps the classification made during unwinding (released / unresolved), exit admission stays closed until it completes, an initial Face start exception never bypasses EE or the hold, and a compromised Pose start exception latches ContainmentIntegrityFailure",
+  "P-DIAG":
+    "#673: one bounded Pose report per second, dropped rather than retried; the failure reason; MotionFrame output unchanged",
 };
 
 // E6-D-R1 (sanitizer qualification): ThreadSanitizer's report_thread_leaks=0
@@ -338,6 +340,20 @@ const CASES = [
     level: "integrated",
     minChecks: 6,
     covers: ["A-POSE"],
+  },
+  {
+    name: "pose-diagnostics",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 16,
+    covers: ["P-DIAG"],
+  },
+  {
+    name: "pose-diagnostics-failure",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 4,
+    covers: ["P-DIAG", "A-POSE"],
   },
   {
     name: "pose-not-in-job",

@@ -4516,6 +4516,7 @@ bool HelperProcessSession::drainStderrOpaque() {
     return true;
   }
   if (!accumulateOpaqueStderrBytes(opaqueStderrByteTotal_, incoming)) {
+    stderrLimitExceeded_ = true;  // diagnostic only (#673)
     return false;  // over the fixed bound -> fail closed
   }
   stderrBuffer_.clear();

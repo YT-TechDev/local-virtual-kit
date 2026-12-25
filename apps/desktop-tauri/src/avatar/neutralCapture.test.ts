@@ -38,6 +38,7 @@ const RUNNING = {
   frame: frame() as object | null,
   frameAgeMs: 10 as number | null,
   effectiveUpperBody: null as object | null,
+  poseDiagnostics: null,
   framesAccepted: 5,
   framesRejected: 0,
   noFrameWarning: false,

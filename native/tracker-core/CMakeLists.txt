@@ -73,6 +73,7 @@ add_executable(lvk-tracker-core
   # decision, which the empty compiled qualified-platform set never yields.
   src/multi_region_coordinator.cpp
   src/pose_lane_worker.cpp
+  src/pose_runtime_diagnostics.cpp
   src/region_fusion.cpp
   # E6-QW-A: the Windows runtime prerequisite, evaluated only for a host in
   # the compiled qualified-platform set, which is empty at AL-0.
@@ -700,6 +701,7 @@ if(LVK_HAS_OPENCV_CAMERA)
     src/motion_frame_writer.cpp
     src/multi_region_coordinator.cpp
     src/pose_lane_worker.cpp
+    src/pose_runtime_diagnostics.cpp
     src/region_fusion.cpp
     src/windows_multi_region_prerequisite.cpp
   )
@@ -980,6 +982,24 @@ else()
   target_compile_options(lvk-pose-lane-worker-smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# #673: Pose runtime diagnostics qualification. Pure: the fixed private line
+# grammar, the duration aggregates, and the non-blocking stderr sink against a
+# real unread, full, and drained pipe. No camera, OpenCV, helper, model, or
+# network. See docs/POSE_RUNTIME_DIAGNOSTICS.md.
+add_executable(lvk-pose-runtime-diagnostics-smoke
+  src/pose_runtime_diagnostics.cpp
+  src/pose_runtime_diagnostics_smoke.cpp
+)
+
+target_compile_features(lvk-pose-runtime-diagnostics-smoke PRIVATE cxx_std_17)
+target_link_libraries(lvk-pose-runtime-diagnostics-smoke PRIVATE Threads::Threads)
+
+if(MSVC)
+  target_compile_options(lvk-pose-runtime-diagnostics-smoke PRIVATE /W4)
+else()
+  target_compile_options(lvk-pose-runtime-diagnostics-smoke PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 # v0.16.0 Phase E / E6-D (dormant, AL-0): multi-region coordinator and
 # containment-integrity qualification. Composes the real E0d decision, E1
 # frames, E3/E5 Pose worker, contained sessions, the cleanup registry, the
@@ -1000,6 +1020,7 @@ add_executable(lvk-multi-region-coordinator-smoke
   src/multi_region_coordinator.cpp
   src/multi_region_coordinator_smoke.cpp
   src/pose_lane_worker.cpp
+  src/pose_runtime_diagnostics.cpp
   src/region_fusion.cpp
   src/windows_multi_region_prerequisite.cpp
 )

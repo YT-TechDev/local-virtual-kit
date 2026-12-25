@@ -63,6 +63,7 @@ const SNAPSHOT = {
   frame: NATIVE_FRAME,
   frameAgeMs: 12,
   effectiveUpperBody: null,
+  poseDiagnostics: null,
   framesAccepted: 40,
   framesRejected: 1,
   noFrameWarning: false,

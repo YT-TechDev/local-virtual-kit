@@ -47,6 +47,7 @@
 #include "captured_frame.h"
 #include "containment_setup.h"
 #include "helper_process_session.h"
+#include "pose_runtime_diagnostics.h"
 #include "region_fusion.h"
 
 namespace lvk::tracker {
@@ -115,6 +116,7 @@ enum class PoseLaneTestPoint : std::uint8_t {
   SnapshotReleased,   // capture: slot unlocked after a snapshot
   BeforeCleanup,      // worker: after Stopping, before resolveChildCleanup
   AfterCompletion,    // worker: completion signaled, before thread return
+  DiagnosticsTaken,   // capture: diagnostics copy taken, not yet read
 };
 
 struct PoseLaneTestContext {
@@ -201,6 +203,29 @@ class SynchronizedUpperBodySlot {
 LaneStopDisposition laneStopDispositionFromCleanup(
     HelperChildCleanupDisposition disposition) noexcept;
 
+// #673 (diagnostic only): the closed failure reason of a session that ended
+// the lane, from its own last category. MalformedMessage is StderrLimit when
+// the session's discarded-stderr budget was what failed. None and
+// ShutdownTimeout never explain a failed launch or exchange, so they (and any
+// other value) are Unknown.
+PoseFailureReason poseFailureReasonFromSession(
+    HelperDiagnosticCategory category, bool stderrLimitExceeded) noexcept;
+
+// #673 (diagnostic only): one coherent value copy of the worker-owned
+// evidence, as of the worker's latest dispatch decision, completed exchange,
+// or failure.
+struct PoseWorkerDiagnostics {
+  UpperBodyRegionCounters counters;
+  std::uint64_t completed = 0;  // successful exchanges, published or not
+  PoseFailureReason failureReason = PoseFailureReason::None;
+  PoseDurationAggregate captureToDispatch;
+  PoseDurationAggregate exchange;
+  PoseDurationAggregate resultWait;
+  PoseDurationAggregate inference;
+  PoseDurationAggregate captureToResult;
+  PoseDurationAggregate observationInterval;
+};
+
 // Why create() refused. Nothing is launched and no thread exists after a
 // refusal.
 enum class PoseLaneWorkerRefusal : std::uint8_t {
@@ -224,13 +249,16 @@ enum class PoseLaneJoinResult : std::uint8_t {
 // Thread roles (each API is documented with its only caller):
 //   coordinator  create, start, requestStop, waitForCompletion, timedJoin,
 //                workerCountersAfterJoin, destruction
-//   capture      offerCapturedFrame, trySnapshot, captureCounters
+//   capture      offerCapturedFrame, trySnapshot, captureCounters,
+//                latestDiagnostics
 //   any          statusMirror, terminalOutcomeMirror, completionSignaled
 //
 // Counter ownership (Phase C-R1 section 7.1): capture counters are written only
 // by the capture thread (gate, mailbox offer, consumption); worker counters
 // only by the worker thread (dispatch, failure, publication). Worker counters
-// are readable only after a confirmed join.
+// are readable only after a confirmed join. While it runs, the worker itself
+// publishes copies of them, never waiting (latestDiagnostics); the counters
+// are never read by another thread.
 //
 // Ownership (Phase C-R2 section 6.4; E5-R1):
 //   - The worker thread exclusively owns its HelperProcessSession and its
@@ -304,6 +332,12 @@ class PoseLaneWorker {
   std::uint64_t snapshotContention() const noexcept {
     return snapshotContention_;
   }
+
+  // Capture (#673): the worker's latest published diagnostics. Neither this
+  // call nor the worker's publication ever waits for the other. A failure
+  // reason is published before the lane's terminal outcome, so a caller that
+  // has seen the outcome also sees its reason.
+  PoseWorkerDiagnostics latestDiagnostics() noexcept;
 
   LaneStatus statusMirror() const noexcept;
   LaneTerminalOutcome terminalOutcomeMirror() const noexcept;

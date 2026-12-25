@@ -271,6 +271,12 @@ jobs:
       # target compiles or includes the E3 sources. The smoke is built by the
       # baseline (OpenCV-free) build above.
       - run: node tools/check-native-region-model.mjs native/tracker-core/build/lvk-region-model-smoke
+      # #673: the bounded Pose report (docs/POSE_RUNTIME_DIAGNOSTICS.md): its
+      # grammar and non-blocking stderr sink, the worker's evidence and failure
+      # reasons, and the report of a coordinator session.
+      - run: native/tracker-core/build/lvk-pose-runtime-diagnostics-smoke
+      - run: node tools/check-native-pose-lane-worker.mjs native/tracker-core/build/lvk-pose-lane-worker-smoke native/tracker-core/build/lvk-synthetic-helper --only diagnostics,diagnostics-failure
+      - run: node tools/check-multi-region-coordinator.mjs native/tracker-core/build/lvk-multi-region-coordinator-smoke native/tracker-core/build/lvk-synthetic-helper --only pose-diagnostics,pose-diagnostics-failure
       # v0.16.0 Phase E / E7a (dormant, AL-0): native MotionFrame v2 lines
       # from the test-only coordinator smoke through the shared public parser,
       # and the static guard that production still selects v1 only.
@@ -340,7 +346,8 @@ jobs:
             lvk-helper-process-supervision-smoke lvk-helper-pose-envelope-smoke \
             lvk-helper-pose-session-smoke lvk-helper-containment-setup-smoke \
             lvk-windows-prerequisite-smoke lvk-helper-windows-external-job-smoke \
-            lvk-contained-admission-smoke
+            lvk-contained-admission-smoke \
+            lvk-pose-runtime-diagnostics-smoke lvk-pose-lane-worker-smoke
 
       - name: Tracker output, capabilities, and MotionFrame compatibility
         run: |
@@ -365,6 +372,13 @@ jobs:
 
       - name: Pose envelope and session
         run: node tools/check-native-pose-envelope.mjs "$LVK_NATIVE_BIN/lvk-helper-pose-envelope-smoke.exe" "$LVK_NATIVE_BIN/lvk-helper-pose-session-smoke.exe" python
+
+      # #673: the report's stderr sink on a real Windows pipe, and the worker's
+      # evidence and failure reasons.
+      - name: Pose runtime diagnostics
+        run: |
+          "$LVK_NATIVE_BIN/lvk-pose-runtime-diagnostics-smoke.exe"
+          node tools/check-native-pose-lane-worker.mjs "$LVK_NATIVE_BIN/lvk-pose-lane-worker-smoke.exe" "$LVK_NATIVE_BIN/lvk-synthetic-helper.exe" --only diagnostics,diagnostics-failure
 
       - name: Production AL-0 rejection
         run: node tools/check-multi-region-activation.mjs "$LVK_NATIVE_BIN/lvk-tracker-core.exe"

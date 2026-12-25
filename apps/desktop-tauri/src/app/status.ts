@@ -3,6 +3,9 @@ import type {
   NativeContainment,
   NativeErrorCode,
   NativePhase,
+  PoseFailureReason,
+  PoseLane,
+  PoseTimingName,
 } from "../runtime/nativeRuntime";
 import {
   isNativeEngaged,
@@ -223,6 +226,51 @@ const COPY_KEYS = {
   failed: "copyFailed",
   unavailable: "copyUnavailable",
 } as const satisfies Record<CopyResult, TranslationKey>;
+
+const POSE_LANE_KEYS = {
+  notStarted: "poseLaneNotStarted",
+  starting: "poseLaneStarting",
+  available: "poseLaneAvailable",
+  failed: "poseLaneFailed",
+  stopping: "poseLaneStopping",
+  stopped: "poseLaneStopped",
+} as const satisfies Record<PoseLane, TranslationKey>;
+
+const POSE_FAILURE_KEYS = {
+  launchFailure: "poseFailureLaunch",
+  readyTimeout: "poseFailureReadyTimeout",
+  resultTimeout: "poseFailureResultTimeout",
+  frameWriteTimeout: "poseFailureFrameWriteTimeout",
+  frameAckMismatch: "poseFailureFrameAckMismatch",
+  malformedMessage: "poseFailureMalformedMessage",
+  childExit: "poseFailureChildExit",
+  stderrLimit: "poseFailureStderrLimit",
+  unknown: "poseFailureUnknown",
+} as const satisfies Record<PoseFailureReason, TranslationKey>;
+
+const POSE_TIMING_KEYS = {
+  frameInterval: "poseFrameInterval",
+  captureSubmit: "poseCaptureSubmit",
+  captureDispatch: "poseCaptureDispatch",
+  exchange: "poseExchange",
+  resultWait: "poseResultWait",
+  inference: "poseInference",
+  captureResult: "poseCaptureResult",
+  observationInterval: "poseObservationInterval",
+  observationAge: "poseObservationAge",
+} as const satisfies Record<PoseTimingName, TranslationKey>;
+
+export function poseLaneKey(lane: PoseLane) {
+  return POSE_LANE_KEYS[lane];
+}
+
+export function poseFailureKey(reason: PoseFailureReason) {
+  return POSE_FAILURE_KEYS[reason];
+}
+
+export function poseTimingKey(name: PoseTimingName) {
+  return POSE_TIMING_KEYS[name];
+}
 
 export function sourceLabelKey(source: ShownSource) {
   return SOURCE_KEYS[source];

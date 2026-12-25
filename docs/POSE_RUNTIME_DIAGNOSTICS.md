@@ -1,0 +1,138 @@
+# Pose Runtime Diagnostics
+
+Issue: #673 (parent #672). Status: diagnostic only. Windows physical validation: **NOT RUN**.
+
+LVK Studio shows a small aggregate report about the Pose half of the experimental Face + Pose route (`--dev-multi-region`, MotionFrame v2). The report says why the Pose lane failed and where observation time is lost. It changes no schedule, expiry, deadline, failure handling, model, or MotionFrame field, and nothing reads it to make a decision.
+
+## 1. Data flow
+
+```text
+Pose worker thread            capture / coordinator thread          LVK Studio
+------------------            ----------------------------          ----------
+own counters and durations
+  -> published copy      ---> newest published copy
+     (after each decision       + own counters and durations
+      and exchange)             = one report, at most 1 per second
+                                -> one line on stderr if it can    -> Rust stderr observer
+                                   be written without waiting         strict parser, latest report only
+                                                                   -> snapshot field `poseDiagnostics`
+                                                                   -> Diagnostics page and copied text
+```
+
+- **Ownership.** A counter is written only by the thread that owns it. The worker's values cross threads only as a complete copy. There are three copies: the worker owns one, the capture thread another, and each swaps its own for the third with one atomic exchange. So neither thread ever waits for the other, a copy is never written while it is read, and the newest publication, such as that of a terminal failure, is never lost.
+- **No backpressure.** The line is written only if stderr is a pipe and only in a way that cannot wait for the reader. Otherwise that report is dropped and the next one, a second later, replaces it. The coordinator thread writes it, so there is no new thread and no new channel.
+- **Failure first.** The worker publishes the reason before it marks the lane as failed, so a report that says `failed` always carries its reason.
+- **Receiver.** Rust reads the report only in sessions of the upper-body route. Every other stderr line is discarded, as before, and no text of the stream reaches the webview: each value is rebuilt from a closed label or a bounded number. One report is kept. It is dropped when its session is stopped, exits, or is replaced, and a late line of an earlier session changes nothing.
+- **Other routes.** Face-only, simulation, the Native dummy, and a coordinator without a diagnostics sink report nothing.
+
+## 2. Grammar
+
+One line, fixed fields in a fixed order, separated by single spaces:
+
+```text
+[pose-diag] v=1 lane=<lane> reason=<reason> frames=<n> offered=<n> superseded=<n>
+  skipped-lane=<n> skipped-contention=<n> missed-ticks=<n> dispatched=<n> completed=<n>
+  observed=<n> partial=<n> no-detection=<n> on-time=<n> late=<n> expired-dispatch=<n>
+  expired-publish=<n> expired-output=<n> snapshot-contention=<n> frame-interval=<d>
+  capture-submit=<d> capture-dispatch=<d> exchange=<d> result-wait=<d> inference=<d>
+  capture-result=<d> observation-interval=<d> observation-age=<d> end
+```
+
+- `<n>`: decimal digits without a leading zero, at most 999999999 (saturated).
+- `<d>`: `last/mean/max` in whole milliseconds, at most 1000000 each, or `-/-/-` if nothing was measured in this session. A measured zero is `0`. Only `observation-age` may have `-` for `last` alone: the newest MotionFrame then had no Pose record or could not read it without waiting.
+- `<lane>`: `not-started`, `starting`, `available`, `failed`, `stopping`, `stopped`.
+- `<reason>`: `none` unless the lane is `failed`; see section 4.
+- `end` closes the line, so a line that was cut short is not a report. A line is at most 1024 bytes.
+
+`pose_runtime_diagnostics_smoke.cpp`, `pose_diagnostics.rs`, and `apps/desktop-tauri/fixtures/pose-diagnostics/reports.json` hold the same lines, and tests compare them. A change of the grammar needs a new `v`.
+
+## 3. Fields
+
+All values cover the session from its start. "Capture" is the time at which the camera read of a frame returned (steady clock).
+
+| Field                  | Owner   | Meaning                                                                                                       |
+| ---------------------- | ------- | ------------------------------------------------------------------------------------------------------------- |
+| `frames`               | capture | MotionFrames written                                                                                          |
+| `offered`              | capture | frames handed to the Pose mailbox at a 5 Hz grid slot                                                         |
+| `superseded`           | capture | offered frames that replaced one still waiting                                                                |
+| `skipped-lane`         | capture | frames not offered because the lane was not available (starting, failed, stopping)                            |
+| `skipped-contention`   | capture | frames not offered because the mailbox was locked at that moment                                              |
+| `missed-ticks`         | capture | grid slots that passed without a frame to offer                                                               |
+| `dispatched`           | worker  | frames sent to the helper                                                                                     |
+| `completed`            | worker  | exchanges that returned a valid result, whether or not it could still be used                                 |
+| `observed`             | worker  | accepted results with a complete upper body                                                                   |
+| `partial`              | worker  | accepted results with some parts                                                                              |
+| `no-detection`         | worker  | accepted results without a body; a normal outcome, never a failure                                            |
+| `on-time` / `late`     | worker  | accepted results up to one period (200 ms) old, or older but not expired                                      |
+| `expired-dispatch`     | worker  | frames older than 400 ms before they could be sent                                                            |
+| `expired-publish`      | worker  | results older than 400 ms when they arrived                                                                   |
+| `expired-output`       | capture | MotionFrames whose latest Pose record had expired; counted per MotionFrame, not per observation               |
+| `snapshot-contention`  | capture | MotionFrames that could not read the Pose slot without waiting                                                |
+| `frame-interval`       | capture | between the captures of consecutive frames: the actual camera and processing cadence                          |
+| `capture-submit`       | capture | capture to the offer to Pose; mostly Face processing, which runs first                                        |
+| `capture-dispatch`     | worker  | capture to the decision to send or to discard as expired                                                      |
+| `exchange`             | worker  | sending the frame to receiving the result; successful exchanges only                                          |
+| `result-wait`          | worker  | the part of an exchange spent waiting for the result line (the #616 session value); successful exchanges only |
+| `inference`            | worker  | inference time as reported by the helper; missing when the helper did not report it                           |
+| `capture-result`       | worker  | capture to the receipt of the result; successful exchanges only                                               |
+| `observation-interval` | worker  | between the completions of consecutive accepted results                                                       |
+| `observation-age`      | capture | age of the Pose record at each MotionFrame that had one, expired ones included                                |
+
+Studio adds `reportAgeMs`: the time between the arrival of the report and the snapshot that is shown.
+
+Reading the report:
+
+- **Slow inference:** `inference`, `result-wait`, and `exchange` are high; `late` and `expired-publish` rise.
+- **Late scheduling:** `capture-submit` or `capture-dispatch` is high while `exchange` is not; `expired-dispatch` or `superseded` rise.
+- **Slow capture or Face:** `frame-interval` is well above the requested frame period; `missed-ticks` rises.
+- **Detection loss:** `no-detection` or `partial` rises while the durations stay normal.
+- **Terminal failure:** `lane=failed`, and `dispatched` and `completed` stop.
+
+## 4. Failure reasons
+
+The reason keeps the category that the existing helper session already determined. `HelperDiagnosticCategory` and the #616 diagnostics are unchanged.
+
+| Reason                | Source                                                                      |
+| --------------------- | --------------------------------------------------------------------------- |
+| `launch-failure`      | the helper process could not be started                                     |
+| `ready-timeout`       | the helper did not become ready within its deadline                         |
+| `result-timeout`      | no result within the result deadline                                        |
+| `frame-write-timeout` | the helper did not take the frame in time                                   |
+| `frame-ack-mismatch`  | the result acknowledged another frame than the one sent                     |
+| `malformed-message`   | a line was not a valid message; also text printed just before an exit       |
+| `child-exit`          | the helper ended or closed its output                                       |
+| `stderr-limit`        | the helper exceeded the 64 KiB of diagnostic output that its session allows |
+| `unknown`             | none of the above is established, including an unexpected exception         |
+
+One unsuccessful exchange still ends the Pose lane for the session. That behavior is unchanged.
+
+## 5. Limits
+
+- The report arrives at most once per second and may be missing for longer while stderr is not being read. `reportAgeMs` shows how old it is.
+- `lane=not-started` that persists means that the Pose worker was refused or its thread did not start. A containment-integrity failure ends the session without a report.
+- Means cover the whole session, so a short disturbance shows in `last` and `max` first.
+- The delivered camera resolution is not measured. Studio shows the requested capture.
+- The counts on the Diagnostics page are those of the latest status change or refresh.
+- Electron's development route does not parse the line. It can appear there as the latest tracker message, like other bracketed tracker lines. It holds only the fields above.
+
+## 6. Windows check (NOT RUN)
+
+Physical validation needs the Owner's camera and, for step 5, OBS. Use a build of this branch started as for the upper-body route (`apps/desktop-tauri/README.md`).
+
+1. Note the tested commit (`git rev-parse HEAD`) and the Pose model variant by name only (`lite`, `full`, or `heavy`), never its path.
+2. In Camera settings choose **1280x720 / 30 FPS** and start **Face + Upper Body**. Sit so that head and shoulders are visible.
+3. **Normal load:** after 60 seconds open Diagnostics, press **Refresh status**, then **Copy diagnostics**.
+4. **Load:** in the same session take about ten screenshots in a row, or run one reproducible CPU load for 30 seconds. Refresh and copy again. If the upper body fails, refresh about two seconds later and copy once more before stopping.
+5. Note whether the avatar and the OBS output kept following the face and the upper body.
+6. Stop, then repeat steps 2 to 5 with **640x480 / 30 FPS**.
+
+Record one row per run, from the copied text only:
+
+| Run              | Model | `pose.lane` / `pose.failureReason` | `pose.frameIntervalMs` | `pose.captureToSubmitMs` | `pose.inferenceMs` | `pose.captureToResultMs` | `pose.observationAgeMs` | `pose.results` | `pose.expired` | Face / upper body |
+| ---------------- | ----- | ---------------------------------- | ---------------------- | ------------------------ | ------------------ | ------------------------ | ----------------------- | -------------- | -------------- | ----------------- |
+| 1280x720, normal |       |                                    |                        |                          |                    |                          |                         |                |                |                   |
+| 1280x720, load   |       |                                    |                        |                          |                    |                          |                         |                |                |                   |
+| 640x480, normal  |       |                                    |                        |                          |                    |                          |                         |                |                |                   |
+| 640x480, load    |       |                                    |                        |                          |                    |                          |                         |                |                |                   |
+
+State for each earlier incident whether it was confirmed, not reproduced, or not checked. A longer run is needed only if these four leave a specific question open.

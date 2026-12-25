@@ -16,7 +16,9 @@
 //! canonical MotionFrame with `source: "native"` and projected field by
 //! field, and only the latest projected frame and bounded status cross the
 //! IPC boundary through three narrowly scoped commands. Camera frames, raw
-//! helper output, local paths and anything about the admission never do.
+//! helper output, local paths and anything about the admission never do. Of its
+//! stderr only the upper-body route's bounded Pose report is read
+//! (`pose_diagnostics.rs`); everything else on it is discarded.
 //!
 //! A start of a camera route carries the requested capture (`capture.rs`): four
 //! bounded numbers, validated in Rust and fixed for that session.
@@ -40,6 +42,7 @@ mod frame;
 mod framer;
 mod mediapipe_package;
 mod obs_output;
+mod pose_diagnostics;
 mod process;
 mod route;
 mod supervisor;

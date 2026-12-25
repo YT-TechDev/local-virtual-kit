@@ -22,9 +22,9 @@
 //!   other route is ever started instead.
 //! - The MotionFrame version of a session is fixed by its route before the
 //!   launch; frames of any other version are rejected.
-//! - Only the latest accepted projected frame, one upper-body observation
-//!   (v2 only) and bounded counters are kept. Raw stdout, stderr, paths and
-//!   helper diagnostics never leave this module.
+//! - Only the latest accepted projected frame, one upper-body observation and
+//!   one parsed Pose report (both v2 only) and bounded counters are kept. Raw
+//!   stdout, stderr, paths and helper diagnostics never leave this module.
 //! - The runtime owns the application's one [`MotionBridge`]. A start that
 //!   asks for the OBS output opens it after every other check and before
 //!   anything is launched. Unless that output still listens when the start is
@@ -49,6 +49,7 @@ use super::frame::{parse_native_line, MotionFrameVersion, NativeMotionFrame, Rej
 use super::framer::LineFramer;
 use super::mediapipe_package::has_verified_mediapipe;
 use super::obs_output::{refusal, ObsOutputSnapshot, OutputState};
+use super::pose_diagnostics::{parse_pose_report, PoseDiagnostics, PoseReport};
 use super::process::TrackerProcess;
 use super::process::{
     os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
@@ -194,6 +195,10 @@ pub struct NativeRuntimeSnapshot {
     /// accepted frame and not only from `frame`. `None` without a v2 frame,
     /// so always for the Face-only routes.
     pub effective_upper_body: Option<EffectiveUpperBody>,
+    /// Native Core's latest Pose report in the live session. `None` until one
+    /// has arrived, so always for the Face-only routes. It is evidence for
+    /// display only and decides nothing.
+    pub pose_diagnostics: Option<PoseDiagnostics>,
     pub frames_accepted: u64,
     pub frames_rejected: u64,
     pub no_frame_warning: bool,
@@ -258,6 +263,8 @@ struct Inner {
     last_timestamp_ms: Option<f64>,
     /// Created by the first accepted v2 frame of the live session.
     upper_body: Option<UpperBodyFreshness>,
+    /// The latest Pose report of the live session, and when it was received.
+    pose_report: Option<(PoseReport, Instant)>,
     frames_accepted: u64,
     frames_rejected: u64,
     error: Option<RuntimeErrorCode>,
@@ -297,6 +304,7 @@ impl Inner {
             latest: None,
             last_timestamp_ms: None,
             upper_body: None,
+            pose_report: None,
             frames_accepted: 0,
             frames_rejected: 0,
             error: None,
@@ -310,6 +318,7 @@ impl Inner {
         self.latest = None;
         self.last_timestamp_ms = None;
         self.upper_body = None;
+        self.pose_report = None;
         self.frames_accepted = 0;
         self.frames_rejected = 0;
         self.exit_code = None;
@@ -328,6 +337,7 @@ impl Inner {
             session.retired.store(true, Ordering::Release);
             self.latest = None;
             self.upper_body = None;
+            self.pose_report = None;
             (session.id, session.process)
         });
         let output = self.output.retire();
@@ -417,11 +427,12 @@ impl Inner {
         own: usize,
     ) -> NativeRuntimeSnapshot {
         let latest = self.latest.filter(|_| self.live.is_some());
-        let age = latest.map(|(_, at)| {
+        let age_of = |at: Instant| {
             u64::try_from(now.saturating_duration_since(at).as_millis())
                 .unwrap_or(MAX_SAFE_INTEGER)
                 .min(MAX_SAFE_INTEGER)
-        });
+        };
+        let age = latest.map(|(_, at)| age_of(at));
         let frame = latest
             .filter(|_| age.is_some_and(|age| age <= STALE_FRAME_MS))
             .map(|(frame, _)| frame);
@@ -436,6 +447,10 @@ impl Inner {
             frame,
             frame_age_ms: age,
             effective_upper_body: self.upper_body.as_mut().map(|body| body.read(now)),
+            pose_diagnostics: self.pose_report.map(|(report, at)| PoseDiagnostics {
+                age_ms: age_of(at),
+                report,
+            }),
             frames_accepted: self.frames_accepted,
             frames_rejected: self.frames_rejected,
             no_frame_warning: self.phase == Phase::Starting
@@ -840,6 +855,44 @@ fn read_stdout(
     report_dropped(&framer);
 }
 
+/// Reads the stderr of an upper-body session to its end, like [`drain`], and
+/// keeps only the latest valid Pose report of the live session. Every other
+/// line, and one that exceeds the framer's bound, is discarded uncounted. Like
+/// the exit watcher it does not keep the runtime alive.
+fn read_pose_reports(
+    shared: Weak<Shared>,
+    id: u64,
+    retired: Arc<AtomicBool>,
+    mut stderr: Box<dyn Read + Send>,
+) {
+    let mut framer = LineFramer::new();
+    let mut buffer = [0u8; READ_CHUNK_BYTES];
+    loop {
+        let count = match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if retired.load(Ordering::Acquire) {
+            continue; // Drain and discard a retired session's output.
+        }
+        framer.push(&buffer[..count], |line| {
+            let Some(report) = parse_pose_report(line) else {
+                return;
+            };
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let now = (shared.clock)();
+            let mut state = lock(&shared.state);
+            if !retired.load(Ordering::Acquire) && state.is_live(id) {
+                state.pose_report = Some((report, now));
+            }
+        });
+    }
+}
+
 fn drain(mut stream: Box<dyn Read + Send>) {
     let mut buffer = [0u8; READ_CHUNK_BYTES];
     loop {
@@ -1211,6 +1264,13 @@ impl NativeRuntime {
             stdout,
             stderr,
         } = launched;
+        let errors = {
+            let (shared, retired) = (Arc::downgrade(shared), retired.clone());
+            move |_observing| match route {
+                NativeRoute::CameraUpperBody => read_pose_reports(shared, id, retired, stderr),
+                NativeRoute::Dummy | NativeRoute::Camera => drain(stderr),
+            }
+        };
         let reader = {
             let shared = shared.clone();
             move |_observing| read_stdout(shared, id, version, retired, output, stdout)
@@ -1220,7 +1280,7 @@ impl NativeRuntime {
             move |observing| watch_exit(shared, id, process, observing)
         };
         let observed = shared.spawn_observer("lvk-native-stdout", &observers, reader)
-            && shared.spawn_observer("lvk-native-stderr", &observers, |_observing| drain(stderr))
+            && shared.spawn_observer("lvk-native-stderr", &observers, errors)
             && shared.spawn_observer("lvk-native-exit", &observers, watcher);
         if !observed {
             // A tracker that cannot be observed is ended immediately.
@@ -1276,6 +1336,8 @@ mod tests {
     use super::*;
     use crate::native_runtime::camera::test_files::Fixture;
     use crate::native_runtime::frame::{tests::same_json, UpperBodyRegion};
+    use crate::native_runtime::framer::MAX_LINE_BYTES;
+    use crate::native_runtime::pose_diagnostics::tests::{MEASURED, UNMEASURED};
     use crate::native_runtime::process::{ExitInfo, ResumeGate};
     use std::collections::VecDeque;
     use std::io;
@@ -1320,17 +1382,23 @@ mod tests {
         ignore_terminate: AtomicBool,
         keep_stdout_after_exit: bool,
         stdout: Mutex<Option<Sender<Vec<u8>>>>,
+        stderr: Mutex<Option<Sender<Vec<u8>>>>,
         exit: Mutex<Option<ExitInfo>>,
         exited: Condvar,
         terminate_calls: AtomicUsize,
     }
 
     impl FakeProcess {
-        fn new(stdout: Option<Sender<Vec<u8>>>, behavior: Behavior) -> Self {
+        fn new(
+            stdout: Option<Sender<Vec<u8>>>,
+            stderr: Option<Sender<Vec<u8>>>,
+            behavior: Behavior,
+        ) -> Self {
             Self {
                 ignore_terminate: AtomicBool::new(behavior.ignore_terminate),
                 keep_stdout_after_exit: behavior.keep_stdout_after_exit,
                 stdout: Mutex::new(stdout),
+                stderr: Mutex::new(stderr),
                 exit: Mutex::new(None),
                 exited: Condvar::new(),
                 terminate_calls: AtomicUsize::new(0),
@@ -1347,6 +1415,12 @@ mod tests {
             self.write(format!("{line}\n").as_bytes());
         }
 
+        fn error_output(&self, bytes: &[u8]) {
+            if let Some(sender) = lock(&self.stderr).as_ref() {
+                let _ = sender.send(bytes.to_vec());
+            }
+        }
+
         fn exit(&self, code: Option<i64>) {
             let mut exit = lock(&self.exit);
             if exit.is_none() {
@@ -1356,6 +1430,7 @@ mod tests {
             drop(exit);
             if !self.keep_stdout_after_exit {
                 lock(&self.stdout).take();
+                lock(&self.stderr).take();
             }
         }
 
@@ -1383,17 +1458,6 @@ mod tests {
 
         fn confirm_released(&self) -> bool {
             lock(&self.exit).is_some()
-        }
-    }
-
-    /// The rest of a stream that stays open, and silent, until the process
-    /// exits.
-    struct OpenUntilExit(Arc<FakeProcess>);
-
-    impl Read for OpenUntilExit {
-        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
-            while self.0.wait_exit(EXIT_WATCH_SLICE).is_none() {}
-            Ok(0)
         }
     }
 
@@ -1527,7 +1591,7 @@ mod tests {
                             ignore_terminate: true,
                             ..behavior
                         };
-                        let process = Arc::new(FakeProcess::new(None, behavior));
+                        let process = Arc::new(FakeProcess::new(None, None, behavior));
                         lock(&self.processes).push(process.clone());
                         process as Arc<dyn TrackerProcess>
                     }),
@@ -1538,18 +1602,22 @@ mod tests {
                         let _ = gate.recv();
                     }
                     let (sender, receiver) = channel();
-                    let process = Arc::new(FakeProcess::new(Some(sender), behavior));
+                    let (error_sender, error_receiver) = channel();
+                    let process =
+                        Arc::new(FakeProcess::new(Some(sender), Some(error_sender), behavior));
                     lock(&self.processes).push(process.clone());
                     Ok(LaunchedTracker {
-                        process: process.clone(),
+                        process,
                         stdout: Box::new(ChannelReader {
                             receiver,
                             pending: Vec::new(),
                             offset: 0,
                         }),
-                        stderr: Box::new(
-                            io::repeat(b'e').take(100_000).chain(OpenUntilExit(process)),
-                        ),
+                        stderr: Box::new(io::repeat(b'e').take(100_000).chain(ChannelReader {
+                            receiver: error_receiver,
+                            pending: Vec::new(),
+                            offset: 0,
+                        })),
                     })
                 }
             }
@@ -2407,6 +2475,7 @@ mod tests {
                 "frame": null,
                 "frameAgeMs": null,
                 "effectiveUpperBody": null,
+                "poseDiagnostics": null,
                 "framesAccepted": 0,
                 "framesRejected": 0,
                 "noFrameWarning": false,
@@ -2716,6 +2785,169 @@ mod tests {
         h.runtime.stop();
         for index in 0..3 {
             lock(&h.launcher.process(index).stdout).take();
+        }
+    }
+
+    // ---- Pose reports ------------------------------------------------------
+
+    fn report_line(frames: u64) -> Vec<u8> {
+        let line = UNMEASURED.replace("frames=0", &format!("frames={frames}"));
+        format!("{line}\n").into_bytes()
+    }
+
+    fn reported_frames(snapshot: &NativeRuntimeSnapshot) -> Option<u64> {
+        snapshot.pose_diagnostics.map(|d| d.report.counts.frames)
+    }
+
+    /// Sends one report and returns the snapshot that shows it.
+    fn send_report(h: &Harness, session: usize, frames: u64) -> NativeRuntimeSnapshot {
+        h.launcher
+            .process(session)
+            .error_output(&report_line(frames));
+        wait_for(&h.runtime, "a Pose report", |s| {
+            reported_frames(s) == Some(frames)
+        })
+    }
+
+    #[test]
+    fn a_pose_report_is_shown_with_its_age_and_replaced_by_the_next() {
+        let h = upper_body_session();
+        assert_eq!(h.runtime.snapshot().pose_diagnostics, None);
+        h.launcher.process(0).error_output(b"\n"); // ends the fake's first output
+        let first = send_report(&h, 0, 1);
+        assert_eq!(first.pose_diagnostics.unwrap().age_ms, 0);
+        h.clock.advance(1500);
+        let aged = h.runtime.snapshot();
+        assert_eq!(aged.pose_diagnostics.unwrap().age_ms, 1500);
+        assert_eq!(
+            aged.pose_diagnostics.unwrap().report,
+            first.pose_diagnostics.unwrap().report
+        );
+        assert_eq!(
+            send_report(&h, 0, 2).pose_diagnostics.unwrap().age_ms,
+            0,
+            "the age is that of the latest report"
+        );
+
+        // It changes nothing about the session or its frames.
+        assert_eq!(first.phase, Phase::Starting);
+        assert_eq!((first.frames_accepted, first.frames_rejected), (0, 0));
+        let failed = MEASURED.replace("frames=1 ", "frames=3 ");
+        h.launcher
+            .process(0)
+            .error_output(format!("{failed}\n").as_bytes());
+        let failed = wait_for(&h.runtime, "the failure", |s| reported_frames(s) == Some(3));
+        assert_eq!(failed.phase, Phase::Starting);
+        assert_eq!(failed.error, None);
+        let running = send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+        assert_eq!(running.phase, Phase::Running);
+        assert_eq!(body_of(&running), state("partial", Some(400)));
+        assert_eq!(reported_frames(&running), Some(3));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn other_stderr_output_is_discarded_and_never_blocks_a_report() {
+        let h = upper_body_session();
+        let process = h.launcher.process(0);
+        process.error_output(b"\n");
+        send_report(&h, 0, 1);
+        let private = "/home/private/secret-model.task";
+        let mut noise = Vec::new();
+        for line in [
+            format!("[camera] {private}"),
+            format!("[pose-diag] v=1 lane={private}"),
+            UNMEASURED.replace("v=1", "v=2"),
+            UNMEASURED.replace("frames=0", "frames=1000000000"),
+            UNMEASURED[..200].to_owned(),
+            format!("{UNMEASURED} {private}"),
+            format!("{}{UNMEASURED}", "x".repeat(2 * MAX_LINE_BYTES)),
+        ] {
+            noise.extend_from_slice(line.as_bytes());
+            noise.push(b'\n');
+        }
+        noise.extend_from_slice(b"\xff\xfe\n");
+        process.error_output(&noise);
+        // Longer than any buffer, and never ended by a newline until later.
+        process.error_output(&vec![b'z'; 300_000]);
+        process.error_output(b"\n");
+        // A report split over chunks at every byte is one report.
+        for byte in report_line(2) {
+            process.error_output(&[byte]);
+        }
+        let snapshot = wait_for(&h.runtime, "the split report", |s| {
+            reported_frames(s) == Some(2)
+        });
+        assert_eq!((snapshot.frames_accepted, snapshot.frames_rejected), (0, 0));
+        let wire = serde_json::to_string(&snapshot).unwrap();
+        assert!(!wire.contains("private"), "{wire}");
+        // Nothing invalid replaces a report.
+        process.error_output(&noise);
+        send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(reported_frames(&h.runtime.snapshot()), Some(2));
+        // An unterminated report is not one.
+        process.error_output(UNMEASURED.as_bytes());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(reported_frames(&h.runtime.snapshot()), Some(2));
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_pose_report_never_crosses_into_another_session() {
+        let h = harness();
+        *lock(&h.launcher.behavior) = Behavior {
+            keep_stdout_after_exit: true,
+            ..Behavior::default()
+        };
+        let route = NativeRoute::CameraUpperBody;
+        h.runtime.start_route(route);
+        let retired = h.launcher.process(0);
+        retired.error_output(b"\n");
+        send_report(&h, 0, 1);
+        assert_eq!(h.runtime.stop().pose_diagnostics, None);
+        retired.error_output(&report_line(8));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.runtime.snapshot().pose_diagnostics, None);
+
+        // Nothing of the first session reaches the second one.
+        assert_eq!(h.runtime.start_route(route).pose_diagnostics, None);
+        retired.error_output(&report_line(9));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.runtime.snapshot().pose_diagnostics, None);
+        let process = h.launcher.process(1);
+        process.error_output(b"\n");
+        assert_eq!(send_report(&h, 1, 2).session_id, Some(2));
+        retired.error_output(&report_line(9));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(reported_frames(&h.runtime.snapshot()), Some(2));
+
+        // An unexpected exit retires the report with the session.
+        process.exit(Some(3));
+        let ended = wait_for(&h.runtime, "exit", |s| s.phase == Phase::Error);
+        assert_eq!(ended.pose_diagnostics, None);
+        process.error_output(&report_line(9));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.runtime.snapshot().pose_diagnostics, None);
+        for index in 0..2 {
+            lock(&h.launcher.process(index).stdout).take();
+            lock(&h.launcher.process(index).stderr).take();
+        }
+    }
+
+    #[test]
+    fn face_only_routes_read_no_pose_report() {
+        for route in [NativeRoute::Dummy, NativeRoute::Camera] {
+            let h = harness();
+            h.runtime.start_route(route);
+            let process = h.launcher.process(0);
+            process.error_output(b"\n");
+            process.error_output(&report_line(1));
+            let snapshot = send(&h, 0, &[frame(1)]);
+            assert_eq!(snapshot.frames_accepted, 1);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(h.runtime.snapshot().pose_diagnostics, None);
+            h.runtime.stop();
         }
     }
 

@@ -4,6 +4,7 @@
 #include "helper_process_cleanup_registry.h"
 #include "mediapipe_helper_route_config.h"
 #include "pose_lane_worker.h"
+#include "pose_runtime_diagnostics.h"
 #include "windows_multi_region_prerequisite.h"
 
 #include <algorithm>
@@ -372,6 +373,30 @@ void fastExitIfEligible() noexcept {
   }
 }
 
+// #673: the lane as reported. The terminal outcome is sticky, so a failed
+// lane stays Failed through its own cleanup.
+PoseDiagnosticsLane poseDiagnosticsLane(LaneStatus status,
+                                        LaneTerminalOutcome terminal) noexcept {
+  if (terminal != LaneTerminalOutcome::None) {
+    return PoseDiagnosticsLane::Failed;
+  }
+  switch (status) {
+    case LaneStatus::NotStarted: return PoseDiagnosticsLane::NotStarted;
+    case LaneStatus::Starting: return PoseDiagnosticsLane::Starting;
+    case LaneStatus::Available: return PoseDiagnosticsLane::Available;
+    case LaneStatus::Failed: return PoseDiagnosticsLane::Failed;
+    case LaneStatus::Stopping: return PoseDiagnosticsLane::Stopping;
+    case LaneStatus::Stopped:
+    case LaneStatus::StopDeferred:
+    case LaneStatus::StopUnknown: return PoseDiagnosticsLane::Stopped;
+  }
+  return PoseDiagnosticsLane::Stopped;
+}
+
+// Low-rate bound of the Pose report: at most one attempt per interval,
+// whether or not the sink accepted it.
+constexpr std::int64_t kPoseDiagnosticsIntervalNs = 1000000000;
+
 class Coordinator {
  public:
   Coordinator(const MultiRegionCoordinatorInputs& in,
@@ -384,6 +409,10 @@ class Coordinator {
   enum class EndReason { Completed, Stop, CaptureFailure, Integrity };
 
   bool admitFrame(const TrackingSample& sample, long long frameIndex);
+  void observePoseCapture(std::int64_t captureReadDoneNs) noexcept;
+  void observePoseSnapshot(
+      const std::optional<UpperBodyConsumption>& snapshot) noexcept;
+  void reportPoseDiagnostics() noexcept;
   std::int64_t observeEnd();
   int shutdown(EndReason reason, std::int64_t t0);
   int exitAfterHoldIfNeeded(int status);
@@ -397,7 +426,91 @@ class Coordinator {
   std::unique_ptr<PoseLaneWorker> pose_;
   bool poseThreadStarted_ = false;
   bool cameraStarted_ = false;
+  // #673: capture-thread evidence of the report under construction.
+  PoseRuntimeDiagnostics poseReport_;
+  std::optional<std::int64_t> lastCaptureReadDoneNs_;
+  std::optional<std::int64_t> lastPoseReportNs_;
 };
+
+void Coordinator::observePoseCapture(std::int64_t captureReadDoneNs) noexcept {
+  if (lastCaptureReadDoneNs_) {
+    poseReport_.frameInterval.recordBetweenNs(*lastCaptureReadDoneNs_,
+                                              captureReadDoneNs);
+  }
+  lastCaptureReadDoneNs_ = captureReadDoneNs;
+}
+
+void Coordinator::observePoseSnapshot(
+    const std::optional<UpperBodyConsumption>& snapshot) noexcept {
+  // Without a snapshot or a consistent record this frame has no age:
+  // unavailable, never 0 and never the age of an earlier frame.
+  poseReport_.observationAgeCurrent =
+      snapshot && snapshot->record.has_value() &&
+      snapshot->freshness != RegionFreshness::InconsistentTime;
+  if (poseReport_.observationAgeCurrent) {
+    poseReport_.observationAge.recordUs(snapshot->ageNs / 1000u);
+  }
+}
+
+void Coordinator::reportPoseDiagnostics() noexcept {
+  if (in_.poseDiagnostics == nullptr ||
+      loadProcessIntegrity() == ProcessIntegrity::Compromised) {
+    return;
+  }
+  if (poseReport_.outputFrames < kPoseDiagnosticsCap) {
+    ++poseReport_.outputFrames;
+  }
+  const std::int64_t now = nowNs();
+  if (lastPoseReportNs_ && now >= *lastPoseReportNs_ &&
+      now - *lastPoseReportNs_ < kPoseDiagnosticsIntervalNs) {
+    return;
+  }
+  PoseRuntimeDiagnostics report = poseReport_;
+  if (pose_) {
+    // Status, then outcome, then the worker's copy: a failure's reason is
+    // published before its outcome, and its outcome before any later status.
+    const LaneStatus status = pose_->statusMirror();
+    const LaneTerminalOutcome terminal = pose_->terminalOutcomeMirror();
+    const PoseWorkerDiagnostics worker = pose_->latestDiagnostics();
+    report.lane = poseDiagnosticsLane(status, terminal);
+    if (report.lane == PoseDiagnosticsLane::Failed) {
+      report.failureReason = worker.failureReason == PoseFailureReason::None
+                                 ? PoseFailureReason::Unknown
+                                 : worker.failureReason;
+    }
+    const UpperBodyRegionCounters& capture = pose_->captureCounters();
+    report.offered = capture.offered;
+    report.superseded = capture.superseded;
+    report.skippedLaneUnavailable = capture.skippedLaneUnavailable;
+    report.skippedContention = capture.skippedContention;
+    report.missedTicks = capture.missedTicks;
+    report.expiredAtOutput = capture.expiredAtConsumption;
+    report.snapshotContention = pose_->snapshotContention();
+    report.dispatched = worker.counters.dispatched;
+    report.completed = worker.completed;
+    report.observed = worker.counters.completedObserved;
+    report.partial = worker.counters.completedPartial;
+    report.noDetection = worker.counters.completedNoDetection;
+    report.onTime = worker.counters.onTime;
+    report.late = worker.counters.lateAccepted;
+    report.expiredBeforeDispatch = worker.counters.expiredBeforeDispatch;
+    report.expiredAtPublication = worker.counters.expiredAtPublication;
+    report.captureToDispatch = worker.captureToDispatch;
+    report.exchange = worker.exchange;
+    report.resultWait = worker.resultWait;
+    report.inference = worker.inference;
+    report.captureToResult = worker.captureToResult;
+    report.observationInterval = worker.observationInterval;
+  }
+  lastPoseReportNs_ = now;
+  char line[kPoseDiagnosticsMaxLineBytes];
+  const std::size_t length =
+      formatPoseRuntimeDiagnostics(report, line, sizeof(line));
+  if (length > 0) {
+    // A dropped report is not retried: the next one supersedes it.
+    static_cast<void>(in_.poseDiagnostics->tryWriteLine(line, length));
+  }
+}
 
 bool Coordinator::admitFrame(const TrackingSample& sample,
                              long long frameIndex) {
@@ -418,6 +531,7 @@ bool Coordinator::admitFrame(const TrackingSample& sample,
     if (!snapshot) {
       LVK_MR_COUNT(snapshotsContended);
     }
+    observePoseSnapshot(snapshot);
     if (terminal == LaneTerminalOutcome::ContainmentIntegrityFailure) {
       LVK_MR_COUNT(framesSuppressedSnapshot);  // R-1 / R-4
       return false;
@@ -579,13 +693,23 @@ int Coordinator::run() {
     const TrackingSample sample = in_.face->track(captured.preprocessed);
     LVK_MR_COUNT(faceExchanges);
     LVK_MR_HIT(Point::FaceTrackReturned, frameIndex);
+    if (captured.frame) {
+      observePoseCapture(captured.frame->captureReadDoneNs());
+    }
     if (pose_ && poseThreadStarted_ && captured.frame) {
       // The same immutable frame; the grid gate and mailbox never wait.
-      pose_->offerCapturedFrame(captured.frame);
+      const PoseLaneWorker::CaptureOffer offer =
+          pose_->offerCapturedFrame(captured.frame);
       LVK_MR_COUNT(poseOffers);
+      if (offer.gate.decision == GridGateDecision::Offer) {
+        poseReport_.captureToSubmit.recordBetweenNs(
+            captured.frame->captureReadDoneNs(), nowNs());
+      }
     }
     LVK_MR_HIT(Point::PoseOffered, frameIndex);
-    admitFrame(sample, frameIndex);
+    if (admitFrame(sample, frameIndex)) {
+      reportPoseDiagnostics();
+    }
     const double nominalFps = captured.preprocessed.cameraFrame.nominalFps;
     // Release this iteration's frame references before pacing or the next
     // read (capture holds at most one CapturedFrame).
