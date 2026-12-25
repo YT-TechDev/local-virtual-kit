@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -174,8 +175,9 @@ void testBounds() {
   }
   expect(longest == 9, "bounds: no number has more than nine digits");
 
-  std::vector<char> small(line.size() - 1);
-  expect(formatPoseRuntimeDiagnostics(report, small.data(), small.size()) == 0,
+  std::vector<char> tooShort(line.size() - 1);
+  expect(formatPoseRuntimeDiagnostics(report, tooShort.data(),
+                                      tooShort.size()) == 0,
          "bounds: a line that does not fit is not produced");
 }
 

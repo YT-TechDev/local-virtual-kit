@@ -119,7 +119,7 @@ One unsuccessful exchange still ends the Pose lane for the session. That behavio
 
 Physical validation needs the Owner's camera and, for step 5, OBS. Use a build of this branch started as for the upper-body route (`apps/desktop-tauri/README.md`).
 
-1. Note the Pose model variant by name only (`lite`, `full`, or `heavy`), never its path.
+1. Note the tested commit (`git rev-parse HEAD`) and the Pose model variant by name only (`lite`, `full`, or `heavy`), never its path.
 2. In Camera settings choose **1280x720 / 30 FPS** and start **Face + Upper Body**. Sit so that head and shoulders are visible.
 3. **Normal load:** after 60 seconds open Diagnostics, press **Refresh status**, then **Copy diagnostics**.
 4. **Load:** in the same session take about ten screenshots in a row, or run one reproducible CPU load for 30 seconds. Refresh and copy again. If the upper body fails, refresh about two seconds later and copy once more before stopping.
@@ -135,4 +135,4 @@ Record one row per run, from the copied text only:
 | 640x480, normal  |       |                                    |                        |                          |                    |                          |                         |                |                |                   |
 | 640x480, load    |       |                                    |                        |                          |                    |                          |                         |                |                |                   |
 
-A longer run is needed only if these four leave a specific question open.
+State for each earlier incident whether it was confirmed, not reproduced, or not checked. A longer run is needed only if these four leave a specific question open.
