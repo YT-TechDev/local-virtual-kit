@@ -345,7 +345,7 @@ const CASES = [
     name: "pose-diagnostics",
     kind: "pass",
     level: "integrated",
-    minChecks: 8,
+    minChecks: 16,
     covers: ["P-DIAG"],
   },
   {

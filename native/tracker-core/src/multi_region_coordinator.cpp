@@ -410,7 +410,8 @@ class Coordinator {
 
   bool admitFrame(const TrackingSample& sample, long long frameIndex);
   void observePoseCapture(std::int64_t captureReadDoneNs) noexcept;
-  void observePoseSnapshot(const UpperBodyConsumption& snapshot) noexcept;
+  void observePoseSnapshot(
+      const std::optional<UpperBodyConsumption>& snapshot) noexcept;
   void reportPoseDiagnostics() noexcept;
   std::int64_t observeEnd();
   int shutdown(EndReason reason, std::int64_t t0);
@@ -440,13 +441,14 @@ void Coordinator::observePoseCapture(std::int64_t captureReadDoneNs) noexcept {
 }
 
 void Coordinator::observePoseSnapshot(
-    const UpperBodyConsumption& snapshot) noexcept {
-  // Without a consistent record there is no age: unavailable, never 0.
+    const std::optional<UpperBodyConsumption>& snapshot) noexcept {
+  // Without a snapshot or a consistent record this frame has no age:
+  // unavailable, never 0 and never the age of an earlier frame.
   poseReport_.observationAgeCurrent =
-      snapshot.record.has_value() &&
-      snapshot.freshness != RegionFreshness::InconsistentTime;
+      snapshot && snapshot->record.has_value() &&
+      snapshot->freshness != RegionFreshness::InconsistentTime;
   if (poseReport_.observationAgeCurrent) {
-    poseReport_.observationAge.recordUs(snapshot.ageNs / 1000u);
+    poseReport_.observationAge.recordUs(snapshot->ageNs / 1000u);
   }
 }
 
@@ -528,9 +530,8 @@ bool Coordinator::admitFrame(const TrackingSample& sample,
         snapshot ? snapshot->terminalOutcome : pose_->terminalOutcomeMirror();
     if (!snapshot) {
       LVK_MR_COUNT(snapshotsContended);
-    } else {
-      observePoseSnapshot(*snapshot);
     }
+    observePoseSnapshot(snapshot);
     if (terminal == LaneTerminalOutcome::ContainmentIntegrityFailure) {
       LVK_MR_COUNT(framesSuppressedSnapshot);  // R-1 / R-4
       return false;

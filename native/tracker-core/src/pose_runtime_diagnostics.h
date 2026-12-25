@@ -131,8 +131,8 @@ struct PoseRuntimeDiagnostics {
   PoseDurationAggregate captureToResult;   // Pose worker thread
   PoseDurationAggregate observationInterval;  // Pose worker thread
   PoseDurationAggregate observationAge;    // capture thread
-  // False while the newest output had no Pose record: the age's last value is
-  // then unavailable, while its mean and maximum stay.
+  // False while the newest output had no Pose record or could not read it: the
+  // age's last value is then unavailable, while its mean and maximum stay.
   bool observationAgeCurrent = false;
 };
 

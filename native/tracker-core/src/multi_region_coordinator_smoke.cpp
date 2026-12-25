@@ -50,6 +50,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1025,8 +1026,18 @@ struct CaseControl {
   // its intended assertion instead of a watchdog expiry.
   long long failAfterHoldSlices = -1;
   const char* holdBoundLabel = nullptr;
+  // #673: a case's own step at a coordinator point (coordinator thread), and
+  // the Pose lane's clock in nanoseconds (0: the steady clock).
+  std::function<void(seam::Point point, long long frameIndex)> step;
+  std::atomic<std::int64_t>* laneClockNs = nullptr;
 };
 CaseControl gControl;
+
+std::int64_t controlledLaneClock(void* context) noexcept {
+  const std::int64_t fixed =
+      static_cast<std::atomic<std::int64_t>*>(context)->load();
+  return fixed != 0 ? fixed : steadyClockNanoseconds(Clock::now());
+}
 
 // E7a: the schema version of this case's producer session, and the live
 // options object (a case changes it mid-run to prove the version is fixed).
@@ -1050,6 +1061,7 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
     rawOut(std::string("[mr-event] ") + pointName(point) + " " +
            std::to_string(context.frameIndex) + "\n");
   }
+  if (gControl.step) gControl.step(point, context.frameIndex);
   if (gControl.injected && point == seam::Point::WriteAfterFlush) {
     ++gControl.writtenAfterInject;
   }
@@ -1119,6 +1131,9 @@ void onPoint(seam::Point point, const seam::Context& context, void*) {
 
 void onWorkerCreated(PoseLaneWorker& worker, void*) {
   gControl.worker = &worker;
+  if (gControl.laneClockNs != nullptr) {
+    worker.testOnlyInstallClock(&controlledLaneClock, gControl.laneClockNs);
+  }
   if (gControl.joinFault) {
     worker.testOnlyInjectNextJoinFault(
         PoseLaneWorker::JoinFault::NativeJoinFailure);
@@ -1261,6 +1276,7 @@ class SyntheticCapture final : public CoordinatorCaptureSource {
     out.preprocessed.height = static_cast<int>(kFrameHeight);
     out.frame = makeFrame(static_cast<std::uint64_t>(index) + 1,
                           7000000 + index);
+    if (out.frame) lastReadDoneNs = out.frame->captureReadDoneNs();
     gFaceFrame = out.frame;  // the same immutable frame for Face
     return true;
   }
@@ -1277,6 +1293,7 @@ class SyntheticCapture final : public CoordinatorCaptureSource {
   int starts = 0;
   int stops = 0;
   long long produced = 0;
+  std::int64_t lastReadDoneNs = 0;
 };
 
 struct RunSetup {
@@ -2637,11 +2654,11 @@ class RecordingDiagnosticsSink final : public PoseDiagnosticsSink {
   explicit RecordingDiagnosticsSink(bool accept) : accept_(accept) {}
   bool tryWriteLine(const char* line, std::size_t length) noexcept override {
     lines.emplace_back(line, length);
-    at.push_back(Clock::now());
+    at.push_back(controlledClock(nullptr));
     return accept_;
   }
   std::vector<std::string> lines;
-  std::vector<Clock::time_point> at;
+  std::vector<std::int64_t> at;  // on the coordinator's clock (nanoseconds)
 
  private:
   const bool accept_;
@@ -2649,6 +2666,18 @@ class RecordingDiagnosticsSink final : public PoseDiagnosticsSink {
 
 bool contains(const std::string& text, const std::string& part) {
   return text.find(part) != std::string::npos;
+}
+
+// The Pose worker has handled every offered frame and is waiting for the next
+// one, so it cannot hold the observation slot: a snapshot now is uncontended.
+bool awaitIdlePoseWorker() {
+  UpperBodyFrameMailbox& box = gControl.worker->testOnlyMailbox();
+  const auto deadline = Clock::now() + milliseconds(kWaitMs);
+  while (box.testOnlyHasPending() || box.testOnlyWaitingTakers() != 1) {
+    if (Clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(milliseconds(1));
+  }
+  return true;
 }
 
 int casePoseDiagnostics() {
@@ -2662,15 +2691,70 @@ int casePoseDiagnostics() {
   RunSetup setup;
   setup.frames = 100;  // at least 2.5 s
   setup.poseDiagnostics = &sink;
+
+  // R1 F02: the first four frames share the record of frame 0 and report one
+  // frame each. A fixed lane clock makes their ages exact, and the snapshot of
+  // frame 2 finds the slot held by another thread. (45 ms is never seen.)
+  constexpr long long kAgeFrames = 4;
+  constexpr long long kContendedFrame = 2;
+  constexpr std::int64_t kAgesNs[kAgeFrames] = {0, 30000000, 45000000,
+                                                60000000};
+  std::atomic<std::int64_t> laneClock{0};
+  std::int64_t recordCaptureNs = 0;
+  std::atomic<bool> slotHeld{false};
+  std::thread holder;
+  bool idle = true;
+  gControl.laneClockNs = &laneClock;
+  gControl.step = [&](seam::Point point, long long frame) {
+    if (point == seam::Point::IterationBoundary && frame < kAgeFrames) {
+      gControl.clockOffsetNs.fetch_add(1000000000);  // the next report is due
+    } else if (point == seam::Point::FaceTrackReturned && frame == 0) {
+      idle = awaitIdlePoseWorker() && idle;  // so that its offer is accepted
+      recordCaptureNs = capture.lastReadDoneNs;
+      laneClock.store(recordCaptureNs);
+    } else if (point == seam::Point::WriteAfterP1 && frame < kAgeFrames) {
+      // The 5 Hz grid offers none of the next three frames; on a slow host a
+      // later one is ahead of the lane clock and is never dispatched.
+      idle = awaitIdlePoseWorker() && idle;
+      laneClock.store(recordCaptureNs + kAgesNs[frame]);
+      if (frame == kContendedFrame) {
+        holder = std::thread([&] {
+          std::lock_guard<std::mutex> lock(
+              gControl.worker->testOnlySlot().testOnlyMutex());
+          slotHeld.store(true);
+          const auto deadline = Clock::now() + milliseconds(kWaitMs);
+          while (slotHeld.load() && Clock::now() < deadline) {
+            std::this_thread::sleep_for(milliseconds(1));
+          }
+        });
+        while (!slotHeld.load()) {
+          std::this_thread::sleep_for(milliseconds(1));
+        }
+      }
+    } else if (point == seam::Point::WriteAfterSnapshot &&
+               frame == kContendedFrame) {
+      slotHeld.store(false);
+      holder.join();
+    } else if (point == seam::Point::IterationBoundary && frame == kAgeFrames) {
+      laneClock.store(0);  // the steady clock for the rest of the run
+    } else if (point == seam::Point::WriteAfterP1 && frame >= setup.frames / 2) {
+      // The last report's frame reads an uncontended slot, so it has an age.
+      idle = awaitIdlePoseWorker() && idle;
+    }
+  };
   const RunResult r =
       runCoordinator(setup, face, capture, poseRoute(kScriptNormal));
+  gControl.step = nullptr;
+  gControl.laneClockNs = nullptr;
+  expect(idle, "fixture: the Pose worker becomes idle");
   expect(r.status == 0 && static_cast<int>(r.lines.size()) == setup.frames &&
              allLinesComplete(r.lines) && r.err.empty(),
          "pose-diagnostics: MotionFrame output and stderr are unchanged");
-  expect(sink.lines.size() >= 3, "pose-diagnostics: a report while running");
+  expect(sink.lines.size() >= kAgeFrames + 2,
+         "pose-diagnostics: a report while running");
   bool spaced = true;
   for (std::size_t i = 1; i < sink.at.size(); ++i) {
-    spaced = spaced && sink.at[i] - sink.at[i - 1] >= milliseconds(990);
+    spaced = spaced && sink.at[i] - sink.at[i - 1] >= 990000000;
   }
   expect(spaced, "pose-diagnostics: at most one report per second");
   bool safe = true;
@@ -2693,6 +2777,32 @@ int casePoseDiagnostics() {
          "pose-diagnostics: observations are counted");
   expect(!last.empty() && !contains(last, "-/"),
          "pose-diagnostics: every duration was measured in a healthy run");
+
+  std::vector<std::string> aged = sink.lines;
+  aged.resize(kAgeFrames);
+  expect(contains(aged[0], " snapshot-contention=0 ") &&
+             contains(aged[0], " observation-age=0/0/0 end"),
+         "pose-diagnostics age: a measured zero is 0");
+  expect(contains(aged[1], " snapshot-contention=0 ") &&
+             contains(aged[1], " observation-age=30/15/30 end"),
+         "pose-diagnostics age: a valid observation has its current age");
+  expect(contains(aged[2], " snapshot-contention=1 ") &&
+             contains(aged[2], " observation-age=-/15/30 end"),
+         "pose-diagnostics age: a contended snapshot leaves the current age "
+         "unavailable and keeps the mean and maximum");
+  expect(contains(aged[3], " snapshot-contention=1 ") &&
+             contains(aged[3], " observation-age=60/30/60 end"),
+         "pose-diagnostics age: the next snapshot restores the current age");
+  const auto workerPart = [](const std::string& line) {
+    const std::size_t from = line.find(" capture-dispatch=");
+    const std::size_t to = line.find(" observation-age=");
+    return from < to && to != std::string::npos ? line.substr(from, to - from)
+                                                : std::string();
+  };
+  expect(contains(workerPart(aged[1]), " capture-dispatch=0/0/0 exchange=0/0/0 ") &&
+             workerPart(aged[2]) == workerPart(aged[1]) &&
+             workerPart(aged[3]) == workerPart(aged[1]),
+         "pose-diagnostics age: the worker's aggregates stay intact");
   return report(name, "reports=" + std::to_string(sink.lines.size()));
 }
 
@@ -2713,7 +2823,7 @@ int casePoseDiagnosticsFailure() {
          "pose-diagnostics-failure: Face output continues for every frame");
   bool spaced = sink.lines.size() >= 2;
   for (std::size_t i = 1; i < sink.at.size(); ++i) {
-    spaced = spaced && sink.at[i] - sink.at[i - 1] >= milliseconds(990);
+    spaced = spaced && sink.at[i] - sink.at[i - 1] >= 990000000;
   }
   expect(spaced,
          "pose-diagnostics-failure: a refused report is not retried per frame");

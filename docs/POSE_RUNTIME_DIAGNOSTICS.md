@@ -39,7 +39,7 @@ One line, fixed fields in a fixed order, separated by single spaces:
 ```
 
 - `<n>`: decimal digits without a leading zero, at most 999999999 (saturated).
-- `<d>`: `last/mean/max` in whole milliseconds, at most 1000000 each, or `-/-/-` if nothing was measured in this session. A measured zero is `0`. Only `observation-age` may have `-` for `last` alone: the newest MotionFrame then had no Pose record.
+- `<d>`: `last/mean/max` in whole milliseconds, at most 1000000 each, or `-/-/-` if nothing was measured in this session. A measured zero is `0`. Only `observation-age` may have `-` for `last` alone: the newest MotionFrame then had no Pose record or could not read it without waiting.
 - `<lane>`: `not-started`, `starting`, `available`, `failed`, `stopping`, `stopped`.
 - `<reason>`: `none` unless the lane is `failed`; see section 4.
 - `end` closes the line, so a line that was cut short is not a report. A line is at most 1024 bytes.
