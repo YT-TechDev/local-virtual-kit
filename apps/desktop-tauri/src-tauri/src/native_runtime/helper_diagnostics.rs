@@ -61,7 +61,9 @@ pub enum HelperCleanup {
 }
 
 /// One helper session until its result timeout. `None`: Native Core had no
-/// value (`na`), because no exchange had succeeded. A measured zero is a value.
+/// value (`na`), because no exchange had succeeded. A measured zero is a value;
+/// only that of an inference can also stand for one that the helper did not
+/// report, which Native Core writes the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperFailureTiming {

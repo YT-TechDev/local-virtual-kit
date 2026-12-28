@@ -422,7 +422,7 @@ export const en = {
   // Diagnostics: the helper records of a camera session
   helperDiagnostics: "Tracking helper records (experimental)",
   helperNote:
-    "What Native Core recorded about a tracking helper of this session, oldest first, at most the newest 20. The records stay until the next start. They are evidence only: they do not say why the face or the upper body was lost.",
+    "What Native Core recorded about a tracking helper of this session, oldest first, at most the newest 20. The records stay until the next start. They are evidence only: they do not say why the face or the upper body was lost, and an inference time of 0 can also mean that the helper reported none.",
   helperReport: "Helper records",
   helperReportNone: "None received",
   helperReportCount: "{{records}} received",

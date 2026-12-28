@@ -424,7 +424,7 @@ export const ja: Record<TranslationKey, string> = {
   // Diagnostics: the helper records of a camera session
   helperDiagnostics: "トラッキングヘルパーの記録（実験的）",
   helperNote:
-    "このセッションのトラッキングヘルパーについて Native Core が残した記録です。古い順に、最新の 20 件までを表示し、次に開始するまで残ります。証跡にすぎず、顔や上半身を見失った原因を示すものではありません。",
+    "このセッションのトラッキングヘルパーについて Native Core が残した記録です。古い順に、最新の 20 件までを表示し、次に開始するまで残ります。証跡にすぎず、顔や上半身を見失った原因を示すものではありません。推論時間の 0 は、ヘルパーが値を報告しなかった場合も含みます。",
   helperReport: "ヘルパーの記録",
   helperReportNone: "未受信",
   helperReportCount: "{{records}} 件を受信",

@@ -274,7 +274,10 @@ export const HELPER_TIMINGS = [
 ] as const;
 export type HelperTimingName = (typeof HELPER_TIMINGS)[number];
 
-/** Those that are missing (null) until an exchange has succeeded. */
+/**
+ * Those that are missing (null) until an exchange has succeeded. An inference
+ * of 0 can also be one that the helper did not report.
+ */
 const NULLABLE_HELPER_TIMINGS = [
   "lastWaitMs",
   "maxWaitMs",
