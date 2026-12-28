@@ -421,6 +421,32 @@ export const ja: Record<TranslationKey, string> = {
   diagCountsNote:
     "この画面のフレーム数は、状態が最後に変化または更新された時点の値です。",
 
+  // Diagnostics: the helper records of a camera session
+  helperDiagnostics: "トラッキングヘルパーの記録（実験的）",
+  helperNote:
+    "このセッションのトラッキングヘルパーについて Native Core が残した記録です。古い順に、最新の 20 件までを表示し、次に開始するまで残ります。証跡にすぎず、顔や上半身を見失った原因を示すものではありません。",
+  helperReport: "ヘルパーの記録",
+  helperReportNone: "未受信",
+  helperReportCount: "{{records}} 件を受信",
+  helperAttribution: "対象のヘルパー",
+  helperAttributionFace: "顔のヘルパー",
+  helperAttributionUnknown:
+    "不明（顔と Pose のヘルパーが動作しており、記録からはどちらか分かりません）",
+  helperRecord: "ヘルパーの記録 {{number}}",
+  helperSessionFailed: "ヘルパーのセッションが失敗: {{reason}}",
+  helperRecoveryCleanup: "復旧、失敗したヘルパーの終了: {{result}}",
+  helperRecoverySucceeded: "復旧に成功: 新しいヘルパーのセッションを開始",
+  helperRecoveryFailed: "復旧に失敗: {{reason}}",
+  helperFailureTiming:
+    "ヘルパーのセッション {{generation}} のタイムアウトまでの時間: 完了した往復 {{exchanges}} 回、準備完了から {{ageMs}} ms、フレーム送信 {{writeMs}} ms、確認の最長間隔 {{maxGapMs}} ms、期限超過 {{overshootMs}} ms。完了した待ち時間: 直近 {{lastWait}}、最大 {{maxWait}}、遅延 {{slowWaits}} 回。推論: 直近 {{lastInference}}、最大 {{maxInference}}",
+  helperNotAvailable: "値なし",
+  helperFailureNone: "分類の記録なし",
+  helperFailureShutdownTimeout: "ヘルパーが時間内に停止しませんでした",
+  helperCleanupNotApplicable: "対象外",
+  helperCleanupConfirmed: "確認済み",
+  helperCleanupDeferred: "未確認（後続のクリーンアップに引き継ぎ）",
+  helperCleanupUnknown: "不明",
+
   // Diagnostics: the Pose report of an upper-body session
   poseDiagnostics: "Pose 処理（実験的）",
   poseNote:

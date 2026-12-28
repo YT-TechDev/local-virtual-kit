@@ -12,6 +12,8 @@ import { Button } from "../components/ui/button";
 import {
   POSE_TIMINGS,
   isCameraRoute,
+  type HelperRecord,
+  type HelperSessionDiagnostics,
   type NativeRoute,
   type PoseDiagnostics,
 } from "../runtime/nativeRuntime";
@@ -33,6 +35,9 @@ import {
   containmentKey,
   copyResultKey,
   faceTrackingKey,
+  helperAttributionKey,
+  helperCleanupKey,
+  helperFailureKey,
   nativeFramesKey,
   nativePhaseKey,
   obsOutputKey,
@@ -142,6 +147,71 @@ function Rows({ title, rows }: { title: string; rows: readonly Row[] }) {
 const Code = ({ children }: { children: string }) => (
   <span className="mono">{children}</span>
 );
+
+/** The helper records of a camera session, or that there are none. */
+function HelperRows({
+  session,
+  reported,
+}: {
+  session: HelperSessionDiagnostics | null;
+  reported: (value: string) => string;
+}) {
+  const { t } = useTranslation();
+  const ms = (value: number | null) =>
+    value === null ? t("helperNotAvailable") : `${value} ms`;
+  const describe = (record: HelperRecord): string => {
+    switch (record.event) {
+      case "sessionFailed":
+        return t("helperSessionFailed", {
+          reason: t(helperFailureKey(record.category)),
+        });
+      case "recoveryCleanup":
+        return t("helperRecoveryCleanup", {
+          result: t(helperCleanupKey(record.disposition)),
+        });
+      case "recoverySucceeded":
+        return t("helperRecoverySucceeded");
+      case "recoveryFailed":
+        return t("helperRecoveryFailed", {
+          reason: t(helperFailureKey(record.category)),
+        });
+      case "failureTiming":
+        return t("helperFailureTiming", {
+          ...record,
+          lastWait: ms(record.lastWaitMs),
+          maxWait: ms(record.maxWaitMs),
+          lastInference: ms(record.lastInferenceMs),
+          maxInference: ms(record.maxInferenceMs),
+        });
+    }
+  };
+  const rows: (readonly [label: string, value: string])[] =
+    session === null || session.records.length === 0
+      ? [[t("helperReport"), t("helperReportNone")]]
+      : [
+          [
+            t("helperReport"),
+            t("helperReportCount", { records: session.records.length }),
+          ],
+          [t("helperAttribution"), t(helperAttributionKey(session.helper))],
+          ...session.records.map(
+            (record, index) =>
+              [
+                t("helperRecord", { number: index + 1 }),
+                describe(record),
+              ] as const,
+          ),
+        ];
+  return (
+    <div className="helper-records">
+      <Rows
+        title={t("helperDiagnostics")}
+        rows={rows.map(([label, value]) => [label, reported(value)])}
+      />
+      <p className="muted small">{t("helperNote")}</p>
+    </div>
+  );
+}
 
 /** The Pose report of an upper-body session, or that there is none. */
 function PoseRows({
@@ -390,6 +460,9 @@ export function DiagnosticsPanel() {
           <>
             <Rows title="Native Core" rows={nativeRows} />
             <Rows title={t("tracking")} rows={trackingRows} />
+            {isCameraRoute(status.route) && (
+              <HelperRows session={status.helperSession} reported={reported} />
+            )}
             {status.route === "cameraUpperBody" && (
               <PoseRows pose={counters.pose} reported={reported} />
             )}

@@ -1,4 +1,8 @@
 import {
+  HELPER_ATTRIBUTIONS,
+  HELPER_CLEANUPS,
+  HELPER_FAILURES,
+  HELPER_TIMINGS,
   NATIVE_CONTAINMENTS,
   NATIVE_ERROR_CODES,
   NATIVE_PHASES,
@@ -7,6 +11,8 @@ import {
   POSE_FAILURE_REASONS,
   POSE_LANES,
   isCameraRoute,
+  type HelperRecord,
+  type HelperSessionDiagnostics,
   type NativeRuntimeIpcErrorCode,
   type PoseDiagnostics,
   type PoseTiming,
@@ -130,6 +136,49 @@ const timing = (value: PoseTiming | null) =>
   value === null
     ? "notMeasured"
     : `last ${value.lastMs === null ? "unavailable" : count(value.lastMs)}, mean ${count(value.meanMs)}, max ${count(value.maxMs)}`;
+
+/** One helper record; a value that Native Core did not have is no zero. */
+function helperRecord(record: HelperRecord): string {
+  switch (record.event) {
+    case "sessionFailed":
+    case "recoveryFailed":
+      return `${record.event}, category ${word(HELPER_FAILURES, record.category)}`;
+    case "recoveryCleanup":
+      return `${record.event}, disposition ${word(HELPER_CLEANUPS, record.disposition)}`;
+    case "recoverySucceeded":
+      return record.event;
+    case "failureTiming":
+      return [
+        record.event,
+        `generation ${count(record.generation)}`,
+        ...HELPER_TIMINGS.map((name) => {
+          const value = record[name];
+          return `${name} ${value === null ? "unavailable" : count(value)}`;
+        }),
+      ].join(", ");
+    default:
+      return UNRECOGNIZED;
+  }
+}
+
+/** The helper records of a camera session, oldest first. */
+function helperLines(
+  session: HelperSessionDiagnostics | null,
+  reported: (value: string) => string,
+): Line[] {
+  const lines: Line[] = !session?.records?.length
+    ? [["helperSession.report", "none"]]
+    : [
+        ["helperSession.report", "received"],
+        ["helperSession.helper", word(HELPER_ATTRIBUTIONS, session.helper)],
+        ["helperSession.records", count(session.records.length)],
+        ...session.records.map(
+          (record, index) =>
+            [`helperSession.record${index + 1}`, helperRecord(record)] as const,
+        ),
+      ];
+  return lines.map(([name, value]) => [name, reported(value)]);
+}
 
 /** The Pose report of an upper-body session (`POSE_RUNTIME_DIAGNOSTICS.md`). */
 function poseLines(
@@ -292,6 +341,8 @@ function runtimeLines({
             ? "noCurrentData"
             : "notApplicable",
     ],
+    // The dummy route has no helper.
+    ...(cameraRoute ? helperLines(status.helperSession, reported) : []),
     // No other route has a Pose half.
     ...(status.route === "cameraUpperBody"
       ? [...poseLines(counters.pose, reported), ...avatarLines(upperBodyReads)]

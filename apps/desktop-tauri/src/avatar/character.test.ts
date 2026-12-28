@@ -493,7 +493,13 @@ describe("avatar rendered no more often than it is observed", () => {
     const { avatar, poll } = await studio();
     const frame = { ...(ALL.frame as object), schemaVersion: 1 };
     delete (frame as { upperBody?: unknown }).upperBody;
-    const v1 = { ...ALL, route: "camera", frame, effectiveUpperBody: null };
+    const v1 = {
+      ...ALL,
+      route: "camera",
+      frame,
+      effectiveUpperBody: null,
+      helperSessionDiagnostics: { helper: "face", records: [] },
+    };
     for (let i = 0; i < 10; i++) {
       await poll(v1, 200);
       for (const joint of avatar.joints) {
@@ -586,7 +592,13 @@ describe("avatar without an upper body", () => {
     const { avatar, elapse, poll } = await studio("faceUpperBody");
     const frame = { ...(ALL.frame as object), schemaVersion: 1 };
     delete (frame as { upperBody?: unknown }).upperBody;
-    await poll({ ...ALL, route: "camera", frame, effectiveUpperBody: null });
+    await poll({
+      ...ALL,
+      route: "camera",
+      frame,
+      effectiveUpperBody: null,
+      helperSessionDiagnostics: { helper: "face", records: [] },
+    });
     elapse(1000);
     // The Face moves the root by its offset (0.1, -0.05) and turns the head.
     const root = [0.1 * 3.2, -0.05 * 2.4];

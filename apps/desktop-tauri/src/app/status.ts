@@ -3,6 +3,9 @@ import type {
   NativeContainment,
   NativeErrorCode,
   NativePhase,
+  HelperAttribution,
+  HelperCleanup,
+  HelperFailure,
   PoseFailureReason,
   PoseLane,
   PoseTimingName,
@@ -248,6 +251,31 @@ const POSE_FAILURE_KEYS = {
   unknown: "poseFailureUnknown",
 } as const satisfies Record<PoseFailureReason, TranslationKey>;
 
+/** The same categories as those of a Pose failure, and two more. */
+const HELPER_FAILURE_KEYS = {
+  none: "helperFailureNone",
+  launchFailure: "poseFailureLaunch",
+  readyTimeout: "poseFailureReadyTimeout",
+  resultTimeout: "poseFailureResultTimeout",
+  frameWriteTimeout: "poseFailureFrameWriteTimeout",
+  frameAckMismatch: "poseFailureFrameAckMismatch",
+  malformedMessage: "poseFailureMalformedMessage",
+  childExit: "poseFailureChildExit",
+  shutdownTimeout: "helperFailureShutdownTimeout",
+} as const satisfies Record<HelperFailure, TranslationKey>;
+
+const HELPER_CLEANUP_KEYS = {
+  notApplicable: "helperCleanupNotApplicable",
+  confirmedRelease: "helperCleanupConfirmed",
+  deferredRegistryTransfer: "helperCleanupDeferred",
+  unknown: "helperCleanupUnknown",
+} as const satisfies Record<HelperCleanup, TranslationKey>;
+
+const HELPER_ATTRIBUTION_KEYS = {
+  face: "helperAttributionFace",
+  unknown: "helperAttributionUnknown",
+} as const satisfies Record<HelperAttribution, TranslationKey>;
+
 const POSE_TIMING_KEYS = {
   frameInterval: "poseFrameInterval",
   captureSubmit: "poseCaptureSubmit",
@@ -266,6 +294,18 @@ export function poseLaneKey(lane: PoseLane) {
 
 export function poseFailureKey(reason: PoseFailureReason) {
   return POSE_FAILURE_KEYS[reason];
+}
+
+export function helperFailureKey(category: HelperFailure) {
+  return HELPER_FAILURE_KEYS[category];
+}
+
+export function helperCleanupKey(disposition: HelperCleanup) {
+  return HELPER_CLEANUP_KEYS[disposition];
+}
+
+export function helperAttributionKey(helper: HelperAttribution) {
+  return HELPER_ATTRIBUTION_KEYS[helper];
 }
 
 export function poseTimingKey(name: PoseTimingName) {

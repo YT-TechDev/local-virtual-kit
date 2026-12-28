@@ -7,6 +7,7 @@ import { freshForMs, isSampleFresh, type FrameAge } from "./frameFreshness";
 import {
   NativeRuntimeIpcError,
   isCameraRoute,
+  type HelperSessionDiagnostics,
   type NativeContainment,
   type NativeErrorCode,
   type NativeMotionFrame,
@@ -141,6 +142,12 @@ export interface NativeSessionStatus {
    */
   readonly poseLane: PoseLane | null;
   readonly poseFailureReason: PoseFailureReason | null;
+  /**
+   * The helper records of the session, also after its end; null without a
+   * session of a route that has a helper. The object stays the same until its
+   * records change.
+   */
+  readonly helperSession: HelperSessionDiagnostics | null;
   readonly noFrameWarning: boolean;
   /**
    * OBS output of the session as last reported. While the backend state is
@@ -330,6 +337,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     upperBody: null,
     poseLane: null,
     poseFailureReason: null,
+    helperSession: null,
     noFrameWarning: false,
     obsPhase: "disabled",
     obsClients: 0,
@@ -356,6 +364,22 @@ function settledCapture(
   next: CameraSettings | null,
 ): CameraSettings | null {
   return current && next && shallowEqual(current, next) ? current : next;
+}
+
+/** `next`, or `current` if it says the same. */
+function settledHelperSession(
+  current: HelperSessionDiagnostics | null,
+  next: HelperSessionDiagnostics | null,
+): HelperSessionDiagnostics | null {
+  return current &&
+    next &&
+    current.helper === next.helper &&
+    current.records.length === next.records.length &&
+    current.records.every((record, index) =>
+      shallowEqual(record, next.records[index]),
+    )
+    ? current
+    : next;
 }
 
 /** The request for a start; null without the capture that a camera needs. */
@@ -568,6 +592,10 @@ export function createNativeSession(
       ...statusAt(receivedAtMs),
       poseLane: snapshot.poseDiagnostics?.lane ?? null,
       poseFailureReason: snapshot.poseDiagnostics?.failureReason ?? null,
+      helperSession: settledHelperSession(
+        status.helperSession,
+        snapshot.helperSessionDiagnostics,
+      ),
       noFrameWarning: snapshot.noFrameWarning,
       obsPhase: snapshot.obsOutput.phase,
       obsClients: snapshot.obsOutput.clients,

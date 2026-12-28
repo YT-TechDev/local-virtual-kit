@@ -1,5 +1,6 @@
 import {
   NativeRuntimeIpcError,
+  type HelperRecord,
   type NativeMotionFrame,
   type NativeRuntimeClient,
   type NativeRuntimeSnapshot,
@@ -11,6 +12,7 @@ import {
   createNativeSession,
 } from "./nativeSession";
 import { DEFAULT_SETTINGS } from "../settings/types";
+import helperRecords from "../../fixtures/helper-session/records.json";
 import poseReports from "../../fixtures/pose-diagnostics/reports.json";
 
 /**
@@ -52,6 +54,7 @@ export const idleSnapshot = (
   frameAgeMs: null,
   effectiveUpperBody: null,
   poseDiagnostics: null,
+  helperSessionDiagnostics: null,
   framesAccepted: 0,
   framesRejected: 0,
   noFrameWarning: false,
@@ -112,6 +115,14 @@ export const poseReport = (
 ): PoseDiagnostics =>
   poseReports.reports.find((report) => report.name === name)!
     .snapshot as PoseDiagnostics;
+
+/** Every kind of helper record, as the Rust tests parse them, with its line. */
+export const HELPER_CASES = helperRecords.records as readonly {
+  readonly line: string;
+  readonly record: HelperRecord;
+}[];
+export const helperRecord = (line: string): HelperRecord =>
+  HELPER_CASES.find((each) => each.line === `[helper-session] ${line}`)!.record;
 
 type Command = "start" | "stop" | "snapshot";
 interface Call {

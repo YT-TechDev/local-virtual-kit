@@ -1,15 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   FACE_FRAME,
+  HELPER_CASES,
   LOST_FRAME,
   cameraSnapshot,
   clockedSessionWith,
+  helperRecord,
   ipcDown,
   poseReport,
   upperBodySnapshot,
   type ClockedSession,
 } from "../runtime/clockedSession.testkit";
 import {
+  MAX_HELPER_RECORDS,
   NATIVE_CONTAINMENTS,
   NATIVE_ERROR_CODES,
   NATIVE_FRAME_STALE_MS,
@@ -17,6 +20,8 @@ import {
   NATIVE_ROUTES,
   OBS_OUTPUT_PHASES,
   createNativeRuntimeClient,
+  type HelperRecord,
+  type HelperSessionDiagnostics,
 } from "../runtime/nativeRuntime";
 import {
   createNativeSession,
@@ -90,10 +95,19 @@ const VALUE = `(?:${WORD}|-?\\d+|camera \\d+, \\d+x\\d+, [\\d.]+ fps|${NAMED}(?:
 const LINE = new RegExp(
   `^[a-z][A-Za-z]+\\.${WORD}: (?:\\d+\\.\\d+\\.\\d+|${VALUE}(?: \\[last reported(?:: ${VALUE})?\\])?)$`,
 );
+/** Of a helper record: its event, and named words or counts. */
+const RECORD = `${WORD}(?:, ${WORD} (?:${WORD}|\\d+))*`;
+const RECORD_LINE = new RegExp(
+  `^helperSession\\.record\\d+: ${RECORD}(?: \\[last reported(?:: ${RECORD})?\\])?$`,
+);
 function expectAllowlisted(text: string, maxLines = 40) {
   const [title, ...lines] = text.split("\n");
   expect(title).toBe("LVK Studio diagnostics");
-  for (const line of lines) expect(line).toMatch(LINE);
+  for (const line of lines) {
+    const isRecord =
+      line.startsWith("helperSession.record") && /\d:/.test(line);
+    expect(line).toMatch(isRecord ? RECORD_LINE : LINE);
+  }
   // The page has room for it, and it is one block of plain ASCII.
   expect(lines.length).toBeLessThan(maxLines);
   expect(text).not.toMatch(/[^\x20-\x7e\n]/);
@@ -127,6 +141,7 @@ frames.accepted: 12
 frames.rejected: 3
 face.tracking: tracking
 upperBody.state: notApplicable
+helperSession.report: none
 camera.requestedCapture: camera 0, 640x480, 60 fps
 obs.state: listening
 obs.clients: 2
@@ -536,6 +551,113 @@ pose.observationAgeMs: last 120, mean 160, max 900`);
   });
 });
 
+describe("the helper records in the diagnostic text", () => {
+  const TIMING =
+    "failure timing (generation=1, exchanges=240, ageMs=8123, writeMs=3, maxGapMs=18, overshootMs=14, lastWaitMs=31, maxWaitMs=70, slowWaits=2, lastInferenceMs=0, maxInferenceMs=60)";
+  const NOTHING_MEASURED =
+    "failure timing (generation=2, exchanges=0, ageMs=0, writeMs=0, maxGapMs=0, overshootMs=0, lastWaitMs=na, maxWaitMs=na, slowWaits=0, lastInferenceMs=na, maxInferenceMs=na)";
+  const helperText = (
+    helperSession: HelperSessionDiagnostics | null,
+    status: Partial<NativeSessionStatus> = {},
+  ) => {
+    const text = textOf({ status: { ...RUNNING, helperSession, ...status } });
+    expectAllowlisted(text, 60);
+    return text
+      .split("\n")
+      .filter((line) => line.startsWith("helperSession."))
+      .join("\n");
+  };
+  const face = (...records: HelperRecord[]) =>
+    ({ helper: "face", records }) as const;
+
+  it("are these after a timeout and a recovery that failed", () => {
+    expect(
+      helperText(
+        face(
+          helperRecord("session failed (category=result-timeout)"),
+          helperRecord(TIMING),
+          helperRecord("recovery gen1-cleanup (disposition=confirmed-release)"),
+          helperRecord("recovery succeeded"),
+          helperRecord(NOTHING_MEASURED),
+          helperRecord("recovery failed (category=ready-timeout)"),
+        ),
+      ),
+    ).toBe(`helperSession.report: received
+helperSession.helper: face
+helperSession.records: 6
+helperSession.record1: sessionFailed, category resultTimeout
+helperSession.record2: failureTiming, generation 1, exchanges 240, ageMs 8123, writeMs 3, maxGapMs 18, overshootMs 14, lastWaitMs 31, maxWaitMs 70, slowWaits 2, lastInferenceMs 0, maxInferenceMs 60
+helperSession.record3: recoveryCleanup, disposition confirmedRelease
+helperSession.record4: recoverySucceeded
+helperSession.record5: failureTiming, generation 2, exchanges 0, ageMs 0, writeMs 0, maxGapMs 0, overshootMs 0, lastWaitMs unavailable, maxWaitMs unavailable, slowWaits 0, lastInferenceMs unavailable, maxInferenceMs unavailable
+helperSession.record6: recoveryFailed, category readyTimeout`);
+  });
+
+  it("have a line of their own for each kind, up to the bound", () => {
+    const all = HELPER_CASES.map(({ record }) => record);
+    const texts = new Set<string>();
+    for (const record of all) {
+      const text = helperText(face(record));
+      expect(text).not.toMatch(/unrecognized|undefined|null|NaN/);
+      texts.add(text);
+    }
+    expect(texts.size).toBe(all.length);
+    const full = helperText(face(...all.slice(-MAX_HELPER_RECORDS)));
+    expect(full.match(/^helperSession\.record\d+: /gm)).toHaveLength(
+      MAX_HELPER_RECORDS,
+    );
+  });
+
+  it("claim no helper that they do not name", () => {
+    const record = helperRecord("session failed (category=child-exit)");
+    expect(
+      helperText(
+        { helper: "unknown", records: [record] },
+        { route: "cameraUpperBody" },
+      ),
+    ).toContain("helperSession.helper: unknown\n");
+  });
+
+  it("are missing, outdated or unknown when they are", () => {
+    expect(helperText(null)).toBe("helperSession.report: none");
+    expect(helperText(face())).toBe("helperSession.report: none");
+    const failed = face(helperRecord("session failed (category=child-exit)"));
+    expect(helperText(failed, { answerOverdue: true })).toContain(
+      "helperSession.record1: sessionFailed, category childExit [last reported]",
+    );
+    expect(helperText(failed, { uncertain: true })).toContain(
+      "helperSession.record1: unknown [last reported: sessionFailed, category childExit]",
+    );
+    // They stay after the end of the session, whose phase says that it ended.
+    const ended = { phase: "error", receiving: false, tracking: null } as const;
+    expect(helperText(failed, ended)).toBe(helperText(failed));
+  });
+
+  it("are not mentioned for a route without a helper", () => {
+    const failed = face(helperRecord("session failed (category=child-exit)"));
+    for (const route of [null, "dummy"] as const) {
+      expect(helperText(failed, { route })).toBe("");
+    }
+  });
+
+  it("hold only listed words and numbers, whatever a record holds", () => {
+    const sentinel = "/home/someone/face_landmarker.task";
+    const spoiled = HELPER_CASES.flatMap(({ record }) =>
+      Object.keys(record).map((key) => ({
+        ...record,
+        [key]: sentinel,
+        detail: sentinel,
+      })),
+    ) as unknown as HelperRecord[];
+    for (const record of spoiled) {
+      const text = helperText({ helper: sentinel as never, records: [record] });
+      expect(text).toContain("helperSession.helper: unrecognized");
+      expect(text).toMatch(/record1: .*unrecognized/);
+      expect(text).not.toMatch(/someone|landmarker/);
+    }
+  });
+});
+
 describe("what the avatar read, in the diagnostic text", () => {
   const avatarText = (
     upperBodyReads: DiagnosticsInput["upperBodyReads"],
@@ -545,7 +667,7 @@ describe("what the avatar read, in the diagnostic text", () => {
       status: { ...RUNNING, route: "cameraUpperBody", ...status },
       upperBodyReads,
     });
-    expectAllowlisted(text);
+    expectAllowlisted(text, 45);
     return text
       .split("\n")
       .filter((line) => line.startsWith("avatar."))

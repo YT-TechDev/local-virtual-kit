@@ -9,12 +9,18 @@ import {
   cameraSnapshot,
   clockedSession,
   clockedSessionWith,
+  HELPER_CASES,
+  helperRecord,
   idleSnapshot,
   ipcDown,
   poseReport,
   upperBodySnapshot,
 } from "../runtime/clockedSession.testkit";
-import { NATIVE_FRAME_STALE_MS } from "../runtime/nativeRuntime";
+import {
+  MAX_HELPER_RECORDS,
+  NATIVE_FRAME_STALE_MS,
+  type HelperRecord,
+} from "../runtime/nativeRuntime";
 import {
   createNativeSession,
   type NativeSession,
@@ -207,6 +213,129 @@ describe("Diagnostics settings", () => {
     // The Face-only route has no such section.
     const face = await clockedSessionWith(cameraSnapshot());
     expect(show(face.session).shows("poseDiagnostics")).toBe(false);
+  });
+
+  it.each([
+    ["en", en],
+    ["ja", ja],
+  ] as const)(
+    "shows the helper records of a session (%s)",
+    async (language, texts) => {
+      const records = [
+        helperRecord("session failed (category=result-timeout)"),
+        helperRecord(
+          "failure timing (generation=2, exchanges=0, ageMs=0, writeMs=0, maxGapMs=0, overshootMs=0, lastWaitMs=na, maxWaitMs=na, slowWaits=0, lastInferenceMs=na, maxInferenceMs=na)",
+        ),
+        helperRecord(
+          "recovery gen1-cleanup (disposition=deferred-registry-transfer)",
+        ),
+        helperRecord("recovery succeeded"),
+        helperRecord("recovery failed (category=none)"),
+      ];
+      const env = await clockedSessionWith(
+        cameraSnapshot({
+          helperSessionDiagnostics: { helper: "face", records },
+        }),
+      );
+      const page = show(env.session, {}, language);
+      expect(page.shows("helperDiagnostics", "helperNote")).toBe(true);
+      const label = (number: number) =>
+        texts.helperRecord.replace("{{number}}", String(number));
+      expect(page.rows).toMatchObject({
+        [texts.helperReport]: texts.helperReportCount.replace(
+          "{{records}}",
+          "5",
+        ),
+        [texts.helperAttribution]: texts.helperAttributionFace,
+        [label(1)]: texts.helperSessionFailed.replace(
+          "{{reason}}",
+          texts.poseFailureResultTimeout,
+        ),
+        // A measured zero, and a value that was not available.
+        [label(2)]: texts.helperFailureTiming
+          .replace("{{generation}}", "2")
+          .replace(
+            /{{(exchanges|ageMs|writeMs|maxGapMs|overshootMs|slowWaits)}}/g,
+            "0",
+          )
+          .replace(
+            /{{(lastWait|maxWait|lastInference|maxInference)}}/g,
+            texts.helperNotAvailable,
+          ),
+        [label(3)]: texts.helperRecoveryCleanup.replace(
+          "{{result}}",
+          texts.helperCleanupDeferred,
+        ),
+        [label(4)]: texts.helperRecoverySucceeded,
+        [label(5)]: texts.helperRecoveryFailed.replace(
+          "{{reason}}",
+          texts.helperFailureNone,
+        ),
+      });
+      expect(page.html).not.toContain("{{");
+      expect(page.preview).toBe(page.expected);
+      expect(page.preview).toContain(
+        "helperSession.record1: sessionFailed, category resultTimeout\n",
+      );
+    },
+  );
+
+  it.each([
+    ["en", en],
+    ["ja", ja],
+  ] as const)(
+    "has a text of its own for each helper record (%s)",
+    async (language, texts) => {
+      const env = await clockedSessionWith(cameraSnapshot());
+      const shown = new Set<string>();
+      const cases = HELPER_CASES.map(({ record }) => record);
+      const show20 = async (records: readonly HelperRecord[]) => {
+        await env.poll(
+          upperBodySnapshot(1, 300, {
+            sessionId: 2,
+            helperSessionDiagnostics: { helper: "unknown", records },
+          }),
+        );
+        const { rows, html } = show(env.session, {}, language);
+        expect(html).not.toMatch(/{{|undefined|null|NaN/);
+        expect(rows[texts.helperAttribution]).toBe(
+          texts.helperAttributionUnknown,
+        );
+        records.forEach((_, index) =>
+          shown.add(
+            rows[texts.helperRecord.replace("{{number}}", String(index + 1))],
+          ),
+        );
+      };
+      await show20(cases.slice(0, MAX_HELPER_RECORDS));
+      await show20(cases.slice(MAX_HELPER_RECORDS));
+      expect(shown.size).toBe(cases.length);
+    },
+  );
+
+  it("claims no helper record that was not received", async () => {
+    const env = await clockedSessionWith(cameraSnapshot());
+    expect(show(env.session).rows[en.helperReport]).toBe(en.helperReportNone);
+    expect(show(env.session).rows).not.toHaveProperty([en.helperAttribution]);
+
+    await env.poll(
+      cameraSnapshot({
+        helperSessionDiagnostics: {
+          helper: "face",
+          records: [helperRecord("session failed (category=child-exit)")],
+        },
+      }),
+    );
+    env.advance(NATIVE_FRAME_STALE_MS + 1);
+    expect(show(env.session).rows["Helper record 1"]).toBe(
+      `Last reported: Helper session failed: ${en.poseFailureChildExit}`,
+    );
+
+    // The dummy source has no helper, and so no such section.
+    const dummy = await clockedSessionWith(
+      cameraSnapshot({ route: "dummy", requestedCapture: null }),
+    );
+    expect(show(dummy.session).shows("helperDiagnostics")).toBe(false);
   });
 
   it.each(["en", "ja"] as const)(
