@@ -124,13 +124,20 @@ const REQUEST: &str = "GET /motion HTTP/1.1\r\nHost: 127.0.0.1:45731\r\n\
     Upgrade: websocket\r\nConnection: Upgrade\r\n\
     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
-pub fn upgraded_client() -> Client {
+/// An error means that the bridge closed the connection without an answer.
+fn try_upgraded_client() -> std::io::Result<Client> {
     let mut client = Client::connect();
-    client.send(REQUEST.as_bytes());
-    let response = String::from_utf8(client.receive(129)).unwrap();
+    client.0.write_all(REQUEST.as_bytes())?;
+    let mut response = vec![0; 129];
+    client.0.read_exact(&mut response)?;
+    let response = String::from_utf8(response).unwrap();
     assert!(response.starts_with("HTTP/1.1 101 "), "{response}");
     assert!(response.ends_with("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"));
-    client
+    Ok(client)
+}
+
+pub fn upgraded_client() -> Client {
+    try_upgraded_client().unwrap()
 }
 
 fn assert_frame(message: &str, expected: &NativeMotionFrame) {
@@ -442,7 +449,9 @@ fn a_connection_flood_leaves_the_bridge_usable() {
     wait_until("the end of the flood", || {
         bridge.status().connections.handshaking == 0
     });
-    upgraded_client();
+    // Closed connections may still be in the system's backlog. A client that
+    // is queued behind them can be refused like one of the flood.
+    wait_until("a client after the flood", || try_upgraded_client().is_ok());
 }
 
 #[test]
