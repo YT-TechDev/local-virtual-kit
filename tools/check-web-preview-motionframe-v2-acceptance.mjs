@@ -18,6 +18,7 @@ const ts = createRequire(new URL("package.json", previewUrl))("typescript");
 async function loadProductionModules() {
   const temp = await mkdtemp(join(tmpdir(), "lvk-p4-"));
   const modules = [
+    "motion/nativeMotionDiagnostics",
     "motion/nativeMotionFrameAcceptance",
     "motion/nativeMotionFrameConnection",
     "motion/nativeMotionFrameFallback",
@@ -25,6 +26,7 @@ async function loadProductionModules() {
     "motion/nativeMotionFrameLifecycle",
     "motion/nativeMotionFrameRuntime",
     "motion/upperBodyFreshness",
+    "motion/upperBodyReads",
     "hooks/useNativeMotionFrame",
   ];
 
@@ -973,4 +975,78 @@ test("hook: source switch, enable toggle, metrics, and unmount", (t) => {
   second.receive(text(v2(3, failed)));
   oldStale.callback();
   assert.equal(sim.pending.size, 0);
+});
+
+test("hook: diagnostics count what was received and what the avatar read", (t) => {
+  const sim = transport();
+  const hook = mountNativeHook(t, sim);
+  const { readDiagnostics, readUpperBody } = hook.render(true);
+  assert.equal(readDiagnostics(), null);
+  hook.commitEffects();
+  const { readUpperBodySession } = hook.render(true);
+  readUpperBodySession();
+  assert.deepEqual(readDiagnostics(), {
+    connections: 0,
+    framesAccepted: 0,
+    framesRejected: 0,
+    receiptIntervalMs: null,
+    upperBody: null,
+  });
+
+  const first = sim.sockets[0];
+  first.open();
+  first.receive(text(v2(1, observed(7, 100))));
+  sim.at(40);
+  first.receive(text(v2(1, observed(8))));
+  first.receive("{");
+  first.receive(text(v2(2, observed(7, 140))));
+  // Only the reads of the avatar count.
+  assert.deepEqual(readUpperBody(), observed(7, 140));
+  sim.at(50);
+  assert.deepEqual(readUpperBodySession().body, observed(7, 140));
+  sim.at(301);
+  assert.deepEqual(readUpperBodySession().body, unobserved);
+  let report = readDiagnostics();
+  assert.deepEqual(
+    [report.connections, report.framesAccepted, report.framesRejected],
+    [1, 2, 2],
+  );
+  assert.deepEqual(report.receiptIntervalMs, {
+    lastMs: 40,
+    meanMs: 40,
+    maxMs: 40,
+  });
+  assert.equal(report.upperBody.frames, 2);
+  assert.equal(report.upperBody.states.observed, 1);
+  assert.equal(report.upperBody.states.unobserved, 1);
+  assert.equal(report.upperBody.interruptions, 1);
+  assert.deepEqual(report.upperBody.observationAgeMs, {
+    lastMs: 150,
+    meanMs: 150,
+    maxMs: 150,
+  });
+
+  // The time between two connections is not one between two frames, and a new
+  // connection starts the counts of the avatar over, not those of the page.
+  first.close();
+  assert.equal(readUpperBodySession(), null);
+  assert.equal(readDiagnostics().upperBody.states.none, 1);
+  sim.fire(sim.timer(RECONNECT_DELAY_MS));
+  const second = sim.sockets[1];
+  second.open();
+  second.receive(text(v2(1, observed(7))));
+  readUpperBodySession();
+  report = readDiagnostics();
+  assert.deepEqual(
+    [report.connections, report.framesAccepted, report.framesRejected],
+    [2, 3, 2],
+  );
+  assert.equal(report.receiptIntervalMs.maxMs, 40);
+  assert.equal(report.upperBody.frames, 1);
+  assert.equal(report.upperBody.observations, 1);
+
+  hook.render(false);
+  hook.commitEffects();
+  assert.equal(readDiagnostics(), null);
+  hook.unmount();
 });

@@ -1,4 +1,7 @@
-import type { UpperBodyRegion } from "@lvk/motion-protocol";
+import {
+  PUBLIC_MAX_OBSERVATION_AGE_MS,
+  type UpperBodyRegion,
+} from "@lvk/motion-protocol";
 import type { CameraSettings } from "../settings/types";
 import { freshForMs, isSampleFresh, type FrameAge } from "./frameFreshness";
 import {
@@ -23,6 +26,7 @@ import {
   upperBodyAt,
   type NativeUpperBodySample,
 } from "./nativeUpperBody";
+import { UpperBodyReads, type UpperBodyReadReport } from "./upperBodyReads";
 
 /**
  * In-memory view of the Native Core runtime for the webview. Nothing here is
@@ -377,8 +381,16 @@ export interface NativeSession {
   subscribeCounters(listener: () => void): () => void;
   /** Latest accepted frame; read by the renderer without React updates. */
   latestFrame(): NativeFrameSample | null;
-  /** Latest upper body, read the same way and valid as `upperBodyAt` says. */
+  /**
+   * Latest upper body, read the same way and valid as `upperBodyAt` says. For
+   * the avatar, once per rendered frame: every read is counted.
+   */
   latestUpperBody(): NativeUpperBodySample | null;
+  /**
+   * What these reads found in the latest session that had an upper body; null
+   * before the first one. A new object each time, for diagnostics only.
+   */
+  upperBodyReads(): UpperBodyReadReport | null;
   /** Enables polling while mounted; returns the matching detach. */
   attach(): () => void;
   /**
@@ -418,6 +430,7 @@ export function createNativeSession(
   // counts as the current state for as long as a frame counts as fresh.
   let answer: FrameAge | null = null;
   const receiver = createUpperBodyReceiver();
+  const reads = new UpperBodyReads();
   const statusListeners = new Set<() => void>();
   const counterListeners = new Set<() => void>();
 
@@ -682,7 +695,20 @@ export function createNativeSession(
       return () => counterListeners.delete(listener);
     },
     latestFrame: () => sample,
-    latestUpperBody: () => body,
+    latestUpperBody() {
+      const nowMs = now();
+      const region = body && upperBodyAt(body, nowMs);
+      reads.record(
+        body && body.sessionId,
+        region,
+        body && region && "observationId" in region && body.deadlineMs !== null
+          ? PUBLIC_MAX_OBSERVATION_AGE_MS - (body.deadlineMs - nowMs)
+          : null,
+        nowMs,
+      );
+      return body;
+    },
+    upperBodyReads: () => reads.report(),
     attach() {
       attached++;
       resync = true;

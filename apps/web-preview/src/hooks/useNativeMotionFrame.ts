@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  NativeMotionDiagnostics,
+  type NativeMotionReport,
+} from "../motion/nativeMotionDiagnostics";
+import {
   createNativeMotionFrameConnection,
   type NativeMotionFaceFrame,
   type NativeMotionFrameConnection,
@@ -16,6 +20,8 @@ type NativeMotionFrameState = {
   latestFrame: NativeMotionFaceFrame | null;
   readUpperBody: NativeMotionFrameConnection["readUpperBody"];
   readUpperBodySession: NativeMotionFrameConnection["readUpperBodySession"];
+  /** Counts since the native source was enabled; null while it is not. */
+  readDiagnostics: () => NativeMotionReport | null;
   connectionStatus: NativeMotionConnectionStatus;
   receivedFrameCount: number;
   lastFrameReceivedAtMs: number | null;
@@ -32,6 +38,7 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
     number | null
   >(null);
   const connectionRef = useRef<NativeMotionFrameConnection | null>(null);
+  const diagnosticsRef = useRef<NativeMotionDiagnostics | null>(null);
   const readUpperBody = useCallback(
     () => (enabled ? (connectionRef.current?.readUpperBody() ?? null) : null),
     [enabled],
@@ -40,6 +47,10 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
     () =>
       enabled ? (connectionRef.current?.readUpperBodySession() ?? null) : null,
     [enabled],
+  );
+  const readDiagnostics = useCallback(
+    () => diagnosticsRef.current?.report() ?? null,
+    [],
   );
 
   useEffect(() => {
@@ -67,6 +78,7 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
     };
 
     const runtime = createBrowserNativeMotionFrameRuntime();
+    const diagnostics = new NativeMotionDiagnostics();
     const connection = createNativeMotionFrameConnection({
       runtime,
       callbacks: {
@@ -76,12 +88,15 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
       url: NATIVE_MOTION_WS_URL,
       reconnectDelayMs: RECONNECT_DELAY_MS,
       staleFrameTimeoutMs: NATIVE_FRAME_STALE_TIMEOUT_MS,
+      diagnostics,
     });
     connectionRef.current = connection;
+    diagnosticsRef.current = diagnostics;
     connection.start();
 
     return () => {
       connectionRef.current = null;
+      diagnosticsRef.current = null;
       connection.stop();
     };
   }, [enabled]);
@@ -90,6 +105,7 @@ export function useNativeMotionFrame(enabled: boolean): NativeMotionFrameState {
     latestFrame: enabled ? latestFrame : null,
     readUpperBody,
     readUpperBodySession,
+    readDiagnostics,
     connectionStatus: enabled ? connectionStatus : "disabled",
     receivedFrameCount: enabled ? receivedFrameCount : 0,
     lastFrameReceivedAtMs: enabled ? lastFrameReceivedAtMs : null,

@@ -22,6 +22,7 @@ import {
   createNativeSession,
   type NativeSessionStatus,
 } from "../runtime/nativeSession";
+import { UpperBodyReads } from "../runtime/upperBodyReads";
 import {
   BACKEND_ERROR_CODES,
   LOAD_ISSUE_CODES,
@@ -532,6 +533,55 @@ pose.observationAgeMs: last 120, mean 160, max 900`);
       "pose.exchangeMs":
         "last unrecognized, mean unrecognized, max unrecognized",
     });
+  });
+});
+
+describe("what the avatar read, in the diagnostic text", () => {
+  const avatarText = (
+    upperBodyReads: DiagnosticsInput["upperBodyReads"],
+    status: Partial<NativeSessionStatus> = {},
+  ) => {
+    const text = textOf({
+      status: { ...RUNNING, route: "cameraUpperBody", ...status },
+      upperBodyReads,
+    });
+    expectAllowlisted(text);
+    return text
+      .split("\n")
+      .filter((line) => line.startsWith("avatar."))
+      .join("\n");
+  };
+  const reads = new UpperBodyReads();
+  const leftArm = { leftUpperArm: { x: 0, y: -1, z: 0 } };
+  const seen = { state: "partial", ageMs: 0, parts: leftArm } as const;
+  reads.record(1, { ...seen, observationId: 1 }, 120, 0);
+  reads.record(1, { ...seen, observationId: 1 }, 160, 40);
+  reads.record(1, { state: "unobserved" }, null, 60);
+  reads.record(1, { ...seen, observationId: 2 }, 130, 80);
+
+  it("is this in a session with an upper body", () => {
+    expect(avatarText(reads.report())).toBe(`avatar.frames: 4
+avatar.frameIntervalMs: last 20, mean 27, max 40
+avatar.states: observed 0, partial 3, no_detection 0, unobserved 1, unavailable 0, failed 0, none 0
+avatar.usable: shoulderLine 0, leftUpperArm 3, leftForearm 0, rightUpperArm 0, rightForearm 0
+avatar.dropped: shoulderLine 0, leftUpperArm 1, leftForearm 0, rightUpperArm 0, rightForearm 0
+avatar.observations: 2
+avatar.observationAgeMs: last 130, mean 137, max 160
+avatar.interruptions: 1
+avatar.interruptionMs: last 20, mean 20, max 20`);
+  });
+
+  it("is counted here, and so is never outdated", () => {
+    expect(avatarText(reads.report(), { answerOverdue: true })).toBe(
+      avatarText(reads.report()),
+    );
+  });
+
+  it("is said to be missing, and is not mentioned for another route", () => {
+    expect(avatarText(null)).toBe("avatar.report: none");
+    for (const route of [null, "dummy", "camera"] as const) {
+      expect(avatarText(reads.report(), { route })).toBe("");
+    }
   });
 });
 

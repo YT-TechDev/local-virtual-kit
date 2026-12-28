@@ -1442,6 +1442,43 @@ describe("native session upper body", () => {
     expect(session.latestUpperBody()).toMatchObject({ sessionId: 2 });
   });
 
+  it("counts what the avatar reads, by session", async () => {
+    const { session, calls, timers, settle, setNow } = await attachedIdle();
+    session.latestUpperBody();
+    expect(session.upperBodyReads()).toBeNull();
+    void session.start("cameraUpperBody", false, CAMERA);
+    await settle(
+      calls.at(-1),
+      withBody(1, { region: arm(4), remainingMs: 300 }),
+    );
+    // Received at 1000 with an age of 100 ms; valid until 1300.
+    for (const atMs of [1010, 1250, 1350]) {
+      setNow(atMs);
+      session.latestUpperBody();
+    }
+    expect(session.upperBodyReads()).toMatchObject({
+      frames: 3,
+      states: { partial: 2, unobserved: 1 },
+      usable: { leftUpperArm: 2, rightUpperArm: 0 },
+      observations: 1,
+      interruptions: 1,
+      frameIntervalMs: { lastMs: 100, meanMs: 170, maxMs: 240 },
+      observationAgeMs: { lastMs: 350, meanMs: 230, maxMs: 350 },
+    });
+
+    timers.fire();
+    await settle(
+      calls.at(-1),
+      withBody(2, { region: arm(4), remainingMs: 400 }),
+    );
+    session.latestUpperBody();
+    expect(session.upperBodyReads()).toMatchObject({
+      frames: 1,
+      observations: 1,
+      interruptions: 0,
+    });
+  });
+
   it("is kept while the backend reports a pending operation", async () => {
     const { session, calls, timers, settle } = await started();
     timers.fire();
