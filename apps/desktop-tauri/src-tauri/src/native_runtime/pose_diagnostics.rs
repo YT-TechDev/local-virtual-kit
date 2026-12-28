@@ -116,7 +116,7 @@ pub struct PoseDiagnostics {
 }
 
 /// Canonical decimal digits: no sign, no leading zero, at most nine digits.
-fn number(text: &str, max: u64) -> Option<u64> {
+pub(super) fn number(text: &str, max: u64) -> Option<u64> {
     let digits = text.as_bytes();
     if digits.is_empty()
         || digits.len() > 9

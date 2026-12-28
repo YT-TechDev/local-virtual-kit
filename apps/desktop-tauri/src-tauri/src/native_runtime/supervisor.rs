@@ -6,7 +6,8 @@
 //! - Every session has an identity. Its stdout reader may change state only
 //!   while that session is the live one; retiring a session (stop or exit)
 //!   fences its remaining output, which is drained and discarded so the
-//!   tracker never blocks on a full pipe.
+//!   tracker never blocks on a full pipe. One thing is still taken from it:
+//!   the helper records that a tracker wrote before it exited on its own.
 //! - Process startup (`starting`) is distinct from MotionFrame reception
 //!   (`running`, after the first accepted frame).
 //! - The tracker of an admitted route (`StartProtocol::Admitted`) is created
@@ -23,8 +24,9 @@
 //! - The MotionFrame version of a session is fixed by its route before the
 //!   launch; frames of any other version are rejected.
 //! - Only the latest accepted projected frame, one upper-body observation and
-//!   one parsed Pose report (both v2 only) and bounded counters are kept. Raw
-//!   stdout, stderr, paths and helper diagnostics never leave this module.
+//!   one parsed Pose report (both v2 only), the newest parsed helper records
+//!   (camera routes only) and bounded counters are kept. Raw stdout, stderr,
+//!   paths and helper output never leave this module.
 //! - The runtime owns the application's one [`MotionBridge`]. A start that
 //!   asks for the OBS output opens it after every other check and before
 //!   anything is launched. Unless that output still listens when the start is
@@ -47,6 +49,7 @@ use super::capture::{CameraCapture, RouteLaunch};
 use super::executable::resolve_for_current_exe;
 use super::frame::{parse_native_line, MotionFrameVersion, NativeMotionFrame, RejectReason};
 use super::framer::LineFramer;
+use super::helper_diagnostics::{parse_helper_record, HelperLog, HelperSessionDiagnostics};
 use super::mediapipe_package::has_verified_mediapipe;
 use super::obs_output::{refusal, ObsOutputSnapshot, OutputState};
 use super::pose_diagnostics::{parse_pose_report, PoseDiagnostics, PoseReport};
@@ -199,6 +202,11 @@ pub struct NativeRuntimeSnapshot {
     /// has arrived, so always for the Face-only routes. It is evidence for
     /// display only and decides nothing.
     pub pose_diagnostics: Option<PoseDiagnostics>,
+    /// The helper records of the current, or most recent, session, also after
+    /// its end. Empty while Native Core has recorded nothing. `None` for the
+    /// dummy route, and after a start attempt that was refused before it got a
+    /// session. Like the Pose report it decides nothing.
+    pub helper_session_diagnostics: Option<HelperSessionDiagnostics>,
     pub frames_accepted: u64,
     pub frames_rejected: u64,
     pub no_frame_warning: bool,
@@ -265,6 +273,8 @@ struct Inner {
     upper_body: Option<UpperBodyFreshness>,
     /// The latest Pose report of the live session, and when it was received.
     pose_report: Option<(PoseReport, Instant)>,
+    /// The helper records of the shown session; see [`Inner::end_records`].
+    helper_log: Option<HelperLog>,
     frames_accepted: u64,
     frames_rejected: u64,
     error: Option<RuntimeErrorCode>,
@@ -305,6 +315,7 @@ impl Inner {
             last_timestamp_ms: None,
             upper_body: None,
             pose_report: None,
+            helper_log: None,
             frames_accepted: 0,
             frames_rejected: 0,
             error: None,
@@ -319,6 +330,7 @@ impl Inner {
         self.last_timestamp_ms = None;
         self.upper_body = None;
         self.pose_report = None;
+        self.helper_log = None;
         self.frames_accepted = 0;
         self.frames_rejected = 0;
         self.exit_code = None;
@@ -344,9 +356,20 @@ impl Inner {
         (process.is_some() || output.is_some()).then_some(Retired { process, output })
     }
 
+    /// The tracker is about to be terminated: a helper record that arrives
+    /// from now on can be an effect of that, and is not taken as evidence. A
+    /// tracker that exited on its own wrote everything before that, and what
+    /// is still in its pipe may be what explains the exit.
+    fn end_records(&mut self) {
+        if let Some(log) = &mut self.helper_log {
+            log.close();
+        }
+    }
+
     /// Retires the session because it is asked to end, not as a failure.
     fn begin_stop(&mut self) -> Option<Retired> {
         let retired = self.retire()?;
+        self.end_records();
         self.phase = Phase::Stopping;
         Some(retired)
     }
@@ -451,6 +474,7 @@ impl Inner {
                 age_ms: age_of(at),
                 report,
             }),
+            helper_session_diagnostics: self.helper_log.as_ref().map(HelperLog::diagnostics),
             frames_accepted: self.frames_accepted,
             frames_rejected: self.frames_rejected,
             no_frame_warning: self.phase == Phase::Starting
@@ -496,6 +520,10 @@ enum TestPoint {
     FrameAccepted { session: u64 },
     /// An observer thread is about to be created.
     ObserverStart(&'static str),
+    /// A diagnostic line was parsed; the state is locked next.
+    DiagnosticParsed { session: u64 },
+    /// The stderr of a camera session was read to its end.
+    DiagnosticsEnded { session: u64 },
 }
 
 /// Returns false to make the step that follows the point fail.
@@ -759,6 +787,7 @@ impl Shared {
         let retired = {
             let mut state = lock(&self.state);
             state.fail(error);
+            state.end_records();
             state.retire()
         };
         if let Some(retired) = retired {
@@ -855,16 +884,19 @@ fn read_stdout(
     report_dropped(&framer);
 }
 
-/// Reads the stderr of an upper-body session to its end, like [`drain`], and
-/// keeps only the latest valid Pose report of the live session. Every other
-/// line, and one that exceeds the framer's bound, is discarded uncounted. Like
-/// the exit watcher it does not keep the runtime alive.
-fn read_pose_reports(
+/// Reads the stderr of a camera session to its end, like [`drain`], and keeps
+/// two kinds of line: the helper records and, on the upper-body route, the
+/// latest Pose report of the live session. Every other line, and one that
+/// exceeds the framer's bound, is discarded uncounted. Like the exit watcher it
+/// does not keep the runtime alive.
+fn read_diagnostics(
     shared: Weak<Shared>,
     id: u64,
+    route: NativeRoute,
     retired: Arc<AtomicBool>,
     mut stderr: Box<dyn Read + Send>,
 ) {
+    let has_pose = route == NativeRoute::CameraUpperBody;
     let mut framer = LineFramer::new();
     let mut buffer = [0u8; READ_CHUNK_BYTES];
     loop {
@@ -874,22 +906,34 @@ fn read_pose_reports(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        if retired.load(Ordering::Acquire) {
-            continue; // Drain and discard a retired session's output.
-        }
+        // Also after the session was retired: what may still change the state
+        // is decided with the state locked.
         framer.push(&buffer[..count], |line| {
-            let Some(report) = parse_pose_report(line) else {
+            let record = parse_helper_record(line);
+            let report = parse_pose_report(line).filter(|_| has_pose);
+            if record.is_none() && report.is_none() {
                 return;
-            };
+            }
             let Some(shared) = shared.upgrade() else {
                 return;
             };
+            #[cfg(test)]
+            shared.passes(TestPoint::DiagnosticParsed { session: id });
             let now = (shared.clock)();
             let mut state = lock(&shared.state);
-            if !retired.load(Ordering::Acquire) && state.is_live(id) {
-                state.pose_report = Some((report, now));
+            if let Some(report) = report {
+                if !retired.load(Ordering::Acquire) && state.is_live(id) {
+                    state.pose_report = Some((report, now));
+                }
+            }
+            if let Some((log, record)) = state.helper_log.as_mut().zip(record) {
+                log.push(id, record);
             }
         });
+    }
+    #[cfg(test)]
+    if let Some(shared) = shared.upgrade() {
+        shared.passes(TestPoint::DiagnosticsEnded { session: id });
     }
 }
 
@@ -1168,6 +1212,7 @@ impl NativeRuntime {
             state.phase = Phase::Starting;
             state.error = None;
             state.shown_session_id = Some(id);
+            state.helper_log = HelperLog::new(id, route);
             state.started_at = Some((shared.clock)());
             id
         };
@@ -1267,8 +1312,10 @@ impl NativeRuntime {
         let errors = {
             let (shared, retired) = (Arc::downgrade(shared), retired.clone());
             move |_observing| match route {
-                NativeRoute::CameraUpperBody => read_pose_reports(shared, id, retired, stderr),
-                NativeRoute::Dummy | NativeRoute::Camera => drain(stderr),
+                NativeRoute::Dummy => drain(stderr),
+                NativeRoute::Camera | NativeRoute::CameraUpperBody => {
+                    read_diagnostics(shared, id, route, retired, stderr);
+                }
             }
         };
         let reader = {
@@ -1331,6 +1378,7 @@ impl NativeRuntime {
 #[cfg(test)]
 mod tests {
     mod camera_capture;
+    mod helper_session;
     mod obs_output;
 
     use super::*;
@@ -2476,6 +2524,7 @@ mod tests {
                 "frameAgeMs": null,
                 "effectiveUpperBody": null,
                 "poseDiagnostics": null,
+                "helperSessionDiagnostics": null,
                 "framesAccepted": 0,
                 "framesRejected": 0,
                 "noFrameWarning": false,

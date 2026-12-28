@@ -4,6 +4,7 @@
 //! and whether it is available, is decided in Rust.
 
 use super::frame::MotionFrameVersion;
+use super::helper_diagnostics::HelperAttribution;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -79,6 +80,19 @@ impl NativeRoute {
         match self {
             Self::Dummy | Self::Camera => StartProtocol::Direct,
             Self::CameraUpperBody => StartProtocol::Admitted,
+        }
+    }
+
+    /// Which helper a `[helper-session]` record of this route is about. `None`
+    /// for the route without a helper, which has no records.
+    ///
+    /// A record names no helper. It can be attributed only where the tracker
+    /// runs a single one.
+    pub const fn helper_attribution(self) -> Option<HelperAttribution> {
+        match self {
+            Self::Dummy => None,
+            Self::Camera => Some(HelperAttribution::Face),
+            Self::CameraUpperBody => Some(HelperAttribution::Unknown),
         }
     }
 }
