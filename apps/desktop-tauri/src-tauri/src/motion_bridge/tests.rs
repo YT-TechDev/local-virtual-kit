@@ -145,14 +145,16 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
 }
 
 /// A non-blocking stream whose calls wait until the deadline and no longer.
+/// Whatever ends later has timed out, also if it succeeded.
 struct Until(TcpStream, Instant);
 
 impl Until {
     fn wait<T>(&self, mut call: impl FnMut(&TcpStream) -> io::Result<T>) -> io::Result<T> {
         loop {
-            match call(&self.0) {
+            let result = call(&self.0);
+            time_left(self.1)?;
+            match result {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    time_left(self.1)?;
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 result => return result,
@@ -177,18 +179,18 @@ impl Write for Until {
     }
 }
 
-/// One attempt. Whatever is answered has to be the complete upgrade.
+/// One attempt. Returns what fails before the first byte of the response. From
+/// there on the response has to be complete, as for `upgraded_client`.
 fn try_upgrade(deadline: Instant) -> io::Result<()> {
     let stream = TcpStream::connect_timeout(&ENDPOINT.into(), time_left(deadline)?)?;
+    time_left(deadline)?;
     stream.set_nonblocking(true)?;
     let mut stream = Until(stream, deadline);
     stream.write_all(REQUEST.as_bytes())?;
-    let mut response = Vec::new();
-    let end = stream.take(129).read_to_end(&mut response);
-    if response.is_empty() {
-        end?;
-        return Err(ErrorKind::UnexpectedEof.into());
-    }
+    let mut response = vec![0; 129];
+    let (first, rest) = response.split_at_mut(1);
+    stream.read_exact(first)?;
+    stream.read_exact(rest).expect("a complete response");
     assert_upgraded(response);
     Ok(())
 }
