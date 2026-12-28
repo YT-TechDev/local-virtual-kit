@@ -13,7 +13,7 @@ use super::publication::PublishError;
 use super::*;
 use crate::native_runtime::MotionFrameVersion::{self, V1, V2};
 use crate::native_runtime::{parse_native_line, NativeMotionFrame, NativeRuntime};
-use std::io::{BufRead, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -124,20 +124,90 @@ const REQUEST: &str = "GET /motion HTTP/1.1\r\nHost: 127.0.0.1:45731\r\n\
     Upgrade: websocket\r\nConnection: Upgrade\r\n\
     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
-/// An error means that the bridge closed the connection without an answer.
-fn try_upgraded_client() -> std::io::Result<Client> {
-    let mut client = Client::connect();
-    client.0.write_all(REQUEST.as_bytes())?;
-    let mut response = vec![0; 129];
-    client.0.read_exact(&mut response)?;
+fn assert_upgraded(response: Vec<u8>) {
     let response = String::from_utf8(response).unwrap();
     assert!(response.starts_with("HTTP/1.1 101 "), "{response}");
     assert!(response.ends_with("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"));
-    Ok(client)
 }
 
 pub fn upgraded_client() -> Client {
-    try_upgraded_client().unwrap()
+    let mut client = Client::connect();
+    client.send(REQUEST.as_bytes());
+    assert_upgraded(client.receive(129));
+    client
+}
+
+fn time_left(deadline: Instant) -> io::Result<Duration> {
+    match deadline.saturating_duration_since(Instant::now()) {
+        Duration::ZERO => Err(ErrorKind::TimedOut.into()),
+        left => Ok(left),
+    }
+}
+
+/// A non-blocking stream whose calls wait until the deadline and no longer.
+struct Until(TcpStream, Instant);
+
+impl Until {
+    fn wait<T>(&self, mut call: impl FnMut(&TcpStream) -> io::Result<T>) -> io::Result<T> {
+        loop {
+            match call(&self.0) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    time_left(self.1)?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for Until {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.wait(|mut stream| stream.read(buffer))
+    }
+}
+
+impl Write for Until {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.wait(|mut stream| stream.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// One attempt. Whatever is answered has to be the complete upgrade.
+fn try_upgrade(deadline: Instant) -> io::Result<()> {
+    let stream = TcpStream::connect_timeout(&ENDPOINT.into(), time_left(deadline)?)?;
+    stream.set_nonblocking(true)?;
+    let mut stream = Until(stream, deadline);
+    stream.write_all(REQUEST.as_bytes())?;
+    let mut response = Vec::new();
+    let end = stream.take(129).read_to_end(&mut response);
+    if response.is_empty() {
+        end?;
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    assert_upgraded(response);
+    Ok(())
+}
+
+/// Attempts upgrades until one succeeds, all by the same deadline. Only a
+/// connection that was closed without an answer, as beyond the capacity, is
+/// followed by another attempt.
+fn upgrade_by(deadline: Instant) {
+    while let Err(error) = try_upgrade(deadline) {
+        let closed = matches!(
+            error.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+        );
+        assert!(closed, "no upgrade: {error:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn assert_frame(message: &str, expected: &NativeMotionFrame) {
@@ -451,7 +521,7 @@ fn a_connection_flood_leaves_the_bridge_usable() {
     });
     // Closed connections may still be in the system's backlog. A client that
     // is queued behind them can be refused like one of the flood.
-    wait_until("a client after the flood", || try_upgraded_client().is_ok());
+    upgrade_by(Instant::now() + LIMIT);
 }
 
 #[test]
