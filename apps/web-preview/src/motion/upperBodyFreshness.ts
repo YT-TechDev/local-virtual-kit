@@ -111,4 +111,13 @@ export class UpperBodyFreshness {
     // Keep the retained observation independent of a consumer's snapshot.
     return observation ? structuredClone(observation) : { state: "unobserved" };
   }
+
+  /** Age of the observation that `read` returns at `nowMs`, if it has one. */
+  readAgeMs(nowMs: number): number | null {
+    this.expire(nowMs);
+    if (this.inactiveState !== null || !this.current?.observation) {
+      return null;
+    }
+    return PUBLIC_MAX_OBSERVATION_AGE_MS - (this.current.deadlineMs - nowMs);
+  }
 }

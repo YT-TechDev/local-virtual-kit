@@ -11,6 +11,7 @@ import {
   useNativeMotionFrame,
   type NativeMotionConnectionStatus,
 } from "../hooks/useNativeMotionFrame";
+import type { NativeMotionReport } from "../motion/nativeMotionDiagnostics";
 import type {
   NativeMotionFaceFrame,
   NativeMotionFrameConnection,
@@ -42,6 +43,7 @@ import {
   resolveRendererFaceFollowingCalibration,
 } from "../motion/rendererNeutralPose";
 import { smoothTrackingMotion } from "../motion/trackingSmoothing";
+import type { DurationReport } from "../motion/upperBodyReads";
 import type { PreviewDebugMode } from "../preview/previewDebug";
 import type { PreviewMode } from "../preview/previewMode";
 import type { PreviewSource } from "../preview/previewSource";
@@ -84,6 +86,7 @@ type MotionDebugOverlayProps = {
   currentTimeMs: number;
   frame: NativeMotionFaceFrame | null;
   lastFrameReceivedAtMs: number | null;
+  readDiagnostics: () => NativeMotionReport | null;
   receivedFrameCount: number;
   source: PreviewSource;
 };
@@ -93,6 +96,8 @@ const clampMotionDebugMarker = (value: number) => {
 };
 
 const formatMotionDebugNumber = (value: number) => value.toFixed(4);
+
+const MOTION_DEBUG_DIAGNOSTICS_INTERVAL_MS = 1000;
 
 const degreesToRadians = (degrees: number) => {
   return (degrees * Math.PI) / 180;
@@ -111,14 +116,76 @@ const getMotionDebugFrameAgeText = (
   return `${elapsedMs.toFixed(0)} ms`;
 };
 
+const formatMotionDebugDuration = (duration: DurationReport | null) =>
+  duration === null
+    ? "not measured"
+    : `last ${duration.lastMs}, mean ${duration.meanMs}, max ${duration.maxMs}`;
+
+const formatMotionDebugCounts = (counts: Readonly<Record<string, number>>) =>
+  Object.entries(counts)
+    .map(([name, count]) => `${name} ${count}`)
+    .join(", ");
+
+/**
+ * What this page received and what its avatar read. The rows of the upper body
+ * are those of the `avatar.*` lines in the diagnostic text of LVK Studio.
+ */
+const getMotionDebugDiagnosticRows = ({
+  connections,
+  framesAccepted,
+  framesRejected,
+  receiptIntervalMs,
+  upperBody,
+}: NativeMotionReport): [name: string, value: string][] => [
+  ["connections", String(connections)],
+  ["frames", `accepted ${framesAccepted}, rejected ${framesRejected}`],
+  ["receiptIntervalMs", formatMotionDebugDuration(receiptIntervalMs)],
+  ...(upperBody === null
+    ? [["avatar.report", "none"] as [string, string]]
+    : ([
+        ["avatar.frames", String(upperBody.frames)],
+        [
+          "avatar.frameIntervalMs",
+          formatMotionDebugDuration(upperBody.frameIntervalMs),
+        ],
+        ["avatar.states", formatMotionDebugCounts(upperBody.states)],
+        ["avatar.usable", formatMotionDebugCounts(upperBody.usable)],
+        ["avatar.dropped", formatMotionDebugCounts(upperBody.dropped)],
+        ["avatar.observations", String(upperBody.observations)],
+        [
+          "avatar.observationAgeMs",
+          formatMotionDebugDuration(upperBody.observationAgeMs),
+        ],
+        ["avatar.interruptions", String(upperBody.interruptions)],
+        [
+          "avatar.interruptionMs",
+          formatMotionDebugDuration(upperBody.interruptionMs),
+        ],
+      ] as [string, string][])),
+];
+
 function MotionDebugOverlay({
   connectionStatus,
   currentTimeMs,
   frame,
   lastFrameReceivedAtMs,
+  readDiagnostics,
   receivedFrameCount,
   source,
 }: MotionDebugOverlayProps) {
+  // Slower than the frames, so that the counts can be read and selected.
+  const [diagnostics, setDiagnostics] = useState<NativeMotionReport | null>(
+    null,
+  );
+  useEffect(() => {
+    const refreshDiagnosticsTimer = window.setInterval(() => {
+      setDiagnostics(readDiagnostics());
+    }, MOTION_DEBUG_DIAGNOSTICS_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(refreshDiagnosticsTimer);
+    };
+  }, [readDiagnostics]);
   const position = frame?.face.position ?? null;
   const markerXPercent =
     ((position === null ? 0 : clampMotionDebugMarker(position.x)) + 1) * 50;
@@ -181,6 +248,19 @@ function MotionDebugOverlay({
           </dd>
         </div>
       </dl>
+      {diagnostics !== null && (
+        <dl
+          className="motion-debug-overlay__diagnostics"
+          aria-label="Reception and upper-body counts"
+        >
+          {getMotionDebugDiagnosticRows(diagnostics).map(([name, value]) => (
+            <div key={name}>
+              <dt>{name}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
       <div className="motion-debug-overlay__marker-box" aria-hidden="true">
         <span className="motion-debug-overlay__axis motion-debug-overlay__axis--x" />
         <span className="motion-debug-overlay__axis motion-debug-overlay__axis--y" />
@@ -549,6 +629,7 @@ export function AvatarPreview({ debugMode, mode, source }: AvatarPreviewProps) {
     connectionStatus: nativeStatus,
     receivedFrameCount,
     lastFrameReceivedAtMs,
+    readDiagnostics,
   } = useNativeMotionFrame(source === "native");
   const isObsMode = mode === "obs";
   const [nativeFrameAgeCurrentTimeMs, setNativeFrameAgeCurrentTimeMs] =
@@ -1243,6 +1324,7 @@ export function AvatarPreview({ debugMode, mode, source }: AvatarPreviewProps) {
           currentTimeMs={nativeFrameAgeCurrentTimeMs}
           frame={nativeFrame}
           lastFrameReceivedAtMs={lastFrameReceivedAtMs}
+          readDiagnostics={readDiagnostics}
           receivedFrameCount={receivedFrameCount}
           source={source}
         />

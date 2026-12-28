@@ -4,6 +4,7 @@ import type {
   MotionFrameV2,
   UpperBodyRegion,
 } from "@lvk/motion-protocol";
+import type { NativeMotionDiagnostics } from "./nativeMotionDiagnostics";
 import type { NativeMotionFrameRuntime } from "./nativeMotionFrameRuntime";
 import type { NativeMotionConnectionStatus } from "./nativeMotionFrameLifecycle";
 import { parseFreshNativeMotionFrame } from "./nativeMotionFrameAcceptance";
@@ -45,6 +46,7 @@ export type NativeMotionFrameConnection = {
   start: () => void;
   stop: () => void;
   readUpperBody: () => UpperBodyRegion | null;
+  /** For the avatar, once per rendered frame: the diagnostics count reads. */
   readUpperBodySession: () => NativeUpperBodySession | null;
 };
 
@@ -67,9 +69,17 @@ export const createNativeMotionFrameConnection = (options: {
   url: string;
   reconnectDelayMs: number;
   staleFrameTimeoutMs: number;
+  /** Is told what happens; it changes nothing. */
+  diagnostics?: NativeMotionDiagnostics;
 }): NativeMotionFrameConnection => {
-  const { runtime, callbacks, url, reconnectDelayMs, staleFrameTimeoutMs } =
-    options;
+  const {
+    runtime,
+    callbacks,
+    url,
+    reconnectDelayMs,
+    staleFrameTimeoutMs,
+    diagnostics,
+  } = options;
 
   let session: SocketSession | null = null;
   let reconnectTimer: ScheduledTimer | undefined;
@@ -174,6 +184,7 @@ export const createNativeMotionFrameConnection = (options: {
         return;
       }
 
+      diagnostics?.opened();
       resetStaleFrameTimer();
       callbacks.setConnectionStatus("connected_waiting_for_frame");
     };
@@ -201,11 +212,13 @@ export const createNativeMotionFrameConnection = (options: {
           current.rejectedFrameCount + 1,
           65_535,
         );
+        diagnostics?.rejected();
         return;
       }
 
       current.versionLock = frame.schemaVersion;
       current.latestTimestampMs = frame.timestampMs;
+      diagnostics?.accepted(receivedAtMs);
 
       let faceFrame: NativeMotionFaceFrame;
       if (frame.schemaVersion === 2) {
@@ -249,13 +262,15 @@ export const createNativeMotionFrameConnection = (options: {
     callbacks.setConnectionStatus(connectingStatus);
   }
 
-  const readUpperBodySession = (): NativeUpperBodySession | null => {
+  const readUpperBodySessionAt = (
+    nowMs: number,
+  ): NativeUpperBodySession | null => {
     if (session?.socket.readyState !== WebSocket.OPEN) {
       return null;
     }
     return {
       connection: session.identity,
-      body: session.upperBody?.read(runtime.now()) ?? null,
+      body: session.upperBody?.read(nowMs) ?? null,
     };
   };
 
@@ -271,7 +286,17 @@ export const createNativeMotionFrameConnection = (options: {
       clearStaleFrameTimer();
       socket?.close();
     },
-    readUpperBody: () => readUpperBodySession()?.body ?? null,
-    readUpperBodySession,
+    readUpperBody: () => readUpperBodySessionAt(runtime.now())?.body ?? null,
+    readUpperBodySession: () => {
+      const nowMs = runtime.now();
+      const read = readUpperBodySessionAt(nowMs);
+      diagnostics?.upperBodyRead(
+        read?.connection ?? null,
+        read?.body ?? null,
+        read ? (session?.upperBody?.readAgeMs(nowMs) ?? null) : null,
+        nowMs,
+      );
+      return read;
+    },
   };
 };

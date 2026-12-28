@@ -25,6 +25,8 @@ const PREVIEW_MODULES = [
   "motion/upperBodyMapping.ts",
   "motion/upperBodyPresentation.ts",
   "motion/upperBodyFreshness.ts",
+  "motion/upperBodyReads.ts",
+  "motion/nativeMotionDiagnostics.ts",
   "motion/nativeMotionFrameAcceptance.ts",
   "motion/nativeMotionFrameConnection.ts",
   "motion/nativeMotionFrameFallback.ts",

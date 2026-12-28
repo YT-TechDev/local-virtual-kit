@@ -167,7 +167,9 @@
   bottom: 1rem;
   z-index: 2;
   box-sizing: border-box;
-  width: min(22rem, calc(100vw - 2rem));
+  width: min(26rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
   display: grid;
   gap: 0.6rem;
   padding: 0.75rem;
@@ -211,6 +213,28 @@
   color: #f8fafc;
   font-weight: 700;
   text-align: right;
+}
+
+.motion-debug-overlay__diagnostics {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0;
+  font-size: 0.625rem;
+}
+
+.motion-debug-overlay__diagnostics div {
+  display: grid;
+  grid-template-columns: 9rem minmax(0, 1fr);
+  gap: 0.5rem;
+}
+
+.motion-debug-overlay__diagnostics dt {
+  color: #93c5fd;
+}
+
+.motion-debug-overlay__diagnostics dd {
+  margin: 0;
+  color: #f8fafc;
 }
 
 .motion-debug-overlay__marker-box {

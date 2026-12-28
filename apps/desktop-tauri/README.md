@@ -261,6 +261,7 @@ Settings > Diagnostics sums up what the app already knows: its version and envir
 
 - **Current, last reported, unknown.** A value from the backend is shown as current only while the backend answers. After a failed or overdue answer it is marked as last reported. While a start or stop is in progress, or its outcome is not known, the state is unknown. The frame counts are from the latest change or refresh of the status.
 - **What it does not show.** The requested capture is not what the camera delivers, a started process is not a received frame, and nothing here measures the FPS of the camera or of the tracking.
+- **Avatar.** For the upper-body source the text also counts what the avatar of this window found at its rendered frames (`avatar.*`). The Web Preview shows the same counts with `debug=motion`, see `docs/UPPER_BODY_PRESENTATION_DIAGNOSTICS.md`.
 - **Refresh status** asks the backend once for its state, with the same read-only request as the automatic polling, also without a session. It starts, stops, and changes nothing. It is off during a start or stop. The time it shows is that of the window, and it means only that the backend answered.
 - **Copy diagnostics** puts the text of the preview on the clipboard, exactly as shown and only when pressed. If the WebView does not allow that, the page says so, and the text can be selected and copied by hand.
 

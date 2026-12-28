@@ -20,6 +20,7 @@ import {
   type NativeUpperBodyState,
 } from "../runtime/nativeSession";
 import { obsOutputState } from "../runtime/obsOutput";
+import type { UpperBodyReadReport } from "../runtime/upperBodyReads";
 import {
   BACKEND_ERROR_CODES,
   LOAD_ISSUE_CODES,
@@ -49,6 +50,8 @@ export interface DiagnosticsInput {
   readonly adapterKind: SettingsAdapterKind;
   readonly status: NativeSessionStatus;
   readonly counters: NativeCounters;
+  /** What the avatar found in the upper body; none if left out. */
+  readonly upperBodyReads?: UpperBodyReadReport | null;
   readonly persistence: PersistenceState;
   /** The code alone: the issue also names files. */
   readonly loadIssue: LoadIssueCode | null;
@@ -185,7 +188,31 @@ function poseLines(
   return lines.map(([name, value]) => [name, reported(value)]);
 }
 
-function runtimeLines({ status, counters }: DiagnosticsInput): Line[] {
+/**
+ * What the avatar of this window found at its rendered frames. Counted here,
+ * not reported by the backend, so it is never outdated. The overlay of the Web
+ * Preview has the same lines (`UPPER_BODY_PRESENTATION_DIAGNOSTICS.md`).
+ */
+function avatarLines(reads: UpperBodyReadReport | null | undefined): Line[] {
+  if (!reads) return [["avatar.report", "none"]];
+  return [
+    ["avatar.frames", count(reads.frames)],
+    ["avatar.frameIntervalMs", timing(reads.frameIntervalMs)],
+    ["avatar.states", counts(reads.states)],
+    ["avatar.usable", counts(reads.usable)],
+    ["avatar.dropped", counts(reads.dropped)],
+    ["avatar.observations", count(reads.observations)],
+    ["avatar.observationAgeMs", timing(reads.observationAgeMs)],
+    ["avatar.interruptions", count(reads.interruptions)],
+    ["avatar.interruptionMs", timing(reads.interruptionMs)],
+  ];
+}
+
+function runtimeLines({
+  status,
+  counters,
+  upperBodyReads,
+}: DiagnosticsInput): Line[] {
   const basis = nativeReportBasis(status);
   const known = hasNativeReport(status);
   /** A value as the backend reported it, and whether it still holds. */
@@ -267,7 +294,7 @@ function runtimeLines({ status, counters }: DiagnosticsInput): Line[] {
     ],
     // No other route has a Pose half.
     ...(status.route === "cameraUpperBody"
-      ? poseLines(counters.pose, reported)
+      ? [...poseLines(counters.pose, reported), ...avatarLines(upperBodyReads)]
       : []),
     // As requested from the camera; nothing measures what it delivers.
     ["camera.requestedCapture", reported(capture(status.requestedCapture))],

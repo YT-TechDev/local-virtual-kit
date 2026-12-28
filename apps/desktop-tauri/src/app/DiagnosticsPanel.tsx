@@ -48,27 +48,30 @@ import {
 import { useStudio } from "./studioContext";
 
 /**
- * The counts and the Pose report as of the latest change or refresh of the
- * status. They change with every poll, and a text that did so could be neither
- * selected nor compared with what was copied.
+ * The counts, the Pose report and what the avatar read as of the latest change
+ * or refresh of the status. They change with every poll, and a text that did
+ * so could be neither selected nor compared with what was copied.
  */
 function useCountersOfStatus(
   native: NativeSession,
   status: NativeSessionStatus,
 ) {
-  const [taken, setTaken] = useState(() => ({
-    status,
-    counters: native.getCounters(),
-  }));
-  if (taken.status !== status) {
-    setTaken({ status, counters: native.getCounters() });
-  }
-  const retake = useCallback(
-    () =>
-      setTaken({ status: native.getStatus(), counters: native.getCounters() }),
+  const counts = useCallback(
+    () => ({
+      counters: native.getCounters(),
+      upperBodyReads: native.upperBodyReads(),
+    }),
     [native],
   );
-  return [taken.counters, retake] as const;
+  const [taken, setTaken] = useState(() => ({ status, ...counts() }));
+  if (taken.status !== status) {
+    setTaken({ status, ...counts() });
+  }
+  const retake = useCallback(
+    () => setTaken({ status: native.getStatus(), ...counts() }),
+    [native, counts],
+  );
+  return [taken, retake] as const;
 }
 
 function RefreshStatus({ onSettled }: { onSettled: () => void }) {
@@ -242,7 +245,10 @@ export function DiagnosticsPanel() {
   const { t } = useTranslation();
   const { native, nativeStatus, persistence, adapterKind, loadIssue } =
     useStudio();
-  const [counters, retakeCounters] = useCountersOfStatus(native, nativeStatus);
+  const [{ counters, upperBodyReads }, retakeCounters] = useCountersOfStatus(
+    native,
+    nativeStatus,
+  );
   const status = nativeStatus;
   const basis = nativeReportBasis(status);
   const known = hasNativeReport(status);
@@ -414,6 +420,7 @@ export function DiagnosticsPanel() {
           adapterKind,
           status,
           counters,
+          upperBodyReads,
           persistence,
           loadIssue: loadIssue && loadIssue.code,
         })}
