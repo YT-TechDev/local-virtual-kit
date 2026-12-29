@@ -1,6 +1,6 @@
 # Roadmap
 
-v0.16.0 is the latest published release. The next priorities are to implement the Tauri desktop app, stabilize the Windows workflow, and ship v1.0.0. Avoid speculative architecture work and new qualification frameworks.
+v0.16.0 is the latest published release. The next priorities are to prepare LVK Studio for release, stabilize the Windows workflow, and ship v1.0.0. Avoid speculative architecture work and new qualification frameworks.
 
 ## v0.16.0 — Local Upper-Body Tracking (Released)
 
@@ -16,10 +16,10 @@ Both the MediaPipe Face Landmarker and Face + Pose routes require explicit opt-i
 
 ## v0.17.0 — Rust / Tauri Desktop
 
-- Introduce a Rust desktop application using Tauri v2. Reuse the existing React/TypeScript UI where practical.
-- Migrate desktop controls, runtime configuration, settings, calibration, diagnostics, native process management, and localhost MotionFrame transport.
-- Preserve Windows process containment, confirmed cleanup, restart fencing, and privacy boundaries. Retain Electron as the default until Tauri demonstrates functional parity.
-- Validate the Windows desktop workflow, including tracking start, preview, stop, restart, and application quit, before making Tauri the default.
+- Use the Rust and Tauri v2 desktop application as the primary development UI.
+- Keep desktop controls, runtime configuration, settings, calibration, diagnostics, native process management and localhost MotionFrame transport available in Studio.
+- Preserve Windows process containment, confirmed cleanup, restart fencing, and privacy boundaries. [The desktop switch](https://github.com/YT-TechDev/local-virtual-kit/pull/690) makes Studio the default for `pnpm dev:desktop` and keeps Electron available via `pnpm dev:desktop:electron`.
+- Track [Windows lifecycle evidence](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) separately from [OBS Browser Source qualification](https://github.com/YT-TechDev/local-virtual-kit/issues/612).
 
 ## v0.18.0 — Product Stabilization
 
