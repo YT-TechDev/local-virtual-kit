@@ -268,6 +268,22 @@ export const en = {
     "To choose an avatar, open this address in the OBS Browser Source with Interact:",
   obsStepSource: "Then set this address as the URL of the OBS Browser Source:",
   obsEndpoint: "Fixed address of the motion data",
+  copyAddress: "Copy",
+  copySetupUrl: "Copy the address for choosing an avatar",
+  copyObsUrl: "Copy the address of the OBS Browser Source",
+  copyMotionEndpoint: "Copy the address of the motion data",
+  openAddress: "Open in browser",
+  openSetupUrl: "Open in browser: the address for choosing an avatar",
+  openObsUrl: "Open in browser: the address of the OBS Browser Source",
+  openPending: "Asking the system to open the default browser…",
+  openRequested:
+    "The system was asked to open this address in the default browser. LVK Studio does not check whether the page loads.",
+  openFailed:
+    "The default browser could not be opened. Copy the address above and open it yourself.",
+  openNote:
+    "Open in browser is for checking that the page loads while the Web Preview runs. It starts neither the Web Preview nor Native Core nor OBS. OBS has its own browser storage, so choose the avatar in OBS, not there.",
+  openDesktopOnly:
+    "Opening the default browser works only in the desktop app. The addresses can still be copied.",
   obsPrivacy:
     "Only motion data is sent, never camera images. The address is reachable from this computer only, but it has no password: while the output is open, other programs on this computer can connect and read the motion data.",
   obsPreviewNotice:

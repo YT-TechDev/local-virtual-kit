@@ -8,10 +8,12 @@
 //! its MediaPipe face tracking helper. This process itself opens no camera.
 //! It opens one network endpoint, on the loopback address only, and only for
 //! a native session that the user started with the OBS output. Simulation
-//! remains the default and is independent of it.
+//! remains the default and is independent of it. On request it asks the
+//! system to open one of two fixed local pages in the default browser.
 
 mod commands;
 mod lifecycle;
+mod local_preview;
 mod motion_bridge;
 mod native_runtime;
 mod navigation;
@@ -32,6 +34,7 @@ pub fn run() {
             native_runtime::commands::native_runtime_start,
             native_runtime::commands::native_runtime_stop,
             native_runtime::commands::native_runtime_snapshot,
+            local_preview::local_preview_open,
         ])
         .on_window_event(|window, event| {
             lifecycle::handle_window_event(window, event, MAIN_WINDOW_LABEL)

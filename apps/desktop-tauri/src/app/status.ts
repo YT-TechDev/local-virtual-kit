@@ -17,6 +17,7 @@ import {
   type NativeSessionStatus,
   type NativeUpperBodyState,
 } from "../runtime/nativeSession";
+import type { OpenResult } from "../runtime/localPreview";
 import { obsOutputState, type ObsOutputState } from "../runtime/obsOutput";
 import type { ShownSource } from "../runtime/runtimeSource";
 import type {
@@ -230,6 +231,12 @@ const COPY_KEYS = {
   unavailable: "copyUnavailable",
 } as const satisfies Record<CopyResult, TranslationKey>;
 
+const OPEN_KEYS = {
+  pending: "openPending",
+  requested: "openRequested",
+  failed: "openFailed",
+} as const satisfies Record<OpenResult, TranslationKey>;
+
 const POSE_LANE_KEYS = {
   notStarted: "poseLaneNotStarted",
   starting: "poseLaneStarting",
@@ -378,6 +385,10 @@ export function refreshOutcomeKey(outcome: NativeRefreshOutcome) {
 
 export function copyResultKey(result: CopyResult) {
   return COPY_KEYS[result];
+}
+
+export function openResultKey(result: OpenResult) {
+  return OPEN_KEYS[result];
 }
 
 /** Session state as shown to the user, including pending start/stop. */

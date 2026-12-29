@@ -16,7 +16,8 @@ export const OBS_MOTION_ENDPOINT = "ws://127.0.0.1:45731/motion";
 
 /**
  * The existing Web Preview workflow (`docs/OBS_BROWSER_SOURCE_GUIDE.md`).
- * Shown as text to copy; LVK Studio neither opens nor serves these pages.
+ * Shown as text to copy. LVK Studio does not serve these pages; on request it
+ * asks the system to open one in the default browser (`localPreview.ts`).
  */
 export const WEB_PREVIEW_COMMAND = "pnpm dev:web";
 export const OBS_SETUP_URL = "http://localhost:5173/?source=native";
