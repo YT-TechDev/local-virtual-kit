@@ -22,17 +22,18 @@ apps/desktop-tauri/
   src-tauri/               Rust backend (window lifecycle, settings, Native Core supervision)
   src-tauri/src/native_runtime/  Routes, launch configuration, process containment, frame validation
   src-tauri/src/motion_bridge/   Localhost MotionFrame WebSocket bridge, the transport of the OBS output
+  src-tauri/src/local_preview/   Opens one of the two fixed Web Preview pages in the default browser
   fixtures/settings/       Shared settings defaults and vectors checked by Rust and TypeScript tests
   fixtures/motion-frames/  Shared MotionFrame v1 and v2 vectors checked by Rust and TypeScript tests
 ```
 
 ## Responsibilities
 
-| Layer       | Owns                                                                                                                                                                                                                                                                              | Does not own                                                                     |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received frames to the avatar, face-following calibration                                                                                                               | filesystem, processes, camera, tracking, network                                 |
-| Rust        | window creation, navigation, and close policy; typed, versioned, validated settings persistence through `settings_load`, `settings_save`, `settings_reset`; Native Core launch configuration, containment, and session state through `native_runtime_start`, `_stop`, `_snapshot` | tracking, camera access, MotionFrame schema, any other command or plugin surface |
-| Native Core | camera access, tracking, the MediaPipe helper process, MotionFrame output (unchanged by this app)                                                                                                                                                                                 | UI, sessions                                                                     |
+| Layer       | Owns                                                                                                                                                                                                                                                                                                                                                       | Does not own                                                                     |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| React       | layout, UI state, theme, translations, R3F dummy avatar, simulated tracking, source selection, mapping of received frames to the avatar, face-following calibration                                                                                                                                                                                        | filesystem, processes, camera, tracking, network                                 |
+| Rust        | window creation, navigation, and close policy; typed, versioned, validated settings persistence through `settings_load`, `settings_save`, `settings_reset`; Native Core launch configuration, containment, and session state through `native_runtime_start`, `_stop`, `_snapshot`; opening one of two fixed Web Preview pages through `local_preview_open` | tracking, camera access, MotionFrame schema, any other command or plugin surface |
+| Native Core | camera access, tracking, the MediaPipe helper process, MotionFrame output (unchanged by this app)                                                                                                                                                                                                                                                          | UI, sessions                                                                     |
 
 The settings model and store in `src-tauri/src/settings/` do not depend on Tauri.
 
@@ -208,6 +209,19 @@ A Native Core session can offer its motion to the Web Preview in an OBS Browser 
 2. Start the Web Preview yourself, from the repository root: `pnpm dev:web`. LVK Studio does not start it and serves no page.
 3. To choose an avatar, open `http://localhost:5173/?source=native` in the OBS Browser Source with **Interact**, then set the Browser Source to `http://localhost:5173/?mode=obs&source=native`. Details are in [`docs/OBS_BROWSER_SOURCE_GUIDE.md`](../../docs/OBS_BROWSER_SOURCE_GUIDE.md).
 
+The page has buttons for these addresses. They act only when pressed:
+
+| Address                                         | Copy | Open in browser |
+| ----------------------------------------------- | ---- | --------------- |
+| `http://localhost:5173/?source=native`          | yes  | yes             |
+| `http://localhost:5173/?mode=obs&source=native` | yes  | yes             |
+| `ws://127.0.0.1:45731/motion`                   | yes  | no              |
+
+- **Copy** puts exactly the address on the clipboard and never reads it. If the WebView does not allow that, the page says so. The addresses always stay selectable, so they can be copied by hand.
+- **Open in browser** asks the system to open the page in the default browser. The webview names the page, `setup` or `obs`; the address behind it is fixed in Rust (`local_preview/`), and anything else is refused. It works only in the desktop app.
+- **Opening starts nothing else**: neither the Web Preview (step 2) nor Native Core, a camera, or OBS. LVK Studio does not check whether the page is reachable. "The system was asked" means only that; without a running Web Preview the browser shows its own error.
+- The browser is good for checking that the page loads. OBS has its own browser storage, so an avatar chosen in the default browser is not used there.
+
 What to expect:
 
 - **Off by default, for one session at a time.** The choice is kept in memory only and applies to sessions started while it is on. To change it, stop the session. The simulation has no OBS output.
@@ -274,10 +288,10 @@ The text (`app/diagnosticsText.ts`) is a fixed list of lines in English. Each va
 
 ## Security
 
-- LVK Studio has no microphone, telemetry, remote asset, or runtime download code, and no outbound network code. Its one listener is the loopback-only [OBS output](#obs-output), open only during a session that was started with it. Other programs on this computer can connect to it. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
+- LVK Studio has no microphone, telemetry, remote asset, or runtime download code, and no outbound network code. [Open in browser](#obs-output) passes one of two fixed `localhost` addresses to the system and contacts nothing itself. Its one listener is the loopback-only [OBS output](#obs-output), open only during a session that was started with it. Other programs on this computer can connect to it. The webview has no camera access; only Native Core opens the webcam, and only during a session of one of the two camera sources.
 - Camera images stay in Native Core and its local helper. They are not saved or uploaded, and neither they nor landmarks, raw helper output, or local paths reach the webview.
 - MediaPipe is third-party software from Google, and some versions contain an uploader for usage statistics. The app starts only one verified version without it, see [MediaPipe version](#mediapipe-version).
-- Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), and the three native runtime commands; no core or plugin permissions. `withGlobalTauri` is off.
+- Capability `main-window` grants only the three settings commands, `app_close_response` (the page's answer to a close request), the three native runtime commands, and `local_preview_open`, which accepts only the names of the two fixed pages; no core, shell, opener, or other plugin permissions. `withGlobalTauri` is off.
 - The production CSP allows only bundled assets and Tauri IPC (`connect-src ipc: http://ipc.localhost`); it is enforced on `tauri:build` binaries. `devCsp` keeps the development allowances (inline styles, the Vite HMR socket) separate, but on desktop `tauri:dev` loads the Vite page directly, so check CSP behavior with a built binary.
 - Navigation is limited to the bundled app origin (plus the Vite dev URL in development builds); new windows are denied.
 
@@ -285,6 +299,7 @@ The text (`app/diagnosticsText.ts`) is a fixed list of lines in English. Each va
 
 - Cameras are selected by number. The app does not list them or show their names.
 - The OBS output has not been validated with OBS, on a Windows desktop, or with a real camera. CI runs it with the real Native Core dummy source and the Web Preview's connection module in Node.js, on Linux and Windows Server.
+- Copy and Open in browser have not been checked on a Windows desktop.
 - The OBS workflow needs a repository checkout, because the Web Preview runs from its development server.
 - Only the built-in dummy avatar is available.
 - The camera sources have not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the cameras only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
