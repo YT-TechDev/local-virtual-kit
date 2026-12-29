@@ -28,13 +28,14 @@ MotionFrame Protocol
   ↓
 React / Three.js / React Three Fiber Web Preview
   ↓
-Electron Desktop App and OBS Browser Source workflow
+Desktop App (LVK Studio or Electron) and OBS Browser Source workflow
 ```
 
 ## Workspace layout
 
 ```txt
 apps/
+  desktop-tauri/  LVK Studio, the default desktop app for development (Tauri v2)
   desktop/        Electron desktop shell
   web-preview/    React / Three.js / R3F preview
 native/
@@ -45,7 +46,8 @@ packages/
 
 ## Packages
 
-- `@lvk/desktop` owns the desktop shell, settings, calibration UI, and native process lifecycle.
+- `@lvk/desktop-tauri` is LVK Studio, the default desktop app for development. It owns the desktop shell, settings, calibration UI, and native process lifecycle.
+- `@lvk/desktop` is the Electron desktop app, which remains available. It has its own implementation of the same responsibilities.
 - `@lvk/web-preview` owns MotionFrame consumption, mapping, and avatar rendering.
 - `@lvk/motion-protocol` owns shared MotionFrame types, constants, and dummy MotionFrame generation.
 
@@ -72,13 +74,27 @@ Open one of the local preview URLs:
 - `http://localhost:5173/?mode=obs&source=dummy` uses built-in local demo MotionFrames with the OBS-friendly preview layout.
 - `http://localhost:5173/?mode=obs&source=native` uses the localhost native MotionFrame path with the OBS-friendly preview layout.
 
-Run the desktop app:
+Run the desktop app, LVK Studio (Tauri v2):
 
 ```bash
 pnpm dev:desktop
 ```
 
-The Electron desktop app shows these preview URLs, provides focused Copy/Open actions for both OBS routes, and can start or stop the development native pipeline after the native tracker has been built.
+This also needs Rust 1.92 or newer. Windows needs the Microsoft C++ Build Tools and the WebView2 Runtime, and Linux needs `libwebkit2gtk-4.1-dev`. The full setup, including the camera sources, is in [`apps/desktop-tauri/README.md`](apps/desktop-tauri/README.md).
+
+- LVK Studio opens with a stopped simulation. Native Core runs, and a camera opens, only after you select a Native Core source and press Start.
+- The camera sources are experimental and Windows-only. Upper-body tracking is a separate experimental source that also needs a development opt-in.
+- The OBS output is off at every launch. Turn it on for a session to send its motion to the Web Preview.
+- LVK Studio does not start the Web Preview. Run `pnpm dev:web` in another terminal when you need it.
+- `pnpm --filter @lvk/desktop-tauri dev:web` shows only the LVK Studio UI in a browser, with mock settings and without Native Core. It is neither the desktop app nor the Web Preview.
+
+Run the Electron desktop app instead:
+
+```bash
+pnpm dev:desktop:electron
+```
+
+The Electron desktop app shows the preview URLs above, provides focused Copy/Open actions for both OBS routes, and can start or stop the development native pipeline after the native tracker has been built.
 
 Build the native tracker:
 
@@ -87,7 +103,9 @@ cmake -S native/tracker-core -B native/tracker-core/build
 cmake --build native/tracker-core/build
 ```
 
-For native preview development, build the tracker, start `pnpm dev:web`, then use `pnpm dev:desktop` to start or stop the development native pipeline. Raw camera frames stay local, and `MotionFrame` transport is localhost-only.
+For native preview development, build the tracker, start `pnpm dev:web`, then run one of the desktop apps. In LVK Studio, select a Native Core source, turn on the OBS output, and press Start. In the Electron app, start the development native pipeline. Both use `127.0.0.1:45731`, so only one can send motion at a time. Raw camera frames stay local, and `MotionFrame` transport is localhost-only.
+
+`pnpm dev` runs the `dev` script of every package that has one: the Electron app and the Web Preview, not LVK Studio.
 
 Build all packages:
 

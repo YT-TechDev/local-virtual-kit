@@ -52,11 +52,11 @@ Run these checks from the repository root when preparing a full local runtime ve
 
 These commands start long-running local development processes. They are automated commands, but their visual/runtime confirmation is manual.
 
-| Runtime path             | Command            | Confirm locally                                                                                                                                 |
-| ------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Web Preview dummy mode   | `pnpm dev:web`     | Open `http://localhost:5173/?source=dummy` and confirm the preview animates from frontend dummy MotionFrame data.                               |
-| Web Preview native mode  | `pnpm dev:web`     | With the native bridge running, open `http://localhost:5173/?source=native` and confirm frames are consumed from `ws://127.0.0.1:45731/motion`. |
-| Electron desktop startup | `pnpm dev:desktop` | Confirm the Electron window opens, shows preview URLs/status, and does not require external network or camera upload.                           |
+| Runtime path             | Command                     | Confirm locally                                                                                                                                 |
+| ------------------------ | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web Preview dummy mode   | `pnpm dev:web`              | Open `http://localhost:5173/?source=dummy` and confirm the preview animates from frontend dummy MotionFrame data.                               |
+| Web Preview native mode  | `pnpm dev:web`              | With the native bridge running, open `http://localhost:5173/?source=native` and confirm frames are consumed from `ws://127.0.0.1:45731/motion`. |
+| Electron desktop startup | `pnpm dev:desktop:electron` | Confirm the Electron window opens, shows preview URLs/status, and does not require external network or camera upload.                           |
 
 ## Local/manual checks
 
@@ -102,7 +102,7 @@ This is a local/manual check because Electron requires a graphical desktop sessi
 
 - [ ] Build the native tracker first if testing Electron-started native pipeline controls.
 - [ ] Run `pnpm dev:web` in one terminal.
-- [ ] Run `pnpm dev:desktop` in another terminal.
+- [ ] Run `pnpm dev:desktop:electron` in another terminal.
 - [ ] Confirm the Electron window opens.
 - [ ] Confirm native pipeline controls can start/stop the current development native pipeline or report a clear local error.
 - [ ] Confirm the preview URLs shown by Electron remain local, including `http://localhost:5173/?source=native` and `http://localhost:5173/?mode=obs&source=native`.

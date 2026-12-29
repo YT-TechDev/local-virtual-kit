@@ -2,7 +2,7 @@
 
 `@lvk/desktop-tauri` is the v0.17.0 foundation for a Tauri v2 desktop app that can later replace the Electron shell in `apps/desktop` without changing Native Core, the MotionFrame contract, or Web Preview behavior.
 
-**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. A Native Core session can also send its motion to the Web Preview in OBS, see [OBS output](#obs-output). Electron remains the working desktop app; there is no installer here.
+**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. A Native Core session can also send its motion to the Web Preview in OBS, see [OBS output](#obs-output). LVK Studio is the default desktop app for development: `pnpm dev:desktop` in the repository root starts it. The Electron app in `apps/desktop` remains available through `pnpm dev:desktop:electron`. There is no installer here.
 
 | Source                                          | What runs after Start                                                                                                          | Where                                                                                                      |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
@@ -42,13 +42,14 @@ The settings model and store in `src-tauri/src/settings/` do not depend on Tauri
 Run from the repository root after `pnpm install --frozen-lockfile`.
 
 ```bash
-# Desktop window loading the Vite dev server
+# Desktop window loading the Vite dev server (same as: pnpm dev:desktop)
 pnpm --filter @lvk/desktop-tauri tauri:dev
 
 # Release build of the app binary, no installer bundle
 pnpm --filter @lvk/desktop-tauri tauri:build
 
-# Browser-only UI development (in-memory mock persistence, nothing is saved)
+# Browser-only UI development (in-memory mock persistence, nothing is saved, no Native Core).
+# The root command pnpm dev:web is a different one: it starts the Web Preview.
 pnpm --filter @lvk/desktop-tauri dev:web
 
 # Frontend checks
