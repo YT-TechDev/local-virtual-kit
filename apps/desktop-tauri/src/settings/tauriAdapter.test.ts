@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import capability from "../../src-tauri/capabilities/main-window.json";
 import { LIFECYCLE_COMMANDS } from "../app/closeCoordinator";
+import { LOCAL_PREVIEW_COMMANDS } from "../runtime/localPreview";
 import { NATIVE_RUNTIME_COMMANDS } from "../runtime/nativeRuntime";
 import { SettingsError } from "./adapter";
 import { createBrowserMockSettingsAdapter } from "./browserMockAdapter";
@@ -42,7 +43,13 @@ describe("IPC contract", () => {
     const settingsNames = Object.values(SETTINGS_COMMANDS);
     const lifecycleNames = Object.values(LIFECYCLE_COMMANDS);
     const nativeNames = Object.values(NATIVE_RUNTIME_COMMANDS);
-    const names = [...settingsNames, ...lifecycleNames, ...nativeNames];
+    const previewNames = Object.values(LOCAL_PREVIEW_COMMANDS);
+    const names = [
+      ...settingsNames,
+      ...lifecycleNames,
+      ...nativeNames,
+      ...previewNames,
+    ];
     const buildRs = rustSources["../../src-tauri/build.rs"];
     const libRs = rustSources["../../src-tauri/src/lib.rs"];
     for (const name of names) expect(buildRs).toContain(`"${name}"`);
@@ -54,6 +61,9 @@ describe("IPC contract", () => {
     }
     for (const name of nativeNames) {
       expect(libRs).toContain(`native_runtime::commands::${name}`);
+    }
+    for (const name of previewNames) {
+      expect(libRs).toContain(`local_preview::${name}`);
     }
     expect([...capability.permissions].sort()).toEqual(
       names.map((name) => `allow-${name.replace(/_/g, "-")}`).sort(),

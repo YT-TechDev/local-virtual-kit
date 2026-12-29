@@ -1,7 +1,7 @@
-import { createElement } from "react";
+import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { I18nextProvider } from "react-i18next";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createI18n } from "../i18n/i18n";
 import { en } from "../i18n/resources/en";
 import { ja } from "../i18n/resources/ja";
@@ -19,8 +19,26 @@ import {
   nativeStatusForSource,
   type ShownSource,
 } from "../runtime/runtimeSource";
+import type { SettingsAdapterKind } from "../settings/adapter";
 import { ObsOutputPanel } from "./ObsOutputPanel";
 import { StudioContext, type StudioContextValue } from "./studioContext";
+
+const invoke = vi.hoisted(() => vi.fn(async () => null));
+vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }));
+
+/** The click handlers of the latest rendering, by the name of the button. */
+const buttons = vi.hoisted(() => new Map<string, () => void>());
+vi.mock("../components/ui/button", async (importOriginal) => {
+  const { Button } =
+    await importOriginal<typeof import("../components/ui/button")>();
+  return {
+    Button(props: ComponentProps<typeof Button>) {
+      const { "aria-label": name, onClick } = props;
+      if (name && onClick) buttons.set(name, onClick as unknown as () => void);
+      return createElement(Button, props);
+    },
+  };
+});
 
 const escaped = (text: string) =>
   renderToStaticMarkup(createElement("i", null, text)).slice(3, -4);
@@ -29,8 +47,13 @@ const escaped = (text: string) =>
 function render(
   source: ShownSource,
   patch: Partial<NativeSessionStatus> = {},
-  { obsOutput = false, language = "en" as "en" | "ja" } = {},
+  {
+    obsOutput = false,
+    language = "en" as "en" | "ja",
+    adapterKind = "tauri" as SettingsAdapterKind,
+  } = {},
 ) {
+  buttons.clear();
   const native = createNativeSession(null);
   const nativeStatus = { ...native.getStatus(), available: true, ...patch };
   const context = {
@@ -40,6 +63,7 @@ function render(
     sourceStatus: nativeStatusForSource(source, nativeStatus),
     obsOutput,
     selectObsOutput: () => {},
+    adapterKind,
   } as Partial<StudioContextValue> as StudioContextValue;
   const html = renderToStaticMarkup(
     createElement(
@@ -177,6 +201,33 @@ describe("OBS Output panel", () => {
           "obsPrivacy",
         ),
       ).toBe(true);
+    }
+  });
+
+  it("opens a page only when its button is pressed, and starts nothing", () => {
+    for (const source of ["simulation", "nativeDummy"] as const) {
+      invoke.mockClear();
+      expect(render(source).shows("openNote")).toBe(true);
+      expect(invoke).not.toHaveBeenCalled();
+      buttons.get(en.openSetupUrl)?.();
+      buttons.get(en.openObsUrl)?.();
+      // No start of a session, whatever the source: only these two requests.
+      expect(invoke.mock.calls).toEqual([
+        ["local_preview_open", { destination: "setup" }],
+        ["local_preview_open", { destination: "obs" }],
+      ]);
+    }
+  });
+
+  it("says that a page can be opened only from the desktop app", () => {
+    for (const language of ["en", "ja"] as const) {
+      const panel = render(
+        "simulation",
+        { available: false },
+        { language, adapterKind: "browserMock" },
+      );
+      expect(panel.shows("openDesktopOnly")).toBe(true);
+      expect(panel.shows("openNote")).toBe(false);
     }
   });
 });

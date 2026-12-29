@@ -270,6 +270,22 @@ export const ja: Record<TranslationKey, string> = {
   obsStepSource:
     "その後、OBS のブラウザソースの URL にこのアドレスを設定します。",
   obsEndpoint: "モーションデータの固定アドレス",
+  copyAddress: "コピー",
+  copySetupUrl: "アバター選択用アドレスをコピー",
+  copyObsUrl: "OBS ブラウザソース用アドレスをコピー",
+  copyMotionEndpoint: "モーションデータのアドレスをコピー",
+  openAddress: "ブラウザで開く",
+  openSetupUrl: "アバター選択用アドレスを既定のブラウザで開く",
+  openObsUrl: "OBS ブラウザソース用アドレスを既定のブラウザで開く",
+  openPending: "既定のブラウザを開くようシステムに依頼しています…",
+  openRequested:
+    "このアドレスを既定のブラウザで開くようシステムに依頼しました。ページが表示されたかどうかは確認しません。",
+  openFailed:
+    "既定のブラウザを開けませんでした。上のアドレスをコピーして手動で開いてください。",
+  openNote:
+    "「ブラウザで開く」は、Web Preview の起動中にページが表示されるかを確認するためのものです。Web Preview、Native Core、OBS は起動しません。OBS のブラウザは保存領域が別なので、アバターはここではなく OBS 側で選んでください。",
+  openDesktopOnly:
+    "既定のブラウザで開く機能は、デスクトップアプリでのみ使えます。アドレスのコピーはできます。",
   obsPrivacy:
     "送るのはモーションデータだけで、カメラ画像は送りません。このアドレスにはこの PC からしか接続できませんが、パスワードはありません。出力が開いている間は、この PC の他のプログラムも接続してモーションデータを読み取れます。",
   obsPreviewNotice:

@@ -860,6 +860,16 @@ input[type="range"] {
   overflow-wrap: anywhere;
   user-select: all;
 }
+.copy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+/* Clear of the focus outline of the buttons above. */
+.copy-status:not(:empty) {
+  margin-top: 8px;
+}
 .diagnostics-text {
   display: block;
   width: 100%;

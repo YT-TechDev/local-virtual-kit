@@ -1,24 +1,23 @@
 import { Info, Monitor } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import {
+  createOpenPreview,
+  createPreviewOpening,
+} from "../runtime/localPreview";
 import { isNativeEngaged } from "../runtime/nativeSession";
 import {
   canChangeObsOutput,
-  OBS_BROWSER_SOURCE_URL,
-  OBS_MOTION_ENDPOINT,
-  OBS_SETUP_URL,
   obsOutputState,
   WEB_PREVIEW_COMMAND,
 } from "../runtime/obsOutput";
 import { useNativeCounters } from "../runtime/useNativeSession";
 import { Field, Panel, Toggle } from "./controls";
+import { createDiagnosticsCopy } from "./diagnosticsCopy";
+import { CopyText, MotionEndpoint, PreviewPage } from "./localDestinations";
 import { NativeIssues } from "./panels";
 import { obsOutputKey, obsOutputTone, TONE_DOT_CLASS } from "./status";
 import { useStudio } from "./studioContext";
-
-/** Text to copy by hand; nothing here opens an address. */
-function CopyText({ children }: { children: string }) {
-  return <code className="copy-text">{children}</code>;
-}
 
 /** Why the choice for the next session cannot change now, if it cannot. */
 function useLockReason() {
@@ -27,6 +26,61 @@ function useLockReason() {
   if (isNativeEngaged(nativeStatus)) return "obsLocked" as const;
   if (source === "simulation") return "obsNeedsNative" as const;
   return null;
+}
+
+/** How to use the output from OBS. The buttons act only when pressed. */
+function ObsSetupPanel() {
+  const { t } = useTranslation();
+  const { adapterKind } = useStudio();
+  // One for all addresses: the clipboard holds only the latest text.
+  const [copy] = useState(() => createDiagnosticsCopy());
+  // Only the desktop app can ask the system; a plain browser gets no fallback.
+  const [openings] = useState(() => {
+    if (adapterKind !== "tauri") return null;
+    const openPreview = createOpenPreview();
+    return {
+      setup: createPreviewOpening("setup", openPreview),
+      obs: createPreviewOpening("obs", openPreview),
+    };
+  });
+  return (
+    <Panel title={t("obsSetup")}>
+      <ol className="steps">
+        <li>{t("obsStepStart")}</li>
+        <li>
+          {t("obsStepPreview")}
+          <CopyText>{WEB_PREVIEW_COMMAND}</CopyText>
+        </li>
+        <li>
+          {t("obsStepSetup")}
+          <PreviewPage
+            destination="setup"
+            copy={copy}
+            opening={openings?.setup ?? null}
+          />
+        </li>
+        <li>
+          {t("obsStepSource")}
+          <PreviewPage
+            destination="obs"
+            copy={copy}
+            opening={openings?.obs ?? null}
+          />
+        </li>
+      </ol>
+      <p className="muted small">
+        {t(openings ? "openNote" : "openDesktopOnly")}
+      </p>
+      <div className="small">
+        <span className="muted">{t("obsEndpoint")}</span>
+        <MotionEndpoint copy={copy} />
+      </div>
+      <p className="notice">
+        <Info size={16} />
+        {t("obsPrivacy")}
+      </p>
+    </Panel>
+  );
 }
 
 /**
@@ -82,31 +136,7 @@ export function ObsOutputPanel() {
         </dl>
         {!simulated && <NativeIssues status={sourceStatus} />}
       </Panel>
-      <Panel title={t("obsSetup")}>
-        <ol className="steps">
-          <li>{t("obsStepStart")}</li>
-          <li>
-            {t("obsStepPreview")}
-            <CopyText>{WEB_PREVIEW_COMMAND}</CopyText>
-          </li>
-          <li>
-            {t("obsStepSetup")}
-            <CopyText>{OBS_SETUP_URL}</CopyText>
-          </li>
-          <li>
-            {t("obsStepSource")}
-            <CopyText>{OBS_BROWSER_SOURCE_URL}</CopyText>
-          </li>
-        </ol>
-        <div className="small">
-          <span className="muted">{t("obsEndpoint")}</span>
-          <CopyText>{OBS_MOTION_ENDPOINT}</CopyText>
-        </div>
-        <p className="notice">
-          <Info size={16} />
-          {t("obsPrivacy")}
-        </p>
-      </Panel>
+      <ObsSetupPanel />
     </>
   );
 }

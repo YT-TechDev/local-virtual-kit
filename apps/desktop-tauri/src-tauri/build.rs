@@ -11,6 +11,7 @@ fn main() {
             "native_runtime_start",
             "native_runtime_stop",
             "native_runtime_snapshot",
+            "local_preview_open",
         ]),
     ))
     .expect("failed to run tauri-build");

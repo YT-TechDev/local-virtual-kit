@@ -30,6 +30,7 @@ import {
   nativeStatusKey,
   nativeTone,
   obsOutputKey,
+  openResultKey,
   obsOutputTone,
   persistenceStatus,
   previewBadgeKey,
@@ -285,6 +286,10 @@ describe("native runtime status", () => {
       ["pending", "copied", "failed", "unavailable"] as const
     ).map((result) => en[copyResultKey(result)]);
     expect(new Set(copies).size).toBe(4);
+    const openings = (["pending", "requested", "failed"] as const).map(
+      (result) => en[openResultKey(result)],
+    );
+    expect(new Set(openings).size).toBe(3);
     const bases = (["current", "lastReported", "unknown"] as const).map(
       (basis) => en[reportBasisKey(basis)],
     );

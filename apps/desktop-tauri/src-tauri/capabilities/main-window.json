@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "The main LVK Studio window may only load, save and reset its own settings, answer its own close request, and start (by one of the fixed routes, with or without the fixed local OBS output), stop and observe Native Core. No core plugin, filesystem, shell, network or process permission is granted.",
+  "description": "The main LVK Studio window may only load, save and reset its own settings, answer its own close request, and start (by one of the fixed routes, with or without the fixed local OBS output), stop and observe Native Core. It may also ask for one of the two fixed local Web Preview pages to be opened in the default browser; it names the page, never an address. No core plugin, filesystem, shell, network or process permission is granted.",
   "windows": ["main"],
   "local": true,
   "permissions": [
@@ -11,6 +11,7 @@
     "allow-app-close-response",
     "allow-native-runtime-start",
     "allow-native-runtime-stop",
-    "allow-native-runtime-snapshot"
+    "allow-native-runtime-snapshot",
+    "allow-local-preview-open"
   ]
 }
