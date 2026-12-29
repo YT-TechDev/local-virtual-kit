@@ -695,6 +695,13 @@ input[type="range"] {
   margin: 0;
   text-align: right;
 }
+.helper-records {
+  display: contents;
+}
+/* The label beside the long timing of a record. */
+.helper-records dt {
+  flex-shrink: 0;
+}
 .signal-row > span:last-child {
   display: flex;
   align-items: center;

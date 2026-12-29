@@ -1,0 +1,215 @@
+{
+  "records": [
+    {
+      "line": "[helper-session] session failed (category=none)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "none"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=launch-failure)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "launchFailure"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=ready-timeout)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "readyTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=malformed-message)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "malformedMessage"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=result-timeout)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "resultTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=child-exit)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "childExit"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=shutdown-timeout)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "shutdownTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=frame-write-timeout)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "frameWriteTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] session failed (category=frame-ack-mismatch)",
+      "record": {
+        "event": "sessionFailed",
+        "category": "frameAckMismatch"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=none)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "none"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=launch-failure)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "launchFailure"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=ready-timeout)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "readyTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=malformed-message)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "malformedMessage"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=result-timeout)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "resultTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=child-exit)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "childExit"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=shutdown-timeout)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "shutdownTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=frame-write-timeout)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "frameWriteTimeout"
+      }
+    },
+    {
+      "line": "[helper-session] recovery failed (category=frame-ack-mismatch)",
+      "record": {
+        "event": "recoveryFailed",
+        "category": "frameAckMismatch"
+      }
+    },
+    {
+      "line": "[helper-session] recovery gen1-cleanup (disposition=not-applicable)",
+      "record": {
+        "event": "recoveryCleanup",
+        "disposition": "notApplicable"
+      }
+    },
+    {
+      "line": "[helper-session] recovery gen1-cleanup (disposition=confirmed-release)",
+      "record": {
+        "event": "recoveryCleanup",
+        "disposition": "confirmedRelease"
+      }
+    },
+    {
+      "line": "[helper-session] recovery gen1-cleanup (disposition=deferred-registry-transfer)",
+      "record": {
+        "event": "recoveryCleanup",
+        "disposition": "deferredRegistryTransfer"
+      }
+    },
+    {
+      "line": "[helper-session] recovery gen1-cleanup (disposition=unknown)",
+      "record": {
+        "event": "recoveryCleanup",
+        "disposition": "unknown"
+      }
+    },
+    {
+      "line": "[helper-session] recovery succeeded",
+      "record": {
+        "event": "recoverySucceeded"
+      }
+    },
+    {
+      "line": "[helper-session] failure timing (generation=1, exchanges=240, ageMs=8123, writeMs=3, maxGapMs=18, overshootMs=14, lastWaitMs=31, maxWaitMs=70, slowWaits=2, lastInferenceMs=0, maxInferenceMs=60)",
+      "record": {
+        "event": "failureTiming",
+        "generation": 1,
+        "exchanges": 240,
+        "ageMs": 8123,
+        "writeMs": 3,
+        "maxGapMs": 18,
+        "overshootMs": 14,
+        "lastWaitMs": 31,
+        "maxWaitMs": 70,
+        "slowWaits": 2,
+        "lastInferenceMs": 0,
+        "maxInferenceMs": 60
+      }
+    },
+    {
+      "line": "[helper-session] failure timing (generation=2, exchanges=0, ageMs=0, writeMs=0, maxGapMs=0, overshootMs=0, lastWaitMs=na, maxWaitMs=na, slowWaits=0, lastInferenceMs=na, maxInferenceMs=na)",
+      "record": {
+        "event": "failureTiming",
+        "generation": 2,
+        "exchanges": 0,
+        "ageMs": 0,
+        "writeMs": 0,
+        "maxGapMs": 0,
+        "overshootMs": 0,
+        "lastWaitMs": null,
+        "maxWaitMs": null,
+        "slowWaits": 0,
+        "lastInferenceMs": null,
+        "maxInferenceMs": null
+      }
+    },
+    {
+      "line": "[helper-session] failure timing (generation=2, exchanges=999999999, ageMs=999999999, writeMs=999999999, maxGapMs=999999999, overshootMs=999999999, lastWaitMs=999999999, maxWaitMs=999999999, slowWaits=999999999, lastInferenceMs=999999999, maxInferenceMs=999999999)",
+      "record": {
+        "event": "failureTiming",
+        "generation": 2,
+        "exchanges": 999999999,
+        "ageMs": 999999999,
+        "writeMs": 999999999,
+        "maxGapMs": 999999999,
+        "overshootMs": 999999999,
+        "lastWaitMs": 999999999,
+        "maxWaitMs": 999999999,
+        "slowWaits": 999999999,
+        "lastInferenceMs": 999999999,
+        "maxInferenceMs": 999999999
+      }
+    }
+  ]
+}

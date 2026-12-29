@@ -225,6 +225,103 @@ export interface PoseDiagnostics {
 }
 
 /**
+ * What Native Core recorded about a helper session: that it failed, how its
+ * one recovery ended, and the timing of a result timeout. The backend rebuilds
+ * each record from a closed grammar (`helper_diagnostics.rs`). They are
+ * evidence for the diagnostics only and decide nothing.
+ */
+export const MAX_HELPER_RECORDS = 20;
+
+/** `unknown`: a Face and a Pose helper run, and a record names neither. */
+export const HELPER_ATTRIBUTIONS = ["face", "unknown"] as const;
+export type HelperAttribution = (typeof HELPER_ATTRIBUTIONS)[number];
+
+/** `none`: Native Core recorded no category. */
+export const HELPER_FAILURES = [
+  "none",
+  "launchFailure",
+  "readyTimeout",
+  "malformedMessage",
+  "resultTimeout",
+  "childExit",
+  "shutdownTimeout",
+  "frameWriteTimeout",
+  "frameAckMismatch",
+] as const;
+export type HelperFailure = (typeof HELPER_FAILURES)[number];
+
+/** How the process of the failed helper session was released. */
+export const HELPER_CLEANUPS = [
+  "notApplicable",
+  "confirmedRelease",
+  "deferredRegistryTransfer",
+  "unknown",
+] as const;
+export type HelperCleanup = (typeof HELPER_CLEANUPS)[number];
+
+/** The values of a failure timing, in the order of the record. */
+export const HELPER_TIMINGS = [
+  "exchanges",
+  "ageMs",
+  "writeMs",
+  "maxGapMs",
+  "overshootMs",
+  "lastWaitMs",
+  "maxWaitMs",
+  "slowWaits",
+  "lastInferenceMs",
+  "maxInferenceMs",
+] as const;
+export type HelperTimingName = (typeof HELPER_TIMINGS)[number];
+
+/**
+ * Those that are missing (null) until an exchange has succeeded. An inference
+ * of 0 can also be one that the helper did not report.
+ */
+const NULLABLE_HELPER_TIMINGS = [
+  "lastWaitMs",
+  "maxWaitMs",
+  "lastInferenceMs",
+  "maxInferenceMs",
+] as const satisfies readonly HelperTimingName[];
+type NullableHelperTiming = (typeof NULLABLE_HELPER_TIMINGS)[number];
+
+/** Where Native Core saturates them. */
+const MAX_HELPER_TIMING = 999_999_999;
+
+export type HelperFailureTiming = {
+  readonly event: "failureTiming";
+  /** 1: the first helper session; 2: its replacement. */
+  readonly generation: 1 | 2;
+} & {
+  readonly [Name in HelperTimingName]: Name extends NullableHelperTiming
+    ? number | null
+    : number;
+};
+
+export type HelperRecord =
+  | {
+      readonly event: "sessionFailed" | "recoveryFailed";
+      readonly category: HelperFailure;
+    }
+  | { readonly event: "recoveryCleanup"; readonly disposition: HelperCleanup }
+  | { readonly event: "recoverySucceeded" }
+  | HelperFailureTiming;
+
+export interface HelperSessionDiagnostics {
+  readonly helper: HelperAttribution;
+  /** The newest records in the order received. */
+  readonly records: readonly HelperRecord[];
+}
+
+/** What a record of a route is about; null for the route without a helper. */
+const ROUTE_HELPERS = {
+  dummy: null,
+  camera: "face",
+  cameraUpperBody: "unknown",
+} as const satisfies Record<NativeRoute, HelperAttribution | null>;
+
+/**
  * Same staleness threshold as the Rust supervisor and the Web Preview: a
  * frame older than this is never rendered.
  */
@@ -259,6 +356,12 @@ export interface NativeRuntimeSnapshot {
   readonly effectiveUpperBody: EffectiveUpperBody | null;
   /** The live session's latest Pose report; null until one has arrived. */
   readonly poseDiagnostics: PoseDiagnostics | null;
+  /**
+   * The helper records of the current, or most recent, session, also after its
+   * end. Null for a route without a helper, and after a start that was refused
+   * before it got a session; without records while nothing was recorded.
+   */
+  readonly helperSessionDiagnostics: HelperSessionDiagnostics | null;
   readonly framesAccepted: number;
   readonly framesRejected: number;
   readonly noFrameWarning: boolean;
@@ -399,6 +502,68 @@ function parsePoseDiagnostics(value: unknown): PoseDiagnostics | null {
   };
 }
 
+/** A fresh projection of a record, or null when anything is unexpected. */
+function parseHelperRecord(value: unknown): HelperRecord | null {
+  if (!isRecord(value)) return null;
+  const { event } = value;
+  switch (event) {
+    case "sessionFailed":
+    case "recoveryFailed": {
+      const { category } = value;
+      return isOneOf(HELPER_FAILURES, category) ? { event, category } : null;
+    }
+    case "recoveryCleanup": {
+      const { disposition } = value;
+      return isOneOf(HELPER_CLEANUPS, disposition)
+        ? { event, disposition }
+        : null;
+    }
+    case "recoverySucceeded":
+      return { event };
+    case "failureTiming": {
+      const { generation } = value;
+      if (generation !== 1 && generation !== 2) return null;
+      const timings = {} as Record<HelperTimingName, number | null>;
+      for (const name of HELPER_TIMINGS) {
+        const timing = value[name];
+        const valid =
+          timing === null
+            ? isOneOf(NULLABLE_HELPER_TIMINGS, name)
+            : isCount(timing) && timing <= MAX_HELPER_TIMING;
+        if (!valid) return null;
+        timings[name] = timing as number | null;
+      }
+      return { event, generation, ...timings } as HelperFailureTiming;
+    }
+    default:
+      return null;
+  }
+}
+
+/** The records as those of a session of `route`; null as above. */
+function parseHelperSessionDiagnostics(
+  value: unknown,
+  route: NativeRoute | null,
+): HelperSessionDiagnostics | null {
+  const helper = route && ROUTE_HELPERS[route];
+  if (
+    helper === null ||
+    !isRecord(value) ||
+    value.helper !== helper ||
+    !Array.isArray(value.records) ||
+    value.records.length > MAX_HELPER_RECORDS
+  ) {
+    return null;
+  }
+  const records: HelperRecord[] = [];
+  for (const each of value.records) {
+    const record = parseHelperRecord(each);
+    if (!record) return null;
+    records.push(record);
+  }
+  return { helper, records };
+}
+
 /** What a phase of the output says about its session's phase. */
 const OBS_SESSION_PHASES: Partial<
   Record<ObsOutputPhase, readonly NativePhase[]>
@@ -466,6 +631,7 @@ export function parseNativeRuntimeSnapshot(
     frameAgeMs,
     effectiveUpperBody,
     poseDiagnostics,
+    helperSessionDiagnostics,
     framesAccepted,
     framesRejected,
     noFrameWarning,
@@ -551,6 +717,14 @@ export function parseNativeRuntimeSnapshot(
     // Only the upper-body route has a Pose half.
     if (!parsedPose || sessionId === null || version !== 2) return null;
   }
+  let parsedHelper: HelperSessionDiagnostics | null = null;
+  if (helperSessionDiagnostics !== null) {
+    parsedHelper = parseHelperSessionDiagnostics(
+      helperSessionDiagnostics,
+      route,
+    );
+    if (!parsedHelper || sessionId === null) return null;
+  }
   return {
     phase,
     route,
@@ -563,6 +737,7 @@ export function parseNativeRuntimeSnapshot(
     frameAgeMs,
     effectiveUpperBody: parsedBody,
     poseDiagnostics: parsedPose,
+    helperSessionDiagnostics: parsedHelper,
     framesAccepted,
     framesRejected,
     noFrameWarning,

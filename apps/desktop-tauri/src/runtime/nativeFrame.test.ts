@@ -64,6 +64,7 @@ const SNAPSHOT = {
   frameAgeMs: 12,
   effectiveUpperBody: null,
   poseDiagnostics: null,
+  helperSessionDiagnostics: null,
   framesAccepted: 40,
   framesRejected: 1,
   noFrameWarning: false,

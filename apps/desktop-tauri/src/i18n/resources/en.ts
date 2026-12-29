@@ -419,6 +419,32 @@ export const en = {
   diagCountsNote:
     "The frame counts on this page are from the latest change or refresh of the status.",
 
+  // Diagnostics: the helper records of a camera session
+  helperDiagnostics: "Tracking helper records (experimental)",
+  helperNote:
+    "What Native Core recorded about a tracking helper of this session, oldest first, at most the newest 20. The records stay until the next start. They are evidence only: they do not say why the face or the upper body was lost, and an inference time of 0 can also mean that the helper reported none.",
+  helperReport: "Helper records",
+  helperReportNone: "None received",
+  helperReportCount: "{{records}} received",
+  helperAttribution: "Helper concerned",
+  helperAttributionFace: "Face helper",
+  helperAttributionUnknown:
+    "Not known: a face and a pose helper run, and the records do not say which",
+  helperRecord: "Helper record {{number}}",
+  helperSessionFailed: "Helper session failed: {{reason}}",
+  helperRecoveryCleanup: "Recovery, end of the failed helper: {{result}}",
+  helperRecoverySucceeded: "Recovery succeeded: a new helper session started",
+  helperRecoveryFailed: "Recovery failed: {{reason}}",
+  helperFailureTiming:
+    "Timing of helper session {{generation}} until its timeout: {{exchanges}} exchanges completed, {{ageMs}} ms since it was ready, frame sent in {{writeMs}} ms, longest pause between checks {{maxGapMs}} ms, {{overshootMs}} ms over the deadline; completed waits: last {{lastWait}}, max {{maxWait}}, {{slowWaits}} slow; inference: last {{lastInference}}, max {{maxInference}}",
+  helperNotAvailable: "not available",
+  helperFailureNone: "No category recorded",
+  helperFailureShutdownTimeout: "The helper did not stop in time",
+  helperCleanupNotApplicable: "Not applicable",
+  helperCleanupConfirmed: "Confirmed",
+  helperCleanupDeferred: "Not confirmed yet, handed over for cleanup",
+  helperCleanupUnknown: "Not known",
+
   // Diagnostics: the Pose report of an upper-body session
   poseDiagnostics: "Pose processing (experimental)",
   poseNote:
