@@ -1813,7 +1813,7 @@ Any failure writes the fixed OD-17(b) line and exits 1 before any helper, camera
 **Development opt-in (Electron).** It applies only to an unpackaged desktop app on Windows. Nothing is downloaded.
 
 1. Build `native/tracker-core/build` with OpenCV, then run `pnpm build:electron-windows-job-owner`. The desktop app uses a `Debug` tracker before a `Release` one, so rebuild the configuration that is present.
-2. Set these variables in the shell that starts `pnpm dev:desktop`:
+2. Set these variables in the shell that starts `pnpm dev:desktop:electron`:
 
    | Variable                              | Value                                            |
    | ------------------------------------- | ------------------------------------------------ |

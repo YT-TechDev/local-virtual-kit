@@ -150,7 +150,7 @@ Direct CLI runs must pass the cascade path with `--face-cascade`:
 Electron-started runs read `LVK_FACE_CASCADE_PATH` and pass it to Native Core only when the OpenCV camera source is selected:
 
 ```bash
-LVK_FACE_CASCADE_PATH=/path/to/haarcascade.xml pnpm dev:desktop
+LVK_FACE_CASCADE_PATH=/path/to/haarcascade.xml pnpm dev:desktop:electron
 ```
 
 The environment variable alone is not a direct CLI substitute; direct CLI validation still requires `--face-cascade /path/to/haarcascade.xml`.
@@ -192,7 +192,7 @@ pnpm dev:web
 Terminal 2:
 
 ```bash
-pnpm dev:desktop
+pnpm dev:desktop:electron
 ```
 
 In the desktop shell, start the native pipeline and verify:
@@ -200,7 +200,7 @@ In the desktop shell, start the native pipeline and verify:
 - Native tracker status changes from `Not started`/`Starting` to `Running`, or reports a clear error.
 - Motion bridge status changes from `Manual dev tool`/`Starting` to `Running`, or reports a clear error.
 - Face detector status is `Noop face detector` by default.
-- With `LVK_FACE_CASCADE_PATH=/path/to/haarcascade.xml` set before `pnpm dev:desktop` and `OpenCV camera` selected, the desktop can report `OpenCV face detection` mode.
+- With `LVK_FACE_CASCADE_PATH=/path/to/haarcascade.xml` set before `pnpm dev:desktop:electron` and `OpenCV camera` selected, the desktop can report `OpenCV face detection` mode.
 
 ### Troubleshooting
 

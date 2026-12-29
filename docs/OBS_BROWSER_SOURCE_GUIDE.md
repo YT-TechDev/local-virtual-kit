@@ -60,10 +60,10 @@ Then start the Web Preview if it is not already running:
 pnpm dev:web
 ```
 
-Start the desktop app in another terminal:
+Start the Electron desktop app in another terminal:
 
 ```bash
-pnpm dev:desktop
+pnpm dev:desktop:electron
 ```
 
 After the native tracker has been built, the native pipeline can be started from the desktop app. The desktop app manages the development native process and local MotionFrame bridge for the native preview path.
