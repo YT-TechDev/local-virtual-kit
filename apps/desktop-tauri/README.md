@@ -1,8 +1,8 @@
-# LVK Studio (Tauri desktop foundation)
+# LVK Studio (Tauri v2)
 
-`@lvk/desktop-tauri` is the v0.17.0 foundation for a Tauri v2 desktop app that can later replace the Electron shell in `apps/desktop` without changing Native Core, the MotionFrame contract, or Web Preview behavior.
+Run `pnpm dev:desktop` from the repository root to launch Studio. For the Electron app, use `pnpm dev:desktop:electron`. Both commands run from a source checkout.
 
-**Current scope:** the app shows a built-in dummy avatar driven by one of four runtime sources. A Native Core session can also send its motion to the Web Preview in OBS, see [OBS output](#obs-output). LVK Studio is the default desktop app for development: `pnpm dev:desktop` in the repository root starts it. The Electron app in `apps/desktop` remains available through `pnpm dev:desktop:electron`. There is no installer here.
+Studio previews a built-in avatar. For Native Core sessions, you can also [send motion to Web Preview](#obs-output) for rendering in OBS.
 
 | Source                                          | What runs after Start                                                                                                          | Where                                                                                                      |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
@@ -39,7 +39,9 @@ The settings model and store in `src-tauri/src/settings/` do not depend on Tauri
 
 ## Commands
 
-Run from the repository root after `pnpm install --frozen-lockfile`.
+Prerequisites: Rust 1.92 or newer. Windows needs the Microsoft C++ Build Tools and the WebView2 Runtime (preinstalled on current Windows 10/11). Linux needs `libwebkit2gtk-4.1-dev`.
+
+Run from the repository root after `pnpm install --frozen-lockfile`. For a first run, use `pnpm dev:desktop` and click **Start simulation**. This needs no tracker build, model, webcam or Web Preview server.
 
 ```bash
 # Desktop window loading the Vite dev server (same as: pnpm dev:desktop)
@@ -79,9 +81,9 @@ pnpm test:tauri-motion-bridge
 
 The release binary is written to `src-tauri/target/release/lvk-studio` (`lvk-studio.exe` on Windows).
 
-Prerequisites: Rust 1.92 or newer. Windows needs the Microsoft C++ Build Tools and the WebView2 Runtime (preinstalled on current Windows 10/11). Linux needs `libwebkit2gtk-4.1-dev`.
-
 ## Native Core sources
+
+For a camera-free native check, build the tracker using the [root instructions](../../README.md#desktop-sources-and-native-preview). Select **Native Core (Dummy)** under **Runtime source** and press **Start Native Core**. Stop the session before changing sources.
 
 All Native Core sources use the development build in this repository. The app walks up from its own executable to the repository root and starts the first existing file of `native/tracker-core/build/` + (none, `Debug/`, `Release/`, `RelWithDebInfo/`, `MinSizeRel/`) + `lvk-tracker-core(.exe)`. A binary copied out of the repository finds no Native Core.
 
@@ -299,11 +301,10 @@ The text (`app/diagnosticsText.ts`) is a fixed list of lines in English. Each va
 ## Known limitations
 
 - Cameras are selected by number. The app does not list them or show their names.
-- The OBS output has not been validated with OBS, on a Windows desktop, or with a real camera. CI runs it with the real Native Core dummy source and the Web Preview's connection module in Node.js, on Linux and Windows Server.
-- Copy and Open in browser have not been checked on a Windows desktop.
+- [Windows desktop checks](https://github.com/YT-TechDev/local-virtual-kit/pull/690#issuecomment-8201304756) covered both launch commands. [Copy and browser actions](https://github.com/YT-TechDev/local-virtual-kit/issues/685#issuecomment-8194814975) were exercised separately.
+- [Windows webcam observations](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) covered face and upper-body tracking, browser preview reconnection and cleanup. Upper-body observations can be partial or interrupted. Actual [OBS Browser Source qualification](https://github.com/YT-TechDev/local-virtual-kit/issues/612) remains separate.
 - The OBS workflow needs a repository checkout, because the Web Preview runs from its development server.
 - Only the built-in dummy avatar is available.
-- The camera sources have not been validated with a real webcam and MediaPipe in this app. CI runs the dummy source for real, but for the cameras only configuration refusals, a start that must fail, and process-tree cleanup with synthetic processes.
 - For the upper-body source, CI also runs the contained tracker admission with real Windows objects and Native Core's test-only admission fixture. CI hosts are Windows Server, where the production Native Core always refuses this source, so CI has never admitted it.
 - If the MediaPipe helper stops working during a session, Native Core may keep sending frames without a tracked face. Stop and start again. (Long sessions losing tracking are a known finding of the route itself, see `docs/reports/v0.13.0-local-face-landmark-validation-follow-up-2026-07-17.md`.)
 - A MediaPipe helper has 10 seconds to become ready. A slower first import ends the start with an error; try again.
