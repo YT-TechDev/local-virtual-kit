@@ -18,6 +18,11 @@
 // witnesses the approved ready timeout and bounded opaque stderr policy at
 // runtime.
 //
+// #675 adds S22 to the default mode: what the result wait does with a response
+// when the parent is stalled across the result deadline. Two empty marker files
+// in a private temporary directory order the self-exec child's write against
+// that stall; they are the only files involved.
+//
 // "--s20 <python> <fixture> <model-marker>" runs S20: the actual E4a Pose
 // helper session (pose_landmarker_helper_session.py) launched with the
 // unmodified configuration returned by createMediaPipePoseHelperRouteConfig()
@@ -41,6 +46,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -108,6 +115,10 @@ constexpr long long kTsSentinelOutcome = 440013;
 constexpr long long kTsOversized = 440014;
 constexpr long long kTsSentinelKey = 440015;
 constexpr long long kTsFaceValid = 440020;
+// S22: written only after the parent process released the response.
+constexpr long long kTsHeldResult = 440030;
+constexpr long long kTsHeldPartial = 440031;
+constexpr long long kTsHeldMalformed = 440032;
 
 // Rejected results carry this inference value: it must never reach the
 // successful-exchange timing aggregates.
@@ -289,7 +300,53 @@ std::string faceLine(
       inference + "},\"frameAck\":" + ack + "}";
 }
 
-int runChild(const std::string& ready) {
+// S22 markers. Their creation orders two processes; no content is ever read.
+constexpr const char* kReleaseMarker = "release";  // parent: write now
+constexpr const char* kWrittenMarker = "written";  // child: bytes are written
+constexpr int kHeldChildBoundMs = 10000;
+
+bool setMarker(const std::filesystem::path& marker) {
+  return std::ofstream(marker).good();
+}
+
+bool awaitMarker(
+    const std::filesystem::path& marker,
+    std::chrono::steady_clock::time_point limit) {
+  std::error_code ignored;
+  while (!std::filesystem::exists(marker, ignored)) {
+    if (std::chrono::steady_clock::now() >= limit) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
+// Writes the response for `ts` once released, and confirms it only after the
+// flushed write returned, i.e. with every byte in the stdout pipe.
+bool writeHeldResponse(
+    const std::string& markerDirectory, long long ts, const std::string& line) {
+  const std::filesystem::path directory(markerDirectory);
+  if (markerDirectory.empty() ||
+      !awaitMarker(
+          directory / kReleaseMarker,
+          std::chrono::steady_clock::now() +
+              std::chrono::milliseconds(kHeldChildBoundMs))) {
+    return false;
+  }
+  if (ts == kTsHeldPartial) {
+    std::cout << line.substr(0, line.size() / 2);
+    std::cout.flush();
+  } else if (ts == kTsHeldMalformed) {
+    writeLine("{\"type\":\"poseResult\"");
+  } else {
+    writeLine(line);
+  }
+  return std::cout.good() && setMarker(directory / kWrittenMarker);
+}
+
+int runChild(
+    const std::string& ready, const std::string& markerDirectory = {}) {
   const FrameHandle frameHandle = resolveFrameHandle();
   if (frameHandle == kInvalidFrameHandle) {
     return 1;
@@ -437,6 +494,17 @@ int runChild(const std::string& ready) {
         writeLine(poseLine(
             requestId, ts, "observed", kObservedParts, ack, kRejectedInference,
             ",\"pad\":\"" + std::string(3000, 'p') + kSentinel + "\""));
+        break;
+      case kTsHeldResult:
+      case kTsHeldPartial:
+      case kTsHeldMalformed:
+        if (!writeHeldResponse(
+                markerDirectory, ts,
+                poseLine(
+                    requestId, ts, "observed", kObservedParts, ack,
+                    ordinalInference(requestId)))) {
+          return 1;
+        }
         break;
       default:
         writeLine(poseLine(
@@ -1365,6 +1433,216 @@ void s21FactoryR4Policy(const std::string& selfPath) {
       "S21 overflow 65537");
 }
 
+// ---------------------------------------------------------------------------
+// S22 (#675): a parent stall across the result deadline.
+// ---------------------------------------------------------------------------
+//
+// The result wait reads the pipe only while its deadline is ahead: a complete
+// line already in the parent's buffer is accepted whenever it is scanned, and
+// no pump starts at or after the deadline. The #616 one-shot stall holds the
+// parent between two pumps until the deadline is over, while a second thread
+// releases the child's response and observes when it was written.
+//
+// A response written before the deadline and one written after it leave the
+// resumed parent with the same state: a readable pipe and an expired deadline.
+// The pipe carries no write time, so accepting the first would also accept the
+// second. S22 locks that both stay ResultTimeout, on both platform pumps.
+
+constexpr int kHeldResultTimeoutMs = 600;
+constexpr int kHeldStallMs = 1500;
+constexpr int kHeldAttempts = 3;
+// The session clock is truncated to whole milliseconds.
+constexpr int kHeldClockMarginMs = 1;
+
+using lvk::tracker::HelperSessionTimingSnapshot;
+using lvk::tracker::test_seam::resultWaitStallArmedForTest;
+using lvk::tracker::test_seam::ResultWaitStallMode;
+using lvk::tracker::test_seam::setNextResultWaitStall;
+
+class MarkerDirectory {
+ public:
+  MarkerDirectory() {
+    std::error_code error;
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path(error);
+    for (int i = 0; !error && !created_ && i < 100; ++i) {
+      path_ = root /
+          ("lvk-pose-session-smoke-" +
+           std::to_string(
+               std::chrono::steady_clock::now().time_since_epoch().count()));
+      created_ = std::filesystem::create_directory(path_, error);
+    }
+  }
+  ~MarkerDirectory() {
+    if (created_) {
+      std::error_code ignored;
+      std::filesystem::remove(path_ / kReleaseMarker, ignored);
+      std::filesystem::remove(path_ / kWrittenMarker, ignored);
+      std::filesystem::remove(path_, ignored);
+    }
+  }
+  MarkerDirectory(const MarkerDirectory&) = delete;
+  MarkerDirectory& operator=(const MarkerDirectory&) = delete;
+  bool created() const { return created_; }
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+  bool created_ = false;
+};
+
+enum class HeldOrder {
+  BufferedBeforeDeadline,  // read into the parent's buffer, then the stall
+  WrittenBeforeDeadline,   // stall, then written while the deadline is ahead
+  WrittenAfterDeadline,    // stall, then written once the deadline is over
+};
+
+struct HeldExchange {
+  // The intended order was observed on this attempt, not merely requested.
+  bool ordered = false;
+  bool released = false;  // the child was released by stop()
+  HelperPoseTrackOutcome outcome;
+  HelperSessionState state = HelperSessionState::NotStarted;
+  HelperDiagnosticCategory diagnostic = HelperDiagnosticCategory::None;
+  HelperSessionTimingSnapshot timing;
+};
+
+HeldExchange attemptHeldExchange(
+    const std::string& selfPath, long long ts, HeldOrder order) {
+  using Clock = std::chrono::steady_clock;
+  using std::chrono::milliseconds;
+  HeldExchange held;
+  const TestFrame frame = makeFrame(4, 3);
+  const MarkerDirectory markers;
+  HelperSessionConfig config = poseConfig(selfPath);
+  config.exactArguments.push_back(markers.path().string());
+  config.resultTimeoutMs = kHeldResultTimeoutMs;
+  HelperProcessSession session(config);
+  if (!markers.created() || !session.start()) {
+    return held;
+  }
+
+  const bool buffered = order == HeldOrder::BufferedBeforeDeadline;
+  setNextResultWaitStall(
+      buffered ? ResultWaitStallMode::AfterCompleteLineBuffered
+               : ResultWaitStallMode::AfterFirstPump,
+      kHeldStallMs);
+  // The result wait starts after `begin`, so its deadline is not before
+  // begin + timeout and its stall does not end before begin + stall.
+  const Clock::time_point begin = Clock::now();
+  const Clock::time_point stallEnd = begin + milliseconds(kHeldStallMs);
+  const Clock::time_point earliestDeadline =
+      begin + milliseconds(kHeldResultTimeoutMs - kHeldClockMarginMs);
+  bool ordered = false;  // read only after the join
+  std::thread controller([&] {
+    const auto awaitStall = [&] {
+      while (resultWaitStallArmedForTest()) {
+        if (Clock::now() >= stallEnd) {
+          return false;
+        }
+        std::this_thread::sleep_for(milliseconds(1));
+      }
+      return true;
+    };
+    if (!buffered && !awaitStall()) {
+      return;
+    }
+    if (order == HeldOrder::WrittenAfterDeadline) {
+      // The stalled wait started before now, so this is past its deadline.
+      std::this_thread::sleep_for(
+          milliseconds(kHeldResultTimeoutMs + kHeldClockMarginMs));
+    }
+    if (!setMarker(markers.path() / kReleaseMarker) ||
+        !awaitMarker(markers.path() / kWrittenMarker, stallEnd) ||
+        (buffered && !awaitStall())) {
+      return;
+    }
+    ordered = Clock::now() <
+        (order == HeldOrder::WrittenAfterDeadline ? stallEnd
+                                                  : earliestDeadline);
+  });
+  held.outcome = session.trackPoseWithFrame(ts, frame.view);
+  controller.join();
+  setNextResultWaitStall(ResultWaitStallMode::None, 0);
+  held.ordered = ordered;
+  held.state = session.state();
+  held.diagnostic = session.lastDiagnostic();
+  held.timing = session.timingSnapshot();
+  session.stop();
+  held.released = !session.testOnlyDirectlyOwnsChild();
+  return held;
+}
+
+// Repeats only an attempt whose order the scheduler prevented. The first
+// attempt with the intended order is the one that is judged.
+HeldExchange runHeldExchange(
+    const std::string& selfPath, long long ts, HeldOrder order,
+    const std::string& label) {
+  HeldExchange held;
+  for (int i = 0; i < kHeldAttempts && !held.ordered; ++i) {
+    held = attemptHeldExchange(selfPath, ts, order);
+  }
+  expect(held.ordered, label + ": intended order observed");
+  expect(held.released, label + ": child released");
+  return held;
+}
+
+void expectExpiredUnread(const HeldExchange& held, const std::string& label) {
+  expect(
+      !held.outcome.ok && isDefaultPoseResult(held.outcome.result),
+      label + ": nothing accepted");
+  expect(
+      held.state == HelperSessionState::Failed &&
+          held.diagnostic == HelperDiagnosticCategory::ResultTimeout,
+      label + ": ResultTimeout, terminal");
+  expect(
+      held.timing.hasResultTimeout && held.timing.exchanges == 0 &&
+          held.timing.overshootMs > 0 &&
+          held.timing.maxGapMs >= held.timing.overshootMs,
+      label + ": the stall is recorded as overshoot, no success counted");
+}
+
+void s22ResultDeadlineBoundary(const std::string& selfPath) {
+  const HeldExchange buffered = runHeldExchange(
+      selfPath, kTsHeldResult, HeldOrder::BufferedBeforeDeadline,
+      "S22 buffered");
+  expect(
+      buffered.outcome.ok && buffered.outcome.result.requestId == 1 &&
+          buffered.outcome.result.detection == RegionDetection::Observed,
+      "S22 buffered: accepted");
+  expect(
+      buffered.state == HelperSessionState::Running &&
+          buffered.diagnostic == HelperDiagnosticCategory::None,
+      "S22 buffered: session keeps running");
+  expect(
+      !buffered.timing.hasResultTimeout && buffered.timing.exchanges == 1 &&
+          buffered.timing.maxWaitMs >
+              static_cast<unsigned long long>(kHeldResultTimeoutMs),
+      "S22 buffered: the accepted wait outlasted its deadline");
+
+  expectExpiredUnread(
+      runHeldExchange(
+          selfPath, kTsHeldResult, HeldOrder::WrittenBeforeDeadline,
+          "S22 in pipe before deadline"),
+      "S22 in pipe before deadline");
+  expectExpiredUnread(
+      runHeldExchange(
+          selfPath, kTsHeldResult, HeldOrder::WrittenAfterDeadline,
+          "S22 written after deadline"),
+      "S22 written after deadline");
+  expectExpiredUnread(
+      runHeldExchange(
+          selfPath, kTsHeldPartial, HeldOrder::WrittenBeforeDeadline,
+          "S22 partial"),
+      "S22 partial");
+  // Unread input is never classified: not MalformedMessage.
+  expectExpiredUnread(
+      runHeldExchange(
+          selfPath, kTsHeldMalformed, HeldOrder::WrittenBeforeDeadline,
+          "S22 malformed"),
+      "S22 malformed");
+}
+
 int runSessionCases(const std::string& selfPath) {
   if (selfPath.empty()) {
     std::cerr << "[pose-session-smoke] could not resolve its own executable\n";
@@ -1390,12 +1668,13 @@ int runSessionCases(const std::string& selfPath) {
   s18RequestIdExhaustion(selfPath);
   s19SentinelHygiene(selfPath);
   s21FactoryR4Policy(selfPath);
+  s22ResultDeadlineBoundary(selfPath);
   if (gFailures != 0) {
     std::cerr << "[pose-session-smoke] " << gFailures
               << " assertion(s) failed.\n";
     return 1;
   }
-  std::cout << "[pose-session-smoke] ok cases=20 checks=" << gChecks << "\n";
+  std::cout << "[pose-session-smoke] ok cases=21 checks=" << gChecks << "\n";
   return 0;
 }
 
@@ -1537,6 +1816,9 @@ int runS20(
 int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == kChildArg) {
     return runChild(argv[2]);
+  }
+  if (argc == 4 && std::string(argv[1]) == kChildArg) {
+    return runChild(argv[2], argv[3]);  // S22: with a marker directory
   }
   if (argc == 5 && std::string(argv[1]) == kS20Arg) {
     return runS20(argv[2], argv[3], argv[4]);

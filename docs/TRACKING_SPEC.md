@@ -442,10 +442,17 @@ Values are never clamped, normalized, or repaired. The output is assigned only a
 - The #616 timing aggregates update only after a complete, correlated success. An absent `diag.inferenceMs` counts as 0, as for Face.
 - `HelperPoseTrackOutcome.result` is complete only when `ok` is true; otherwise it is the default value. The Face `HelperTrackOutcome` contract and Face line classification are unchanged, so a `poseResult` line on a FaceV1 session is still `MalformedMessage`.
 
+Result deadline (Face and Pose, #675). `resultTimeoutMs` bounds when the parent may start reading, not when the helper produced the result:
+
+- A complete line already in the parent's buffer is accepted whenever it is scanned, even after the deadline. No pump starts at or after the deadline. Input that is still in the pipe then stays unread and unclassified, and the exchange ends as `ResultTimeout`.
+- **Limitation.** A `ResultTimeout` after a parent stall does not show that the helper was late. The pipe carries no write time, so a parent that resumes after the deadline cannot tell a result written before it from one written after it. Reading once more would accept both. In the #616 timing, a large `overshootMs` shows such a stall, not that a result was ready.
+- The outcome of a stall inside a pump depends on the platform. The POSIX pump waits in `poll()`, which reports readiness again on resume, so a result written during the stall is accepted, even one written after the deadline. The Windows pump looks before its idle wait and not after it, so the same result ends as `ResultTimeout`.
+
 ### 12.4 Qualification and limits
 
 - `lvk-helper-pose-envelope-smoke` covers PP1-PP3 and PN0-PN19 (each with its exact first failing rule), PV boundary tables, line framing at 2047/2048/2049 bytes, and agreement with `isWellFormedUpperBodyContent`. It also checks a 45-line Face corpus pinned from the pre-E4b parser.
 - `lvk-helper-pose-session-smoke` runs S01-S19 against a synthetic self-exec child, and S20 against the real E4a helper (fake NumPy/MediaPipe, real `lvk-fnv1a32`).
+- S22 (#675) stalls the parent between two pumps across the result deadline, with the child's write ordered against it. A line buffered before the deadline is accepted. A line written before it, a line written after it, a partial line, and a malformed line all stay `ResultTimeout`. A stall inside a pump is not covered.
 - Ten lines from the real E4a composer parse field-for-field against an independent C++ table, including the 563-byte composable maximum. The PP1, PP2, and 563-byte texts are byte-identical to the fixtures, and the composer refuses PP3.
 - `tools/check-native-pose-envelope.mjs` runs all of the above in Linux and Windows Native CI, plus static checks that no production route references the Pose kind.
 - Not claimed: real-model execution, the route factory (E4c), the lane worker (E5), the coordinator (E6), MotionFrame v2 serialization (E7), or activation.
