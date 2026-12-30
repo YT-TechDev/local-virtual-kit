@@ -1,6 +1,6 @@
 # Roadmap
 
-v0.16.0 is the latest published release. The next priorities are to prepare LVK Studio for release, stabilize the Windows workflow, and ship v1.0.0. Avoid speculative architecture work and new qualification frameworks.
+This roadmap covers the transition to LVK Studio, stabilization of the Windows workflow, and the path to v1.0.0. See [GitHub Releases](https://github.com/YT-TechDev/local-virtual-kit/releases) for published versions. Avoid speculative architecture work and new qualification frameworks.
 
 ## v0.16.0 — Local Upper-Body Tracking (Released)
 
