@@ -2,7 +2,7 @@
   "name": "@lvk/desktop-tauri",
   "private": true,
   "version": "0.17.0",
-  "description": "LVK Studio desktop foundation on Tauri v2. Runs the simulation or a development-only route of the repo-owned Native Core; the Electron app remains the operational desktop application.",
+  "description": "LVK Studio is the default desktop app for Local Virtual Kit development, built with Tauri v2. Preview simulated motion or connect to a local Native Core session.",
   "type": "module",
   "scripts": {
     "predev:web": "pnpm --filter @lvk/motion-protocol build",

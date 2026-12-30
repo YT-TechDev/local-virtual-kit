@@ -136,7 +136,7 @@ Settings > Camera holds what the next camera session requests from the camera, f
 
 ### Native Core (Camera + Upper Body, experimental)
 
-A development feature, not a qualified platform or a supported release feature (`docs/TRACKING_SPEC.md` §20.12). It has not been run with a real webcam and Pose model in this app yet.
+This experimental development route requires explicit opt-in and is unsupported in releases. [Windows webcam testing](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) showed face and upper-body movement in Studio and Web Preview, with some partial or interrupted observations. Platform qualification remains pending (see [Tracking specification](../../docs/TRACKING_SPEC.md) §20.12).
 
 It needs everything from the previous section, and:
 

@@ -2,7 +2,7 @@
 
 Local Virtual Kit is a local-first avatar tracking and rendering kit for VTuber and virtual character workflows.
 
-The latest published release is [v0.16.0](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.16.0). The instructions below follow `main`, where **LVK Studio (Tauri v2)** is the default desktop app for development. Electron remains available.
+These instructions follow `main`, where **LVK Studio (Tauri v2)** is the default desktop app for development. Electron remains available. For version-specific notes and source archives, see [GitHub Releases](https://github.com/YT-TechDev/local-virtual-kit/releases).
 
 To try the avatar without a camera, follow the [desktop quick start](#desktop-quick-start) and select **Start simulation**. For local webcam tracking, see the [Windows camera setup](apps/desktop-tauri/README.md#native-core-camera-experimental-prerequisites).
 
@@ -140,7 +140,7 @@ Start with the [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.m
 - `docs/releases/v0.4.0.md` - local runtime confidence and native pipeline readiness notes.
 - `docs/releases/v0.3.0.md` - local tracking quality and release-readiness notes.
 - `docs/releases/v0.2.0.md` - Local OpenCV Face-Following MVP baseline and known limitations.
-- `docs/ROADMAP.md` - implementation sequence, v0.15.0 development scope, and tracking priorities.
+- `docs/ROADMAP.md` - desktop migration, tracking stabilization, and stable release plans.
 - `docs/LOCAL_RUNTIME_CHECKLIST.md` - local/manual validation boundaries and runtime checklist.
 
 Start contributor or agent work with `docs/AGENTS.md`, then read only the focused document relevant to the task.
