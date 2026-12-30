@@ -3147,12 +3147,12 @@ function runAgQSelfTest() {
     detail: `${CLIENT} editions`,
   };
   // The identities the producers gained with MA-S12 (contained admission), the
-  // Pose diagnostics cases, and the bounded Pose recovery (#676; without
-  // recovery-policy, whose own evidence is the type V79 substitutes).
-  // Hand-written: `valid` derives from the manifest, so it cannot show an
-  // identity the manifest does not declare. Each fault is applied to all of
-  // them at once and must be rejected with exactly the listed reasons, one set
-  // per identity and nothing else.
+  // Pose diagnostics cases, and the bounded Pose recovery (#676).
+  // Hand-written, evidence type included: `valid` derives from the manifest,
+  // so it cannot show an identity the manifest does not declare or declares
+  // with another type. Each fault is applied to all of them at once and must
+  // be rejected with exactly the listed reasons, one set per identity and
+  // nothing else.
   const reconciled = [
     ["multi-region-coordinator", "mr-activation", "MA-S12", "static"],
     ["windows-qualification", "mr-activation-opencv", "MA-S12", "static"],
@@ -3171,6 +3171,7 @@ function runAgQSelfTest() {
     ...[
       "diagnostics",
       "diagnostics-failure",
+      "recovery-policy",
       "recovery-fencing",
       "recovery-streak",
       "recovery-reset",

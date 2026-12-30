@@ -338,10 +338,7 @@
         "exchange-failure-pending": { "req": ["E5"], "evidence": "os-runtime" },
         "diagnostics": { "req": ["E5"], "evidence": "os-runtime" },
         "diagnostics-failure": { "req": ["E5"], "evidence": "os-runtime" },
-        "recovery-policy": {
-          "req": ["E5"],
-          "evidence": "synthetic-vector"
-        },
+        "recovery-policy": { "req": ["E5"], "evidence": "os-runtime" },
         "recovery-fencing": { "req": ["E5"], "evidence": "os-runtime" },
         "recovery-streak": { "req": ["E5"], "evidence": "os-runtime" },
         "recovery-reset": { "req": ["E5"], "evidence": "os-runtime" },
