@@ -336,6 +336,8 @@
         "destroy-unconfirmed": { "req": ["E5"], "evidence": "os-runtime" },
         "destroy-confirmed": { "req": ["E5"], "evidence": "os-runtime" },
         "exchange-failure-pending": { "req": ["E5"], "evidence": "os-runtime" },
+        "diagnostics": { "req": ["E5"], "evidence": "os-runtime" },
+        "diagnostics-failure": { "req": ["E5"], "evidence": "os-runtime" },
         "containment-legacy": { "req": ["E5"], "evidence": "os-runtime" },
         "containment-rejected": { "req": ["E5"], "evidence": "os-runtime" },
         "containment-route": { "req": ["E5"], "evidence": "os-runtime" }
@@ -451,6 +453,11 @@
         "camera-start-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
         "capture-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
         "pose-ordinary-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "pose-diagnostics": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "pose-diagnostics-failure": {
+          "req": ["E6-D"],
+          "evidence": "os-runtime"
+        },
         "pose-not-in-job": {
           "req": ["E6-D", "T-R2-01-4"],
           "evidence": "os-runtime"
@@ -580,6 +587,7 @@
         },
         "MA-S10": { "req": ["AGQ-REJECTIONS"], "evidence": "static" },
         "MA-S11": { "req": ["V1-GOLDEN-SCOPE"], "evidence": "static" },
+        "MA-S12": { "req": ["AL0-GATE"], "evidence": "static" },
         "production-binary": {
           "req": ["AL0-GATE", "D-50"],
           "evidence": "os-runtime"
@@ -673,6 +681,7 @@
         "MA-S09": { "req": ["T-R2-01-5"], "evidence": "static" },
         "MA-S10": { "req": ["AGQ-REJECTIONS"], "evidence": "static" },
         "MA-S11": { "req": ["V1-GOLDEN-SCOPE"], "evidence": "static" },
+        "MA-S12": { "req": ["AL0-GATE"], "evidence": "static" },
         "production-binary": {
           "req": ["AL0-GATE", "D-50"],
           "evidence": "os-runtime"

@@ -2897,6 +2897,38 @@ function runAgQ(args) {
   }
 }
 
+// Cases the producers' sources declare but the hand-authored manifest does
+// not. It reads the MA-S checks of this script and the case names written
+// literally in the Pose lane worker and coordinator tables; names those tables
+// compute, and a declared case nobody produces, are still found only by the
+// aggregation. The requirement and evidence type of a new case stay a decision
+// made by hand in the manifest.
+function undeclaredProducerCases(manifest) {
+  const literalCases = (file) => {
+    const text = readFileSync(join(repoRoot, "tools", file), "utf8");
+    const table = text
+      .replaceAll("\r\n", "\n")
+      .match(/\nconst CASES = \[\n([\s\S]*?)\n\];\n/);
+    const names = [...(table?.[1] ?? "").matchAll(/\bname: "([^"]+)"/g)];
+    if (names.length === 0) fail(`no case table in ${file}`);
+    return names.map((m) => m[1]);
+  };
+  const activation = runStatic(repoRoot).map((r) => r.id);
+  return Object.entries({
+    "pose-lane-worker": literalCases("check-native-pose-lane-worker.mjs"),
+    "multi-region-coordinator": literalCases(
+      "check-multi-region-coordinator.mjs",
+    ),
+    "mr-activation": activation,
+    "mr-activation-opencv": activation,
+  }).flatMap(([suite, produced]) => {
+    const { cases, notApplicable = [] } = manifest.suites[suite];
+    return produced
+      .filter((k) => !Object.hasOwn(cases, k) && !notApplicable.includes(k))
+      .map((k) => `${suite}/${k}`);
+  });
+}
+
 // Synthetic vectors for the aggregation itself (never evidence for a
 // requirement: the self-test only proves the checker rejects bad evidence).
 function runAgQSelfTest() {
@@ -3114,6 +3146,50 @@ function runAgQSelfTest() {
     code: "manifest-inconsistent",
     detail: `${CLIENT} editions`,
   };
+  // The identities the producers gained with MA-S12 (contained admission) and
+  // the Pose diagnostics cases. Hand-written: `valid` derives from the
+  // manifest, so it cannot show an identity the manifest does not declare.
+  // Each fault is applied to all of them at once and must be rejected with
+  // exactly the listed reasons, one set per identity and nothing else.
+  const reconciled = [
+    ["multi-region-coordinator", "mr-activation", "MA-S12", "static"],
+    ["windows-qualification", "mr-activation-opencv", "MA-S12", "static"],
+    ...["pose-diagnostics", "pose-diagnostics-failure"].map((kase) => [
+      "multi-region-coordinator",
+      "multi-region-coordinator",
+      kase,
+      "os-runtime",
+    ]),
+    ...["diagnostics", "diagnostics-failure"].map((kase) => [
+      "pose-lane-worker",
+      "pose-lane-worker",
+      kase,
+      "os-runtime",
+    ]),
+  ].map(([job, suite, kase, evidence]) => ({
+    ...base,
+    job,
+    suite,
+    case: kase,
+    result: "pass",
+    evidence,
+  }));
+  const idOf = (r) => `${r.profile}|${r.job}|${r.suite}|${r.case}`;
+  const isReconciled = (r) =>
+    reconciled.some((k) => k.suite === r.suite && k.case === r.case);
+  const others = valid.filter((r) => !isReconciled(r));
+  const missingReconciled = reconciled.map((r) => [
+    "missing",
+    `${r.suite}/${r.case}`,
+  ]);
+  const reconciledFault = (edit, reasonsOf) => {
+    const edited = reconciled.map((r) => ({ ...r, ...edit(r) }));
+    return [
+      () => ({ records: [...clone(others), ...edited] }),
+      { exactly: edited.flatMap(reasonsOf) },
+    ];
+  };
+  const reconciledRequirements = ["AL0-GATE", "E5", "E6-D"];
   const vectors = [
     [
       "V00 complete-hosted-evidence",
@@ -3860,6 +3936,126 @@ function runAgQSelfTest() {
         detail: `${MINIMUM} is not bound to the ${CLIENT} profile`,
       },
     ],
+    [
+      "V73 reconciled-complete",
+      () => ({
+        records: [...clone(others), ...clone(reconciled)],
+        precondition: valid.length === others.length + reconciled.length,
+      }),
+      {
+        al0: "VALIDATED",
+        activation: "BLOCKED",
+        statuses: {
+          [CLIENT]: "NOT RUN",
+          [PREDECESSOR]: "NOT RUN",
+          [MINIMUM]: "NOT RUN",
+        },
+        requirements: { status: "PASS", ids: reconciledRequirements },
+      },
+    ],
+    [
+      "V74 reconciled-undeclared",
+      () => {
+        const undeclared = structuredClone(manifest);
+        for (const r of reconciled) {
+          delete undeclared.suites[r.suite].cases[r.case];
+        }
+        return { records: clone(valid), manifest: undeclared };
+      },
+      { exactly: reconciled.map((r) => ["unexpected", idOf(r)]) },
+    ],
+    [
+      "V75 reconciled-missing",
+      () => ({ records: clone(others) }),
+      {
+        exactly: missingReconciled,
+        requirements: { status: "FAIL", ids: reconciledRequirements },
+      },
+    ],
+    [
+      "V76 reconciled-duplicated",
+      () => ({ records: [...clone(valid), ...clone(reconciled)] }),
+      { exactly: reconciled.map((r) => ["duplicate", idOf(r)]) },
+    ],
+    [
+      "V77 reconciled-wrong-producer",
+      ...reconciledFault(
+        () => ({ job: "windows-cleanup" }),
+        (r) => [
+          ["job-mismatch", idOf(r)],
+          ["missing", `${r.suite}/${r.case}`],
+        ],
+      ),
+    ],
+    [
+      "V78 reconciled-wrong-runner",
+      ...reconciledFault(
+        () => ({ profile: "github-ubuntu-latest" }),
+        (r) => [
+          ["profile-mismatch", idOf(r)],
+          ["missing", `${r.suite}/${r.case}`],
+        ],
+      ),
+    ],
+    [
+      "V79 reconciled-wrong-evidence",
+      ...reconciledFault(
+        () => ({ evidence: "synthetic-vector" }),
+        (r) => [
+          [
+            "evidence-mismatch",
+            `${idOf(r)} synthetic-vector!=${reconciled.find((k) => idOf(k) === idOf(r)).evidence}`,
+          ],
+        ],
+      ),
+    ],
+    [
+      "V80 reconciled-failed",
+      () => ({
+        records: [
+          ...clone(others),
+          ...reconciled.map((r) => ({ ...r, result: "fail" })),
+        ],
+      }),
+      {
+        exactly: reconciled.map((r) => ["failed", idOf(r)]),
+        requirements: { status: "FAIL", ids: reconciledRequirements },
+      },
+    ],
+    [
+      "V81 reconciled-skipped",
+      ...reconciledFault(
+        () => ({ result: "not-run" }),
+        (r) => [["skipped", idOf(r)]],
+      ),
+    ],
+    [
+      "V82 reconciled-near-miss",
+      ...reconciledFault(
+        // Never a prefix or pattern match of a declared case.
+        (r) => ({ case: `${r.case}-2` }),
+        (r) => [
+          ["unexpected", idOf(r)],
+          ["missing", `${r.suite}/${r.case.slice(0, -2)}`],
+        ],
+      ),
+    ],
+    [
+      // A producer case without a manifest entry fails here, before a
+      // dispatched Native CI run rejects its evidence.
+      "V83 producer-cases-declared",
+      () => {
+        const undeclared = undeclaredProducerCases(manifest);
+        for (const id of undeclared) {
+          console.log(`${PREFIX} ag-q undeclared producer case ${id}`);
+        }
+        return {
+          records: clone(valid),
+          precondition: undeclared.length === 0,
+        };
+      },
+      { al0: "VALIDATED", activation: "BLOCKED" },
+    ],
   ];
   let failures = 0;
   for (const [name, build, want] of vectors) {
@@ -3872,7 +4068,14 @@ function runAgQSelfTest() {
       setNonEmpty: v.setNonEmpty ?? false,
     });
     let ok;
-    if (want.code) {
+    if (want.exactly) {
+      const list = (pairs) => JSON.stringify(pairs.map(String).sort());
+      ok =
+        report.al0 === "FAILED" &&
+        report.activationStatus === "BLOCKED" &&
+        list(report.reasons.map((r) => [r.code, r.detail])) ===
+          list(want.exactly);
+    } else if (want.code) {
       ok =
         report.al0 === "FAILED" &&
         report.reasons.some(
@@ -3893,10 +4096,15 @@ function runAgQSelfTest() {
       ) &&
       Object.entries(want.statuses ?? {}).every(
         ([id, status]) => row(id)?.status === status,
+      ) &&
+      (want.requirements?.ids ?? []).every(
+        (id) =>
+          report.matrix.find((m) => m.req === id)?.status ===
+          want.requirements.status,
       );
     if (!ok) failures += 1;
     console.log(
-      `${PREFIX} ag-q-self-test ${name} ${ok ? "ok" : "FAILED"} al0=${report.al0} activation=${report.activationStatus}${want.code ? ` expected-code=${want.code}` : ""}`,
+      `${PREFIX} ag-q-self-test ${name} ${ok ? "ok" : "FAILED"} al0=${report.al0} activation=${report.activationStatus}${want.code ? ` expected-code=${want.code}` : ""}${want.exactly ? ` expected-reasons=${want.exactly.length}` : ""}`,
     );
   }
   const transportFailures = runTransportVectors(

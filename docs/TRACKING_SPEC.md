@@ -1365,7 +1365,7 @@ It reports two states:
 1. AL-0 infrastructure: `VALIDATED` or `FAILED`. The job fails on `FAILED`.
 2. Full activation qualification: `QUALIFIED` or `BLOCKED`. It stays `BLOCKED` while any activation requirement of section 20.6 is not PASS or R-D2-1 is unresolved. GitHub-hosted `windows-latest` is none of its profiles.
 
-Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` drives synthetic vectors (V00–V66) through the same aggregation, each rejected with its intended reason code.
+Test 64: a non-empty qualified set without `QUALIFIED` fails the checker. `--ag-q-self-test` drives synthetic vectors (V00–V83) through the same aggregation, each rejected with its intended reason code. V83 also fails when the Pose lane worker, coordinator, or activation checker declares a literal case name that the manifest lacks.
 
 ### 20.4 Checks and negative controls
 
