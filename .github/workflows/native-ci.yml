@@ -361,13 +361,13 @@ jobs:
         # The live archive keeps only the newest source in each pocket, so the
         # exact source of the installed libc6 is fetched from the official
         # Ubuntu Snapshot Service, pinned to a snapshot verified to publish it
-        # (glibc 2.43-2ubuntu2.7 in resolute-updates at 20261208T180000Z).
+        # (glibc 2.43-2ubuntu2.8 in resolute-updates at 20261215T000000Z).
         # The snapshot serves the archive's own signed InRelease (Ubuntu
         # archive keyring); apt verifies it and every source file's hash. When
         # the runner's libc6 changes, the exact version is absent and this
         # step fails: re-pin the snapshot, never substitute a version.
         env:
-          LVK_G_L1_SOURCE_SNAPSHOT: 20261208T180000Z
+          LVK_G_L1_SOURCE_SNAPSHOT: 20261215T000000Z
         run: |
           set -euo pipefail
           ver=$(dpkg-query -W -f='${source:Version}' libc6)
