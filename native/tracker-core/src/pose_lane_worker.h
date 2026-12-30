@@ -15,7 +15,9 @@
 // mailbox, the synchronized observation slot with its atomic mirrors, the
 // dispatch and publication linearization, per-thread counter ownership, and a
 // worker on a native thread (never std::thread) that launches, exchanges with,
-// cleans up, and destroys its Pose session on that thread.
+// cleans up, and destroys its Pose session on that thread. #676 adds the
+// bounded replacement of a session whose exchange timed out, on that same
+// thread (docs/TRACKING_SPEC.md section 18.8).
 //
 // AL-0: no production source includes this header and lvk-tracker-core does
 // not compile pose_lane_worker.cpp. Only the qualification target
@@ -47,10 +49,15 @@
 #include "captured_frame.h"
 #include "containment_setup.h"
 #include "helper_process_session.h"
+#include "pose_recovery_policy.h"
 #include "pose_runtime_diagnostics.h"
 #include "region_fusion.h"
 
 namespace lvk::tracker {
+
+// Native Core steady-clock source used by the worker. Production always uses
+// std::chrono::steady_clock; qualification may inject a clock (test seam).
+using PoseLaneClock = std::int64_t (*)(void* context) noexcept;
 
 // ---------------------------------------------------------------------------
 // Mailbox (Phase C-R2 section 7.3): at most one pending FrameRef.
@@ -68,6 +75,14 @@ namespace lvk::tracker {
 //                           unlock; notify_all; destroy the local. Idempotent.
 //                           After close no take returns a frame.
 //
+// #676, between two sessions (worker only; closing always wins):
+//   suspend                 drain the pending frame; every offer is
+//                           SkippedClosed until resume.
+//   waitUntil               wait for a point in time; woken at once by close.
+//   resume                  accept again, but only frames captured from the
+//                           given time on, so no frame of an ended session's
+//                           time ever reaches its replacement.
+//
 // Critical sections contain pointer moves and flag writes only: no frame is
 // ever destroyed, and nothing is allocated or written, while the lock is
 // held.
@@ -82,6 +97,12 @@ class UpperBodyFrameMailbox {
   // True only for the call that closed the mailbox.
   bool close() noexcept;
 
+  void suspend() noexcept;
+  // No effect unless suspended (the first session accepts every frame).
+  void resume(std::int64_t acceptFromNs) noexcept;
+  // True once clock() has reached dueNs; false once closed, even when due.
+  bool waitUntil(std::int64_t dueNs, PoseLaneClock clock, void* clockContext);
+
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   // Test-only observability and contention control. Compiled out of every
   // production target.
@@ -89,6 +110,10 @@ class UpperBodyFrameMailbox {
   std::size_t testOnlyWaitingTakers();
   bool testOnlyHasPending();
   bool testOnlyClosed();
+  // waitUntil(): how many times it began to wait (each one after reading the
+  // clock), and a wake that makes it read an advanced injected clock.
+  std::size_t testOnlyDueWaits();
+  void testOnlyWake();
 #endif
 
  private:
@@ -96,14 +121,14 @@ class UpperBodyFrameMailbox {
   std::condition_variable cv_;
   FrameRef pending_;
   bool closed_ = false;
+  // Frames captured earlier are refused.
+  static constexpr std::int64_t kSuspended = INT64_MAX;
+  std::int64_t acceptFromNs_ = INT64_MIN;
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
   std::size_t waitingTakers_ = 0;
+  std::size_t dueWaits_ = 0;
 #endif
 };
-
-// Native Core steady-clock source used by the worker. Production always uses
-// std::chrono::steady_clock; qualification may inject a clock (test seam).
-using PoseLaneClock = std::int64_t (*)(void* context) noexcept;
 
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
 // Deterministic pause points (qualification only). Each is invoked on the
@@ -114,9 +139,12 @@ enum class PoseLaneTestPoint : std::uint8_t {
   AfterExchange,      // worker: exchange returned, frame released
   PublishLocked,      // worker: slot locked, before the publication time
   SnapshotReleased,   // capture: slot unlocked after a snapshot
-  BeforeCleanup,      // worker: after Stopping, before resolveChildCleanup
+  BeforeCleanup,      // worker: Stopping or Recovering, before
+                      // resolveChildCleanup
   AfterCompletion,    // worker: completion signaled, before thread return
   DiagnosticsTaken,   // capture: diagnostics copy taken, not yet read
+  BeforeBackoff,      // worker: release confirmed, before the delay
+  BeforeAdmission,    // worker: delay over, before the replacement's admission
 };
 
 struct PoseLaneTestContext {
@@ -154,6 +182,9 @@ class SynchronizedUpperBodySlot {
 
   LaneTransitionResult markStarting() noexcept;
   LaneTransitionResult markAvailable() noexcept;
+  // #676: Recovering, with the new current lane generation; empty when E3
+  // rejects it (a stop already closed the slot, or generations ran out).
+  std::optional<std::uint32_t> beginRecovery() noexcept;
   LaneTransitionResult fail(LaneFailureKind kind,
                             UpperBodyRegionCounters& counters) noexcept;
   LaneTransitionResult beginStopping() noexcept;
@@ -211,6 +242,15 @@ LaneStopDisposition laneStopDispositionFromCleanup(
 PoseFailureReason poseFailureReasonFromSession(
     HelperDiagnosticCategory category, bool stderrLimitExceeded) noexcept;
 
+// #676: whether a failed exchange may be followed by a replacement session.
+// Only an actual result timeout of a contained-and-verified helper, in a lane
+// that has completed a valid exchange before, qualifies. Every other or
+// ambiguous category fails closed.
+bool isRecoverablePoseFailure(HelperDiagnosticCategory category,
+                              bool stderrLimitExceeded,
+                              HelperLaunchIntegrity integrity,
+                              bool exchangeCompletedBefore) noexcept;
+
 // #673 (diagnostic only): one coherent value copy of the worker-owned
 // evidence, as of the worker's latest dispatch decision, completed exchange,
 // or failure.
@@ -218,6 +258,7 @@ struct PoseWorkerDiagnostics {
   UpperBodyRegionCounters counters;
   std::uint64_t completed = 0;  // successful exchanges, published or not
   PoseFailureReason failureReason = PoseFailureReason::None;
+  PoseRecoveryDiagnostics recovery;  // #676
   PoseDurationAggregate captureToDispatch;
   PoseDurationAggregate exchange;
   PoseDurationAggregate resultWait;
@@ -279,11 +320,20 @@ enum class PoseLaneJoinResult : std::uint8_t {
 //     destroyed, never detached, the handle never closed. Bounding that
 //     condition (J_lane and fast exit) belongs to the E6-D coordinator, which
 //     destroys the worker only after timedJoin() == Joined.
+//
+// Recovery (#676): the worker replaces a session whose exchange timed out,
+// at most PoseRecoveryBudget::kMaxAttempts times per failure streak, from the
+// same authorized configuration, and only after the previous child's release
+// is confirmed. Two sessions never own a child at the same time. The lane is
+// Recovering through the cleanup and the delay; the replacement is admitted
+// by the slot transition Recovering -> Starting, which a stop that closed the
+// slot first has already made impossible. From there it is an ordinary start,
+// so a stop is bounded exactly as during the first one.
 class PoseLaneWorker {
  public:
-  // The adopted Pose lane generation (always 1 in Phase E; recovery is
-  // Disabled, OD-3).
-  static constexpr std::uint32_t kLaneGeneration = 1;
+  // The first session's lane generation. The slot owns the current one: each
+  // replacement (#676) has the next, and none is ever reused.
+  static constexpr std::uint32_t kFirstLaneGeneration = 1;
 
   struct CreateResult {
     std::unique_ptr<PoseLaneWorker> worker;

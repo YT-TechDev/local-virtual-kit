@@ -6,6 +6,8 @@
 #include <limits>
 #include <utility>
 
+#include "containment_integrity.h"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -48,6 +50,10 @@ MailboxOfferOutcome UpperBodyFrameMailbox::offer(FrameRef frame) noexcept {
     mutex_.unlock();
     return MailboxOfferOutcome::SkippedClosed;
   }
+  if (frame && frame->captureReadDoneNs() < acceptFromNs_) {
+    mutex_.unlock();  // suspended, or captured before the current session
+    return MailboxOfferOutcome::SkippedClosed;
+  }
   std::swap(pending_, frame);
   mutex_.unlock();
   cv_.notify_one();
@@ -85,6 +91,36 @@ bool UpperBodyFrameMailbox::close() noexcept {
   return closedNow;  // `drained` is destroyed here, outside the lock
 }
 
+void UpperBodyFrameMailbox::suspend() noexcept {
+  FrameRef drained;  // destroyed after the lock is released
+  std::lock_guard<std::mutex> lock(mutex_);
+  acceptFromNs_ = kSuspended;
+  drained = std::move(pending_);
+}
+
+void UpperBodyFrameMailbox::resume(std::int64_t acceptFromNs) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (acceptFromNs_ == kSuspended) {
+    acceptFromNs_ = acceptFromNs;
+  }
+}
+
+bool UpperBodyFrameMailbox::waitUntil(std::int64_t dueNs, PoseLaneClock clock,
+                                      void* clockContext) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!closed_) {
+    const std::int64_t nowNs = clock(clockContext);
+    if (nowNs >= dueNs) {
+      return true;
+    }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+    ++dueWaits_;
+#endif
+    cv_.wait_for(lock, std::chrono::nanoseconds(dueNs - nowNs));
+  }
+  return false;
+}
+
 #ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
 std::size_t UpperBodyFrameMailbox::testOnlyWaitingTakers() {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -99,6 +135,16 @@ bool UpperBodyFrameMailbox::testOnlyHasPending() {
 bool UpperBodyFrameMailbox::testOnlyClosed() {
   std::lock_guard<std::mutex> lock(mutex_);
   return closed_;
+}
+
+std::size_t UpperBodyFrameMailbox::testOnlyDueWaits() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return dueWaits_;
+}
+
+void UpperBodyFrameMailbox::testOnlyWake() {
+  { std::lock_guard<std::mutex> lock(mutex_); }
+  cv_.notify_all();
 }
 #endif
 
@@ -128,6 +174,17 @@ LaneTransitionResult SynchronizedUpperBodySlot::markAvailable() noexcept {
   const LaneTransitionResult result = slot_.markAvailable();
   storeMirrorsLocked();
   return result;
+}
+
+std::optional<std::uint32_t>
+SynchronizedUpperBodySlot::beginRecovery() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const LaneTransitionResult result = slot_.beginRecovery();
+  storeMirrorsLocked();
+  if (result != LaneTransitionResult::Applied) {
+    return std::nullopt;
+  }
+  return slot_.laneGeneration();
 }
 
 LaneTransitionResult SynchronizedUpperBodySlot::fail(
@@ -221,6 +278,15 @@ PoseFailureReason poseFailureReasonFromSession(
   return PoseFailureReason::Unknown;
 }
 
+bool isRecoverablePoseFailure(HelperDiagnosticCategory category,
+                              bool stderrLimitExceeded,
+                              HelperLaunchIntegrity integrity,
+                              bool exchangeCompletedBefore) noexcept {
+  return category == HelperDiagnosticCategory::ResultTimeout &&
+         !stderrLimitExceeded && integrity == HelperLaunchIntegrity::Verified &&
+         exchangeCompletedBefore;
+}
+
 // ---------------------------------------------------------------------------
 // Worker.
 //
@@ -243,6 +309,12 @@ struct PoseLaneWorker::State {
 
   void run() noexcept;
   void runSession(HelperProcessSession& session);
+  // Worker (#676): the two halves of a recovery. beginRecovery() consumes an
+  // attempt and ends the failed session's generation; false leaves the
+  // failure terminal. admitReplacement() confirms the child's release, waits
+  // out the delay, and admits the next session; false ends the lane.
+  bool beginRecovery(const HelperProcessSession& session) noexcept;
+  bool admitReplacement(HelperProcessSession& session);
   void signalCompletion() noexcept;
   // Worker (#673): copies the worker's diagnostics out without ever waiting,
   // and latches the first failure reason. Always before the matching
@@ -265,6 +337,10 @@ struct PoseLaneWorker::State {
   // Worker-thread state.
   UpperBodyRegionCounters workerCounters_;
   PoseWorkerDiagnostics workerDiagnostics_;  // counters filled on publication
+  std::uint32_t laneGeneration_ = kFirstLaneGeneration;  // as the slot's
+  bool exchangeCompleted_ = false;  // a valid exchange, in any session
+  PoseRecoveryBudget recoveryBudget_;
+  std::int64_t recoveryDelayNs_ = 0;  // of the attempt just consumed
 
   // Published diagnostics (#673): the worker owns one of three copies, the
   // capture thread another, and each swaps its own for the third with a single
@@ -366,7 +442,7 @@ PoseLaneWorker::CreateResult PoseLaneWorker::create(
     return result;
   }
   const std::optional<UpperBodyObservationSlot> slot =
-      UpperBodyObservationSlot::create(policy, kLaneGeneration);
+      UpperBodyObservationSlot::create(policy, kFirstLaneGeneration);
   if (!slot) {
     result.refusal = PoseLaneWorkerRefusal::NotPoseRoute;
     return result;
@@ -446,10 +522,14 @@ void PoseLaneWorker::State::run() noexcept {
   std::unique_ptr<HelperProcessSession> session;
   try {
     // Constructed, launched, exchanged with, cleaned up, and destroyed on
-    // this thread only (lane-owning-thread launch).
-    session.reset(
-        new HelperProcessSession(authorizedConfig_, kLaneGeneration));
-    runSession(*session);
+    // this thread only (lane-owning-thread launch). #676: a replacement is a
+    // new session from the same authorized configuration; the one it replaces
+    // has already released its child and is inert.
+    do {
+      session.reset(
+          new HelperProcessSession(authorizedConfig_, laneGeneration_));
+      runSession(*session);
+    } while (admitReplacement(*session));
   } catch (...) {
     // An unexpected failure ends the lane; the in-flight frame was released
     // by unwinding. E6-D-R2: an exception out of start() still leaves the
@@ -513,6 +593,7 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
     hit(PoseLaneTestPoint::AfterSessionStart, context);
   }
 #endif
+  mailbox_.resume(now());  // a replacement takes no earlier frame
   slot_.markAvailable();
 
   // Completion time of the latest accepted observation (diagnostic only).
@@ -573,14 +654,28 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
     }
 #endif
     if (!outcome.ok) {
+      if (beginRecovery(session)) {
+        return;
+      }
       publishFailureReason(poseFailureReasonFromSession(
           session.lastDiagnostic(), session.stderrLimitExceeded()));
       slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
       return;
     }
+    exchangeCompleted_ = true;
+    PoseRecoveryDiagnostics& recovery = workerDiagnostics_.recovery;
+    if (recovery.state == PoseRecoveryState::Starting) {
+      recovery.state = PoseRecoveryState::Recovered;
+      ++recovery.recovered;
+    }
+    if (recoveryBudget_.recordExchange(completedNs)) {
+      recovery.state = PoseRecoveryState::Idle;
+      recovery.attempt = 0;
+      ++recovery.resets;
+    }
 
     UpperBodyObservation observation;
-    observation.laneGeneration = kLaneGeneration;
+    observation.laneGeneration = laneGeneration_;
     observation.captureSequence = captureSequence;
     observation.captureReadDoneNs = captureReadDoneNs;
     observation.completedNs = completedNs;
@@ -611,6 +706,76 @@ void PoseLaneWorker::State::runSession(HelperProcessSession& session) {
   }
 }
 
+bool PoseLaneWorker::State::beginRecovery(
+    const HelperProcessSession& session) noexcept {
+  if (!isRecoverablePoseFailure(
+          session.lastDiagnostic(), session.stderrLimitExceeded(),
+          session.launchIntegrity(), exchangeCompleted_) ||
+      loadProcessIntegrity() != ProcessIntegrity::Intact) {
+    return false;
+  }
+  PoseRecoveryDiagnostics& recovery = workerDiagnostics_.recovery;
+  ++recovery.timeouts;
+  if (recoveryBudget_.exhausted()) {
+    recovery.state = PoseRecoveryState::Exhausted;
+    return false;
+  }
+  // The record is cleared and the generation ends before anything else, and
+  // the public region is unavailable from here. Refused once a stop has
+  // closed the slot.
+  const std::optional<std::uint32_t> next = slot_.beginRecovery();
+  if (!next) {
+    return false;
+  }
+  laneGeneration_ = *next;
+  mailbox_.suspend();
+  recoveryDelayNs_ = recoveryBudget_.consumeAttempt().value_or(0);
+  recovery.state = PoseRecoveryState::Backoff;
+  recovery.attempt = recoveryBudget_.attemptsUsed();
+  recovery.failure = PoseFailureReason::ResultTimeout;
+  publishDiagnostics();
+  return true;
+}
+
+bool PoseLaneWorker::State::admitReplacement(HelperProcessSession& session) {
+  if (slot_.statusMirror() != LaneStatus::Recovering) {
+    return false;  // stopping, or failed
+  }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  PoseLaneTestContext context;
+  context.session = &session;
+  hit(PoseLaneTestPoint::BeforeCleanup, context);
+#endif
+  // Only a confirmed release: a child handed to the registry may still run.
+  const bool released = session.resolveChildCleanup() ==
+                        HelperChildCleanupDisposition::ConfirmedRelease;
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  if (released) hit(PoseLaneTestPoint::BeforeBackoff, context);
+#endif
+  if (released &&
+      !mailbox_.waitUntil(now() + recoveryDelayNs_, clock_, clockContext_)) {
+    return false;  // a stop closed the mailbox
+  }
+  if (!released || loadProcessIntegrity() != ProcessIntegrity::Intact) {
+    publishFailureReason(PoseFailureReason::ResultTimeout);
+    slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);
+    return false;
+  }
+#ifdef LVK_HELPER_LIFECYCLE_TEST_SEAM
+  hit(PoseLaneTestPoint::BeforeAdmission, context);
+#endif
+  // Admission (linearization against requestStop()): exactly one of this
+  // transition and a stop's Recovering -> Stopping happens.
+  if (slot_.markStarting() != LaneTransitionResult::Applied) {
+    return false;
+  }
+  PoseRecoveryDiagnostics& recovery = workerDiagnostics_.recovery;
+  recovery.state = PoseRecoveryState::Starting;
+  ++recovery.launched;
+  publishDiagnostics();
+  return true;
+}
+
 void PoseLaneWorker::State::publishDiagnostics() noexcept {
   workerDiagnostics_.counters = workerCounters_;
   diagnosticsCopies_[diagnosticsWorkerCopy_] = workerDiagnostics_;
@@ -625,6 +790,11 @@ void PoseLaneWorker::State::publishFailureReason(
     PoseFailureReason reason) noexcept {
   if (workerDiagnostics_.failureReason == PoseFailureReason::None) {
     workerDiagnostics_.failureReason = reason;
+  }
+  PoseRecoveryDiagnostics& recovery = workerDiagnostics_.recovery;
+  recovery.failure = reason;
+  if (recovery.state != PoseRecoveryState::Exhausted) {
+    recovery.state = PoseRecoveryState::Unrecoverable;
   }
   publishDiagnostics();
 }

@@ -755,16 +755,16 @@ jobs:
             bin=native/tracker-core/build; ext=; mbin=build; tmp="$RUNNER_TEMP"
           fi
           helper="$bin/lvk-synthetic-helper$ext"
-          candidate="native/tracker-core/src/pose_lane_worker.cpp native/tracker-core/src/pose_lane_worker.h native/tracker-core/src/pose_lane_worker_smoke.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-native-pose-lane-worker.mjs"
+          candidate="native/tracker-core/src/pose_lane_worker.cpp native/tracker-core/src/pose_lane_worker.h native/tracker-core/src/pose_lane_worker_smoke.cpp native/tracker-core/src/pose_recovery_policy.h native/tracker-core/src/region_fusion.cpp native/tracker-core/src/main.cpp native/tracker-core/CMakeLists.txt tools/check-native-pose-lane-worker.mjs"
           before=$(sha256sum $candidate)
-          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09 MW10 MW11 MW12 MW13 MW14 MW15 MW16 MW17 MW18 MW19 MW20 MW21; do
+          for mutation in MW01 MW02 MW03 MW04 MW05 MW06 MW07 MW08 MW09 MW10 MW11 MW12 MW13 MW14 MW15 MW16 MW17 MW18 MW19 MW20 MW21 MW22 MW23 MW24 MW25 MW26 MW27 MW28 MW29 MW30 MW31 MW32 MW33 MW34; do
             work="$tmp/pose-lane-worker-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core | tar -x -C "$work"
             node tools/check-native-pose-lane-worker.mjs --apply-mutation "$mutation" "$work"
             node tools/check-native-pose-lane-worker.mjs --static --root "$work" --expect-detected $mutation | grep 'mutation='
-            # Structural-only controls (production activation, detach).
-            if [ "$mutation" = MW14 ] || [ "$mutation" = MW15 ] || [ "$mutation" = MW16 ]; then continue; fi
+            # Structural-only controls (production activation, detach, admission).
+            if [ "$mutation" = MW14 ] || [ "$mutation" = MW15 ] || [ "$mutation" = MW16 ] || [ "$mutation" = MW34 ]; then continue; fi
             cmake -S "$work/native/tracker-core" -B "$work/build" -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON > /dev/null
             cmake --build "$work/build" --config Release --target lvk-pose-lane-worker-smoke --parallel > /dev/null
             node tools/check-native-pose-lane-worker.mjs "$work/$mbin/lvk-pose-lane-worker-smoke$ext" "$helper" --expect-detected $mutation

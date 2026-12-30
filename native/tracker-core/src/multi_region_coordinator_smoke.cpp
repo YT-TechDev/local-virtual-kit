@@ -178,6 +178,10 @@ struct FrameHolder {
   ~FrameHolder() { gFramesLive.fetch_sub(1); }
 };
 
+// #676: advances the Pose lane's clock and the capture times it is compared
+// with, so that a case need not wait out a recovery delay.
+std::atomic<std::int64_t> gLaneOffsetNs{0};
+
 constexpr std::uint32_t kFrameWidth = 8;
 constexpr std::uint32_t kFrameHeight = 6;
 
@@ -189,7 +193,8 @@ FrameRef makeFrame(std::uint64_t sequence, long long legacyTimestampMs) {
   }
   CaptureIdentity identity;
   identity.captureSeq = sequence;
-  identity.captureReadDoneNs = steadyClockNanoseconds(Clock::now());
+  identity.captureReadDoneNs =
+      steadyClockNanoseconds(Clock::now()) + gLaneOffsetNs.load();
   identity.legacyTimestampMs = legacyTimestampMs;
   Bgr24SourceRows rows;
   rows.data = pixels.data();
@@ -227,9 +232,30 @@ constexpr const char* kScriptIgnoreStop = LVK_E6_MARKER_ROOT "e6-ignore-stop.py"
 // E6-D-R1: an exec'd Pose child that never emits READY (bounded linger).
 constexpr const char* kScriptHangBeforeReady =
     LVK_E6_MARKER_ROOT "e6-hang-before-ready.py";
+// #676: answers two requests and never the third, unless kHealthyVariable is
+// set when it is launched.
+constexpr const char* kScriptTimeoutThird =
+    LVK_E6_MARKER_ROOT "e6-timeout-third.py";
+constexpr const char* kHealthyVariable = "LVK_E6_HEALTHY";
 constexpr const char* kModelMarker = LVK_E6_MARKER_ROOT "pose.task";
 constexpr int kSlowResultMs = 500;
 constexpr int kIgnoreStopMaxLingerMs = 60000;
+
+void makeNextPoseChildrenHealthy() {
+#ifdef _WIN32
+  SetEnvironmentVariableA(kHealthyVariable, "1");
+#else
+  setenv(kHealthyVariable, "1", 1);
+#endif
+}
+
+bool healthyPoseChild() {
+#ifdef _WIN32
+  return GetEnvironmentVariableA(kHealthyVariable, nullptr, 0) != 0;
+#else
+  return std::getenv(kHealthyVariable) != nullptr;
+#endif
+}
 
 #ifdef _WIN32
 using FrameHandle = HANDLE;
@@ -321,7 +347,12 @@ int runPoseChild(char** argv) {
   }
   const bool slow = script == kScriptSlow;
   const bool ignoreStop = script == kScriptIgnoreStop;
-  if (!slow && !ignoreStop && script != kScriptNormal) return 2;
+  const bool timeoutThird =
+      script == kScriptTimeoutThird && !healthyPoseChild();
+  if (!slow && !ignoreStop && script != kScriptTimeoutThird &&
+      script != kScriptNormal) {
+    return 2;
+  }
   const FrameHandle frameHandle = resolveFrameHandle();
   if (frameHandle == kInvalidFrameHandle) return 1;
   childLine(std::string("{\"type\":\"ready\",\"schemaVersion\":1,\"source\":\"") +
@@ -367,6 +398,7 @@ int runPoseChild(char** argv) {
       return 1;
     }
     ++received;
+    if (timeoutThird && received == 3) continue;
     if (slow) std::this_thread::sleep_for(milliseconds(kSlowResultMs));
     const std::uint32_t checksum = fnv1a32(payload.data(), payload.size());
     childLine(
@@ -1030,13 +1062,17 @@ struct CaseControl {
   // the Pose lane's clock in nanoseconds (0: the steady clock).
   std::function<void(seam::Point point, long long frameIndex)> step;
   std::atomic<std::int64_t>* laneClockNs = nullptr;
+  // #676: a case's own step at a Pose worker point (worker thread).
+  PoseLaneTestHook workerStep;
 };
 CaseControl gControl;
 
 std::int64_t controlledLaneClock(void* context) noexcept {
   const std::int64_t fixed =
       static_cast<std::atomic<std::int64_t>*>(context)->load();
-  return fixed != 0 ? fixed : steadyClockNanoseconds(Clock::now());
+  return fixed != 0 ? fixed
+                    : steadyClockNanoseconds(Clock::now()) +
+                          gLaneOffsetNs.load();
 }
 
 // E7a: the schema version of this case's producer session, and the live
@@ -1133,6 +1169,9 @@ void onWorkerCreated(PoseLaneWorker& worker, void*) {
   gControl.worker = &worker;
   if (gControl.laneClockNs != nullptr) {
     worker.testOnlyInstallClock(&controlledLaneClock, gControl.laneClockNs);
+  }
+  if (gControl.workerStep) {
+    worker.testOnlyInstallHook(gControl.workerStep);
   }
   if (gControl.joinFault) {
     worker.testOnlyInjectNextJoinFault(
@@ -2356,7 +2395,7 @@ TrackingSample sampleFace(TrackingStatus status) {
 int caseV2Mapping() {
   const char* name = "v2-mapping";
   using State = PublicUpperBodyState;
-  constexpr std::uint32_t kLane = PoseLaneWorker::kLaneGeneration;
+  constexpr std::uint32_t kLane = PoseLaneWorker::kFirstLaneGeneration;
   constexpr std::int64_t kMs = 1000000;
   constexpr std::int64_t kRead = 5000 * kMs;
   UpperBodyRegionCounters counters;
@@ -2655,8 +2694,13 @@ class RecordingDiagnosticsSink final : public PoseDiagnosticsSink {
   bool tryWriteLine(const char* line, std::size_t length) noexcept override {
     lines.emplace_back(line, length);
     at.push_back(controlledClock(nullptr));
+    if (refuseRecoveryLines > 0 && lines.back().rfind("[pose-recovery]", 0) == 0) {
+      --refuseRecoveryLines;
+      return false;
+    }
     return accept_;
   }
+  int refuseRecoveryLines = 0;  // #676
   std::vector<std::string> lines;
   std::vector<std::int64_t> at;  // on the coordinator's clock (nanoseconds)
 
@@ -2840,6 +2884,283 @@ int casePoseDiagnosticsFailure() {
   return report(name, "reports=" + std::to_string(sink.lines.size()));
 }
 
+// #676: bounded Pose recovery inside one unchanged camera and Face session.
+// The lines of each kind, checked for the shared bounds of the private channel.
+struct RecoveryReports {
+  std::vector<std::string> pose;
+  std::vector<std::string> recovery;
+};
+
+RecoveryReports recoveryReports(const RecordingDiagnosticsSink& sink,
+                                const std::string& name) {
+  RecoveryReports out;
+  bool bounded = true;
+  std::int64_t lastSlot = std::numeric_limits<std::int64_t>::min();
+  for (std::size_t i = 0; i < sink.lines.size(); ++i) {
+    const std::string& line = sink.lines[i];
+    const bool recovery = line.rfind("[pose-recovery] v=1 state=", 0) == 0;
+    bounded = bounded &&
+              (recovery || line.rfind("[pose-diag] v=1 lane=", 0) == 0) &&
+              endsWith(line, " end\n") && line.find('\n') == line.size() - 1 &&
+              line.size() <= kPoseDiagnosticsMaxLineBytes &&
+              !contains(line, LVK_E6_MARKER_ROOT) && !contains(line, "\"");
+    if (recovery) {
+      // At most one, directly before the report of its own slot.
+      bounded = bounded && i + 1 < sink.lines.size() &&
+                sink.lines[i + 1].rfind("[pose-diag] ", 0) == 0;
+    } else {
+      bounded = bounded && (lastSlot == std::numeric_limits<std::int64_t>::min() ||
+                            sink.at[i] - lastSlot >= 990000000);
+      lastSlot = sink.at[i];
+    }
+    (recovery ? out.recovery : out.pose).push_back(line);
+  }
+  expect(bounded, name + ": at most one bounded recovery line, in the slot of "
+                         "a Pose report");
+  return out;
+}
+
+std::string upperBodyState(const std::string& line) {
+  const std::string key = "\"upperBody\":{\"state\":\"";
+  const std::size_t at = line.find(key);
+  if (at == std::string::npos) return std::string();
+  const std::size_t from = at + key.size();
+  return line.substr(from, line.find('"', from) - from);
+}
+
+std::optional<HelperSessionConfig> timeoutPoseRoute() {
+  std::optional<HelperSessionConfig> config = poseRoute(kScriptTimeoutThird);
+  if (config) config->resultTimeoutMs = 300;
+  return config;
+}
+
+// One timeout, one replacement after the real one-second delay, and tracking
+// again, while Face, the camera, and the MotionFrame output never notice.
+int casePoseRecovery() {
+  const char* name = "pose-recovery";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  capture.awaitPoseAvailable = true;
+  RecordingDiagnosticsSink sink(true);
+  RunSetup setup;
+  setup.frames = 2000;  // a bound; the case stops long before
+  setup.poseDiagnostics = &sink;
+  long long resumedFrames = 0;
+  std::int64_t failedAtNs = 0;
+  std::int64_t admittedAtNs = 0;
+  gControl.workerStep = [&](PoseLaneTestPoint point,
+                            const PoseLaneTestContext& context) {
+    if (point == PoseLaneTestPoint::AfterExchange && !context.outcome->ok) {
+      failedAtNs = steadyClockNanoseconds(Clock::now());
+    } else if (point == PoseLaneTestPoint::BeforeAdmission) {
+      admittedAtNs = steadyClockNanoseconds(Clock::now());
+      makeNextPoseChildrenHealthy();
+    }
+  };
+  gControl.step = [&](seam::Point point, long long) {
+    if (point != seam::Point::IterationBoundary) return;
+    gControl.clockOffsetNs.fetch_add(1000000000);  // a report for every frame
+    // Longer than the first session lived: three requests at 5 Hz.
+    if (gControl.worker->latestDiagnostics().recovery.recovered > 0 &&
+        ++resumedFrames == 50) {
+      gControl.stop = 1;
+    }
+  };
+  const RunResult r = runCoordinator(setup, face, capture, timeoutPoseRoute());
+  gControl.step = nullptr;
+  gControl.workerStep = nullptr;
+  const long long frames = static_cast<long long>(r.lines.size());
+  expect(r.status == 0 && frames < setup.frames && allLinesComplete(r.lines) &&
+             r.err.empty(),
+         "pose-recovery: the session runs on and stops normally");
+  expect(face.starts == 1 && face.stops == 1 && face.faceOk == frames &&
+             capture.starts == 1 && capture.stops == 1,
+         "pose-recovery: one Face session and one camera session throughout");
+  expect(admittedAtNs - failedAtNs >= 1000000000,
+         "pose-recovery: the replacement waits its real delay");
+  long long before = 0;
+  long long during = 0;
+  long long after = 0;
+  bool ordered = true;
+  for (const std::string& line : r.lines) {
+    const std::string state = upperBodyState(line);
+    if (state == "observed") {
+      ++(during == 0 ? before : after);
+    } else if (state == "unavailable") {
+      ordered = ordered && before > 0 && after == 0;
+      ++during;
+    } else {
+      ordered = ordered && state == "unobserved";
+    }
+  }
+  expect(before > 0 && after > 0 && ordered,
+         "pose-recovery: observed, then unavailable, then observed again; "
+         "never failed");
+  expect(during >= 10,
+         "pose-recovery: Face frames are written throughout the recovery");
+  expect(std::chrono::duration_cast<milliseconds>(face.maxTrack).count() < 1000,
+         "pose-recovery: no Face exchange waited for the recovery");
+  expect(gFramesPeak.load() <= 3,
+         "pose-recovery: at most three live CapturedFrames");
+
+  const RecoveryReports reports = recoveryReports(sink, name);
+  bool lanes = true;
+  for (const std::string& line : reports.pose) {
+    lanes = lanes && contains(line, " reason=none ") &&
+            (contains(line, " lane=available ") ||
+             contains(line, " lane=starting "));
+  }
+  expect(lanes, "pose-recovery: the Pose report shows a lane starting again, "
+                "never a failure");
+  const std::vector<std::string>& recovery = reports.recovery;
+  expect(recovery.size() >= 2 && recovery.size() <= 3 &&
+             recovery.front() ==
+                 "[pose-recovery] v=1 state=backoff attempt=1 limit=3 "
+                 "failure=result-timeout timeouts=1 launched=0 recovered=0 "
+                 "resets=0 end\n" &&
+             recovery.back() ==
+                 "[pose-recovery] v=1 state=recovered attempt=1 limit=3 "
+                 "failure=result-timeout timeouts=1 launched=1 recovered=1 "
+                 "resets=0 end\n",
+         "pose-recovery: the recovery is reported once per change");
+  expect(gControl.laneTerminalAtJoin == LaneTerminalOutcome::None &&
+             integrityIntact() &&
+             integrity_seam::snapshot().compromisedChildren == 0,
+         "pose-recovery: no terminal outcome and no compromise");
+  expect(reached(seam::Point::C3Joined) && !reached(seam::Point::HoldEnter) &&
+             !reached(seam::Point::FastExit),
+         "pose-recovery: normal shutdown");
+  return report(name, countsText(r) + " unavailable=" + std::to_string(during));
+}
+
+// Every session times out: three replacements, then the terminal failure.
+int casePoseRecoveryExhausted() {
+  const char* name = "pose-recovery-exhausted";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  capture.awaitPoseAvailable = true;
+  RecordingDiagnosticsSink sink(true);
+  sink.refuseRecoveryLines = 1;
+  RunSetup setup;
+  setup.frames = 2000;  // a bound; the case stops long before
+  setup.poseDiagnostics = &sink;
+  std::atomic<std::int64_t> laneClock{0};  // the offset clock
+  gControl.laneClockNs = &laneClock;
+  long long failedFrames = 0;
+  gControl.step = [&](seam::Point point, long long) {
+    if (point != seam::Point::IterationBoundary) return;
+    gControl.clockOffsetNs.fetch_add(1000000000);  // a report for every frame
+    if (gControl.worker->statusMirror() == LaneStatus::Recovering) {
+      gLaneOffsetNs.fetch_add(100000000);
+      gControl.worker->testOnlyMailbox().testOnlyWake();
+    }
+    if (gControl.worker->terminalOutcomeMirror() != LaneTerminalOutcome::None &&
+        ++failedFrames == 30) {
+      gControl.stop = 1;
+    }
+  };
+  const RunResult r = runCoordinator(setup, face, capture, timeoutPoseRoute());
+  gControl.step = nullptr;
+  gControl.laneClockNs = nullptr;
+  const long long frames = static_cast<long long>(r.lines.size());
+  expect(r.status == 0 && frames < setup.frames && allLinesComplete(r.lines),
+         "pose-recovery-exhausted: the session runs on and stops normally");
+  expect(face.starts == 1 && face.faceOk == frames && capture.starts == 1,
+         "pose-recovery-exhausted: Face tracks every frame of one camera session");
+  long long failed = 0;
+  int outages = 0;
+  bool sticky = true;
+  std::string previous;
+  for (const std::string& line : r.lines) {
+    const std::string state = upperBodyState(line);
+    failed += state == "failed" ? 1 : 0;
+    sticky = sticky && (previous != "failed" || state == "failed");
+    outages += state == "unavailable" && previous != "unavailable" ? 1 : 0;
+    previous = state;
+  }
+  expect(outages == 3 && failed >= 29 && sticky,
+         "pose-recovery-exhausted: three recoveries, then failed until the end");
+  const RecoveryReports reports = recoveryReports(sink, name);
+  expect(reports.recovery.size() >= 8 &&
+             reports.recovery[0] == reports.recovery[1] &&
+             reports.recovery[1] != reports.recovery[2],
+         "pose-recovery-exhausted: a refused recovery line is offered once more");
+  expect(!reports.recovery.empty() &&
+             reports.recovery.back() ==
+                 "[pose-recovery] v=1 state=exhausted attempt=3 limit=3 "
+                 "failure=result-timeout timeouts=4 launched=3 recovered=3 "
+                 "resets=0 end\n",
+         "pose-recovery-exhausted: the exhausted budget is reported");
+  expect(!reports.pose.empty() &&
+             contains(reports.pose.back(),
+                      " lane=failed reason=result-timeout "),
+         "pose-recovery-exhausted: the Pose report keeps the failure reason");
+  expect(gControl.laneTerminalAtJoin == LaneTerminalOutcome::OrdinaryFailure &&
+             integrityIntact() && reached(seam::Point::C3Joined) &&
+             !reached(seam::Point::HoldEnter),
+         "pose-recovery-exhausted: an ordinary failure and a normal shutdown");
+  return report(name, countsText(r) + " failed=" + std::to_string(failed));
+}
+
+// The session ends while a replacement waits for a delay that never elapses.
+int casePoseRecoveryStop() {
+  const char* name = "pose-recovery-stop";
+  if (!setupIntegrated(name)) return notApplicable(name);
+  SessionFace face(containedFaceConfig());
+  SyntheticCapture capture;
+  capture.periodMs = 20;
+  capture.awaitPoseAvailable = true;
+  RunSetup setup;
+  setup.frames = 2000;  // a bound; the case stops long before
+  std::atomic<std::int64_t> laneClock{0};
+  gControl.laneClockNs = &laneClock;
+  gControl.workerStep = [&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+    if (point == PoseLaneTestPoint::BeforeBackoff) {
+      laneClock.store(steadyClockNanoseconds(Clock::now()));
+    }
+  };
+  Clock::time_point stoppedAt{};
+  std::uint64_t launched = 1;
+  PoseRecoveryState state = PoseRecoveryState::Idle;
+  gControl.step = [&](seam::Point point, long long) {
+    if (point == seam::Point::IterationBoundary &&
+        gControl.worker->testOnlyMailbox().testOnlyDueWaits() > 0) {
+      gControl.stop = 1;
+    } else if (point == seam::Point::ShutdownT0) {
+      stoppedAt = Clock::now();
+    } else if (point == seam::Point::C3Joined) {
+      launched = gControl.worker->latestDiagnostics().recovery.launched;
+      state = gControl.worker->latestDiagnostics().recovery.state;
+    }
+  };
+  const RunResult r = runCoordinator(setup, face, capture, timeoutPoseRoute());
+  const auto shutdownMs = std::chrono::duration_cast<milliseconds>(
+                              Clock::now() - stoppedAt)
+                              .count();
+  gControl.step = nullptr;
+  gControl.workerStep = nullptr;
+  gControl.laneClockNs = nullptr;
+  expect(r.status == 0 && allLinesComplete(r.lines) &&
+             static_cast<long long>(r.lines.size()) < setup.frames,
+         "pose-recovery-stop: the stop ends the session normally");
+  expect(state == PoseRecoveryState::Backoff && launched == 0 &&
+             gControl.laneTerminalAtJoin == LaneTerminalOutcome::None,
+         "pose-recovery-stop: the pending replacement is never launched");
+  expect(shutdownMs < multiRegionShutdownBudgetMs() / 2,
+         "pose-recovery-stop: the delay does not hold up the shutdown");
+  expect(face.stops == 1 && capture.stops == 1 &&
+             reached(seam::Point::C3Joined) &&
+             reached(seam::Point::NormalReturn) &&
+             !reached(seam::Point::C3NotJoined) &&
+             !reached(seam::Point::HoldEnter),
+         "pose-recovery-stop: the worker is joined within the budget");
+  return report(name, countsText(r));
+}
+
 int usage() {
   std::cerr << "usage: lvk-multi-region-coordinator-smoke <synthetic-helper> "
                "--case <name>\n";
@@ -2860,7 +3181,10 @@ int main(int argc, char** argv) {
     return 1;
   }
   const std::string name = argv[3];
-  if (name.rfind("v2-", 0) == 0) gOutputVersion = MotionFrameOutputVersion::V2;
+  if (name.rfind("v2-", 0) == 0 || name == "pose-recovery" ||
+      name == "pose-recovery-exhausted") {
+    gOutputVersion = MotionFrameOutputVersion::V2;
+  }
   using P = seam::Point;
   using I = HelperLaunchIntegrity;
   int status = 2;
@@ -2983,6 +3307,10 @@ int main(int argc, char** argv) {
   else if (name == "pose-diagnostics") status = casePoseDiagnostics();
   else if (name == "pose-diagnostics-failure")
     status = casePoseDiagnosticsFailure();
+  else if (name == "pose-recovery-stop") status = casePoseRecoveryStop();
+  else if (name == "pose-recovery") status = casePoseRecovery();
+  else if (name == "pose-recovery-exhausted")
+    status = casePoseRecoveryExhausted();
   else if (name == "v2-pose-compromise")
     status = casePoseCompromise(name.c_str());
   else if (name == "v2-lp-int-before-p1")

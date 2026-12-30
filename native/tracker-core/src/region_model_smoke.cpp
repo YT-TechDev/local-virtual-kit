@@ -1341,6 +1341,7 @@ void testAxes() {
       {LaneStatus::Stopped, RegionAvailability::Stopped},
       {LaneStatus::StopDeferred, RegionAvailability::Stopped},
       {LaneStatus::StopUnknown, RegionAvailability::Stopped},
+      {LaneStatus::Recovering, RegionAvailability::Unavailable},
       {static_cast<LaneStatus>(200), RegionAvailability::Unavailable},
   };
   for (const AvailabilityCase& c : availabilityCases) {
@@ -1644,6 +1645,7 @@ void testAxes() {
     enum class Op {
       MarkStarting,
       MarkAvailable,
+      BeginRecovery,
       FailOrdinary,
       FailIntegrity,
       BeginStopping,
@@ -1652,13 +1654,14 @@ void testAxes() {
       FinishUnknown,
       FinishOutOfRange,
     };
-    const Op ops[] = {Op::MarkStarting,    Op::MarkAvailable,  Op::FailOrdinary,
-                      Op::FailIntegrity,   Op::BeginStopping,  Op::FinishConfirmed,
-                      Op::FinishDeferred,  Op::FinishUnknown,  Op::FinishOutOfRange};
+    const Op ops[] = {Op::MarkStarting,    Op::MarkAvailable,  Op::BeginRecovery,
+                      Op::FailOrdinary,    Op::FailIntegrity,  Op::BeginStopping,
+                      Op::FinishConfirmed, Op::FinishDeferred, Op::FinishUnknown,
+                      Op::FinishOutOfRange};
     const LaneStatus fromStates[] = {
         LaneStatus::NotStarted, LaneStatus::Starting, LaneStatus::Available,
         LaneStatus::Failed,     LaneStatus::Stopping, LaneStatus::Stopped,
-        LaneStatus::StopDeferred, LaneStatus::StopUnknown};
+        LaneStatus::StopDeferred, LaneStatus::StopUnknown, LaneStatus::Recovering};
 
     // Drives a fresh slot to `status` through adopted transitions only.
     const auto reach = [](LaneStatus status) {
@@ -1700,6 +1703,10 @@ void testAxes() {
           (void)slot.beginStopping();
           (void)slot.finishStopping(LaneStopDisposition::Unknown);
           break;
+        case LaneStatus::Recovering:
+          toAvailable();
+          (void)slot.beginRecovery();
+          break;
       }
       if (slot.status() != status) {
         fatal("transition table setup did not reach the requested status");
@@ -1719,22 +1726,29 @@ void testAxes() {
       };
       switch (op) {
         case Op::MarkStarting:
-          if (from == LaneStatus::NotStarted) return applied(LaneStatus::Starting);
+          if (from == LaneStatus::NotStarted || from == LaneStatus::Recovering) {
+            return applied(LaneStatus::Starting);
+          }
           if (from == LaneStatus::Starting) return already;
           return rejected;
         case Op::MarkAvailable:
           if (from == LaneStatus::Starting) return applied(LaneStatus::Available);
           if (from == LaneStatus::Available) return already;
           return rejected;
+        case Op::BeginRecovery:
+          if (from == LaneStatus::Available) return applied(LaneStatus::Recovering);
+          return rejected;
         case Op::FailOrdinary:
         case Op::FailIntegrity:
-          if (from == LaneStatus::Starting || from == LaneStatus::Available) {
+          if (from == LaneStatus::Starting || from == LaneStatus::Available ||
+              from == LaneStatus::Recovering) {
             return applied(LaneStatus::Failed);
           }
           if (from == LaneStatus::Failed) return already;
           return rejected;
         case Op::BeginStopping:
-          if (from == LaneStatus::Available || from == LaneStatus::Failed) {
+          if (from == LaneStatus::Available || from == LaneStatus::Failed ||
+              from == LaneStatus::Recovering) {
             return applied(LaneStatus::Stopping);
           }
           if (from == LaneStatus::Stopping || from == LaneStatus::Stopped ||
@@ -1763,6 +1777,7 @@ void testAxes() {
         UpperBodyObservationSlot slot = reach(from);
         const LaneTerminalOutcome latchBefore = slot.terminalOutcome();
         const bool closedBefore = slot.closed();
+        const std::uint32_t generationBefore = slot.laneGeneration();
         UpperBodyRegionCounters counters;
         LaneTransitionResult result = LaneTransitionResult::Rejected;
         switch (op) {
@@ -1771,6 +1786,9 @@ void testAxes() {
             break;
           case Op::MarkAvailable:
             result = slot.markAvailable();
+            break;
+          case Op::BeginRecovery:
+            result = slot.beginRecovery();
             break;
           case Op::FailOrdinary:
             result = slot.fail(LaneFailureKind::OrdinaryFailure, counters);
@@ -1816,9 +1834,15 @@ void testAxes() {
             closedBefore || (op == Op::BeginStopping &&
                              result == LaneTransitionResult::Applied);
         check(slot.closed() == expectClosed, label + " closed flag");
+        check(slot.laneGeneration() ==
+                  generationBefore + (op == Op::BeginRecovery &&
+                                              result == LaneTransitionResult::Applied
+                                          ? 1u
+                                          : 0u),
+              label + " generation");
       }
     }
-    check(cells == 72, "transition: all 8 x 9 cells evaluated");
+    check(cells == 90, "transition: all 9 x 10 cells evaluated");
 
     // Out-of-range failure kind is rejected without any change.
     UpperBodyObservationSlot slot = availableSlot(1);
@@ -1829,6 +1853,48 @@ void testAxes() {
               slot.terminalOutcome() == LaneTerminalOutcome::None &&
               counterDelta(UpperBodyRegionCounters{}, counters).empty(),
           "transition: out-of-range failure kind rejected without change");
+  }
+
+  // Recovery (#676): the ended generation is over at once and for good, the
+  // lane has not failed, and the sequence high-water mark survives.
+  {
+    UpperBodyRegionCounters counters;
+    UpperBodyObservationSlot slot = availableSlot(1);
+    (void)slot.publish(observed(1, 10, kBase, kBase + kMs), kBase + 2 * kMs, counters);
+    const UpperBodyRegionCounters before = counters;
+    check(slot.beginRecovery() == LaneTransitionResult::Applied,
+          "recovery: an Available lane enters recovery");
+    const lt::UpperBodyConsumption during = slot.consume(kBase + 3 * kMs, counters);
+    check(during.laneStatus == LaneStatus::Recovering && during.laneGeneration == 2 &&
+              during.availability == RegionAvailability::Unavailable &&
+              during.terminalOutcome == LaneTerminalOutcome::None &&
+              !during.record.has_value() && during.usablePartMask == 0,
+          "recovery: no record, no failure, and the next generation is current");
+    check(slot.publish(observed(1, 11, kBase, kBase + kMs), kBase + 4 * kMs, counters) ==
+                  PublishResult::RejectedNotAvailable &&
+              counterDelta(before, counters).empty(),
+          "recovery: a recovering lane never publishes");
+    (void)slot.markStarting();
+    (void)slot.markAvailable();
+    check(slot.publish(observed(1, 12, kBase, kBase + kMs), kBase + 5 * kMs, counters) ==
+                  PublishResult::RejectedPreviousGeneration &&
+              !slot.record().has_value() &&
+              counterDelta(before, counters) == "rejectedPreviousGeneration+1",
+          "recovery: a result of the ended generation is rejected afterwards");
+    check(slot.publish(observed(2, 10, kBase, kBase + kMs), kBase + 5 * kMs, counters) ==
+              PublishResult::RejectedDuplicateOrOlder,
+          "recovery: a frame already accepted is never accepted again");
+    check(slot.publish(observed(2, 13, kBase, kBase + kMs), kBase + 5 * kMs, counters) ==
+                  PublishResult::Replaced &&
+              slot.consume(kBase + 6 * kMs, counters).usablePartMask == kAll,
+          "recovery: the replacement's result is published and usable");
+
+    UpperBodyObservationSlot last =
+        availableSlot(std::numeric_limits<std::uint32_t>::max());
+    check(last.beginRecovery() == LaneTransitionResult::Rejected &&
+              last.status() == LaneStatus::Available &&
+              last.laneGeneration() == std::numeric_limits<std::uint32_t>::max(),
+          "recovery: a generation never wraps");
   }
 
   // Terminal outcome latch: first writer wins, never cleared, kinds distinct.

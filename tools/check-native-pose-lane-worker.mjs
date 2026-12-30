@@ -52,6 +52,8 @@ const FILES = {
   header: `${SRC}/pose_lane_worker.h`,
   source: `${SRC}/pose_lane_worker.cpp`,
   smoke: `${SRC}/pose_lane_worker_smoke.cpp`,
+  policy: `${SRC}/pose_recovery_policy.h`,
+  slot: `${SRC}/region_fusion.cpp`,
   main: `${SRC}/main.cpp`,
   backend: `${SRC}/tracking_backend.cpp`,
   cmake: "native/tracker-core/CMakeLists.txt",
@@ -224,6 +226,73 @@ const CASES = [
     covers: ["DIAGNOSTICS", "FAILURE"],
   },
   {
+    name: "recovery-policy",
+    level: "component",
+    minChecks: 290,
+    covers: ["RECOVERY", "RECOVERY-RESET"],
+  },
+  {
+    name: "recovery-fencing",
+    level: "component",
+    minChecks: 18,
+    covers: ["RECOVERY-FENCE", "RECOVERY-STOP"],
+  },
+  {
+    name: "recovery-streak",
+    level: "integrated",
+    minChecks: 70,
+    covers: ["RECOVERY", "RECOVERY-FENCE", "RECOVERY-RELEASE"],
+  },
+  {
+    name: "recovery-reset",
+    level: "integrated",
+    minChecks: 200,
+    covers: ["RECOVERY-RESET"],
+  },
+  {
+    name: "recovery-ordinary-loss",
+    level: "integrated",
+    minChecks: 60,
+    covers: ["RECOVERY"],
+  },
+  {
+    name: "recovery-unrecoverable",
+    level: "integrated",
+    minChecks: 100,
+    covers: ["RECOVERY", "FAILURE"],
+  },
+  {
+    name: "recovery-replacement-start",
+    level: "integrated",
+    minChecks: 55,
+    covers: ["RECOVERY", "FAILURE"],
+  },
+  {
+    name: "recovery-cleanup-unconfirmed",
+    level: "integrated",
+    minChecks: 30,
+    covers: ["RECOVERY-RELEASE"],
+  },
+  {
+    name: "recovery-compromise",
+    level: "integrated",
+    minChecks: 30,
+    covers: ["RECOVERY-RELEASE", "CONTAINMENT"],
+  },
+  {
+    name: "recovery-stop",
+    level: "integrated",
+    minChecks: 300,
+    covers: ["RECOVERY-STOP"],
+    coordinator: "shutdown while a replacement waits (pose-recovery-stop)",
+  },
+  {
+    name: "recovery-cycles",
+    level: "integrated",
+    minChecks: 130,
+    covers: ["RECOVERY-RELEASE", "RECOVERY"],
+  },
+  {
     name: "containment-legacy",
     level: "integrated",
     minChecks: 4,
@@ -276,6 +345,16 @@ const REQUIRED = {
     "state destroyed only after confirmed termination; no unbounded join fallback, no detach",
   "E5-N01":
     "natural exchange failure: the pending frame is released at worker finish; no stale offer",
+  RECOVERY:
+    "#676: only a result timeout after a valid exchange is recovered, at most three times per streak, after 1, 3, and 5 s; every other failure and every ordinary loss is not",
+  "RECOVERY-RESET":
+    "#676: only 60 s of continuous successful exchanges restore the budget",
+  "RECOVERY-FENCE":
+    "#676: no frame, record, or result crosses from one session to the next",
+  "RECOVERY-RELEASE":
+    "#676: a replacement needs the confirmed release of the previous child and an intact process; nothing survives",
+  "RECOVERY-STOP":
+    "#676: a stop at any stage of a recovery wins, and no session starts after it",
   DIAGNOSTICS:
     "#673: a coherent copy of worker-owned evidence; closed failure reasons; unavailable is never 0",
 };
@@ -588,6 +667,160 @@ const MUTATIONS = {
         file: S,
         find: "  mailbox_.close();  // E5-N01 worker finish\n",
         replace: "",
+      },
+    ],
+  },
+  // #676.
+  MW22: {
+    property: "a recoverable timeout is recovered (the earlier behavior)",
+    intended: /is recoverable$/,
+    runtime: ["recovery-streak"],
+    edits: [
+      {
+        file: S,
+        find: "      if (beginRecovery(session)) {\n        return;\n      }\n",
+        replace: "",
+      },
+    ],
+  },
+  MW23: {
+    property: "a streak has exactly three attempts",
+    intended: /^recovery: a fourth timeout ends the lane by itself$/,
+    runtime: ["recovery-streak"],
+    edits: [
+      {
+        file: S,
+        find: "  if (recoveryBudget_.exhausted()) {\n    recovery.state = PoseRecoveryState::Exhausted;\n    return false;\n  }\n",
+        replace: "",
+      },
+    ],
+  },
+  MW24: {
+    property: "a replacement waits for its delay",
+    intended: /: nothing is launched before the delay is over$/,
+    runtime: ["recovery-streak"],
+    edits: [
+      {
+        file: S,
+        find: "mailbox_.waitUntil(now() + recoveryDelayNs_, clock_",
+        replace: "mailbox_.waitUntil(now(), clock_",
+      },
+    ],
+  },
+  MW25: {
+    property: "a replacement's start does not restore the budget",
+    intended:
+      /^recovery \(3000 ms\): nothing is launched before the delay is over$/,
+    runtime: ["recovery-streak"],
+    edits: [
+      {
+        file: S,
+        find: "  ++recovery.launched;\n",
+        replace:
+          "  ++recovery.launched;\n  recoveryBudget_ = PoseRecoveryBudget();\n",
+      },
+    ],
+  },
+  MW26: {
+    property: "a gap between exchanges restarts the healthy period",
+    intended: /^budget: elapsed time alone restores nothing$/,
+    runtime: ["recovery-policy"],
+    edits: [
+      {
+        file: FILES.policy,
+        find: "completedNs < healthyLastNs_ ||\n        completedNs - healthyLastNs_ > kMaxExchangeGapNs) {\n",
+        replace: "completedNs < healthyLastNs_) {\n",
+      },
+    ],
+  },
+  MW27: {
+    property: "only a result timeout is recoverable",
+    intended: /^eligibility: category /,
+    runtime: ["recovery-policy"],
+    edits: [
+      {
+        file: S,
+        find: "  return category == HelperDiagnosticCategory::ResultTimeout &&\n",
+        replace: "  return category != HelperDiagnosticCategory::None &&\n",
+      },
+    ],
+  },
+  MW28: {
+    property: "a replacement needs the confirmed release of the old child",
+    intended: /: no replacement without a confirmed release$/,
+    runtime: ["recovery-cleanup-unconfirmed"],
+    edits: [
+      {
+        file: S,
+        find: "  const bool released = session.resolveChildCleanup() ==\n                        HelperChildCleanupDisposition::ConfirmedRelease;\n",
+        replace:
+          "  static_cast<void>(session.resolveChildCleanup());\n  const bool released = true;\n",
+      },
+    ],
+  },
+  MW29: {
+    property: "a compromised process never launches a replacement",
+    intended: /^compromise during recovery: no replacement is admitted$/,
+    runtime: ["recovery-compromise"],
+    edits: [
+      {
+        file: S,
+        find: "  if (!released || loadProcessIntegrity() != ProcessIntegrity::Intact) {\n",
+        replace: "  if (!released) {\n",
+      },
+    ],
+  },
+  MW30: {
+    property: "each session has its own lane generation",
+    intended: /^fencing: a result of the ended generation is rejected$/,
+    runtime: ["recovery-fencing"],
+    edits: [
+      {
+        file: FILES.slot,
+        find: "  status_ = LaneStatus::Recovering;\n  ++laneGeneration_;\n",
+        replace: "  status_ = LaneStatus::Recovering;\n",
+      },
+    ],
+  },
+  MW31: {
+    property: "no frame of the ended session is dispatched to the next",
+    intended: /^recovery: a frame of the ended session is never dispatched$/,
+    runtime: ["recovery-streak"],
+    edits: [{ file: S, find: "  mailbox_.suspend();\n", replace: "" }],
+  },
+  MW32: {
+    property: "a stop before the admission prevents the launch",
+    intended: /^stop just before admission: exactly 0 replacement\(s\)$/,
+    runtime: ["recovery-stop"],
+    edits: [
+      {
+        file: S,
+        find: "  if (slot_.markStarting() != LaneTransitionResult::Applied) {\n    return false;\n  }\n",
+        replace: "  slot_.markStarting();\n",
+      },
+    ],
+  },
+  MW33: {
+    property: "a stop ends the delay without letting it pass",
+    intended: /^fencing: a stop(ped lane never reports| ends the delay)/,
+    runtime: ["recovery-fencing"],
+    edits: [
+      {
+        file: S,
+        find: "    cv_.wait_for(lock, std::chrono::nanoseconds(dueNs - nowNs));\n  }\n  return false;\n",
+        replace:
+          "    cv_.wait_for(lock, std::chrono::nanoseconds(dueNs - nowNs));\n  }\n  return true;\n",
+      },
+    ],
+  },
+  MW34: {
+    property: "the replacement is admitted by one transition of the slot",
+    static: "PW09",
+    edits: [
+      {
+        file: S,
+        find: "  if (slot_.markStarting() != LaneTransitionResult::Applied) {\n    return false;\n  }\n",
+        replace: "  slot_.markStarting();\n",
       },
     ],
   },
@@ -1016,6 +1249,58 @@ function runStatic(root) {
     );
   }
 
+  // PW09 (#676): the recovery path. One place decides that a failure is
+  // recoverable, ends the old generation before anything else, and keeps the
+  // terminal path for the rest; one place admits a replacement, only after a
+  // confirmed release, the interruptible delay, an intact process, and the
+  // slot transition that excludes a stop. The budget is fixed.
+  {
+    const policy = stripComments(read(FILES.policy));
+    const begin = functionBody(
+      source,
+      "bool PoseLaneWorker::State::beginRecovery(",
+    );
+    const admit = functionBody(
+      source,
+      "bool PoseLaneWorker::State::admitReplacement(",
+    );
+    check(
+      "PW09",
+      "bounded-recovery",
+      ordered(begin, [
+        "isRecoverablePoseFailure(",
+        "loadProcessIntegrity() != ProcessIntegrity::Intact",
+        "return false;",
+        "recoveryBudget_.exhausted()",
+        "return false;",
+        "slot_.beginRecovery();",
+        "mailbox_.suspend();",
+        "recoveryBudget_.consumeAttempt()",
+        "return true;",
+      ]) &&
+        ordered(admit, [
+          "slot_.statusMirror() != LaneStatus::Recovering",
+          "return false;",
+          "session.resolveChildCleanup() ==",
+          "HelperChildCleanupDisposition::ConfirmedRelease;",
+          "!mailbox_.waitUntil(now() + recoveryDelayNs_, clock_, clockContext_)",
+          "return false;",
+          "if (!released || loadProcessIntegrity() != ProcessIntegrity::Intact) {",
+          "slot_.fail(LaneFailureKind::OrdinaryFailure, workerCounters_);",
+          "return false;",
+          "if (slot_.markStarting() != LaneTransitionResult::Applied) {",
+          "return false;",
+          "return true;",
+        ]) &&
+        count(source, "recoveryBudget_.consumeAttempt()") === 1 &&
+        count(source, "isRecoverablePoseFailure(") === 2 &&
+        count(source, "slot_.beginRecovery()") === 2 &&
+        /kBackoffNs\{\s*1000000000, 3000000000, 5000000000\s*\}/.test(policy) &&
+        policy.includes("kHealthyResetNs = 60000000000;") &&
+        policy.includes("kMaxExchangeGapNs = 2000000000;"),
+    );
+  }
+
   // PW05: no output, environment, file, network, or sleep in the worker.
   check(
     "PW05",
@@ -1184,7 +1469,7 @@ function oracleSelfTest() {
   );
   for (const [id, m] of Object.entries(MUTATIONS)) {
     const ok = m.static
-      ? /^PW0[1-8]$/.test(m.static)
+      ? /^PW0[1-9]$/.test(m.static)
       : m.runtime.every((n) => CASES.some((c) => c.name === n)) &&
         m.intended instanceof RegExp;
     note(ok, `mutation ${id} target`);

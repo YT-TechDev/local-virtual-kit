@@ -40,7 +40,7 @@ const char* poseFailureReasonLabel(PoseFailureReason reason) noexcept;
 // after its session is cleaned up.
 enum class PoseDiagnosticsLane : std::uint8_t {
   NotStarted,  // no Pose worker, or its thread never ran
-  Starting,
+  Starting,    // no session is ready: the first, or a replacement (#676)
   Available,
   Failed,
   Stopping,
@@ -144,6 +144,45 @@ inline constexpr std::size_t kPoseDiagnosticsMaxLineBytes = 1024;
 std::size_t formatPoseRuntimeDiagnostics(const PoseRuntimeDiagnostics& report,
                                          char* out,
                                          std::size_t capacity) noexcept;
+
+// #676: the bounded automatic replacement of a Pose session, as reported.
+enum class PoseRecoveryState : std::uint8_t {
+  Idle,           // no replacement since the start or the last healthy reset
+  Backoff,        // an attempt is consumed; cleanup or its delay is running
+  Starting,       // the replacement was admitted; no result from it yet
+  Recovered,      // the replacement completed a valid exchange
+  Exhausted,      // terminal: another eligible timeout, and no attempt left
+  Unrecoverable,  // terminal: any other failure
+};
+
+const char* poseRecoveryStateLabel(PoseRecoveryState state) noexcept;
+
+// Cumulative, so a state too short to be reported is still counted.
+struct PoseRecoveryDiagnostics {
+  PoseRecoveryState state = PoseRecoveryState::Idle;
+  std::uint64_t attempt = 0;  // attempts consumed by the current streak
+  // The latest failure that interrupted or ended the lane.
+  PoseFailureReason failure = PoseFailureReason::None;
+  std::uint64_t timeouts = 0;   // eligible timeouts, the exhausting one included
+  std::uint64_t launched = 0;   // replacements admitted
+  std::uint64_t recovered = 0;  // replacements that completed an exchange
+  std::uint64_t resets = 0;     // healthy resets
+};
+
+inline bool operator==(const PoseRecoveryDiagnostics& a,
+                       const PoseRecoveryDiagnostics& b) noexcept {
+  return a.state == b.state && a.attempt == b.attempt &&
+         a.failure == b.failure && a.timeouts == b.timeouts &&
+         a.launched == b.launched && a.recovered == b.recovered &&
+         a.resets == b.resets;
+}
+
+// The separate recovery line. The [pose-diag] v=1 grammar is closed, so the
+// recovery is never added to it; a receiver of only that grammar discards
+// this line. Same contract as formatPoseRuntimeDiagnostics().
+std::size_t formatPoseRecoveryDiagnostics(const PoseRecoveryDiagnostics& report,
+                                          char* out,
+                                          std::size_t capacity) noexcept;
 
 // Receives one complete line. An implementation must return without waiting
 // for the reader; false means the line was dropped.

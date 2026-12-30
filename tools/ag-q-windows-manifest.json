@@ -338,6 +338,26 @@
         "exchange-failure-pending": { "req": ["E5"], "evidence": "os-runtime" },
         "diagnostics": { "req": ["E5"], "evidence": "os-runtime" },
         "diagnostics-failure": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-policy": {
+          "req": ["E5"],
+          "evidence": "synthetic-vector"
+        },
+        "recovery-fencing": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-streak": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-reset": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-ordinary-loss": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-unrecoverable": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-replacement-start": {
+          "req": ["E5"],
+          "evidence": "os-runtime"
+        },
+        "recovery-cleanup-unconfirmed": {
+          "req": ["E5"],
+          "evidence": "os-runtime"
+        },
+        "recovery-compromise": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-stop": { "req": ["E5"], "evidence": "os-runtime" },
+        "recovery-cycles": { "req": ["E5"], "evidence": "os-runtime" },
         "containment-legacy": { "req": ["E5"], "evidence": "os-runtime" },
         "containment-rejected": { "req": ["E5"], "evidence": "os-runtime" },
         "containment-route": { "req": ["E5"], "evidence": "os-runtime" }
@@ -354,7 +374,8 @@
         "PW05": { "req": ["E5"], "evidence": "static" },
         "PW06": { "req": ["C-N04"], "evidence": "static" },
         "PW07": { "req": ["E5"], "evidence": "static" },
-        "PW08": { "req": ["E5"], "evidence": "static" }
+        "PW08": { "req": ["E5"], "evidence": "static" },
+        "PW09": { "req": ["E5"], "evidence": "static" }
       }
     },
     "multi-region-coordinator": {
@@ -453,6 +474,12 @@
         "camera-start-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
         "capture-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
         "pose-ordinary-failure": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "pose-recovery": { "req": ["E6-D"], "evidence": "os-runtime" },
+        "pose-recovery-exhausted": {
+          "req": ["E6-D"],
+          "evidence": "os-runtime"
+        },
+        "pose-recovery-stop": { "req": ["E6-D"], "evidence": "os-runtime" },
         "pose-diagnostics": { "req": ["E6-D"], "evidence": "os-runtime" },
         "pose-diagnostics-failure": {
           "req": ["E6-D"],

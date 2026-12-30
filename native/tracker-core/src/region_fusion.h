@@ -216,6 +216,8 @@ enum class PublishResult : std::uint8_t {
 // usablePartMask decides whether any part may be used as body motion.
 struct UpperBodyConsumption {
   LaneStatus laneStatus = LaneStatus::NotStarted;
+  // The lane generation current at this snapshot (#676). 0 is no generation.
+  std::uint32_t laneGeneration = 0;
   RegionAvailability availability = RegionAvailability::Unavailable;
   LaneTerminalOutcome terminalOutcome = LaneTerminalOutcome::None;
   RegionDetection detection = RegionDetection::None;
@@ -234,17 +236,28 @@ class UpperBodyObservationSlot {
 
   // Lane machine (Phase C-R2 §8.3). Status and record change together
   // (R2 §7.2).
-  //   NotStarted -> Starting
+  //   NotStarted | Recovering -> Starting. From Recovering this admits the
+  //   replacement session (#676): it and beginStopping() exclude each other,
+  //   so a lane that began stopping first never starts another session.
   LaneTransitionResult markStarting() noexcept;
   //   Starting -> Available (record stays None)
   LaneTransitionResult markAvailable() noexcept;
-  //   Starting | Available -> Failed: record cleared, terminal outcome set
-  //   (first writer wins, never cleared), sessionFailed counted once.
+  //   Available -> Recovering (#676): the session ended but the lane may
+  //   continue. Record cleared and the next lane generation begun, so nothing
+  //   of the ended generation is current or publishable again. No terminal
+  //   outcome, no counter; the capture sequence high-water mark stays.
+  //   Rejected from every other status, and once no later generation is
+  //   representable (a generation is never reused).
+  LaneTransitionResult beginRecovery() noexcept;
+  //   Starting | Available | Recovering -> Failed: record cleared, terminal
+  //   outcome set (first writer wins, never cleared), sessionFailed counted
+  //   once.
   LaneTransitionResult fail(LaneFailureKind kind,
                             UpperBodyRegionCounters& counters) noexcept;
-  //   Available | Failed -> Stopping: record cleared, closed set. Repeated
-  //   requests once stopping/stopped are idempotent. NotStarted and Starting
-  //   have no Stopping edge in R2 §8.3 and are rejected (E5 integration item).
+  //   Available | Failed | Recovering -> Stopping: record cleared, closed
+  //   set. Repeated requests once stopping/stopped are idempotent. NotStarted
+  //   and Starting have no Stopping edge in R2 §8.3 and are rejected (E5
+  //   integration item).
   LaneTransitionResult beginStopping() noexcept;
   //   Stopping -> Stopped (ConfirmedRelease) | StopDeferred
   //   (DeferredRegistryTransfer) | StopUnknown (Unknown or any other value).

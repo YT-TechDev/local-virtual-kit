@@ -52,6 +52,8 @@ enum class RegionAvailability : std::uint8_t {
 
 // Lane status vocabulary (Phase C-R2 §7.1). StopUnknown is never collapsed
 // into Stopped: only a ConfirmedRelease disposition yields Stopped.
+// Recovering (#676): the lane's session ended, the lane did not; a
+// replacement may still be admitted. It is not a failure and not a stop.
 enum class LaneStatus : std::uint8_t {
   NotStarted,
   Starting,
@@ -61,6 +63,7 @@ enum class LaneStatus : std::uint8_t {
   Stopped,
   StopDeferred,
   StopUnknown,
+  Recovering,
 };
 
 // Phase C-R2 §7.7. Any out-of-range value fails closed (never Available).
@@ -71,6 +74,7 @@ inline constexpr RegionAvailability regionAvailabilityFromLaneStatus(
       return RegionAvailability::Available;
     case LaneStatus::NotStarted:
     case LaneStatus::Starting:
+    case LaneStatus::Recovering:
       return RegionAvailability::Unavailable;
     case LaneStatus::Failed:
       return RegionAvailability::Failed;
