@@ -22,8 +22,9 @@
 //    agreement, pinned Face corpus): exit 0, empty stderr, exact summary with
 //    per-group floors.
 // 3. Runs the session smoke (S01-S19, plus E4c S21: the R4 ready timeout and
-//    opaque stderr policy through the actual Pose route factory): exit 0,
-//    empty stderr, exact summary.
+//    opaque stderr policy through the actual Pose route factory, plus #675
+//    S22: a parent stall across the result deadline): exit 0, empty stderr,
+//    exact summary.
 // 4. With a Python interpreter: Python-to-C++ parity through the real E4a
 //    composer, then S20 (the real E4a helper, configured by the actual Pose
 //    route factory, with fake NumPy/MediaPipe and the real lvk-fnv1a32
@@ -446,8 +447,8 @@ function runEnvelopeSmoke(executable) {
   return total;
 }
 
-const sessionChecksFloor = 289;
-const sessionPattern = /^\[pose-session-smoke\] ok cases=20 checks=(\d+)\r?\n$/;
+const sessionChecksFloor = 314;
+const sessionPattern = /^\[pose-session-smoke\] ok cases=21 checks=(\d+)\r?\n$/;
 
 function runSessionSmoke(executable) {
   const result = run(executable, [], "session smoke");
@@ -602,7 +603,7 @@ const envelopeChecks = runEnvelopeSmoke(envelopeSmoke);
 console.log(`Pose envelope parser smoke passed (${envelopeChecks} checks).`);
 const sessionChecks = runSessionSmoke(sessionSmoke);
 console.log(
-  `Pose session smoke passed (S01-S19, S21, ${sessionChecks} checks).`,
+  `Pose session smoke passed (S01-S19, S21, S22, ${sessionChecks} checks).`,
 );
 
 const python = resolvePython(process.argv[4]);
