@@ -188,7 +188,7 @@ const OBS_OUTPUT_KEYS = {
 } as const satisfies Record<ObsOutputState, TranslationKey>;
 
 const CONTAINMENT_KEYS = {
-  windowsJobObject: "containmentWindowsJobObject",
+  windowsJobObject: "containmentJobObject",
   childProcess: "containmentChildProcess",
 } as const satisfies Record<NativeContainment, TranslationKey>;
 
