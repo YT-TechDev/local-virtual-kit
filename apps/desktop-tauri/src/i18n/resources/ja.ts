@@ -158,7 +158,7 @@ export const ja: Record<TranslationKey, string> = {
     "顔を検出していない間もフレームは届き、アバターは中立の姿勢になります。検出されない状態が続く場合は、MediaPipe が動作していない可能性があるため、停止してから開始し直してください。",
   nativeExitCode: "終了コード",
   nativeContainment: "プロセスの封じ込め",
-  containmentWindowsJobObject: "Windows ジョブオブジェクト（アプリと共に終了）",
+  containmentJobObject: "Windows ジョブオブジェクト（アプリと共に終了）",
   containmentChildProcess: "子プロセス",
   nativeFaceOnly: "顔（Native Core v1）",
   nativeFaceAndUpperBody: "顔 + 上半身（Native Core v2）",

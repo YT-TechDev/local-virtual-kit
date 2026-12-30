@@ -157,7 +157,7 @@ export const en = {
     "Frames can arrive while no face is tracked; the avatar is then neutral. If your face stays untracked, stop and start again: MediaPipe may have stopped working.",
   nativeExitCode: "Exit code",
   nativeContainment: "Process containment",
-  containmentWindowsJobObject: "Windows Job Object (ends with the app)",
+  containmentJobObject: "Windows Job Object (ends with the app)",
   containmentChildProcess: "Child process",
   nativeFaceOnly: "Face (Native Core v1)",
   nativeFaceAndUpperBody: "Face + Upper Body (Native Core v2)",
