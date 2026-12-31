@@ -566,10 +566,21 @@ function Test-LvkUpperBodyOptIn {
         'To use this experimental source, set it in env.local.bat and use lvk-shell.bat.' -Stage 'Manual'
 }
 
+# The canonical spelling of a workflow. ValidateSet accepts any case, but the
+# lookup of its level does not. An unknown name must never pass as Simulation.
+function Resolve-LvkWorkflow {
+    param([string]$Workflow)
+    foreach ($name in $script:LvkWorkflows) {
+        if ([string]::Equals($name, $Workflow, [StringComparison]::OrdinalIgnoreCase)) { return $name }
+    }
+    throw "Unknown workflow. Known: $($script:LvkWorkflows -join ', ')."
+}
+
 # Every check of the selected workflow, plus one SKIP entry that names what the
 # selection leaves out.
 function Get-LvkChecks {
     param([string]$RepoRoot, [string]$Workflow)
+    $Workflow = Resolve-LvkWorkflow $Workflow
     $requirements = Get-LvkRequirements $RepoRoot
     $level = [array]::IndexOf($script:LvkWorkflows, $Workflow)
     $studio = Get-LvkVisualStudio

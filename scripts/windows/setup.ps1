@@ -146,6 +146,15 @@ function Test-LvkBasePython {
     return $run.ExitCode -eq 0 -and $run.Output.Trim() -eq $expected
 }
 
+# Whether a path is the repository root or below it. Compares whole folder
+# names, so that a folder next to it with a similar name stays outside.
+function Test-LvkInsideRepository {
+    param([string]$RepoRoot, [string]$Path)
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $root, $folder = @($RepoRoot, $Path) | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\', '/') + $separator }
+    return $folder.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+}
+
 # Adds the Python part of a camera workflow to the plan. A problem goes to
 # Manual, because setup never repairs an environment that has other contents.
 function Add-LvkPythonPlan {
@@ -154,6 +163,11 @@ function Add-LvkPythonPlan {
         if ($Check.Status -ne 'PASS') {
             $Plan.Later.Add('Python for MediaPipe: choose a new folder outside the repository and run setup again with -VenvPath <folder>.')
         }
+        return
+    }
+    # Before its state: this holds for a finished environment as well.
+    if (Test-LvkInsideRepository $RepoRoot $VenvPath) {
+        $Plan.Manual.Add('The folder given with -VenvPath is inside the repository. It is left as it is; choose a folder outside.')
         return
     }
     $venv = Get-LvkVenvState $VenvPath $Requirements
@@ -166,12 +180,6 @@ function Add-LvkPythonPlan {
         return
     }
     if ($venv.Name -eq 'Absent') {
-        $inside = ($VenvPath.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar).StartsWith(
-            $RepoRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
-        if ($inside) {
-            $Plan.Manual.Add('The folder given with -VenvPath is inside the repository. Choose one outside it.')
-            return
-        }
         if ($BasePython -eq '') {
             $BasePython = [string](Get-LvkBasePython)
             if ($BasePython -eq '') {
@@ -278,6 +286,7 @@ function Test-LvkElevated {
 
 function Invoke-LvkSetup {
     param([string]$RepoRoot, [string]$Workflow, [string]$VenvPath, [string]$BasePython, [bool]$DryRun)
+    $Workflow = Resolve-LvkWorkflow $Workflow
     Write-Host 'LVK Windows setup'
     Write-Host "Workflow: $Workflow"
     if (@('Camera', 'UpperBody') -notcontains $Workflow -and "$VenvPath$BasePython" -ne '') {

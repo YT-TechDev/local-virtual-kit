@@ -247,6 +247,18 @@ function Use-WorkingCMake {
     }
 }
 
+# Spellings that ValidateSet accepts for each workflow, and the checks that tell
+# the workflows apart: a present one, and the SKIP entry for what is left out.
+$workflowCases = @(
+    @{ Name = 'Simulation'; Spellings = @('Simulation', 'simulation', 'SIMULATION', 'sImuLation'); Has = @('workspace'); Lacks = @('cmake'); Skips = 'native' }
+    @{ Name = 'NativeDummy'; Spellings = @('NativeDummy', 'nativedummy', 'NATIVEDUMMY', 'nativeDummy'); Has = @('cmake', 'tracker'); Lacks = @('python'); Skips = 'camera' }
+    @{ Name = 'Camera'; Spellings = @('Camera', 'camera', 'CAMERA', 'cAmErA'); Has = @('cmake', 'tracker', 'python', 'face-model'); Lacks = @('pose-model'); Skips = 'upper-body' }
+    @{ Name = 'UpperBody'; Spellings = @('UpperBody', 'upperbody', 'UPPERBODY', 'upperBody')
+        Has = @('cmake', 'tracker', 'python', 'face-model', 'pose-model', 'upper-body-opt-in'); Lacks = @('native', 'camera'); Skips = 'camera-access'
+    }
+)
+$unknownWorkflows = @('', ' Camera', 'Cameras', 'Upper Body', 'Simulation,Camera', '0', '-1')
+
 try {
     # --- The mirrored constants agree with their source ---------------------
 
@@ -495,6 +507,40 @@ try {
         Assert-NoMatch 'private-marker' ($run.Output + $run.PrivateError)
     }
 
+    Test 'doctor: every spelling of a workflow runs the same checks' {
+        # Below the minimum of UpperBody, so its platform check differs too.
+        $script:platform.Build = 26100
+        foreach ($case in $workflowCases) {
+            $expected = @(Get-LvkChecks $fake $case.Name)
+            foreach ($id in $case.Has) { Assert-Equal 1 @($expected | Where-Object { $_.Id -eq $id -and $_.Status -ne 'SKIP' }).Count }
+            foreach ($id in $case.Lacks) { Assert-Equal 0 @($expected | Where-Object { $_.Id -eq $id }).Count }
+            Assert-Equal 'SKIP' @($expected | Where-Object { $_.Id -eq $case.Skips })[0].Status
+            foreach ($spelling in $case.Spellings) {
+                Assert-Equal (ConvertTo-Json $expected -Compress) (ConvertTo-Json @(Get-LvkChecks $fake $spelling) -Compress)
+                Assert-Equal (Watch { Invoke-LvkDoctor $fake $case.Name }).Code (Watch { Invoke-LvkDoctor $fake $spelling }).Code
+            }
+        }
+    }
+    Test 'doctor: an unknown workflow is an error, not a simulation' {
+        foreach ($name in $unknownWorkflows) {
+            $message = ''
+            try { $null = Get-LvkChecks $fake $name } catch { $message = $_.Exception.Message }
+            Assert-Match 'Unknown workflow' $message
+        }
+    }
+    Test 'doctor: the script accepts any case and rejects other workflows' {
+        $script = Join-LvkPath $fake 'scripts/windows/doctor.ps1'
+        $runs = @(foreach ($name in @('Camera', 'cAmErA', 'Cameras')) {
+                Invoke-LvkCapture $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', $script, '-Workflow', $name) -WorkingDirectory $work
+            })
+        Assert-Match 'Face Landmarker model' $runs[0].Output
+        Assert-Equal 1 $runs[0].ExitCode
+        Assert-Equal $runs[0].ExitCode $runs[1].ExitCode
+        Assert-Equal $runs[0].Output.ToLowerInvariant() $runs[1].Output.ToLowerInvariant()
+        Assert-Equal 1 $runs[2].ExitCode
+        Assert-NoMatch '\[PASS\]' $runs[2].Output
+    }
+
     # --- Setup --------------------------------------------------------------
 
     Test 'setup: a compatible environment needs nothing, again and again' {
@@ -636,6 +682,92 @@ try {
     }
     Test 'setup: camera options need a camera workflow' {
         Assert-Equal 2 (Invoke-Setup 'Simulation' $venv).Code
+    }
+
+    Test 'setup: every spelling of a workflow gets the same plan' {
+        Add-Tool 'winget'; Remove-Tool 'cmake'
+        foreach ($case in $workflowCases) {
+            $path = ''
+            $script:python = 'base python'
+            if (@('Camera', 'UpperBody') -contains $case.Name) { $path = $venv }
+            $expected = (Invoke-Setup $case.Name $path -DryRun).Text
+            if ($case.Name -eq 'Simulation') { Assert-NoMatch 'CMake' $expected } else { Assert-Match 'winget install --id Kitware\.CMake' $expected }
+            if ($path -ne '') { Assert-Match '-m pip install' $expected; Assert-Match 'Face Landmarker model' $expected }
+            if ($case.Name -eq 'UpperBody') { Assert-Match 'Pose Landmarker model' $expected } else { Assert-NoMatch 'Pose Landmarker model' $expected }
+            foreach ($spelling in $case.Spellings) { Assert-Equal $expected (Invoke-Setup $spelling $path -DryRun).Text }
+        }
+        Assert-Equal 2 (Invoke-Setup 'nativedummy' $venv).Code
+        Assert-Equal 0 $calls.Count
+    }
+    Test 'setup: an unknown workflow plans and runs nothing' {
+        [IO.Directory]::Delete((Join-LvkPath $fake 'node_modules'), $true)
+        $before = Get-Snapshot $fake
+        foreach ($name in $unknownWorkflows) {
+            foreach ($block in @({ Invoke-Setup $name }, { Get-LvkSetupPlan $fake $name '' '' })) {
+                $message = ''
+                try { $null = & $block } catch { $message = $_.Exception.Message }
+                Assert-Match 'Unknown workflow' $message
+            }
+        }
+        Assert-Equal 0 $calls.Count
+        Assert-Equal $before (Get-Snapshot $fake)
+    }
+    Test 'setup: no environment inside the repository, whatever its state' {
+        Write-File (Join-LvkPath $fake 'scripts/windows/env.local.bat') 'mine'
+        $script:python = 'base python'
+        $inside = [IO.Path]::Combine($fake, 'native', 'python environment')
+        $states = [ordered]@{
+            'Absent'                  = { }
+            'Absent, is empty'        = { $null = [IO.Directory]::CreateDirectory($inside) }
+            'Incomplete'              = { Add-Venv $inside -Skip @('numpy', 'mediapipe') }
+            'Ready'                   = { Add-Venv $inside }
+            'Incompatible, other pin' = { Add-Venv $inside -Other @{ mediapipe = '0.10.35' } }
+            'Incompatible, no venv'   = { Write-File ([IO.Path]::Combine($inside, 'notes.txt')) 'mine' }
+            'Incompatible, a file'    = { Write-File $inside 'mine' }
+        }
+        foreach ($state in $states.Keys) {
+            if ([IO.Directory]::Exists($inside)) { [IO.Directory]::Delete($inside, $true) }
+            & $states[$state]
+            Assert-Equal ($state -replace ',.*') (Get-LvkVenvState $inside (Get-LvkRequirements $fake)).Name
+            $before = Get-Snapshot $fake
+            $existed = [IO.Directory]::Exists($inside)
+            foreach ($dryRun in @($true, $false)) {
+                # A question would fail the test: no answer is prepared.
+                $run = Invoke-Setup 'Camera' $inside -DryRun:$dryRun
+                Assert-Equal ([int](-not $dryRun)) $run.Code
+                Assert-Match 'Fix by hand first[^\n]*\n  - The folder given with -VenvPath is inside the repository' $run.Text
+                Assert-NoMatch 'Planned steps|-m venv|pip install|Python virtual environment:' $run.Text
+            }
+            Assert-Equal 0 $calls.Count
+            Assert-Equal $before (Get-Snapshot $fake)
+            Assert-Equal $existed ([IO.Directory]::Exists($inside))
+        }
+    }
+    Test 'setup: the repository boundary is compared by whole folder names' {
+        Write-File (Join-LvkPath $fake 'scripts/windows/env.local.bat') 'mine'
+        $script:python = 'base python'
+        $separator = [string][IO.Path]::DirectorySeparatorChar
+        $inside = @($fake, "$fake$separator", "$fake/", "$fake$separator$separator", "$fake/.", "$fake/venv", "$fake/venv/", "$fake/a/b/venv",
+            "$fake/native/../venv", "$fake-venv/../check out/venv", $fake.ToUpperInvariant(), "$($fake.ToUpperInvariant())/venv", "$($fake.ToLowerInvariant())/Venv/")
+        if (Test-LvkWindows) { $inside += @("$fake\venv\", "$($fake -replace '\\', '/')/venv") }
+        $outside = @("$fake-venv", "${fake}2", "$fake venv/", "$($fake.ToUpperInvariant())-VENV", "$fake.venv/check out", "$fake/../venv", $venv, "$venv/")
+        foreach ($path in $inside) {
+            $run = Invoke-Setup 'Camera' $path -DryRun
+            Assert-Match 'is inside the repository' $run.Text
+            Assert-NoMatch 'Planned steps' $run.Text
+        }
+        foreach ($path in $outside) {
+            $run = Invoke-Setup 'Camera' $path -DryRun
+            Assert-NoMatch 'inside the repository' $run.Text
+            Assert-Match '-m venv <VenvPath>' $run.Text
+            Assert-Match '-m pip install' $run.Text
+        }
+        # An environment next to the repository keeps its own state.
+        Add-Venv "$fake-venv" -Skip @('numpy')
+        Assert-Match '1\. Install the pinned MediaPipe' (Invoke-Setup 'Camera' "$fake-venv" -DryRun).Text
+        Add-Venv "$fake-venv"
+        Assert-Match 'Python virtual environment: records' (Invoke-Setup 'Camera' "$fake-venv" -DryRun).Text
+        Assert-Equal 0 $calls.Count
     }
 
     # --- Native build -------------------------------------------------------
