@@ -380,6 +380,12 @@ jobs:
           "$LVK_NATIVE_BIN/lvk-pose-runtime-diagnostics-smoke.exe"
           node tools/check-native-pose-lane-worker.mjs "$LVK_NATIVE_BIN/lvk-pose-lane-worker-smoke.exe" "$LVK_NATIVE_BIN/lvk-synthetic-helper.exe" --only diagnostics,diagnostics-failure
 
+      # #676: the bounded replacement of a timed-out Pose helper, with real
+      # Windows processes, pipes and Jobs (synthetic helper, injected clock).
+      - name: Bounded Pose recovery
+        run: |
+          node tools/check-native-pose-lane-worker.mjs "$LVK_NATIVE_BIN/lvk-pose-lane-worker-smoke.exe" "$LVK_NATIVE_BIN/lvk-synthetic-helper.exe" --only recovery-policy,recovery-fencing,recovery-streak,recovery-reset,recovery-ordinary-loss,recovery-unrecoverable,recovery-replacement-start,recovery-cleanup-unconfirmed,recovery-compromise,recovery-stop,recovery-cycles
+
       - name: Production AL-0 rejection
         run: node tools/check-multi-region-activation.mjs "$LVK_NATIVE_BIN/lvk-tracker-core.exe"
 

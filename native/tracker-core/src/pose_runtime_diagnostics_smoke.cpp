@@ -128,6 +128,60 @@ void testGrammar() {
          "grammar: an unlisted reason is unknown");
 }
 
+// #676: the separate recovery line. The [pose-diag] literals above are the
+// whole v=1 grammar and hold none of it.
+void testRecoveryLine() {
+  const auto text = [](const PoseRecoveryDiagnostics& report) {
+    char line[kPoseDiagnosticsMaxLineBytes];
+    return std::string(
+        line, formatPoseRecoveryDiagnostics(report, line, sizeof(line)));
+  };
+  expect(text(PoseRecoveryDiagnostics{}) ==
+             "[pose-recovery] v=1 state=idle attempt=0 limit=3 failure=none "
+             "timeouts=0 launched=0 recovered=0 resets=0 end\n",
+         "recovery: the initial line");
+  PoseRecoveryDiagnostics report;
+  report.state = PoseRecoveryState::Recovered;
+  report.attempt = 2;
+  report.failure = PoseFailureReason::ResultTimeout;
+  report.timeouts = 6;
+  report.launched = 5;
+  report.recovered = 4;
+  report.resets = 1;
+  const std::string line = text(report);
+  expect(line == "[pose-recovery] v=1 state=recovered attempt=2 limit=3 "
+                 "failure=result-timeout timeouts=6 launched=5 recovered=4 "
+                 "resets=1 end\n",
+         "recovery: every field, in order");
+  expect(line.rfind("[pose-diag]", 0) != 0,
+         "recovery: never mistaken for a Pose report");
+
+  const PoseRecoveryState states[] = {
+      PoseRecoveryState::Idle,      PoseRecoveryState::Backoff,
+      PoseRecoveryState::Starting,  PoseRecoveryState::Recovered,
+      PoseRecoveryState::Exhausted, PoseRecoveryState::Unrecoverable};
+  const char* labels[] = {"idle",      "backoff",   "starting",
+                          "recovered", "exhausted", "unrecoverable"};
+  for (std::size_t i = 0; i < std::size(states); ++i) {
+    expect(std::string(poseRecoveryStateLabel(states[i])) == labels[i],
+           std::string("recovery: state ") + labels[i]);
+  }
+
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  report.state = PoseRecoveryState::Unrecoverable;
+  report.failure = PoseFailureReason::FrameWriteTimeout;
+  report.attempt = report.timeouts = report.launched = kMax;
+  report.recovered = report.resets = kMax;
+  const std::string widest = text(report);
+  expect(!widest.empty() && widest.size() <= 256 &&
+             widest.find("timeouts=999999999 ") != std::string::npos,
+         "recovery: the largest line is short and its counts saturate");
+  std::vector<char> tooShort(widest.size() - 1);
+  expect(formatPoseRecoveryDiagnostics(report, tooShort.data(),
+                                       tooShort.size()) == 0,
+         "recovery: a line that does not fit is not produced");
+}
+
 void testBounds() {
   constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
   PoseDurationAggregate saturated;
@@ -363,6 +417,7 @@ void testSink() {
 
 int main() {
   testGrammar();
+  testRecoveryLine();
   testBounds();
   testDurations();
   testSink();

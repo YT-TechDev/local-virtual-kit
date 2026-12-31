@@ -2,6 +2,8 @@
 
 #include <cstring>
 
+#include "pose_recovery_policy.h"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -148,6 +150,36 @@ std::size_t formatPoseRuntimeDiagnostics(const PoseRuntimeDiagnostics& report,
   line.duration(" observation-age=", report.observationAge,
                 report.observationAgeCurrent);
   // Terminator: a line cut short anywhere is not a valid report.
+  line.text(" end\n");
+  return line.size();
+}
+
+const char* poseRecoveryStateLabel(PoseRecoveryState state) noexcept {
+  switch (state) {
+    case PoseRecoveryState::Idle: return "idle";
+    case PoseRecoveryState::Backoff: return "backoff";
+    case PoseRecoveryState::Starting: return "starting";
+    case PoseRecoveryState::Recovered: return "recovered";
+    case PoseRecoveryState::Exhausted: return "exhausted";
+    case PoseRecoveryState::Unrecoverable: return "unrecoverable";
+  }
+  return "unrecoverable";
+}
+
+std::size_t formatPoseRecoveryDiagnostics(const PoseRecoveryDiagnostics& report,
+                                          char* out,
+                                          std::size_t capacity) noexcept {
+  LineBuilder line(out, capacity);
+  line.text("[pose-recovery] v=1 state=");
+  line.text(poseRecoveryStateLabel(report.state));
+  line.count(" attempt=", report.attempt);
+  line.count(" limit=", PoseRecoveryBudget::kMaxAttempts);
+  line.text(" failure=");
+  line.text(poseFailureReasonLabel(report.failure));
+  line.count(" timeouts=", report.timeouts);
+  line.count(" launched=", report.launched);
+  line.count(" recovered=", report.recovered);
+  line.count(" resets=", report.resets);
   line.text(" end\n");
   return line.size();
 }

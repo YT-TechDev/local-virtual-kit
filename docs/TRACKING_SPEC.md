@@ -155,7 +155,7 @@ otherwise           -> offer
 
 - **Detection** (of the last published record): `None` (no record), `Observed` (all five parts), `PartialObserved` (one to four parts), `NoDetection` (no values).
 - **Freshness**, evaluated at each consumption from `captureReadDone`: `Fresh` (age ≤ P), `Retained` (P < age ≤ E), `Stale` (age > E). Two further values are never usable: `NoRecord`, and `InconsistentTime` (consumption earlier than the record's accepted publication time; see §8.4).
-- **Availability**, from lane status: `Available` maps to Available; `NotStarted` and `Starting` map to Unavailable; `Failed` maps to Failed; `Stopping`, `Stopped`, `StopDeferred`, and `StopUnknown` map to Stopped.
+- **Availability**, from lane status: `Available` maps to Available; `NotStarted`, `Starting`, and `Recovering` map to Unavailable; `Failed` maps to Failed; `Stopping`, `Stopped`, `StopDeferred`, and `StopUnknown` map to Stopped.
 - A part is usable only when all of these hold: the lane is Available, detection is `Observed` or `PartialObserved`, the part is present, freshness is `Fresh` or `Retained`, and the record's generation equals the lane generation.
 - **Content invariants (Phase D):** the five parts are shoulderLine, leftUpperArm, leftForearm, rightUpperArm, and rightForearm.
   - V-DIR: every component is finite and in [−1, 1], and |norm − 1| ≤ 1e−3.
@@ -178,8 +178,9 @@ A rejected publication never changes the retained record, its accepted publicati
 Lane transitions:
 
 - `NotStarted` → `Starting` → `Available`.
-- `Starting` or `Available` → `Failed`: the record is cleared, and the private terminal outcome (`OrdinaryFailure` or `ContainmentIntegrityFailure`) latches on the first writer and is never cleared.
-- `Available` or `Failed` → `Stopping`: the record is cleared and the slot is closed.
+- `Available` → `Recovering` (#676, §18.8): the record is cleared and the lane generation advances. No terminal outcome latches, no counter changes, the slot stays open, and the capture-sequence high-water mark is kept. It is rejected when the generation counter is at its maximum. `Recovering` → `Starting` admits the next session.
+- `Starting`, `Available`, or `Recovering` → `Failed`: the record is cleared, and the private terminal outcome (`OrdinaryFailure` or `ContainmentIntegrityFailure`) latches on the first writer and is never cleared.
+- `Available`, `Failed`, or `Recovering` → `Stopping`: the record is cleared and the slot is closed.
 - `Stopping` → `Stopped` on `ConfirmedRelease`, → `StopDeferred` on `DeferredRegistryTransfer`, and → `StopUnknown` on `Unknown` or any other value. `StopUnknown` never becomes `Stopped`.
 - Every other request is either rejected or idempotent.
 
@@ -1077,7 +1078,7 @@ Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 an
 
 - One mutex holds the E3 slot (status, record, and terminal outcome together). The atomic `statusMirror` and `terminalOutcomeMirror` are stored inside the critical section and are for gating only.
 - `trySnapshot` uses `try_lock`. It samples the consumption time inside the critical section, never blocks, never re-stamps, and counts contention.
-- The terminal latch is the E3 first-writer-wins `fail()`. The worker records only `OrdinaryFailure` (launch failure, exchange failure, unexpected exception). `ContainmentIntegrityFailure` is kept distinct by the slot but is not classified here: the E6-D integrity classifier and emission authority are not invented. The latch is never reset or overwritten, including by stop. (E6-D, §19.2: a launch failure the session classifies as a containment compromise now latches `ContainmentIntegrityFailure`; everything else is unchanged.)
+- The terminal latch is the E3 first-writer-wins `fail()`. The worker records only `OrdinaryFailure` (launch failure, exchange failure, unexpected exception). `ContainmentIntegrityFailure` is kept distinct by the slot but is not classified here: the E6-D integrity classifier and emission authority are not invented. The latch is never reset or overwritten, including by stop. (E6-D, §19.2: a launch failure the session classifies as a containment compromise now latches `ContainmentIntegrityFailure`; everything else is unchanged.) A recoverable result timeout (#676, §18.8) latches nothing, because the lane has not failed.
 - Cleanup mapping (C-R2 §7.4): `ConfirmedRelease` → `Stopped`, `DeferredRegistryTransfer` → `StopDeferred`, and `Unknown` or `NotApplicable` → `StopUnknown`, never `Stopped`.
 
 ### 18.5 Counters and resources
@@ -1108,8 +1109,9 @@ Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 an
 | Join ownership  | join-error, destroy-confirmed                  | integrated             |
 | Destruction     | destroy-unconfirmed, destroy-confirmed         | integrated             |
 | E5-N01          | exchange-failure-pending                       | integrated             |
+| Recovery (#676) | recovery-{policy,fencing} and nine more        | component + integrated |
 
-Structural checks PW01–PW08 cover:
+Structural checks PW01–PW09 cover:
 
 - the single target and its seam scope;
 - the native thread with no detach;
@@ -1118,9 +1120,10 @@ Structural checks PW01–PW08 cover:
 - no I/O or network;
 - linearization, stop, mapping, and authorization order;
 - CI wiring;
-- termination ownership: `Joined` only on native success, the handle closed only then, no unbounded wait, and the `State` freed only after confirmation.
+- termination ownership: `Joined` only on native success, the handle closed only then, no unbounded wait, and the `State` freed only after confirmation;
+- the recovery path of §18.8: its order, its single admission, and its fixed limits.
 
-Negative controls MW01–MW21 run on isolated copies. Each must be detected by its intended assertion:
+Negative controls MW01–MW34 run on isolated copies. Each must be detected by its intended assertion:
 
 - MW01: notify removed;
 - MW02: blocking offer;
@@ -1141,7 +1144,19 @@ Negative controls MW01–MW21 run on isolated copies. Each must be detected by i
 - MW18: `State` freed without confirmed termination;
 - MW19: an unbounded join fallback in destruction;
 - MW20: the completion notification treated as termination;
-- MW21: the mailbox left open at worker finish (E5-N01).
+- MW21: the mailbox left open at worker finish (E5-N01);
+- MW22: no recovery at all (the behavior before #676);
+- MW23: an attempt beyond the third;
+- MW24: a delay that is not waited out;
+- MW25: a budget restored by a replacement's start;
+- MW26: idle time counted as health;
+- MW27: other failures treated as recoverable;
+- MW28: a replacement without the confirmed release of the old child;
+- MW29: a replacement in a compromised process;
+- MW30: a replacement in the old lane generation;
+- MW31: a frame of the ended session accepted for the next one;
+- MW32 and MW34: an admission that ignores a stop (runtime and structural);
+- MW33: a stop reported as an elapsed delay.
 
 The join-failure cases inject the native result (`WAIT_FAILED` / `EINVAL`) through the target-local test seam, so production code has no fault path. If an ownership assertion fails while the fixture still blocks a worker thread, the smoke reports it and ends the process without releasing that thread. Detection therefore never depends on a crash or the watchdog. Fixture cleanup joins are bounded.
 
@@ -1162,6 +1177,45 @@ These cases are component and integrated-unit evidence for E5. They are not coor
   - the coordinator-thread Face lane (rest of T-F02-3).
 - E6-Q: supported-platform activation, including G-L1 for Linux. The Linux worker is exercised in CI only.
 - T-F04-2 and T-F04-5 (session frame-write and control-line bounds) are session properties. The worker adds no write path, and they are not re-run here.
+
+### 18.8 Bounded automatic recovery (#676)
+
+One Pose result timeout no longer ends the lane for the whole camera session. The worker thread itself replaces the helper session, a bounded number of times. Nothing else changes: the deadlines, the Face lane and its own #589 replacement, the camera, the MotionFrame fields, and every other failure.
+
+**Eligibility.** A failed exchange is recoverable only if all of these hold. Anything else, including an unknown category, takes the terminal path of §18.4.
+
+- The session's category is exactly `ResultTimeout`, and its stderr limit was not exceeded.
+- The session's launch was `Verified`, and the process latch `P` is `Intact`.
+- The lane completed at least one valid exchange earlier in this camera session. An exchange without a detected body is valid.
+- The streak has an attempt left, and no stop was requested.
+
+Startup failures are therefore never retried, neither the first session's nor a replacement's. Losing the person, an occluded arm, an expired pose, or a skipped frame is a normal result or schedule event and never reaches this decision.
+
+**Budget** (`pose_recovery_policy.h`, fixed). A failure streak has three attempts, with delays of 1000, 3000, and 5000 ms. An attempt is consumed when its timeout is handled, before anything is launched, and a successful start does not return it. An eligible timeout with no attempt left is terminal: the lane stays `Failed` until the camera session is restarted.
+
+**Healthy reset.** The streak ends, and all three attempts return, once successful exchanges span at least 60 s. Only exchange completion times on the lane's monotonic clock count.
+
+- The period starts at the first successful exchange of a replacement.
+- If two consecutive successful exchanges are more than 2000 ms apart (ten 5 Hz periods, equal to the result deadline), or time runs backward, the period starts again at the later one. Suspension, stalls, and idle time therefore never count.
+- Observed, partial, and no-detection results all count, also when they expire before publication.
+- Another eligible timeout ends the period.
+
+**Sequence.** All of it runs on the worker thread, so there is never more than one session.
+
+1. `Available` → `Recovering`: the record is cleared, the generation advances, and the public region becomes `unavailable`. The mailbox releases its pending frame and accepts no other.
+2. The old session's `resolveChildCleanup()` must return `ConfirmedRelease`. A deferred or unknown release ends the lane as `Failed`, and the child stays with its existing owner (§18.4).
+3. The delay is a wait on the mailbox's condition variable. A stop ends it at once.
+4. `P` is checked again. A compromise means no launch.
+5. `Recovering` → `Starting` admits the replacement. This transition and a stop's `Recovering` → `Stopping` exclude each other under the slot mutex, so a stop that comes first prevents the launch, and one that comes later meets an ordinary starting session.
+6. A new session is constructed from the same authorized configuration and containment policy. After READY the mailbox accepts only frames captured since then.
+
+Steps 1 and 6 fence each generation: a frame, result, or record of an ended session is neither dispatched, published, nor consumed in a later one. The generation never wraps and is not public. `observationId` stays strictly increasing.
+
+**Shutdown.** `J_lane` (§19.3) is unchanged and needs no new term. During steps 1 to 4 a stop waits at most for the cleanup of a failed session, which the budget already contains after a full exchange. After step 5 it is a stop during an initial start.
+
+**Diagnostics.** The `[pose-diag] v=1` line keeps its grammar and shows a recovering lane as `starting`. A separate `[pose-recovery] v=1` line carries the recovery (`POSE_RUNTIME_DIAGNOSTICS.md` §5). No decision reads either.
+
+Not claimed: recovery with a real Pose model or camera, and any cause of the timeouts seen in the field.
 
 ## 19. Multi-region coordinator integration (v0.16.0 E6-D, AL-0)
 
@@ -1205,7 +1259,7 @@ Section 20.12 supersedes the activation statements of sections 19–20.11 for ex
 
 ### 19.3 Coordinator
 
-- Startup: decision (caller) → authorized contained Face start → exactly one Pose worker (`PoseLaneWorker::create` with the same decision) → camera start. A Pose refusal or ordinary Pose failure is lane-local and Face continues contained; there is no Pose recovery or retry with weaker containment. A Face start failure with `P` compromised, whether returned or thrown (E6-D-R2), starts no camera, holds ownership, and exits 1. A camera start or read failure ends through the shutdown checkpoints with status 1.
+- Startup: decision (caller) → authorized contained Face start → exactly one Pose worker (`PoseLaneWorker::create` with the same decision) → camera start. A Pose refusal or ordinary Pose failure is lane-local and Face continues contained. The worker's bounded recovery of a result timeout (§18.8) reuses its authorized configuration; there is no second worker and no retry with weaker containment. A Face start failure with `P` compromised, whether returned or thrown (E6-D-R2), starts no camera, holds ownership, and exits 1. A camera start or read failure ends through the shutdown checkpoints with status 1.
 - Per frame: one capture read prepared by E1 (`createPreparedCoordinatorCapture`), one synchronous Face exchange on the coordinator thread, the same `FrameRef` offered to the Pose mailbox (never waits), then the LP-INT write cycle: P1 (`P` acquire) → `trySnapshot` (suppress if the lane terminal is `ContainmentIntegrityFailure`) → serialize the v1 line into a buffer → P2 (`P` again) → write + flush. A compromise stored before P2 discards that frame; at most one admitted frame completes after the store.
 - #589 replacement under containment rebuilds each generation from the backend's retained, authorized configuration (no downgrade, one attempt, budget unchanged).
 - T0 (Phase C-R2 §6.2, E6-D-R1 F02) is read immediately at the main thread's first end observation, which is the stop flag, a camera start failure, a capture read failure, integrity, or completion. It is read before any diagnostic is written and passed into shutdown, which derives the single deadline from it once and never re-reads, resets, or extends it.

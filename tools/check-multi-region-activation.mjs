@@ -3146,26 +3146,49 @@ function runAgQSelfTest() {
     code: "manifest-inconsistent",
     detail: `${CLIENT} editions`,
   };
-  // The identities the producers gained with MA-S12 (contained admission) and
-  // the Pose diagnostics cases. Hand-written: `valid` derives from the
-  // manifest, so it cannot show an identity the manifest does not declare.
-  // Each fault is applied to all of them at once and must be rejected with
-  // exactly the listed reasons, one set per identity and nothing else.
+  // The identities the producers gained with MA-S12 (contained admission), the
+  // Pose diagnostics cases, and the bounded Pose recovery (#676).
+  // Hand-written, evidence type included: `valid` derives from the manifest,
+  // so it cannot show an identity the manifest does not declare or declares
+  // with another type. Each fault is applied to all of them at once and must
+  // be rejected with exactly the listed reasons, one set per identity and
+  // nothing else.
   const reconciled = [
     ["multi-region-coordinator", "mr-activation", "MA-S12", "static"],
     ["windows-qualification", "mr-activation-opencv", "MA-S12", "static"],
-    ...["pose-diagnostics", "pose-diagnostics-failure"].map((kase) => [
+    ...[
+      "pose-diagnostics",
+      "pose-diagnostics-failure",
+      "pose-recovery",
+      "pose-recovery-exhausted",
+      "pose-recovery-stop",
+    ].map((kase) => [
       "multi-region-coordinator",
       "multi-region-coordinator",
       kase,
       "os-runtime",
     ]),
-    ...["diagnostics", "diagnostics-failure"].map((kase) => [
+    ...[
+      "diagnostics",
+      "diagnostics-failure",
+      "recovery-policy",
+      "recovery-fencing",
+      "recovery-streak",
+      "recovery-reset",
+      "recovery-ordinary-loss",
+      "recovery-unrecoverable",
+      "recovery-replacement-start",
+      "recovery-cleanup-unconfirmed",
+      "recovery-compromise",
+      "recovery-stop",
+      "recovery-cycles",
+    ].map((kase) => [
       "pose-lane-worker",
       "pose-lane-worker",
       kase,
       "os-runtime",
     ]),
+    ["pose-lane-worker", "pose-lane-worker-static", "PW09", "static"],
   ].map(([job, suite, kase, evidence]) => ({
     ...base,
     job,

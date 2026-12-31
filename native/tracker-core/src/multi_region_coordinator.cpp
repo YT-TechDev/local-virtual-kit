@@ -382,7 +382,8 @@ PoseDiagnosticsLane poseDiagnosticsLane(LaneStatus status,
   }
   switch (status) {
     case LaneStatus::NotStarted: return PoseDiagnosticsLane::NotStarted;
-    case LaneStatus::Starting: return PoseDiagnosticsLane::Starting;
+    case LaneStatus::Starting:
+    case LaneStatus::Recovering: return PoseDiagnosticsLane::Starting;
     case LaneStatus::Available: return PoseDiagnosticsLane::Available;
     case LaneStatus::Failed: return PoseDiagnosticsLane::Failed;
     case LaneStatus::Stopping: return PoseDiagnosticsLane::Stopping;
@@ -430,6 +431,8 @@ class Coordinator {
   PoseRuntimeDiagnostics poseReport_;
   std::optional<std::int64_t> lastCaptureReadDoneNs_;
   std::optional<std::int64_t> lastPoseReportNs_;
+  // #676: the recovery line last accepted by the sink.
+  PoseRecoveryDiagnostics lastPoseRecovery_;
 };
 
 void Coordinator::observePoseCapture(std::int64_t captureReadDoneNs) noexcept {
@@ -466,6 +469,7 @@ void Coordinator::reportPoseDiagnostics() noexcept {
     return;
   }
   PoseRuntimeDiagnostics report = poseReport_;
+  PoseRecoveryDiagnostics recovery;
   if (pose_) {
     // Status, then outcome, then the worker's copy: a failure's reason is
     // published before its outcome, and its outcome before any later status.
@@ -501,9 +505,21 @@ void Coordinator::reportPoseDiagnostics() noexcept {
     report.inference = worker.inference;
     report.captureToResult = worker.captureToResult;
     report.observationInterval = worker.observationInterval;
+    recovery = worker.recovery;
   }
   lastPoseReportNs_ = now;
   char line[kPoseDiagnosticsMaxLineBytes];
+  // #676: only once a recoverable timeout happened, only when it says
+  // something new, and in this same slot. First, because it is the rarer
+  // line; a refused one is offered again in the next slot.
+  if (recovery.timeouts > 0 && !(recovery == lastPoseRecovery_)) {
+    const std::size_t recoveryLength =
+        formatPoseRecoveryDiagnostics(recovery, line, sizeof(line));
+    if (recoveryLength > 0 &&
+        in_.poseDiagnostics->tryWriteLine(line, recoveryLength)) {
+      lastPoseRecovery_ = recovery;
+    }
+  }
   const std::size_t length =
       formatPoseRuntimeDiagnostics(report, line, sizeof(line));
   if (length > 0) {
@@ -538,7 +554,7 @@ bool Coordinator::admitFrame(const TrackingSample& sample,
     }
     if (outputVersion_ == MotionFrameOutputVersion::V2) {
       const std::optional<PublicUpperBody> mapped = publicUpperBody_.map(
-          snapshot, terminal, PoseLaneWorker::kLaneGeneration);
+          snapshot, terminal, snapshot ? snapshot->laneGeneration : 0);
       if (!mapped) {
         return false;  // integrity only, already suppressed above
       }
@@ -631,8 +647,10 @@ int Coordinator::run() {
   }
   // 4. Exactly one Pose worker, authorized by the same decision. A refusal,
   // a failed thread start, or a later ordinary Pose failure is lane-local:
-  // Face continues contained (OD-2). There is no Pose recovery and no retry
-  // with weaker containment.
+  // Face continues contained (OD-2). The worker's own bounded replacement of
+  // a timed-out session (#676) stays inside it and reuses its authorized
+  // configuration: there is no second worker and no retry with weaker
+  // containment.
   {
     PoseLaneWorker::CreateResult created = PoseLaneWorker::create(
         *in_.decision, in_.poseRouteConfig, in_.posePolicy);

@@ -40,7 +40,7 @@ One line, fixed fields in a fixed order, separated by single spaces:
 
 - `<n>`: decimal digits without a leading zero, at most 999999999 (saturated).
 - `<d>`: `last/mean/max` in whole milliseconds, at most 1000000 each, or `-/-/-` if nothing was measured in this session. A measured zero is `0`. Only `observation-age` may have `-` for `last` alone: the newest MotionFrame then had no Pose record or could not read it without waiting.
-- `<lane>`: `not-started`, `starting`, `available`, `failed`, `stopping`, `stopped`.
+- `<lane>`: `not-started`, `starting`, `available`, `failed`, `stopping`, `stopped`. A lane that recovers from a result timeout (section 5) is `starting` again.
 - `<reason>`: `none` unless the lane is `failed`; see section 4.
 - `end` closes the line, so a line that was cut short is not a report. A line is at most 1024 bytes.
 
@@ -86,6 +86,7 @@ Reading the report:
 - **Late scheduling:** `capture-submit` or `capture-dispatch` is high while `exchange` is not; `expired-dispatch` or `superseded` rise.
 - **Slow capture or Face:** `frame-interval` is well above the requested frame period; `missed-ticks` rises.
 - **Detection loss:** `no-detection` or `partial` rises while the durations stay normal.
+- **Recovery:** `lane=starting` again with `reason=none`, while `dispatched` and `completed` pause (section 5).
 - **Terminal failure:** `lane=failed`, and `dispatched` and `completed` stop.
 
 ## 4. Failure reasons
@@ -104,9 +105,43 @@ The reason keeps the category that the existing helper session already determine
 | `stderr-limit`        | the helper exceeded the 64 KiB of diagnostic output that its session allows |
 | `unknown`             | none of the above is established, including an unexpected exception         |
 
-One unsuccessful exchange still ends the Pose lane for the session. That behavior is unchanged.
+One unsuccessful exchange ends the Pose lane for the session, except for a recoverable result timeout (section 5). A recovery in progress is not a failure, so the report then has `reason=none`.
 
-## 5. Limits
+## 5. Recovery line (#676)
+
+Native Core replaces the Pose helper after a recoverable result timeout, a bounded number of times (`TRACKING_SPEC.md` §18.8). The `[pose-diag] v=1` grammar is closed, so this is reported in a line of its own:
+
+```text
+[pose-recovery] v=1 state=<state> attempt=<n> limit=3 failure=<reason> timeouts=<n>
+  launched=<n> recovered=<n> resets=<n> end
+```
+
+| Field       | Meaning                                                                     |
+| ----------- | --------------------------------------------------------------------------- |
+| `state`     | see below                                                                   |
+| `attempt`   | attempts consumed by the current failure streak                             |
+| `limit`     | attempts per streak                                                         |
+| `failure`   | the latest failure that interrupted or ended the lane; reasons of section 4 |
+| `timeouts`  | recoverable timeouts, the one that exhausted the budget included            |
+| `launched`  | replacement helpers launched                                                |
+| `recovered` | replacement helpers that returned a valid result                            |
+| `resets`    | times that 60 s of healthy results restored all attempts                    |
+
+| State           | Meaning                                                                          |
+| --------------- | -------------------------------------------------------------------------------- |
+| `idle`          | no attempt is in use: a healthy period restored the budget                       |
+| `backoff`       | an attempt is consumed; the old helper is being released or the delay is running |
+| `starting`      | the replacement is starting or has not returned a result yet                     |
+| `recovered`     | the replacement returned a valid result                                          |
+| `exhausted`     | terminal: another recoverable timeout with no attempt left                       |
+| `unrecoverable` | terminal: any other failure, named by `failure`                                  |
+
+- The line appears only after the first recoverable timeout of the session, and then only when it changed. It is written in the same once-per-second slot as the Pose report, directly before it, under the same no-waiting rule. A refused line is offered again in the next slot, so a session writes at most two lines per second.
+- The counts are cumulative, so a state too short to be reported is still counted. On Windows a second line may be refused while the first is unread; the Pose report of that second is then dropped.
+- **LVK Studio does not show this line.** Its parser accepts only the lines of section 2 and of the helper sessions and discards the rest. During a recovery Studio shows the lane as `starting`, with `dispatched` and `completed` standing still, and after an exhausted recovery `failed` with `result-timeout`. The attempt number and the reset are visible only on Native Core's own stderr.
+- The recovery does not depend on this line, on the Pose report, or on a reader.
+
+## 6. Limits
 
 - The report arrives at most once per second and may be missing for longer while stderr is not being read. `reportAgeMs` shows how old it is.
 - `lane=not-started` that persists means that the Pose worker was refused or its thread did not start. A containment-integrity failure ends the session without a report.
@@ -115,7 +150,7 @@ One unsuccessful exchange still ends the Pose lane for the session. That behavio
 - The counts on the Diagnostics page are those of the latest status change or refresh.
 - Electron's development route does not parse the line. It can appear there as the latest tracker message, like other bracketed tracker lines. It holds only the fields above.
 
-## 6. Windows check (NOT RUN)
+## 7. Windows check (NOT RUN)
 
 Physical validation needs the Owner's camera and, for step 5, OBS. Use a build of this branch started as for the upper-body route (`apps/desktop-tauri/README.md`).
 

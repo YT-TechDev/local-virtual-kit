@@ -626,6 +626,7 @@ Each frame maps the existing non-blocking Pose snapshot. The first matching row 
 | Age above the lane's expiry or above 400 ms                                   | `unobserved`                          |
 | Current record                                                                | `observed`, `partial`, `no_detection` |
 
+- A lane that replaces its helper after a result timeout (`TRACKING_SPEC.md` §18.8) is not running, so it maps to `unavailable`, never to `failed`, which stays terminal.
 - `observationId` is a per-session counter starting at 1. It advances when a newer record is first mapped to a public observation. Records that are never published take no id, and the capture sequence is never exposed.
 - The age limit is compared in nanoseconds, inclusive. `ageMs` is then rounded down to whole milliseconds.
 - Directions are written with 17 significant digits, so rounding cannot move a valid direction outside V-DIR or V-HEMI. The near-worst-case frame in the qualification smoke is 966 bytes, within the 2048-byte limit.

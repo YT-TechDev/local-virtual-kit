@@ -227,6 +227,7 @@ std::optional<std::int64_t> UpperBodyObservationSlot::acceptedPublicationNs()
 LaneTransitionResult UpperBodyObservationSlot::markStarting() noexcept {
   switch (status_) {
     case LaneStatus::NotStarted:
+    case LaneStatus::Recovering:
       status_ = LaneStatus::Starting;
       return LaneTransitionResult::Applied;
     case LaneStatus::Starting:
@@ -248,6 +249,18 @@ LaneTransitionResult UpperBodyObservationSlot::markAvailable() noexcept {
   }
 }
 
+LaneTransitionResult UpperBodyObservationSlot::beginRecovery() noexcept {
+  if (status_ != LaneStatus::Available ||
+      laneGeneration_ == std::numeric_limits<std::uint32_t>::max()) {
+    return LaneTransitionResult::Rejected;
+  }
+  status_ = LaneStatus::Recovering;
+  ++laneGeneration_;
+  record_.reset();
+  acceptedPublicationNs_ = 0;
+  return LaneTransitionResult::Applied;
+}
+
 LaneTransitionResult UpperBodyObservationSlot::fail(
     LaneFailureKind kind, UpperBodyRegionCounters& counters) noexcept {
   LaneTerminalOutcome outcome = LaneTerminalOutcome::None;
@@ -266,6 +279,7 @@ LaneTransitionResult UpperBodyObservationSlot::fail(
   switch (status_) {
     case LaneStatus::Starting:
     case LaneStatus::Available:
+    case LaneStatus::Recovering:
       status_ = LaneStatus::Failed;
       record_.reset();
       acceptedPublicationNs_ = 0;
@@ -286,6 +300,7 @@ LaneTransitionResult UpperBodyObservationSlot::beginStopping() noexcept {
   switch (status_) {
     case LaneStatus::Available:
     case LaneStatus::Failed:
+    case LaneStatus::Recovering:
       status_ = LaneStatus::Stopping;
       record_.reset();
       acceptedPublicationNs_ = 0;
@@ -399,6 +414,7 @@ UpperBodyConsumption UpperBodyObservationSlot::consume(
     std::int64_t consumedNs, UpperBodyRegionCounters& counters) const noexcept {
   UpperBodyConsumption consumption;
   consumption.laneStatus = status_;
+  consumption.laneGeneration = laneGeneration_;
   consumption.availability = regionAvailabilityFromLaneStatus(status_);
   consumption.terminalOutcome = terminalOutcome_;
   consumption.record = record_;

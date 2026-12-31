@@ -26,8 +26,10 @@
 #include "helper_message.h"
 #include "helper_process_cleanup_registry.h"
 #include "helper_process_session.h"
+#include "containment_integrity.h"
 #include "mediapipe_helper_route_config.h"
 #include "pose_lane_worker.h"
+#include "pose_recovery_policy.h"
 #include "region_fusion.h"
 
 #include <algorithm>
@@ -58,6 +60,8 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -221,10 +225,12 @@ bool coherent(const UpperBodyConsumption& c) {
   }
   if ((c.laneStatus == LaneStatus::NotStarted ||
        c.laneStatus == LaneStatus::Starting ||
-       c.laneStatus == LaneStatus::Available) &&
+       c.laneStatus == LaneStatus::Available ||
+       c.laneStatus == LaneStatus::Recovering) &&
       c.terminalOutcome != LaneTerminalOutcome::None) {
     return false;
   }
+  if (hasRecord && c.record->laneGeneration != c.laneGeneration) return false;
   if (c.usablePartMask != 0) {
     if (!hasRecord) return false;
     if (c.freshness != RegionFreshness::Fresh &&
@@ -255,7 +261,7 @@ UpperBodyObservation observedObservation(std::uint64_t sequence,
                                          std::int64_t readDoneNs,
                                          std::int64_t completedNs) {
   UpperBodyObservation o;
-  o.laneGeneration = PoseLaneWorker::kLaneGeneration;
+  o.laneGeneration = PoseLaneWorker::kFirstLaneGeneration;
   o.captureSequence = sequence;
   o.captureReadDoneNs = readDoneNs;
   o.completedNs = completedNs;
@@ -297,6 +303,12 @@ constexpr const char* kScriptAckMismatch =
     LVK_E5_MARKER_ROOT "e5-ack-mismatch.py";
 constexpr const char* kScriptStderrFlood =
     LVK_E5_MARKER_ROOT "e5-stderr-flood.py";
+// #676: answers like the normal child, but a frame's legacy timestamp can
+// also select a fault (kTsNoResult and later), and a replacement launch can be
+// told not to become ready (kReplacementVariable).
+constexpr const char* kScriptFaultByFrame =
+    LVK_E5_MARKER_ROOT "e5-fault-by-frame.py";
+constexpr const char* kReplacementVariable = "LVK_E5_REPLACEMENT";
 constexpr const char* kModelMarker = LVK_E5_MARKER_ROOT "pose.task";
 
 constexpr int kSlowResultMs = 500;
@@ -307,6 +319,40 @@ constexpr long long kTsObserved = 5000001;
 constexpr long long kTsPartial = 5000002;
 constexpr long long kTsNoDetection = 5000003;
 constexpr long long kTsNoInference = 5000004;  // observed, no inferenceMs
+// kScriptFaultByFrame only.
+constexpr long long kTsNoResult = 5000005;
+constexpr long long kTsMalformed = 5000006;
+constexpr long long kTsExit = 5000007;
+constexpr long long kTsStderrFlood = 5000008;
+constexpr long long kTsAckMismatch = 5000009;
+constexpr long long kTsOversized = 5000010;
+
+// What the next replacement child does before READY: "exit", "silent",
+// "slow", or empty. Inherited by the child; read by nothing else.
+void setReplacementMode(const char* mode) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(kReplacementVariable, *mode == '\0' ? nullptr : mode);
+#else
+  if (*mode == '\0') {
+    unsetenv(kReplacementVariable);
+  } else {
+    setenv(kReplacementVariable, mode, 1);
+  }
+#endif
+}
+
+std::string replacementMode() {
+#ifdef _WIN32
+  char buffer[32];
+  const DWORD length = GetEnvironmentVariableA(
+      kReplacementVariable, buffer, static_cast<DWORD>(sizeof(buffer)));
+  return length > 0 && length < sizeof(buffer) ? std::string(buffer, length)
+                                               : std::string();
+#else
+  const char* value = std::getenv(kReplacementVariable);
+  return value != nullptr ? value : "";
+#endif
+}
 
 #ifdef _WIN32
 using FrameHandle = HANDLE;
@@ -426,9 +472,23 @@ int runChild(char** argv) {
   const bool malformed = script == kScriptMalformed;
   const bool ackMismatch = script == kScriptAckMismatch;
   const bool stderrFlood = script == kScriptStderrFlood;
+  const bool faultByFrame = script == kScriptFaultByFrame;
   if (!slow && !failOnSecond && !ignoreStop && !noResult && !malformed &&
-      !ackMismatch && !stderrFlood && script != kScriptNormal) {
+      !ackMismatch && !stderrFlood && !faultByFrame && script != kScriptNormal) {
     return 2;
+  }
+  if (faultByFrame) {
+    const std::string mode = replacementMode();
+    if (mode == "exit") return 1;
+    if (mode == "silent") {
+      std::string ignored;
+      while (std::getline(std::cin, ignored)) {
+      }
+      return 0;
+    }
+    if (mode == "slow") {
+      std::this_thread::sleep_for(milliseconds(kSlowResultMs));
+    }
   }
   const FrameHandle frameHandle = resolveFrameHandle();
   if (frameHandle == kInvalidFrameHandle) {
@@ -494,20 +554,29 @@ int runChild(char** argv) {
     if (slow) {
       std::this_thread::sleep_for(milliseconds(kSlowResultMs));
     }
-    if (noResult) {
+    const long long fault = faultByFrame ? ts : 0;
+    if (fault == kTsExit) {
+      return 1;
+    }
+    if (noResult || fault == kTsNoResult) {
       continue;
     }
-    if (malformed) {
+    if (malformed || fault == kTsMalformed) {
       writeLine("not a pose result");
       continue;
     }
-    if (stderrFlood) {
+    if (fault == kTsOversized) {
+      writeLine(std::string(kHelperMaxLineBytes + 1, 'x'));
+      continue;
+    }
+    if (stderrFlood || fault == kTsStderrFlood) {
       std::cerr << std::string(kHelperOpaqueStderrMaxBytes + 1, 's');
       std::cerr.flush();
       continue;
     }
     const std::uint32_t checksum =
-        fnv1a32(payload.data(), payload.size()) + (ackMismatch ? 1u : 0u);
+        fnv1a32(payload.data(), payload.size()) +
+        (ackMismatch || fault == kTsAckMismatch ? 1u : 0u);
     const std::string ack = "{\"sequence\":" + std::to_string(requestId) +
                             ",\"payloadBytes\":" +
                             std::to_string(payload.size()) +
@@ -751,6 +820,7 @@ const char* statusName(LaneStatus status) {
     case LaneStatus::Stopped: return "Stopped";
     case LaneStatus::StopDeferred: return "StopDeferred";
     case LaneStatus::StopUnknown: return "StopUnknown";
+    case LaneStatus::Recovering: return "Recovering";
   }
   return "Invalid";
 }
@@ -975,7 +1045,7 @@ int caseMailbox() {
 SynchronizedUpperBodySlot* makeAvailableSlot(
     std::unique_ptr<SynchronizedUpperBodySlot>& owner) {
   owner.reset(new SynchronizedUpperBodySlot(*UpperBodyObservationSlot::create(
-      UpperBodySchedulePolicy::nominal(), PoseLaneWorker::kLaneGeneration)));
+      UpperBodySchedulePolicy::nominal(), PoseLaneWorker::kFirstLaneGeneration)));
   owner->markStarting();
   owner->markAvailable();
   return owner.get();
@@ -2369,7 +2439,7 @@ int caseFacePoseIsolation(const Harness& h) {
          "t-f02-3: an unresolved Pose child is transferred (StopDeferred)");
   expect(registry.pendingCountForTest(CleanupLane::UpperBody,
                                       CleanupKind::ChildProcess,
-                                      PoseLaneWorker::kLaneGeneration) == 1,
+                                      PoseLaneWorker::kFirstLaneGeneration) == 1,
          "t-f02-3: the pending Pose child is an UpperBody ChildProcess entry");
 
   long long faceOkAfter = 0;
@@ -2396,7 +2466,7 @@ int caseFacePoseIsolation(const Harness& h) {
         registry.pump();
         return registry.pendingCountForTest(CleanupLane::UpperBody,
                                             CleanupKind::ChildProcess,
-                                            PoseLaneWorker::kLaneGeneration) ==
+                                            PoseLaneWorker::kFirstLaneGeneration) ==
                0;
       },
       kWaitMs);
@@ -2903,6 +2973,1008 @@ int caseDiagnosticsFailure(const Harness& h) {
   return report(name, "reasons=8");
 }
 
+// ===========================================================================
+// #676: bounded automatic replacement of a timed-out Pose session
+// (docs/TRACKING_SPEC.md section 18.8). Every delay and the healthy period run
+// on an injected lane clock; only the session's own result deadline is real.
+
+constexpr std::int64_t kNsPerMs = 1000000;
+constexpr int kRecoveryResultTimeoutMs = 1000;
+constexpr int kRecoveryReadyTimeoutMs = 3000;
+
+// No child of this process exists, running or unreaped (Linux: every kind of
+// child), and no process is left in the containment Job (Windows).
+bool noHelperChild() {
+#ifdef _WIN32
+  return test_seam::inspectWindowsJobHolderForTest().activeProcesses == 0;
+#else
+  siginfo_t info{};
+  return waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) == -1 &&
+         errno == ECHILD;
+#endif
+}
+
+bool nothingRetained() {
+  HelperProcessCleanupRegistry& registry =
+      HelperProcessCleanupRegistry::instance();
+  return registry.snapshotForTest().pending == 0 &&
+         registry.childFallbackReservationCountForTest() == 0;
+}
+
+int openDescriptors() {
+#ifdef _WIN32
+  return 0;  // the Job and the registry are the Windows evidence
+#else
+  int count = 0;
+  if (DIR* dir = opendir("/proc/self/fd")) {
+    while (readdir(dir) != nullptr) ++count;
+    closedir(dir);
+  }
+  return count;
+#endif
+}
+
+struct RecoveryRig {
+  RecoveryRig(const ContainmentDecision& decision, const Harness& h,
+              std::string caseLabel)
+      : label(std::move(caseLabel)) {
+    clock.now = 1000000 * kNsPerMs;
+    std::optional<HelperSessionConfig> config =
+        poseRoute(h, kScriptFaultByFrame);
+    expect(config.has_value(), label + ": Pose route configuration");
+    if (!config) return;
+    config->resultTimeoutMs = kRecoveryResultTimeoutMs;
+    config->readyTimeoutMs = kRecoveryReadyTimeoutMs;
+    PoseLaneWorker::CreateResult created = PoseLaneWorker::create(
+        decision, *config, UpperBodySchedulePolicy::nominal());
+    expect(created.worker != nullptr, label + ": worker created");
+    worker = std::move(created.worker);
+    if (!worker) return;
+    period = worker->policy().periodNs();
+    worker->testOnlyInstallClock(&testClockNow, &clock);
+    worker->testOnlyInstallHook(
+        [this](PoseLaneTestPoint point, const PoseLaneTestContext& context) {
+          if (point == PoseLaneTestPoint::AfterSessionStart) {
+            sessions.fetch_add(1);
+          } else if (point == PoseLaneTestPoint::BeforeAdmission) {
+            // The replacement does not exist yet: a child now is the old one.
+            // (Bounded wait: Job accounting may trail a confirmed exit.)
+            if (!waitUntil([] { return noHelperChild(); }, kShortWaitMs) ||
+                !nothingRetained()) {
+              overlaps.fetch_add(1);
+            }
+            admittedAtNs.store(clock.now.load());
+            admissions.fetch_add(1);
+          }
+          if (at) at(point, context);
+        });
+  }
+  ~RecoveryRig() { worker.reset(); }
+
+  UpperBodyFrameMailbox& box() { return worker->testOnlyMailbox(); }
+  PoseWorkerDiagnostics diag() { return worker->latestDiagnostics(); }
+  LaneStatus status() { return worker->statusMirror(); }
+
+  void start() {
+    expect(worker->start(), label + ": started");
+    waitStatus(*worker, LaneStatus::Available, label + ": Available");
+  }
+
+  // Offers a frame captured `stepNs` after the previous clock value.
+  std::uint64_t offer(long long ts, std::int64_t stepNs = 0) {
+    clock.now.fetch_add(stepNs > 0 ? stepNs : period);
+    offerWhenIdle(*worker, makeFrame(++sequence, clock.now.load(), ts), label);
+    return sequence;
+  }
+
+  // One successful exchange.
+  void exchange(long long ts, std::int64_t stepNs = 0) {
+    const std::uint64_t before = diag().completed;
+    offer(ts, stepNs);
+    expect(waitUntil([&] { return diag().completed == before + 1; }, kWaitMs),
+           label + ": the exchange completes");
+  }
+
+  // One exchange that ends the session; returns the status it led to.
+  LaneStatus fail(long long ts) {
+    const std::size_t waits = box().testOnlyDueWaits();
+    const int before = admissions.load();
+    offer(ts);
+    waitUntil(
+        [&] {
+          return worker->completionSignaled() || admissions.load() != before ||
+                 (status() == LaneStatus::Recovering &&
+                  box().testOnlyDueWaits() > waits);
+        },
+        kWaitMs);
+    return status();
+  }
+
+  // Advances the lane clock while the worker waits out a delay. True if it is
+  // still waiting after it read the new time.
+  bool stillWaitingAfter(std::int64_t ns) {
+    const std::size_t waits = box().testOnlyDueWaits();
+    const int before = admissions.load();
+    clock.now.fetch_add(ns);
+    box().testOnlyWake();
+    waitUntil(
+        [&] {
+          return box().testOnlyDueWaits() > waits ||
+                 admissions.load() != before ||
+                 status() != LaneStatus::Recovering;
+        },
+        kWaitMs);
+    return status() == LaneStatus::Recovering &&
+           box().testOnlyDueWaits() > waits;
+  }
+
+  // One recoverable timeout through to the replacement's readiness, with the
+  // delay it must have waited. False ends the case: the lane did not recover.
+  bool recover(std::int64_t delayMs) {
+    const std::string text = label + " (" + std::to_string(delayMs) + " ms)";
+    const std::uint64_t generation = 1u + diag().recovery.launched;
+    const int before = admissions.load();
+    const bool recovering = fail(kTsNoResult) == LaneStatus::Recovering ||
+                            admissions.load() != before;
+    expect(recovering,
+           text + ": a result timeout after a valid exchange is recoverable");
+    if (!recovering) {
+      stopAndJoin(*worker, text);
+      return false;
+    }
+    const std::int64_t failedAt = clock.now.load();
+    const PoseWorkerDiagnostics d = diag();
+    expect(d.recovery.state == PoseRecoveryState::Backoff &&
+               d.recovery.failure == PoseFailureReason::ResultTimeout &&
+               d.failureReason == PoseFailureReason::None &&
+               worker->terminalOutcomeMirror() == LaneTerminalOutcome::None,
+           text + ": the failure is reported as recovering, not as terminal");
+    const std::optional<UpperBodyConsumption> s = worker->trySnapshot();
+    audit.check(s);
+    expect(s && !s->record && s->laneGeneration == generation + 1 &&
+               s->availability == RegionAvailability::Unavailable,
+           text + ": the old record is gone and its generation has ended");
+    const PoseLaneWorker::CaptureOffer refused = worker->offerCapturedFrame(
+        makeFrame(++sequence, clock.now.load(), kTsObserved));
+    expect(refused.gate.decision == GridGateDecision::SkipLaneUnavailable,
+           text + ": no frame is scheduled while recovering");
+    expect(stillWaitingAfter(delayMs * kNsPerMs - 1) &&
+               admissions.load() == before,
+           text + ": nothing is launched before the delay is over");
+    stillWaitingAfter(1);
+    waitStatus(*worker, LaneStatus::Available,
+               text + ": the replacement becomes Available");
+    expect(admissions.load() == before + 1 &&
+               admittedAtNs.load() == failedAt + delayMs * kNsPerMs,
+           text + ": the replacement is admitted exactly at its delay");
+    return true;
+  }
+
+  // A stop already requested: bounded completion and nothing left behind.
+  void finish(LaneStatus final, LaneTerminalOutcome terminal,
+              std::uint64_t launched, const std::string& text) {
+    stopAndJoin(*worker, text);
+    expect(status() == final && worker->terminalOutcomeMirror() == terminal,
+           text + ": final status " + statusName(final) + ", terminal " +
+               terminalName(terminal) + " (got " + statusName(status()) + ", " +
+               terminalName(worker->terminalOutcomeMirror()) + ")");
+    expect(diag().recovery.launched == launched,
+           text + ": exactly " + std::to_string(launched) + " replacement(s)");
+    expect(overlaps.load() == 0,
+           text + ": no replacement is admitted while an old child exists");
+    if (final == LaneStatus::Stopped) {
+      expect(waitUntil([] { return noHelperChild(); }, kShortWaitMs) &&
+                 nothingRetained(),
+             text + ": no surviving child and nothing retained");
+    }
+    expect(audit.violations == 0, text + ": every snapshot is coherent");
+    expect(gFramesLive.load() == 0, text + ": no frame is held");
+  }
+
+  std::string label;
+  TestClock clock;
+  std::int64_t period = 0;
+  std::uint64_t sequence = 0;
+  SnapshotAudit audit;
+  std::atomic<int> sessions{0};
+  std::atomic<int> admissions{0};
+  std::atomic<int> overlaps{0};
+  std::atomic<std::int64_t> admittedAtNs{0};
+  PoseLaneTestHook at;  // a case's own step; set before start()
+  std::unique_ptr<PoseLaneWorker> worker;  // destroyed first
+};
+
+// The budget and the eligibility rule, without a worker.
+int caseRecoveryPolicy() {
+  constexpr std::int64_t kSecond = 1000000000;
+  constexpr std::int64_t kStart = 500 * kSecond;
+  using Budget = PoseRecoveryBudget;
+
+  Budget streak;
+  bool delays = true;
+  for (const std::int64_t delay : {1 * kSecond, 3 * kSecond, 5 * kSecond}) {
+    delays = delays && !streak.exhausted() && streak.consumeAttempt() == delay;
+  }
+  expect(delays && streak.attemptsUsed() == 3,
+         "budget: three attempts after 1, 3, and 5 seconds");
+  expect(streak.exhausted() && !streak.consumeAttempt() &&
+             streak.attemptsUsed() == 3,
+         "budget: a fourth attempt does not exist");
+
+  // Successful exchanges every `step`, from `from` until just past `span`.
+  const auto exchanges = [](Budget& budget, std::int64_t from,
+                            std::int64_t span, std::int64_t step) {
+    int resets = 0;
+    for (std::int64_t t = 0; t <= span; t += step) {
+      resets += budget.recordExchange(from + t) ? 1 : 0;
+    }
+    return resets;
+  };
+  const auto used = [](std::size_t attempts) {
+    Budget budget;
+    for (std::size_t i = 0; i < attempts; ++i) budget.consumeAttempt();
+    return budget;
+  };
+
+  Budget idle;
+  expect(exchanges(idle, kStart, 120 * kSecond, kSecond / 5) == 0 &&
+             idle.attemptsUsed() == 0,
+         "budget: healthy operation outside a streak resets nothing");
+
+  Budget healthy = used(3);
+  expect(exchanges(healthy, kStart, 60 * kSecond - 1, kSecond / 5) == 0 &&
+             healthy.attemptsUsed() == 3,
+         "budget: just under 60 s of healthy exchanges restores nothing");
+  expect(healthy.recordExchange(kStart + 60 * kSecond) &&
+             healthy.attemptsUsed() == 0 &&
+             healthy.consumeAttempt() == 1 * kSecond,
+         "budget: 60 s of healthy exchanges restores every attempt");
+
+  Budget once = used(1);
+  expect(!once.recordExchange(kStart) && once.attemptsUsed() == 1,
+         "budget: one successful exchange restores nothing");
+  expect(!once.recordExchange(kStart + 3600 * kSecond) &&
+             once.attemptsUsed() == 1,
+         "budget: elapsed time alone restores nothing");
+  expect(exchanges(once, kStart + 3601 * kSecond, 58 * kSecond, kSecond) == 0 &&
+             once.recordExchange(kStart + 3660 * kSecond),
+         "budget: a long gap restarts the period at the exchange after it");
+
+  Budget gaps = used(1);
+  expect(exchanges(gaps, kStart, 60 * kSecond, Budget::kMaxExchangeGapNs) == 1,
+         "budget: exchanges exactly the longest allowed gap apart are "
+         "continuous");
+  Budget stalled = used(1);
+  expect(exchanges(stalled, kStart, 600 * kSecond,
+                   Budget::kMaxExchangeGapNs + 1) == 0 &&
+             stalled.attemptsUsed() == 1,
+         "budget: exchanges further apart than that never accumulate");
+
+  Budget interrupted = used(1);
+  exchanges(interrupted, kStart, 59 * kSecond, kSecond);
+  expect(interrupted.consumeAttempt() == 3 * kSecond &&
+             !interrupted.recordExchange(kStart + 60 * kSecond) &&
+             interrupted.attemptsUsed() == 2,
+         "budget: another failure ends the healthy period");
+  Budget backwards = used(1);
+  exchanges(backwards, kStart, 59 * kSecond, kSecond);
+  expect(!backwards.recordExchange(kStart - 1) &&
+             !backwards.recordExchange(kStart + 1) &&
+             backwards.attemptsUsed() == 1,
+         "budget: an earlier time restarts the period");
+
+  // Eligibility: exactly one combination of the evidence qualifies.
+  using Category = HelperDiagnosticCategory;
+  using Integrity = HelperLaunchIntegrity;
+  int eligible = 0;
+  int judged = 0;
+  for (const Category category :
+       {Category::None, Category::LaunchFailure, Category::ReadyTimeout,
+        Category::MalformedMessage, Category::ResultTimeout,
+        Category::ChildExit, Category::ShutdownTimeout,
+        Category::FrameWriteTimeout, Category::FrameAckMismatch,
+        static_cast<Category>(99)}) {
+    for (const Integrity integrity :
+         {Integrity::NotContained, Integrity::FailedBeforeChild,
+          Integrity::Verified, Integrity::UnverifiedReleased,
+          Integrity::UnverifiedUnresolved, Integrity::UnverifiedUnknown,
+          static_cast<Integrity>(99)}) {
+      for (const bool stderrLimit : {false, true}) {
+        for (const bool exchangedBefore : {false, true}) {
+          ++judged;
+          const bool got = isRecoverablePoseFailure(category, stderrLimit,
+                                                    integrity, exchangedBefore);
+          eligible += got ? 1 : 0;
+          const bool want = category == Category::ResultTimeout &&
+                            integrity == Integrity::Verified && !stderrLimit &&
+                            exchangedBefore;
+          expect(got == want,
+                 "eligibility: category " +
+                     std::to_string(static_cast<int>(category)) +
+                     ", integrity " +
+                     std::to_string(static_cast<int>(integrity)) +
+                     (stderrLimit ? ", stderr limit" : "") +
+                     (exchangedBefore ? ", exchanged before"
+                                      : ", never exchanged"));
+        }
+      }
+    }
+  }
+  expect(judged == 280 && eligible == 1,
+         "eligibility: one of 280 combinations is recoverable");
+  return report("recovery-policy", "combinations=" + std::to_string(judged));
+}
+
+// Generation, mailbox, and stop fencing on the synchronized parts.
+int caseRecoveryFencing() {
+  TestClock clock;
+  clock.now = 1000000000;
+  UpperBodyRegionCounters w;
+  UpperBodyRegionCounters c;
+  {
+    std::unique_ptr<SynchronizedUpperBodySlot> owner;
+    SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+    slot.publish(observedObservation(1, 999999000, 999999500), &testClockNow,
+                 &clock, w);
+    expect(slot.beginRecovery() == std::optional<std::uint32_t>(2),
+           "fencing: recovery begins the next lane generation");
+    std::optional<UpperBodyConsumption> s =
+        slot.trySnapshot(&testClockNow, &clock, c);
+    expect(s && coherent(*s) && !s->record && s->laneGeneration == 2 &&
+               s->laneStatus == LaneStatus::Recovering &&
+               slot.statusMirror() == LaneStatus::Recovering &&
+               slot.terminalOutcomeMirror() == LaneTerminalOutcome::None,
+           "fencing: the old record is gone at once, without a failure");
+    expect(slot.publish(observedObservation(2, 999999600, 999999700),
+                        &testClockNow, &clock,
+                        w) == PublishResult::RejectedNotAvailable,
+           "fencing: nothing is published while recovering");
+    slot.markStarting();
+    slot.markAvailable();
+    expect(slot.publish(observedObservation(3, 999999800, 999999900),
+                        &testClockNow, &clock,
+                        w) == PublishResult::RejectedPreviousGeneration &&
+               w.rejectedPreviousGeneration == 1,
+           "fencing: a result of the ended generation is rejected");
+    UpperBodyObservation current = observedObservation(4, 999999800, 999999900);
+    current.laneGeneration = 2;
+    expect(slot.publish(current, &testClockNow, &clock, w) ==
+               PublishResult::Replaced,
+           "fencing: a result of the current generation is published");
+    slot.beginStopping();
+    expect(!slot.beginRecovery() &&
+               slot.markStarting() == LaneTransitionResult::Rejected &&
+               slot.statusMirror() == LaneStatus::Stopping,
+           "fencing: no recovery and no admission after a stop");
+  }
+
+  // The admission linearization: of a stop and an admission racing for a
+  // recovering lane, exactly one happens.
+  constexpr int kRaces = 2000;
+  int violations = 0;
+  int stopsFirst = 0;
+  for (int i = 0; i < kRaces; ++i) {
+    std::unique_ptr<SynchronizedUpperBodySlot> owner;
+    SynchronizedUpperBodySlot& slot = *makeAvailableSlot(owner);
+    slot.beginRecovery();
+    std::atomic<int> ready{0};
+    LaneTransitionResult admitted = LaneTransitionResult::Rejected;
+    LaneTransitionResult stopped = LaneTransitionResult::Rejected;
+    const auto together = [&ready] {
+      ready.fetch_add(1);
+      while (ready.load() < 2) std::this_thread::yield();
+    };
+    std::thread worker([&] {
+      together();
+      admitted = slot.markStarting();
+    });
+    std::thread coordinator([&] {
+      together();
+      stopped = slot.beginStopping();
+    });
+    worker.join();
+    coordinator.join();
+    const bool stopWon = stopped == LaneTransitionResult::Applied;
+    stopsFirst += stopWon ? 1 : 0;
+    if (stopWon == (admitted == LaneTransitionResult::Applied) ||
+        slot.statusMirror() !=
+            (stopWon ? LaneStatus::Stopping : LaneStatus::Starting)) {
+      ++violations;
+    }
+  }
+  expect(violations == 0,
+         "fencing: a stop and a replacement admission exclude each other");
+
+  // The mailbox between two sessions.
+  {
+    UpperBodyFrameMailbox box;
+    box.resume(500);
+    expect(box.offer(makeFrame(1, 100, kTsObserved)) ==
+               MailboxOfferOutcome::Accepted,
+           "fencing: the first session accepts every frame");
+    box.suspend();
+    expect(frameDestroyed(1) && !box.testOnlyHasPending(),
+           "fencing: the pending frame of the ended session is released");
+    const MailboxOfferOutcome between =
+        box.offer(makeFrame(2, 200, kTsObserved));
+    expect(between == MailboxOfferOutcome::SkippedClosed && frameDestroyed(2),
+           "fencing: no frame is accepted between two sessions");
+    box.resume(300);
+    expect(box.offer(makeFrame(3, 299, kTsObserved)) ==
+               MailboxOfferOutcome::SkippedClosed,
+           "fencing: a frame captured before the replacement was ready is "
+           "refused");
+    expect(box.offer(makeFrame(4, 300, kTsObserved)) ==
+               MailboxOfferOutcome::Accepted,
+           "fencing: a frame captured since then is accepted");
+    const FrameRef taken = box.take();
+    expect(taken && taken->captureSeq() == 4,
+           "fencing: the replacement takes the fresh frame");
+  }
+
+  // The delay: due, woken by a stop, and never entered after one.
+  {
+    UpperBodyFrameMailbox box;
+    clock.now = 1000;
+    expect(box.waitUntil(1000, &testClockNow, &clock) &&
+               box.testOnlyDueWaits() == 0,
+           "fencing: a delay already over does not wait");
+    std::atomic<int> result{-1};
+    std::thread waiter([&] {
+      result = box.waitUntil(1000 + 5000 * kNsPerMs, &testClockNow, &clock) ? 1
+                                                                            : 0;
+    });
+    expect(waitUntil([&] { return box.testOnlyDueWaits() == 1; }, kShortWaitMs),
+           "fencing: a delay waits");
+    const auto closedAt = Clock::now();
+    box.close();
+    waiter.join();
+    expect(result == 0 && Clock::now() - closedAt < milliseconds(2000),
+           "fencing: a stop ends the delay at once");
+    expect(!box.waitUntil(0, &testClockNow, &clock),
+           "fencing: a stopped lane never reports its delay as over");
+  }
+  expect(gFramesLive.load() == 0, "fencing: no frame leaked");
+  return report("recovery-fencing",
+                "races=" + std::to_string(kRaces) +
+                    " stop-first=" + std::to_string(stopsFirst));
+}
+
+// One failure streak: three replacements at 1, 3, and 5 seconds, none of the
+// budget returned by a start or a few results, and a terminal fourth timeout.
+int caseRecoveryStreak(const Harness& h) {
+  const char* name = "recovery-streak";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  RecoveryRig rig(*decision, h, "recovery");
+  if (!rig.worker) return report(name, "worker=none");
+  rig.start();
+  rig.exchange(kTsObserved);
+  expect(rig.diag().recovery == PoseRecoveryDiagnostics{} &&
+             rig.sessions.load() == 1,
+         "recovery: normal startup and a first exchange use no attempt");
+
+  std::uint64_t attempt = 0;
+  for (const std::int64_t delayMs : {1000, 3000, 5000}) {
+    const std::int64_t beforeRecovery = rig.clock.now.load();
+    if (!rig.recover(delayMs)) return report(name, "recovery=none");
+    ++attempt;
+    expect(rig.diag().recovery.state == PoseRecoveryState::Starting &&
+               rig.diag().recovery.attempt == attempt &&
+               rig.sessions.load() == static_cast<int>(1 + attempt),
+           "recovery: a ready replacement has not restored its attempt");
+    // A capture thread that had judged its frame before the timeout.
+    expect(rig.box().offer(makeFrame(++rig.sequence, beforeRecovery,
+                                     kTsObserved)) ==
+               MailboxOfferOutcome::SkippedClosed,
+           "recovery: a frame of the ended session is never dispatched");
+    rig.exchange(kTsObserved);
+    const std::optional<UpperBodyConsumption> s =
+        waitForRecord(*rig.worker, rig.sequence, rig.audit);
+    expect(s && s->laneGeneration == 1 + attempt &&
+               s->record->laneGeneration == 1 + attempt &&
+               s->usablePartMask == kAllUpperBodyPartsMask,
+           "recovery: the replacement's own observation is current");
+    const PoseRecoveryDiagnostics r = rig.diag().recovery;
+    expect(r.state == PoseRecoveryState::Recovered && r.attempt == attempt &&
+               r.timeouts == attempt && r.launched == attempt &&
+               r.recovered == attempt && r.resets == 0,
+           "recovery: a result reports the recovery and restores no attempt");
+  }
+
+  // The frame pending behind the last exchange is released with it.
+  rig.offer(kTsNoResult);
+  expect(waitUntil([&] { return !rig.box().testOnlyHasPending(); }, kWaitMs),
+         "recovery: the last timeout's frame is taken");
+  rig.clock.now.fetch_add(rig.period);
+  const std::uint64_t pending = ++rig.sequence;
+  rig.worker->offerCapturedFrame(
+      makeFrame(pending, rig.clock.now.load(), kTsObserved));
+  expect(waitUntil([&] { return rig.worker->completionSignaled(); }, kWaitMs),
+         "recovery: a fourth timeout ends the lane by itself");
+  const PoseWorkerDiagnostics d = rig.diag();
+  expect(d.recovery.state == PoseRecoveryState::Exhausted &&
+             d.recovery.attempt == 3 && d.recovery.timeouts == 4 &&
+             d.failureReason == PoseFailureReason::ResultTimeout,
+         "recovery: the exhausted budget and its cause are reported");
+  expect(frameDestroyed(pending), "recovery: the pending frame is released");
+  const std::optional<UpperBodyConsumption> after = rig.worker->trySnapshot();
+  expect(after && !after->record &&
+             after->terminalOutcome == LaneTerminalOutcome::OrdinaryFailure,
+         "recovery: the lane is terminally failed and stays so");
+  rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::OrdinaryFailure, 3,
+             "recovery");
+  const std::optional<UpperBodyRegionCounters> wc =
+      rig.worker->workerCountersAfterJoin();
+  expect(wc && wc->sessionFailed == 1 && wc->dispatched == 8 &&
+             wc->completedObserved == 4 && wc->rejectedPreviousGeneration == 0,
+         "recovery: one terminal failure in eight exchanges");
+  expect(rig.sessions.load() == 4, "recovery: four sessions in all");
+  return report(name, "sessions=" + std::to_string(rig.sessions.load()));
+}
+
+// The healthy reset, and that nothing else is one.
+int caseRecoveryReset(const Harness& h) {
+  const char* name = "recovery-reset";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  RecoveryRig rig(*decision, h, "reset");
+  if (!rig.worker) return report(name, "worker=none");
+  rig.start();
+  rig.exchange(kTsObserved);
+  if (!rig.recover(1000)) return report(name, "recovery=none");
+
+  const std::int64_t step = PoseRecoveryBudget::kMaxExchangeGapNs;
+  constexpr long long kKinds[] = {kTsObserved, kTsPartial, kTsNoDetection};
+  // Healthy exchanges of every kind, `count` steps after the first.
+  const auto healthy = [&](int count) {
+    for (int i = 0; i < count; ++i) rig.exchange(kKinds[i % 3], step);
+  };
+  rig.exchange(kTsNoDetection);
+  healthy(29);
+  expect(rig.diag().recovery.attempt == 1 && rig.diag().recovery.resets == 0,
+         "reset: 58 s of healthy exchanges restore nothing");
+  rig.exchange(kTsObserved, 3600 * 1000 * kNsPerMs);
+  expect(rig.diag().recovery.attempt == 1 && rig.diag().recovery.resets == 0,
+         "reset: an idle hour between two exchanges restores nothing");
+  healthy(29);
+  expect(rig.diag().recovery.resets == 0,
+         "reset: the period restarted at the exchange after the gap");
+  healthy(1);
+  const PoseRecoveryDiagnostics r = rig.diag().recovery;
+  expect(r.state == PoseRecoveryState::Idle && r.attempt == 0 && r.resets == 1 &&
+             r.timeouts == 1 && r.launched == 1,
+         "reset: 60 s of observed, partial, and no-detection exchanges restore "
+         "the budget");
+  if (!rig.recover(1000)) return report(name, "recovery=none");
+  expect(rig.diag().recovery.attempt == 1 &&
+             rig.diag().recovery.launched == 2,
+         "reset: the next streak starts again at the first delay");
+  rig.exchange(kTsObserved);
+  rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::None, 2, "reset");
+  return report(name, "sessions=" + std::to_string(rig.sessions.load()));
+}
+
+// Losing the person, or a frame, is never a reason to replace the helper.
+int caseRecoveryOrdinaryLoss(const Harness& h) {
+  const char* name = "recovery-ordinary-loss";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  RecoveryRig rig(*decision, h, "loss");
+  if (!rig.worker) return report(name, "worker=none");
+  rig.start();
+  rig.exchange(kTsObserved);
+  for (int i = 0; i < 20; ++i) rig.exchange(kTsNoDetection);
+  rig.exchange(kTsPartial);
+  // The published pose goes stale and stays so for an hour.
+  rig.clock.now.fetch_add(3600 * 1000 * kNsPerMs);
+  std::optional<UpperBodyConsumption> s = rig.worker->trySnapshot();
+  expect(s && s->freshness == RegionFreshness::Stale && s->usablePartMask == 0 &&
+             s->laneStatus == LaneStatus::Available,
+         "loss: an expired pose leaves the lane Available");
+  // Scheduling skips, and a frame that expired before its dispatch.
+  rig.exchange(kTsObserved);
+  for (int i = 0; i < 5; ++i) {
+    const PoseLaneWorker::CaptureOffer offer = rig.worker->offerCapturedFrame(
+        makeFrame(++rig.sequence, rig.clock.now.load(), kTsObserved));
+    expect(offer.gate.decision == GridGateDecision::SkipRate,
+           "loss: a frame inside the same grid period is skipped");
+  }
+  rig.clock.now.fetch_add(rig.period + rig.worker->policy().expiryNs() + 1);
+  offerWhenIdle(*rig.worker,
+                makeFrame(++rig.sequence,
+                          rig.clock.now.load() -
+                              rig.worker->policy().expiryNs() - 1,
+                          kTsObserved),
+                "loss");
+  expect(waitWorkerIdle(*rig.worker), "loss: the expired frame is decided");
+  rig.exchange(kTsObserved);
+  s = waitForRecord(*rig.worker, rig.sequence, rig.audit);
+  expect(s && s->laneGeneration == 1 &&
+             rig.diag().recovery == PoseRecoveryDiagnostics{} &&
+             rig.diag().counters.expiredBeforeDispatch == 1,
+         "loss: the person returns in the same session, with no recovery");
+  rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::None, 0, "loss");
+  expect(rig.sessions.load() == 1, "loss: one session in all");
+  return report(name, "exchanges=" + std::to_string(rig.diag().completed));
+}
+
+// Every other failure stays terminal, in a lane that was healthy before and
+// has its whole budget.
+int caseRecoveryUnrecoverable(const Harness& h) {
+  const char* name = "recovery-unrecoverable";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  struct TerminalCase {
+    const char* label;
+    long long ts;
+    PoseFailureReason reason;
+    bool healthyFirst;
+  };
+  const TerminalCase cases[] = {
+      {"malformed", kTsMalformed, PoseFailureReason::MalformedMessage, true},
+      {"oversized", kTsOversized, PoseFailureReason::MalformedMessage, true},
+      {"ack-mismatch", kTsAckMismatch, PoseFailureReason::FrameAckMismatch,
+       true},
+      {"child-exit", kTsExit, PoseFailureReason::ChildExit, true},
+      {"stderr-limit", kTsStderrFlood, PoseFailureReason::StderrLimit, true},
+      {"timeout-without-exchange", kTsNoResult,
+       PoseFailureReason::ResultTimeout, false},
+  };
+  for (const TerminalCase& c : cases) {
+    RecoveryRig rig(*decision, h, std::string("terminal ") + c.label);
+    if (!rig.worker) continue;
+    rig.start();
+    if (c.healthyFirst) rig.exchange(kTsObserved);
+    rig.fail(c.ts);
+    const PoseWorkerDiagnostics d = rig.diag();
+    expect(rig.worker->completionSignaled() && d.failureReason == c.reason &&
+               d.recovery.state == PoseRecoveryState::Unrecoverable &&
+               d.recovery.failure == c.reason && d.recovery.attempt == 0 &&
+               d.recovery.timeouts == 0,
+           rig.label + ": terminal at once, with its own reason and no attempt");
+    rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::OrdinaryFailure, 0,
+               rig.label);
+    expect(rig.sessions.load() == 1, rig.label + ": no second session");
+  }
+  return report(name, "reasons=6");
+}
+
+// A replacement that does not start is terminal, whatever is left.
+int caseRecoveryReplacementStart(const Harness& h) {
+  const char* name = "recovery-replacement-start";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  struct StartCase {
+    const char* label;
+    const char* mode;
+    PoseFailureReason reason;
+  };
+  const StartCase cases[] = {
+      {"exit-before-ready", "exit", PoseFailureReason::ChildExit},
+      {"ready-timeout", "silent", PoseFailureReason::ReadyTimeout},
+      {"exception", "throw", PoseFailureReason::Unknown},
+  };
+  for (const StartCase& c : cases) {
+    RecoveryRig rig(*decision, h, std::string("replacement ") + c.label);
+    if (!rig.worker) continue;
+    rig.at = [&c](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+      if (point != PoseLaneTestPoint::BeforeAdmission) return;
+      if (std::string(c.mode) == "throw") {
+        test_seam::setNextReadyWaitException(CleanupLane::UpperBody);
+      } else {
+        setReplacementMode(c.mode);
+      }
+    };
+    rig.start();
+    rig.exchange(kTsObserved);
+    expect(rig.fail(kTsNoResult) == LaneStatus::Recovering,
+           rig.label + ": the timeout itself is recoverable");
+    rig.stillWaitingAfter(1000 * kNsPerMs);
+    expect(waitUntil([&] { return rig.worker->completionSignaled(); }, kWaitMs),
+           rig.label + ": the lane ends");
+    setReplacementMode("");
+    const PoseWorkerDiagnostics d = rig.diag();
+    expect(d.failureReason == c.reason &&
+               d.recovery.state == PoseRecoveryState::Unrecoverable &&
+               d.recovery.failure == c.reason && d.recovery.attempt == 1 &&
+               d.recovery.recovered == 0,
+           rig.label + ": terminal with the start's own reason (got " +
+               std::to_string(static_cast<int>(d.failureReason)) + ")");
+    rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::OrdinaryFailure, 1,
+               rig.label);
+    expect(rig.sessions.load() == 1 && rig.admissions.load() == 1,
+           rig.label + ": no further attempt");
+  }
+  return report(name, "reasons=3");
+}
+
+// A child handed to the registry, or lost sight of, may still be running.
+int caseRecoveryCleanup(const Harness& h) {
+  const char* name = "recovery-cleanup-unconfirmed";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  HelperProcessCleanupRegistry& registry =
+      HelperProcessCleanupRegistry::instance();
+  const auto pendingChildren = [&registry] {
+    return registry.pendingCountForTest(CleanupLane::UpperBody,
+                                        CleanupKind::ChildProcess,
+                                        PoseLaneWorker::kFirstLaneGeneration);
+  };
+  for (const bool deferred : {true, false}) {
+    RecoveryRig rig(*decision, h,
+                    deferred ? "cleanup deferred" : "cleanup unknown");
+    if (!rig.worker) continue;
+    rig.at = [&](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+      if (point != PoseLaneTestPoint::BeforeCleanup ||
+          rig.worker->statusMirror() != LaneStatus::Recovering) {
+        return;
+      }
+      if (deferred) {
+        registry.holdCleanupForTest(CleanupLane::UpperBody, true);
+        test_seam::setForceNextChildCleanupTimeout(true);
+      } else {
+        test_seam::setForceNextCleanupResolveThrow(true);
+      }
+    };
+    rig.start();
+    rig.exchange(kTsObserved);
+    rig.fail(kTsNoResult);
+    const PoseWorkerDiagnostics d = rig.diag();
+    expect(rig.worker->completionSignaled() &&
+               d.failureReason == PoseFailureReason::ResultTimeout &&
+               d.recovery.state == PoseRecoveryState::Unrecoverable &&
+               d.recovery.attempt == 1 && rig.admissions.load() == 0,
+           rig.label + ": no replacement without a confirmed release");
+    expect(pendingChildren() == (deferred ? 1u : 0u),
+           rig.label + ": the cleanup keeps its owner");
+    rig.finish(deferred ? LaneStatus::StopDeferred : LaneStatus::StopUnknown,
+               LaneTerminalOutcome::OrdinaryFailure, 0, rig.label);
+    registry.holdCleanupForTest(CleanupLane::UpperBody, false);
+    expect(waitUntil(
+               [&] {
+                 registry.pump();
+                 return pendingChildren() == 0 && noHelperChild();
+               },
+               kWaitMs),
+           rig.label + ": the existing owner releases the child");
+  }
+  return report(name, "dispositions=2");
+}
+
+// A containment compromise of the process is never answered with a launch.
+int caseRecoveryCompromise(const Harness& h) {
+  const char* name = "recovery-compromise";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  CompromisedChildWitness* witness = nullptr;
+  {
+    RecoveryRig rig(*decision, h, "compromise during recovery");
+    if (!rig.worker) return report(name, "worker=none");
+    rig.at = [&witness](PoseLaneTestPoint point, const PoseLaneTestContext&) {
+      if (point == PoseLaneTestPoint::BeforeBackoff) {
+        witness = recordContainmentCompromise();
+      }
+    };
+    rig.start();
+    rig.exchange(kTsObserved);
+    expect(rig.fail(kTsNoResult) == LaneStatus::Recovering,
+           rig.label + ": recovering before the compromise is known");
+    rig.stillWaitingAfter(1000 * kNsPerMs);
+    expect(waitUntil([&] { return rig.worker->completionSignaled(); }, kWaitMs),
+           rig.label + ": the lane ends");
+    expect(rig.admissions.load() == 0 &&
+               rig.diag().recovery.state == PoseRecoveryState::Unrecoverable,
+           rig.label + ": no replacement is admitted");
+    rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::OrdinaryFailure, 0,
+               rig.label);
+  }
+  {
+    RecoveryRig rig(*decision, h, "compromise before the timeout");
+    if (!rig.worker) return report(name, "worker=none");
+    rig.start();
+    rig.exchange(kTsObserved);
+    rig.fail(kTsNoResult);
+    expect(rig.worker->completionSignaled() &&
+               rig.diag().recovery.attempt == 0,
+           rig.label + ": the timeout is terminal and uses no attempt");
+    rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::OrdinaryFailure, 0,
+               rig.label);
+  }
+  expect(loadProcessIntegrity() == ProcessIntegrity::Compromised,
+         "compromise: the process latch is untouched by the lane");
+  if (witness != nullptr) witness->confirmRelease();
+  return report(name, "workers=2");
+}
+
+// A stop at every stage of a recovery.
+int caseRecoveryStop(const Harness& h) {
+  const char* name = "recovery-stop";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  using P = PoseLaneTestPoint;
+  enum class Stage {
+    FailureHandling,
+    Cleanup,
+    Released,
+    Delay,
+    Admission,
+    ReplacementStart,
+    ReplacementReady,
+    ReplacementTake,
+    ReplacementExchange,
+    ReplacementPublication,
+    HealthyReset,
+  };
+  struct StopCase {
+    const char* label;
+    Stage stage;
+    std::uint64_t launched;
+  };
+  const StopCase cases[] = {
+      {"before failure handling", Stage::FailureHandling, 0},
+      {"during cleanup", Stage::Cleanup, 0},
+      {"before the delay", Stage::Released, 0},
+      {"during the delay", Stage::Delay, 0},
+      {"just before admission", Stage::Admission, 0},
+      {"during the replacement's start", Stage::ReplacementStart, 1},
+      {"just after the replacement's start", Stage::ReplacementReady, 1},
+      {"before the replacement's dispatch", Stage::ReplacementTake, 1},
+      {"during the replacement's exchange", Stage::ReplacementExchange, 1},
+      {"during the replacement's publication", Stage::ReplacementPublication,
+       1},
+      {"at the healthy reset", Stage::HealthyReset, 1},
+  };
+  long long longestMs = 0;
+  for (const StopCase& c : cases) {
+    RecoveryRig rig(*decision, h, std::string("stop ") + c.label);
+    if (!rig.worker) continue;
+    Event reached;
+    Event go;
+    std::atomic<bool> armed{false};
+    rig.at = [&](P point, const PoseLaneTestContext& context) {
+      const bool replacement = rig.admissions.load() == 1;
+      bool here = false;
+      switch (c.stage) {
+        case Stage::FailureHandling:
+          here = point == P::AfterExchange && !context.outcome->ok;
+          break;
+        case Stage::Cleanup:
+          here = point == P::BeforeCleanup &&
+                 rig.worker->statusMirror() == LaneStatus::Recovering;
+          break;
+        case Stage::Released: here = point == P::BeforeBackoff; break;
+        case Stage::Admission: here = point == P::BeforeAdmission; break;
+        case Stage::ReplacementReady:
+          here = point == P::AfterSessionStart && replacement;
+          break;
+        case Stage::ReplacementTake:
+          here = point == P::AfterTake && replacement;
+          break;
+        case Stage::ReplacementExchange:
+          here = point == P::AfterExchange && replacement;
+          break;
+        case Stage::ReplacementPublication:
+          here = point == P::PublishLocked && replacement;
+          break;
+        case Stage::HealthyReset:
+          here = point == P::AfterExchange && armed.load();
+          break;
+        case Stage::ReplacementStart:
+          if (point == P::BeforeAdmission) setReplacementMode("slow");
+          break;
+        case Stage::Delay: break;
+      }
+      if (here && !reached.isSet()) {
+        reached.signal();
+        expect(go.wait(kWaitMs), rig.label + ": released");
+      }
+    };
+    rig.start();
+    rig.exchange(kTsObserved);
+    if (c.stage <= Stage::Released) {
+      rig.offer(kTsNoResult);
+    } else {
+      expect(rig.fail(kTsNoResult) == LaneStatus::Recovering,
+             rig.label + ": recovering");
+    }
+    if (c.stage >= Stage::Admission) {
+      rig.stillWaitingAfter(1000 * kNsPerMs);
+    }
+    if (c.stage == Stage::ReplacementStart) {
+      waitStatus(*rig.worker, LaneStatus::Starting, rig.label + ": starting");
+    } else if (c.stage >= Stage::ReplacementTake) {
+      waitStatus(*rig.worker, LaneStatus::Available, rig.label + ": ready");
+      if (c.stage == Stage::HealthyReset) {
+        const std::int64_t step = PoseRecoveryBudget::kMaxExchangeGapNs;
+        rig.exchange(kTsObserved);
+        for (int i = 0; i < 29; ++i) rig.exchange(kTsObserved, step);
+        armed.store(true);
+        rig.offer(kTsObserved, step);
+      } else {
+        rig.offer(kTsObserved);
+      }
+    }
+    if (c.stage != Stage::Delay && c.stage != Stage::ReplacementStart) {
+      expect(reached.wait(kWaitMs), rig.label + ": the stage is reached");
+    }
+    const auto stopAt = Clock::now();
+    std::thread stopper([&rig] { rig.worker->requestStop(); });
+    if (c.stage == Stage::ReplacementPublication) {
+      go.signal();  // the publication holds the slot the stop needs
+      stopper.join();
+    } else {
+      stopper.join();
+      go.signal();
+    }
+    rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::None, c.launched,
+               rig.label);
+    longestMs = std::max(
+        longestMs, static_cast<long long>(
+                       std::chrono::duration_cast<milliseconds>(Clock::now() -
+                                                                stopAt)
+                           .count()));
+    setReplacementMode("");
+    const bool started = c.stage >= Stage::ReplacementStart;
+    expect(rig.sessions.load() == (started ? 2 : 1),
+           rig.label + ": no session starts after the stop");
+    const std::optional<UpperBodyConsumption> last = rig.worker->trySnapshot();
+    expect(last && !last->record, rig.label + ": no observation remains");
+    if (c.stage == Stage::HealthyReset) {
+      expect(rig.diag().recovery.resets == 1,
+             rig.label + ": the reset and the stop do not disturb each other");
+    }
+  }
+  // Far below J_lane: no stage adds a wait of its own.
+  expect(longestMs < 10000, "stop: every stage ends within the lane's budget");
+  return report(name, "stages=11 longest-ms=" + std::to_string(longestMs));
+}
+
+// Whole workers and whole streaks, over and over, leave nothing behind.
+int caseRecoveryCycles(const Harness& h) {
+  const char* name = "recovery-cycles";
+  if (!hostHasContainment()) return notApplicable(name);
+  const std::optional<ContainmentDecision> decision = establishContained();
+  if (!decision) return report(name, "decision=unavailable");
+  constexpr int kWorkers = 4;
+  const std::size_t destroyed = PoseLaneWorker::testOnlyStatesDestroyed();
+  int descriptors = -1;
+  for (int i = 0; i < kWorkers; ++i) {
+    {
+      RecoveryRig rig(*decision, h, "cycle " + std::to_string(i));
+      if (!rig.worker) continue;
+      rig.start();
+      rig.exchange(kTsObserved);
+      // A new worker never inherits a used budget.
+      if (!rig.recover(1000)) return report(name, "recovery=none");
+      if (i % 2 == 0) rig.exchange(kTsObserved);
+      // Also after a replacement without any result of its own.
+      if (!rig.recover(3000)) return report(name, "recovery=none");
+      expect(rig.diag().recovery.recovered == (i % 2 == 0 ? 1u : 0u),
+             rig.label + ": only a result counts as recovered");
+      rig.finish(LaneStatus::Stopped, LaneTerminalOutcome::None, 2, rig.label);
+    }
+    const int open = openDescriptors();
+    if (i == 0) descriptors = open;
+    expect(open == descriptors, "cycles: no descriptor is left open");
+  }
+  expect(PoseLaneWorker::testOnlyStatesDestroyed() == destroyed + kWorkers &&
+             PoseLaneWorker::testOnlyRetainedUnconfirmedCount() == 0,
+         "cycles: every worker state is destroyed");
+  expect(test_seam::durableChildProcessHandleCountForTest() == 0,
+         "cycles: no child handle is retained");
+  return report(name, "workers=" + std::to_string(kWorkers) + " replacements=" +
+                          std::to_string(2 * kWorkers));
+}
+
 int usage() {
   std::cerr << "usage: lvk-pose-lane-worker-smoke <synthetic-helper> --case "
                "<name>\n";
@@ -2949,6 +4021,18 @@ int main(int argc, char** argv) {
     status = caseExchangeFailurePending(h);
   else if (name == "diagnostics") status = caseDiagnostics(h);
   else if (name == "diagnostics-failure") status = caseDiagnosticsFailure(h);
+  else if (name == "recovery-policy") status = caseRecoveryPolicy();
+  else if (name == "recovery-fencing") status = caseRecoveryFencing();
+  else if (name == "recovery-streak") status = caseRecoveryStreak(h);
+  else if (name == "recovery-reset") status = caseRecoveryReset(h);
+  else if (name == "recovery-ordinary-loss") status = caseRecoveryOrdinaryLoss(h);
+  else if (name == "recovery-unrecoverable") status = caseRecoveryUnrecoverable(h);
+  else if (name == "recovery-replacement-start")
+    status = caseRecoveryReplacementStart(h);
+  else if (name == "recovery-cleanup-unconfirmed") status = caseRecoveryCleanup(h);
+  else if (name == "recovery-compromise") status = caseRecoveryCompromise(h);
+  else if (name == "recovery-stop") status = caseRecoveryStop(h);
+  else if (name == "recovery-cycles") status = caseRecoveryCycles(h);
   else if (name == "containment-legacy") status = caseContainmentRefusal(h, true);
   else if (name == "containment-rejected") status = caseContainmentRefusal(h, false);
   else if (name == "containment-route") status = caseContainmentRoute(h);

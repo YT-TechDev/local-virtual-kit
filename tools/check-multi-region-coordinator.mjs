@@ -124,6 +124,8 @@ const REQUIRED = {
     "E6-D-R1 F02: T0 at the first end observation (stop, capture start/read failure, integrity); C1 uses the original deadline",
   "R2-F01":
     "E6-D-R2 (E6-D-R1-F01): an exception escaping the READY wait keeps the classification made during unwinding (released / unresolved), exit admission stays closed until it completes, an initial Face start exception never bypasses EE or the hold, and a compromised Pose start exception latches ContainmentIntegrityFailure",
+  "P-RECOVERY":
+    "#676: Face, the camera, and MotionFrame output continue through a bounded Pose recovery and after an exhausted one; one recovery line per change; a stop ends it within the budget",
   "P-DIAG":
     "#673: one bounded Pose report per second, dropped rather than retried; the failure reason; MotionFrame output unchanged",
 };
@@ -354,6 +356,27 @@ const CASES = [
     level: "integrated",
     minChecks: 4,
     covers: ["P-DIAG", "A-POSE"],
+  },
+  {
+    name: "pose-recovery",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 14,
+    covers: ["P-RECOVERY", "T-F02-3", "T-F05-3"],
+  },
+  {
+    name: "pose-recovery-exhausted",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 10,
+    covers: ["P-RECOVERY", "P-DIAG", "A-POSE"],
+  },
+  {
+    name: "pose-recovery-stop",
+    kind: "pass",
+    level: "integrated",
+    minChecks: 7,
+    covers: ["P-RECOVERY", "T-R2-04-1"],
   },
   {
     name: "pose-not-in-job",
