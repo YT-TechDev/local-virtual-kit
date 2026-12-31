@@ -70,7 +70,7 @@ If documents conflict, prefer this order:
 - If an implementation conflicts with documentation, inspect the current code first, then propose the smallest documentation or code adjustment needed.
 - Do not treat documentation as more authoritative than working source code when the two differ.
 - Do not claim that checks passed unless they were actually run.
-- Do not claim OBS, webcam/OpenCV, Electron GUI, OS camera permission, or native hardware validation from Codex Cloud, headless CI, or any machine where that local/manual check was not actually performed.
+- Do not claim OBS, webcam/OpenCV, LVK Studio GUI, Electron GUI, OS camera permission, or native hardware validation from Codex Cloud, headless CI, or any machine where that local/manual check was not actually performed.
 - If changes are made, create a PR.
 
 ---

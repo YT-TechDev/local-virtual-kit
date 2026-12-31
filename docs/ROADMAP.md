@@ -26,22 +26,49 @@ Both the MediaPipe Face Landmarker and Face + Pose routes require explicit opt-i
 
 Camera tracking, upper-body tracking, and OBS integration remain experimental. OBS integration may be unstable, particularly under resource constraints. Formal Windows qualification, long-running stability, and packaged applications remain unverified. [Windows lifecycle evidence](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) is tracked separately from [OBS Browser Source qualification](https://github.com/YT-TechDev/local-virtual-kit/issues/612).
 
-## v0.18.0 — Product Stabilization
+## v0.18.0 — Foundation & Stability
 
-- Refine tracking accuracy, responsiveness, and runtime performance. Improve the desktop UI and simplify setup.
-- Resolve release-blocking reliability defects. Exercise long-running sessions on real Windows hardware, including tracking loss and recovery.
-- Complete Windows packaging and installation. Verify runtime dependency availability and distribution licenses. Obtain owner approval before expanding runtime or model distribution.
-- Validate Web Preview in a real OBS Browser Source. Maintain automated compatibility coverage and run targeted OBS checks earlier when changes materially affect compatibility.
+Make the Windows development setup reproducible and make tracking interruptions easier to diagnose. Keep this release focused on the existing Studio workflow.
 
-Long-session Face tracking loss and timeout recovery remain unresolved (#586, #589). The related diagnostics and performance investigations remain open (#622, #623, #624).
+- **Windows setup** (#697): check prerequisites, build Native Core with a verifiable configuration, and keep personal settings local. Test a clean setup and a repeat run that preserves existing settings.
+- **Tracking reliability** (#586, #589, #624): exercise long sessions on Windows. Distinguish ordinary loss of detection from failed Face processing. Surface bounded Pose recovery status in Studio and measure replacement startup before considering timeout changes.
+- **Performance baseline** (#622, #623, #673): compare matched camera runs at different resolutions. Record observation age, frame cadence, and load with and without preview output. Keep measured browser behavior separate from actual OBS results.
+- **Dependencies**: review current advisories against the locked versions and reachable code paths. Keep fixes small and verify compatibility across both desktop apps and Web Preview.
+- **Regression coverage**: start with a short Studio UI flow covering simulation start and stop, navigation, and settings. Reuse existing Rust and Native Core integration tests. Browser-only checks cannot establish desktop persistence, camera access, or process cleanup.
 
-The following related work is complete:
+Track Windows findings in #672. The diagnostic work in #616, the deadline investigation in #675, and bounded Pose recovery in #676 are complete. The result deadline is unchanged. Long-session Face reliability and the causes of timeouts remain open.
 
-- #616: Native Core records bounded per-generation timing evidence for terminal result timeouts (released in v0.15.0).
-- #675: The investigation of the result deadline under parent scheduling stalls preserved the existing deadline semantics.
-- #676: Native Core performs bounded automatic Pose recovery (released in v0.17.0).
+## Proposed milestones after v0.18.0
 
-This work does not resolve long-session tracking reliability. Pose recovery does not remove the causes of timeouts and does not change how Face failures are handled.
+The sequence below is a working plan. Combine or split releases as evidence changes. Address serious regressions when found and run targeted OBS checks whenever a change affects compatibility.
+
+### v0.19.0 — Studio Experience
+
+Improve navigation, preview controls, settings, diagnostics, accessibility, and Japanese and English guidance. Explain missing tracking prerequisites (#679), keep controls reachable across Windows display settings (#680), and use measured rendering costs to guide preview frame-rate controls.
+
+### v0.20.0 — Built-in Avatars
+
+Offer a gallery with a remembered selection. Aim for five original stylized 3D characters: Cat, Mouse, a redesigned Robot, Dog, and Human. Frame them from the waist up. In Face mode, use a natural resting pose for the arms. In Face + Upper Body mode, drive the torso and arms from existing motion data. Check framing and motion across Studio and Web Preview.
+
+### v0.21.0 — Custom Avatars
+
+Bring local GLB import, framing, and saved selection to Studio. Web Preview already stores local GLB workspaces per browser profile, and OBS uses its own profile. Keep assets local and evaluate VRM 1.0, skeletal mapping, and facial expressions separately. Loading a model alone does not establish rig compatibility.
+
+### v0.22.0 — Tracking Quality
+
+Use comparable measurements to reduce observation age and gaps (#677). Separate recognition quality (#678) from rendering jitter. Check reacquisition, latency, and resource use on lower-spec hardware while protecting Face responsiveness.
+
+### v0.23.0 — Broadcast Integration
+
+Compare Studio and Web Preview under the same workload (#674). Verify transparency, motion continuity, reconnection, and sustained operation in an actual OBS Browser Source (#612). Measure simultaneous rendering costs and evaluate how to coordinate local avatar settings. Published frame counts alone cannot confirm presentation.
+
+### v0.24.0 — Windows Distribution
+
+Move Windows packaging and installation out of v0.18.0 into this milestone. Verify Native Core, OpenCV, Python, MediaPipe, and model availability on a clean machine. Check distribution licenses and obtain owner approval before expanding runtime or model distribution. Exercise installation, launch, and removal.
+
+### v0.25.0 — Stable Release Preparation
+
+Run regression, compatibility, privacy, security, and long-session checks against the Windows release candidate. Review performance against the baseline, resolve release blockers, and verify user-facing setup and troubleshooting instructions.
 
 ## v1.0.0 — Stable Release
 
@@ -49,7 +76,7 @@ Ship the first stable Windows release once the required functional, privacy, pac
 
 ## Post-v1.0.0
 
-Future candidates include cross-platform desktop support, hand and finger tracking, full-body tracking, and additional avatar formats and rendering capabilities. These are uncommitted options.
+Future candidates include cross-platform desktop support, hand and finger tracking, full-body tracking, an in-app avatar creator, and additional avatar formats and rendering capabilities. These are uncommitted options.
 
 ## Constraints across releases
 

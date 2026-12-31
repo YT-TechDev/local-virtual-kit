@@ -34,7 +34,7 @@ Core rules:
 - Keep PRs small and reviewable.
 - Do not change unrelated files or add dependencies unless the task requires them.
 - Do not claim checks passed unless they were actually run.
-- Do not claim OBS, webcam/OpenCV, Electron GUI, OS camera permission, or native hardware validation unless it was actually performed on a suitable local machine.
+- Do not claim OBS, webcam/OpenCV, LVK Studio GUI, Electron GUI, OS camera permission, or native hardware validation unless it was actually performed on a suitable local machine.
 - If requirements, repository state, or tool behavior is unclear, stop and report it.
 
 Codex Cloud git policy:
@@ -44,7 +44,7 @@ Codex Cloud git policy:
 
 Agent routing:
 - Assign to Codex when the task is small, docs-only, TypeScript/types/build/lint/test-focused, isolated to about 1 to 3 files, and can be validated with headless commands.
-- Assign to Claude Code when the task is complex, cross-package, requires local iterative implementation, or touches Native Core, Electron, OpenCV/webcam handling, OBS/manual validation, process lifecycle, calibration, or runtime integration.
+- Assign to Claude Code when the task is complex, cross-package, requires local iterative implementation, or touches Native Core, LVK Studio, Electron, OpenCV/webcam handling, OBS/manual validation, process lifecycle, calibration, or runtime integration.
 - Assign to the project owner/human validator when the task depends on product taste, secrets, account setup, paid services, dependency approval, privacy-impacting behavior, or hardware/local manual validation.
 
 LVK constraints:
