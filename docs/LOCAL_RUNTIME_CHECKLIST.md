@@ -114,7 +114,7 @@ Native Core can replace the Pose helper after an eligible result timeout ([`docs
 - [ ] In Settings > Diagnostics, distinguish a recovery from ordinary reacquisition. Press **Refresh status** before reading the counts. During a recovery, the Pose state leaves "Running", can show "Starting", and returns to "Running" in the same session. During ordinary detection loss it stays "Running" while results without a body or partial results increase. Returning arm movement alone does not show a recovery.
 - [ ] Record whether Face tracking continued meanwhile.
 - [ ] Record a terminal failure separately, with the Pose state "Failed" and its failure reason.
-- [ ] State which evidence is incomplete or unavailable. Studio does not show attempts, delays, or the restored budget, and it can miss a short state. Native Core writes these only to its own `[pose-recovery]` line, which Studio discards ([`docs/POSE_RUNTIME_DIAGNOSTICS.md`](./POSE_RUNTIME_DIAGNOSTICS.md) §5).
+- [ ] State which evidence is incomplete or unavailable. Studio can miss brief state changes and discards Native Core's `[pose-recovery]` lines. These lines report the attempt number (`attempt`) and the number of budget resets (`resets`). They omit the backoff duration ([`docs/POSE_RUNTIME_DIAGNOSTICS.md`](./POSE_RUNTIME_DIAGNOSTICS.md) §5).
 
 #### Local OBS output (experimental)
 
