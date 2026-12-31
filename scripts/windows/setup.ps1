@@ -9,9 +9,10 @@ network, and whether Windows may ask for administrator approval. Every step then
 needs its own "y". Any other answer skips it, and "q" ends the setup.
 
 It never replaces or upgrades an installed tool, changes no execution policy and
-no persistent environment variable, never overwrites env.local.bat, and never
-downloads model files or opens a camera. Run it again at any time: finished
-steps are not repeated.
+no persistent environment variable itself (an installer that you confirm can add
+its program to PATH), never overwrites env.local.bat, and never downloads model
+files or opens a camera. Run it again at any time: finished steps are not
+repeated.
 
 Exit codes:
   0  nothing left that setup can do (with -DryRun: the plan was shown)

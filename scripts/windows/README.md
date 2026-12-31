@@ -48,7 +48,7 @@ On a new computer:
 4. `doctor.ps1` should end without `FAIL`.
 5. `pnpm dev:desktop`, then click **Start simulation**.
 
-On a computer that is already set up, start with `doctor.ps1`. `setup.ps1` keeps every tool that it finds. It installs a missing one, but never replaces, upgrades, or removes one that is unsuitable; it lists it for you to fix.
+On a computer that is already set up, start with `doctor.ps1`. `setup.ps1` keeps every tool that it finds. It installs a missing one, but never replaces, upgrades, or removes one that is unsuitable; it lists it for you to fix. The scripts do not edit `PATH`, but the installers that you confirm can add their program to it.
 
 ### Reading the doctor's output
 
