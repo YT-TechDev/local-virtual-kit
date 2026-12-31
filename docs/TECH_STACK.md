@@ -10,8 +10,8 @@ This document defines technology choices, package boundaries, and dependency pol
 | --------------------- | -------------------------------------------------------- |
 | Workspace             | pnpm monorepo                                            |
 | Native Core           | C++ / CMake                                              |
+| Desktop App (default) | LVK Studio: Tauri v2 / Rust / React / TypeScript / Vite  |
 | Desktop App           | Electron / React / TypeScript                            |
-| Desktop App (Tauri)   | Tauri v2 / Rust / React / TypeScript / Vite (default)    |
 | Web Preview           | React / TypeScript / Vite / Three.js / React Three Fiber |
 | Protocol              | MotionFrame over local WebSocket JSON                    |
 | Initial renderer data | Dummy MotionFrame from `@lvk/motion-protocol`            |
@@ -72,23 +72,25 @@ v0.1 renderer rules:
 
 ---
 
-## 5. Electron App
+## 5. Desktop Applications
 
-Use Electron for:
-
-- desktop shell
-- settings UI
-- calibration UI
-- native process lifecycle
-- preview URL/status display
-
-Do not implement tracking logic inside Electron.
+LVK has two desktop implementations. Do not implement tracking logic in either.
 
 ### LVK Studio (Tauri v2)
 
 `apps/desktop-tauri` (`@lvk/desktop-tauri`) is the default desktop app for development (`pnpm dev:desktop`). Use `pnpm dev:desktop:electron` for Electron. See [Studio setup](../apps/desktop-tauri/README.md) for prerequisites.
 
 Studio uses Tauri v2 with a Rust backend (`src-tauri`, crate `lvk-studio`, `Cargo.lock` committed) and a React / TypeScript / Vite / Tailwind CSS / shadcn/ui / Lucide / i18next / Three.js / React Three Fiber frontend. All assets and translations are bundled locally. It uses the repository-local `@tauri-apps/cli`; builds run with `--no-bundle` (no installers). Linux builds need `libwebkit2gtk-4.1-dev`. The frontend depends on the workspace `@lvk/motion-protocol` (built by its `pre*` scripts); the Rust crate uses `windows-sys` on Windows for Job Object containment. The Native Core (Dummy) source needs a local `native/tracker-core` build. Native Core (Camera, experimental) is Windows only and also needs OpenCV in that build, a Face Landmarker model, and a virtual environment (CPython 3.11) with the packages pinned in `apps/desktop-tauri/mediapipe/requirements-windows-py311.txt`; the app installs and downloads none of this and refuses any MediaPipe other than the verified 0.10.33 (see `apps/desktop-tauri/README.md`).
+
+### Electron App
+
+`apps/desktop` (`@lvk/desktop`) remains available. Use Electron for:
+
+- desktop shell
+- settings UI
+- calibration UI
+- native process lifecycle
+- preview URL/status display
 
 ---
 
