@@ -1,6 +1,6 @@
 # Roadmap
 
-This roadmap covers the transition to LVK Studio, stabilization of the Windows workflow, and the path to v1.0.0. See [GitHub Releases](https://github.com/YT-TechDev/local-virtual-kit/releases) for published versions. Avoid speculative architecture work and new qualification frameworks.
+This roadmap covers the latest releases, stabilization of the Windows workflow, and the path to v1.0.0. See [GitHub Releases](https://github.com/YT-TechDev/local-virtual-kit/releases) for published versions. Avoid speculative architecture work and new qualification frameworks.
 
 ## v0.16.0 — Local Upper-Body Tracking (Released)
 
@@ -14,12 +14,17 @@ In a Windows development smoke test with a real camera, the owner observed facia
 
 Both the MediaPipe Face Landmarker and Face + Pose routes require explicit opt-in, an unpackaged development build, and locally configured Python, MediaPipe, and model assets. Pose inference runs on a nominal 5 Hz schedule. Tracking accuracy, responsiveness, startup latency, and long-running stability still need work. Formal Windows qualification, broader hardware coverage, packaged application validation, and comprehensive OBS compatibility remain unverified.
 
-## v0.17.0 — Rust / Tauri Desktop
+## v0.17.0 — Rust / Tauri Desktop (Released)
 
-- Use the Rust and Tauri v2 desktop application as the primary development UI.
-- Keep desktop controls, runtime configuration, settings, calibration, diagnostics, native process management and localhost MotionFrame transport available in Studio.
-- Preserve Windows process containment, confirmed cleanup, restart fencing, and privacy boundaries. [The desktop switch](https://github.com/YT-TechDev/local-virtual-kit/pull/690) makes Studio the default for `pnpm dev:desktop` and keeps Electron available via `pnpm dev:desktop:electron`.
-- Track [Windows lifecycle evidence](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) separately from [OBS Browser Source qualification](https://github.com/YT-TechDev/local-virtual-kit/issues/612).
+[v0.17.0](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.17.0) made LVK Studio, built with Rust and Tauri v2, the default desktop application for development. It is a source-based development release without prebuilt binaries or installers.
+
+- [The desktop switch](https://github.com/YT-TechDev/local-virtual-kit/pull/690) made Studio the default for `pnpm dev:desktop`. Electron remains available via `pnpm dev:desktop:electron`.
+- Studio provides desktop controls, runtime configuration, settings, calibration, and diagnostics. It supervises Native Core and preserves Windows process containment, confirmed cleanup, restart fencing, and privacy boundaries.
+- An explicitly enabled OBS output sends the motion data of Native Core sessions to Web Preview over localhost.
+- Tracking diagnostics cover Pose timing, freshness, and failure reasons, as well as helper session failures.
+- Native Core recovers from eligible Pose result timeouts with [a bounded number of helper replacements](https://github.com/YT-TechDev/local-virtual-kit/pull/696). Other Pose failures remain terminal for the session (`TRACKING_SPEC.md` §18.8).
+
+Camera tracking, upper-body tracking, and OBS integration remain experimental. OBS integration may be unstable, particularly under resource constraints. Formal Windows qualification, long-running stability, and packaged applications remain unverified. [Windows lifecycle evidence](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) is tracked separately from [OBS Browser Source qualification](https://github.com/YT-TechDev/local-virtual-kit/issues/612).
 
 ## v0.18.0 — Product Stabilization
 
@@ -28,7 +33,15 @@ Both the MediaPipe Face Landmarker and Face + Pose routes require explicit opt-i
 - Complete Windows packaging and installation. Verify runtime dependency availability and distribution licenses. Obtain owner approval before expanding runtime or model distribution.
 - Validate Web Preview in a real OBS Browser Source. Maintain automated compatibility coverage and run targeted OBS checks earlier when changes materially affect compatibility.
 
-Long-session tracking loss and timeout recovery remain unresolved (#586, #589). Keep the related diagnostics and performance investigations open (#616, #622, #623, #624).
+Long-session Face tracking loss and timeout recovery remain unresolved (#586, #589). The related diagnostics and performance investigations remain open (#622, #623, #624).
+
+The following related work is complete:
+
+- #616: Native Core records bounded per-generation timing evidence for terminal result timeouts (released in v0.15.0).
+- #675: The investigation of the result deadline under parent scheduling stalls preserved the existing deadline semantics.
+- #676: Native Core performs bounded automatic Pose recovery (released in v0.17.0).
+
+This work does not resolve long-session tracking reliability. Pose recovery does not remove the causes of timeouts and does not change how Face failures are handled.
 
 ## v1.0.0 — Stable Release
 
@@ -307,6 +320,7 @@ v0.9.0 followed up with OBS Browser Source workflow polish: Electron OBS dummy U
 
 ## Release Entry Points
 
+- [v0.17.0 published release](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.17.0).
 - [v0.16.0 published release](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.16.0).
 - [v0.15.0 development release-readiness notes](releases/v0.15.0.md).
 - v0.14.0 release-readiness notes: `docs/releases/v0.14.0.md`.

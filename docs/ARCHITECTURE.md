@@ -20,7 +20,7 @@ The system should be developed layer by layer, with `MotionFrame` as the stable 
 - Keep tracking independent from UI.
 - Keep rendering independent from native implementation details.
 - Allow renderer development with dummy data.
-- Allow Electron to manage native process lifecycle.
+- Allow each desktop app, LVK Studio or Electron, to manage its own Native Core process.
 - Keep each layer replaceable behind clear contracts.
 
 ---
@@ -45,12 +45,13 @@ Owns:
 - eye/mouth value estimation
 - normalization
 - smoothing
+- tracking helper lifecycle
 - MotionFrame output
 
 Does not own:
 
 - React UI
-- Electron settings UI
+- desktop settings UI
 - avatar rendering
 - cloud sync
 - account/payment logic
@@ -74,7 +75,7 @@ Does not own:
 
 - React components
 - Three.js/R3F objects
-- Electron process management
+- desktop process management
 - OpenCV/MediaPipe runtime logic
 - native platform APIs
 

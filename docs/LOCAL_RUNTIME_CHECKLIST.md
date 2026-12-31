@@ -4,10 +4,10 @@ This checklist verifies the current post-v0.2 LVK local runtime validation scope
 
 ## Scope and privacy rule
 
-- Verify only local runtime behavior: Web Preview, Electron startup, Native Core startup/build, localhost MotionFrame transport, OBS Browser Source preview, and optional local camera access.
+- Verify only local runtime behavior: Web Preview, LVK Studio and Electron startup, Native Core startup/build, localhost MotionFrame transport, OBS Browser Source preview, and optional local camera access.
 - Preserve LVK's local-first rule: raw camera frames must stay on the local machine and must not be sent to external servers during local-first releases.
 - Do not claim real webcam/OpenCV validation unless it was performed on a local machine with a camera, OS camera permission, and an OpenCV-enabled native build.
-- Electron, webcam, OBS, and OS camera permission checks are local/manual checks. They are not expected to pass in headless CI, Codex, cloud runners, or machines without camera forwarding.
+- LVK Studio, Electron, webcam, OBS, and OS camera permission checks are local/manual checks. They are not expected to pass in headless CI, Codex, cloud runners, or machines without camera forwarding.
 
 ## Current local runtime verification status
 
@@ -56,11 +56,91 @@ These commands start long-running local development processes. They are automate
 | ------------------------ | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | Web Preview dummy mode   | `pnpm dev:web`              | Open `http://localhost:5173/?source=dummy` and confirm the preview animates from frontend dummy MotionFrame data.                               |
 | Web Preview native mode  | `pnpm dev:web`              | With the native bridge running, open `http://localhost:5173/?source=native` and confirm frames are consumed from `ws://127.0.0.1:45731/motion`. |
+| LVK Studio startup       | `pnpm dev:desktop`          | Confirm the LVK Studio window opens with Simulation stopped, no camera open, and the OBS output off.                                            |
 | Electron desktop startup | `pnpm dev:desktop:electron` | Confirm the Electron window opens, shows preview URLs/status, and does not require external network or camera upload.                           |
 
 ## Local/manual checks
 
 Use this section for machine-local smoke testing. Mark each item with the OS, hardware, and whether the check was actually performed.
+
+### LVK Studio (default desktop app)
+
+This is the primary desktop workflow for development. It is a local/manual check because Studio requires a graphical desktop session. The Electron workflow in section 5 remains available and is checked separately. The dated passes above did not test Studio, and an Electron result does not qualify Studio.
+
+See the [LVK Studio README](../apps/desktop-tauri/README.md) for prerequisites, sources, and settings. Run the parts that your change affects and your machine supports, and report the others as not run. The browser-only UI (`pnpm --filter @lvk/desktop-tauri dev:web`) has mock settings and no Native Core, so it is not evidence for the desktop app.
+
+If the system freezes, the GPU resets, or resources run out, stop testing on that setup and record what is known. Do not reproduce such failures deliberately.
+
+#### Startup
+
+- [ ] Run `pnpm dev:desktop` from the repository root and confirm the LVK Studio window opens.
+- [ ] Confirm Simulation is the selected source and is stopped.
+- [ ] Confirm no Native Core process starts and no camera opens by itself.
+- [ ] Confirm the OBS output is off.
+
+#### Simulation
+
+- [ ] Press **Start simulation** and confirm the built-in avatar moves.
+- [ ] Press **Stop simulation** and confirm the simulated motion ends.
+- [ ] Open the Tracking, Avatar, OBS Output, and Settings pages and confirm navigation starts no process, camera, or OBS output.
+
+#### Settings
+
+- [ ] Change the language and the theme and confirm the UI follows.
+- [ ] Change the settings relevant to the test, such as the camera request or the calibration, close Studio normally, and start it again. Confirm the values were kept.
+- [ ] Confirm the restart did not restore a session: Simulation is selected and stopped, the OBS output is off, and no camera opens.
+
+#### Native Core (Dummy)
+
+- [ ] Build the native tracker (section 2).
+- [ ] Select **Native Core (Dummy)** and confirm the selection alone starts nothing.
+- [ ] Press **Start Native Core**. Confirm MotionFrames are received and the avatar responds.
+- [ ] Press **Stop Native Core**. Confirm Studio reports the session as stopped and its `lvk-tracker-core` process has ended.
+- [ ] Start again after the confirmed stop and confirm frames arrive in the new session.
+
+#### Camera sources (experimental, Windows only)
+
+- [ ] Check the local [camera prerequisites](../apps/desktop-tauri/README.md#native-core-camera-experimental-prerequisites) first. For upper-body tracking, also check the [additional requirements and opt-in](../apps/desktop-tauri/README.md#native-core-camera--upper-body-experimental).
+- [ ] Select a camera source and confirm the camera opens only after you press **Start camera tracking**.
+- [ ] With **Native Core (Camera, experimental)**, confirm the avatar follows the head and the facial expression.
+- [ ] With **Native Core (Camera + Upper Body, experimental)**, confirm the avatar also follows the shoulders and arms. Record partial or interrupted tracking.
+- [ ] Leave the camera view and return. Record this ordinary detection loss and reacquisition separately from a failed tracking lane, which Studio shows as "Tracking failed; restart the session" for the upper body. For the face, Studio shows "No face tracked" in both cases. A helper record in Settings > Diagnostics is further evidence, but does not establish the cause.
+- [ ] Stop and confirm the camera is released.
+
+#### Pose recovery observations
+
+Native Core can replace the Pose helper after an eligible result timeout ([`docs/TRACKING_SPEC.md`](./TRACKING_SPEC.md#188-bounded-automatic-recovery-676) §18.8). Record this only when it happens naturally. Do not overload the hardware or change production timeouts to force it, and record "not observed" otherwise.
+
+- [ ] In Settings > Diagnostics, distinguish a recovery from ordinary reacquisition. Press **Refresh status** before reading the counts. During a recovery, the Pose state leaves "Running", can show "Starting", and returns to "Running" in the same session. During ordinary detection loss it stays "Running" while results without a body or partial results increase. Returning arm movement alone does not show a recovery.
+- [ ] Record whether Face tracking continued meanwhile.
+- [ ] Record a terminal failure separately, with the Pose state "Failed" and its failure reason.
+- [ ] State which evidence is incomplete or unavailable. Studio does not show attempts, delays, or the restored budget, and it can miss a short state. Native Core writes these only to its own `[pose-recovery]` line, which Studio discards ([`docs/POSE_RUNTIME_DIAGNOSTICS.md`](./POSE_RUNTIME_DIAGNOSTICS.md) §5).
+
+#### Local OBS output (experimental)
+
+- [ ] Run `pnpm dev:web` in a separate terminal. Studio does not start the Web Preview.
+- [ ] Select a Native Core source, turn on **OBS output for the next session**, and then start the session. Simulation has no OBS output.
+- [ ] Open `http://localhost:5173/?source=native` in an ordinary browser and confirm the avatar responds. Record this as browser presentation, not as an OBS result.
+- [ ] Use `http://localhost:5173/?mode=obs&source=native` in an actual OBS Browser Source and follow section 7. Record as an OBS result only what is visible in OBS.
+- [ ] Record the transparency, motion continuity, and connection behavior that you exercised.
+- [ ] Record "Connected clients" and "Frames sent" separately from what was visible. These counts do not identify a client or prove that it received or rendered the frames.
+- [ ] Stop the session and confirm the output is off and the preview receives no more frames.
+
+OBS integration remains experimental. A successful check covers only the tested setup and duration.
+
+#### Lifecycle
+
+- [ ] Stop and restart each source that you exercised.
+- [ ] Close Studio normally during a running session and confirm the window closes.
+- [ ] After each stop and after closing, confirm the Native Core and helper processes of the tested session have ended. Do not end unrelated Python processes.
+- [ ] If Studio reports an unconfirmed end, confirm it refuses a new start until the end is confirmed. Record this only when it happens naturally.
+
+#### Evidence
+
+- [ ] Record the exact tested revision when known, the build type, and which executable ran.
+- [ ] Record sanitized hardware and software details, and the camera configuration and OBS state when exercised.
+- [ ] Record the runtime duration, the observed results, and every condition that remains unverified.
+- [ ] Do not record camera images, landmarks, raw helper output, local paths, credentials, or names of users or machines.
 
 ### 1. Web Preview dummy mode
 
@@ -98,7 +178,7 @@ Use this section for machine-local smoke testing. Mark each item with the OS, ha
 
 ### 5. Electron desktop startup
 
-This is a local/manual check because Electron requires a graphical desktop session.
+This is a local/manual check because Electron requires a graphical desktop session. It covers the Electron app only; see [LVK Studio](#lvk-studio-default-desktop-app) for the default desktop app.
 
 - [ ] Build the native tracker first if testing Electron-started native pipeline controls.
 - [ ] Run `pnpm dev:web` in one terminal.
@@ -224,13 +304,20 @@ Use this template when recording a verification pass:
 
 ```txt
 Environment:
+- Tested revision (git SHA or unknown):
+- Build type and executable provenance:
 - OS:
+- Hardware (sanitized CPU/GPU/memory):
 - Node/pnpm:
+- Rust (for LVK Studio):
 - CMake:
 - OpenCV found by CMake: yes/no/not checked
 - Webcam available: yes/no/not checked
 - OS camera permission granted: yes/no/not checked
+- Camera configuration (requested size/FPS, when exercised):
 - OBS checked: yes/no/not checked
+- OBS version and state (when exercised):
+- Runtime duration:
 
 Automated checks:
 - pnpm install:
@@ -247,6 +334,16 @@ Automated checks:
 Local/manual checks:
 - Web Preview dummy mode:
 - Web Preview native mode:
+- LVK Studio startup and defaults:
+- LVK Studio simulation, navigation, and settings persistence:
+- LVK Studio Native Core dummy session:
+- LVK Studio camera session (face):
+- LVK Studio camera session (face + upper body):
+- LVK Studio Pose recovery (observed/not observed, missing evidence):
+- LVK Studio terminal tracking failures:
+- LVK Studio OBS output, ordinary browser:
+- LVK Studio OBS output, actual OBS Browser Source:
+- LVK Studio stop, restart, quit, and process cleanup:
 - Electron desktop startup:
 - Native dummy pipeline:
 - OpenCV camera pipeline:
@@ -259,6 +356,7 @@ Local/manual checks:
 - Clear + primitive fallback:
 - Raw camera frames stayed local:
 - Checks not run (list):
+- Unverified conditions (list):
 
 Notes / unresolved items:
 -

@@ -6,6 +6,14 @@ These instructions follow `main`, where **LVK Studio (Tauri v2)** is the default
 
 To try the avatar without a camera, follow the [desktop quick start](#desktop-quick-start) and select **Start simulation**. For local webcam tracking, see the [Windows camera setup](apps/desktop-tauri/README.md#native-core-camera-experimental-prerequisites).
 
+## Release status
+
+[v0.17.0](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.17.0) is a source-based development release. It includes no official prebuilt binaries or installers. The release notes list its known issues.
+
+- Camera and upper-body tracking are experimental.
+- OBS integration is experimental and may be unstable, particularly when CPU, GPU, or memory is limited.
+- Test your complete local setup before you rely on it for a broadcast.
+
 ## Core principles
 
 - Keep camera frames local.
@@ -140,14 +148,14 @@ Start with the [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.m
 - `docs/releases/v0.4.0.md` - local runtime confidence and native pipeline readiness notes.
 - `docs/releases/v0.3.0.md` - local tracking quality and release-readiness notes.
 - `docs/releases/v0.2.0.md` - Local OpenCV Face-Following MVP baseline and known limitations.
-- `docs/ROADMAP.md` - desktop migration, tracking stabilization, and stable release plans.
+- `docs/ROADMAP.md` - released milestones, tracking stabilization, and stable release plans.
 - `docs/LOCAL_RUNTIME_CHECKLIST.md` - local/manual validation boundaries and runtime checklist.
 
 Start contributor or agent work with `docs/AGENTS.md`, then read only the focused document relevant to the task.
 
 Architecture, MotionFrame, and development policy references remain focused here:
 
-- `docs/ARCHITECTURE.md` - Native Core, Motion Protocol, Web Preview, and Electron boundaries.
+- `docs/ARCHITECTURE.md` - Native Core, Motion Protocol, Web Preview, LVK Studio, and Electron boundaries.
 - `docs/TECH_STACK.md` - workspace packages, dependencies, and commands.
 - `docs/MOTION_PROTOCOL.md` - stable `MotionFrame` schema and compatibility rules.
 - `docs/MOTION_MAPPING.md` - renderer-side mapping from `MotionFrame` values.
