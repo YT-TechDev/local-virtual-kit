@@ -59,7 +59,21 @@ pnpm --filter @lvk/desktop-tauri typecheck
 pnpm --filter @lvk/desktop-tauri lint
 pnpm --filter @lvk/desktop-tauri test
 pnpm --filter @lvk/desktop-tauri build
+
+# Studio in a real browser (needs an installed Chrome or Edge)
+pnpm --filter @lvk/desktop-tauri test:e2e
 ```
+
+### Browser E2E tests
+
+`test:e2e` starts `dev:web`, opens the Studio in a headless Chrome or Edge, and stops both at the end. It covers the essential interactions: Simulation stopped on entry, start and stop, moving between sections, a changed tracking mode and language, and the error for an invalid camera size. It uses no camera, Native Core, OBS or personal browser profile. A request to another host, an uncaught exception or a `console.error` fails a test, and nothing is retried.
+
+- It uses Vitest and a browser that is already installed, without another package. `LVK_E2E_BROWSER` sets the path of the executable if none is found in the usual places.
+- It needs port 1420, so stop `dev:web` or `tauri:dev` first. A server that already runs there is neither tested nor stopped.
+- Tests are in `e2e/studio.e2e.mjs`. Find elements by role and accessible name, and wait for a visible state instead of a fixed time. Rules that need no browser belong in the unit tests.
+- `e2e/browser.mjs` is a deliberately small driver. If a test needs much more than it has, reconsider a browser testing framework instead of growing it.
+
+A passing run says nothing about saved settings, the desktop window or WebView2, Native Core processes and their cleanup, cameras, MediaPipe, OBS, or a real GPU: settings are kept in memory there, and WebGL is rendered in software. It checks that the preview draws frames, not what they look like.
 
 Rust checks, from `apps/desktop-tauri/src-tauri` (the crate embeds `../dist`, so build the frontend first):
 

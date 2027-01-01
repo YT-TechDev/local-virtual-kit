@@ -55,6 +55,10 @@ jobs:
       - name: Test
         run: pnpm test
 
+      # In the Chrome that the runner image already has; nothing is downloaded.
+      - name: Studio browser E2E
+        run: pnpm --filter @lvk/desktop-tauri test:e2e
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
