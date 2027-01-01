@@ -19,7 +19,7 @@ PR #224 (`feat: add H2 foundation boundary assertion smoke gate`, merge commit
 Foundation Implementation Gate 1.
 
 The closeout is complete and is recorded in
-[`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md).
+[`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md`](../../TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md).
 That closeout was:
 
 - **checker-only** — limited to the helper runtime integration checker evidence path;
@@ -108,7 +108,7 @@ This decision record preserves the following boundaries:
 
 ## Cross-References
 
-- [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
-- [H2 Foundation Gate 1 boundary assertion closeout](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md)
+- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 Foundation Gate 1 boundary assertion closeout](../../TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md)
 - [H2 first foundation implementation gate decision](TRACKING_HELPER_PROCESS_H2_FIRST_FOUNDATION_IMPLEMENTATION_GATE_DECISION.md)
-- [H2 Foundation Gate 1 inventory/map](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_INVENTORY_MAP.md)
+- [H2 Foundation Gate 1 inventory/map](../../TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_INVENTORY_MAP.md)

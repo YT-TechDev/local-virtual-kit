@@ -5,7 +5,7 @@
 Status: docs-only Electron / user-facing scope gate.
 Scope: defines decisions and acceptance criteria required before exposing H2 behavior in the desktop shell, settings, calibration, status, local config, or user controls.
 
-This document implements nothing. It follows the [H2 local runtime validation plan](TRACKING_HELPER_PROCESS_H2_LOCAL_RUNTIME_VALIDATION_PLAN.md) and the [H2 runtime integration owner decision](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md).
+This document implements nothing. It follows the [H2 local runtime validation plan](TRACKING_HELPER_PROCESS_H2_LOCAL_RUNTIME_VALIDATION_PLAN.md) and the [H2 runtime integration owner decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md).
 
 Electron UI and user-facing H2 controls are not approved. Production H2 integration and default `lvk-tracker-core` runtime wiring remain unapproved.
 
@@ -107,12 +107,12 @@ Do not create those additional docs in this PR. Do not proceed directly to imple
 
 - [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
 - [H2 local runtime validation plan](TRACKING_HELPER_PROCESS_H2_LOCAL_RUNTIME_VALIDATION_PLAN.md)
-- [H2 runtime integration owner decision](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
+- [H2 runtime integration owner decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
 - [H2 validation scope gate](TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md)
 - [H2 production runtime scope gate](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SCOPE_GATE.md)
 - [H2 process lifecycle scope gate](TRACKING_HELPER_PROCESS_H2_PROCESS_LIFECYCLE_SCOPE_GATE.md)
-- [H2 helper backend / runtime decision](TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
-- [H2 frame / data-flow decision](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
+- [H2 helper backend / runtime decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
+- [H2 frame / data-flow decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
 - [Architecture](ARCHITECTURE.md)
 - [Local runtime checklist](LOCAL_RUNTIME_CHECKLIST.md)
 - [Development policy](DEVELOPMENT_POLICY.md)

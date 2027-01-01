@@ -9,7 +9,7 @@ This document does not implement source code, add dependencies, add model/task/c
 
 ## Context Reviewed
 
-- `docs/TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md` recorded that #400 should continue through the Native Core-owned helper-process boundary without selecting or adding a backend dependency, model file, or production runtime wiring.
+- `docs/ADR/legacy/TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md` recorded that #400 should continue through the Native Core-owned helper-process boundary without selecting or adding a backend dependency, model file, or production runtime wiring.
 - `docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SUPERVISOR_POLICY_PROPOSAL.md` proposed production-runtime supervisor policy as design-only, not implementation approval.
 - `docs/TRACKING_HELPER_PROCESS_H2_SUPERVISOR_FAIL_CLOSED_GUARD_COVERAGE_INVENTORY.md` confirmed current H2 helper-runtime-smoke fail-closed guard coverage and recommended moving to the next #400 implementation-entry decision.
 - `docs/TRACKING_BACKEND_EVALUATION.md` continues to treat dummy/noop as the safe deterministic default, OpenCV Haar as a smoke/baseline path only, and MediaPipe / ONNX-style candidates as unselected until dependency, model, packaging, runtime, and validation evidence exists.

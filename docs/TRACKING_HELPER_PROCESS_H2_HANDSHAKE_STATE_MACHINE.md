@@ -11,7 +11,7 @@ production integration.
 
 This memo proposes the helper lifecycle state machine and the startup / shutdown handshake for
 the IPC direction selected in
-[`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
 (a Native Core-owned private parent-child pipe), using the message set defined in
 [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
 
@@ -235,9 +235,9 @@ Before any implementation of this state machine:
 
 - [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
   — pipe message / framing contract this state machine uses.
-- [`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
   — first H2 IPC direction (private parent-child pipe).
-- [`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
 - [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates and open questions.

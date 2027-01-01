@@ -41,7 +41,7 @@ message(STATUS "  LVK OpenCV face detector support: ${LVK_OPENCV_FACE_DETECTOR_S
 # v0.7.0 MediaPipe Face Landmarker build feasibility probe boundary (#481).
 # Disabled by default and does not add MediaPipe find_package, includes,
 # libraries, sources, or set LVK_HAS_MEDIAPIPE_FACE_LANDMARKER=1. See
-# docs/TRACKING_BACKEND_V0_7_MEDIAPIPE_FEASIBILITY.md: #480 does not approve
+# docs/ADR/legacy/TRACKING_BACKEND_V0_7_MEDIAPIPE_FEASIBILITY.md: #480 does not approve
 # MediaPipe dependency, task/model assets, runtime downloads, or production
 # backend selection, so enabling this option fails configure fast instead of
 # pretending support exists.
@@ -383,7 +383,7 @@ endif()
 # no OpenCV, no camera, no temporary files, no new dependency, and it is NOT
 # wired into the lvk-tracker-core runtime. See
 # docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md and
-# docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md.
+# docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md.
 add_executable(lvk-helper-h2-state-machine-smoke
   src/helper_h2_state_machine_smoke.cpp
   src/helper_process_supervisor.cpp

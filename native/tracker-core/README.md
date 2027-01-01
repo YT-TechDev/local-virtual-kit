@@ -270,7 +270,7 @@ C:\path\to\opencv\sources\data\haarcascades\haarcascade_frontalface_default.xml
 
 These examples are not guaranteed to exist. Locate the cascade XML file in your local OpenCV installation or another trusted local source before running the OpenCV detector. Do not add cascade files to this repository.
 
-OpenCV Haar cascade detection remains a smoke/baseline path for validating local detector wiring and diagnostics; it is not product-quality VTuber face tracking. For broader adoption context, see `docs/OPENCV_ADOPTION.md`.
+OpenCV Haar cascade detection remains a smoke/baseline path for validating local detector wiring and diagnostics; it is not product-quality VTuber face tracking. For broader adoption context, see `docs/ADR/legacy/OPENCV_ADOPTION.md`.
 
 ### Native CLI validation sequence
 

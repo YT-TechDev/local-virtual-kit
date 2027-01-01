@@ -14,12 +14,12 @@ production diagnostics-safety policy engine, production supervisor behavior, or 
 MotionFrame emission. It authorizes no production behavior, grants no real frame access, adds no
 dependency, and changes no MotionFrame schema or Motion Protocol. The work is bounded by the owner
 decision
-([`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)).
+([`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)).
 
 ## Approved Gate
 
 This is the implementation under
-[`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md).
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md).
 Gate 1 (bounded private capture / high-volume child output safety), Gate 2 (explicit smoke-path
 isolation / default-runtime guard), Gate 3 (unsafe-diagnostic fail-closed on the public stdout path),
 and Gate 4 (explicit failure-case public stdout guards) are complete and closed and are not reopened
@@ -148,7 +148,7 @@ The following remain **not implemented / not approved**:
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
   — owner decision approving this narrow gate.
 - [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_FAILURE_STDOUT_GUARD_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_FAILURE_STDOUT_GUARD_CLOSEOUT.md)
   — Gate 4 failure-case public-stdout guard closeout.

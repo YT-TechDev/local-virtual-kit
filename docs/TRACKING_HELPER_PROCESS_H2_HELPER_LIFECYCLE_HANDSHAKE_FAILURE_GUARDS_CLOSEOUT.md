@@ -177,4 +177,4 @@ backend / model / runtime selection; readiness claims; or any production behavio
 
 - [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
 - [H2 helper lifecycle handshake smoke closeout (PR #227)](TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_SMOKE_CLOSEOUT.md)
-- [H2 Foundation Implementation Gate 2 decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md)
+- [H2 Foundation Implementation Gate 2 decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md)

@@ -3,7 +3,7 @@
 ## Status
 
 Status: H2 narrow implementation slice closeout under the approved narrow implementation gate
-([`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md),
+([`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md),
 issues #407 / #408).
 Scope: Native Core-only, synthetic/helper-smoke-oriented hardening that adds a dedicated
 bounded-oversized-stdout-line guard on the **normal** helper-runtime parse path, proving the parser
@@ -151,7 +151,7 @@ skipped or failed with the exact missing-binary / path reason rather than claime
 - [`docs/TRACKING_HELPER_PROCESS_H2_OVERSIZED_LINE_SMOKE_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_OVERSIZED_LINE_SMOKE_CLOSEOUT.md)
   — earlier closeout for the oversized-line synthetic vector on the H2 state-machine smoke
   (`oversized_line_rejected`), the origin of the bounded oversized-line fixture reused here.
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md)
   — owner decision approving this narrow Native Core helper-runtime slice family.
 - [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
   — H2 docs navigation / status index.

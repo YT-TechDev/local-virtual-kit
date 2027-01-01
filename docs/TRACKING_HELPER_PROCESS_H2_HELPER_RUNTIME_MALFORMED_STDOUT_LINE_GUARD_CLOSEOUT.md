@@ -3,7 +3,7 @@
 ## Status
 
 Status: H2 narrow implementation slice closeout under the approved narrow implementation gate
-([`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md),
+([`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md),
 issues #407 / #408).
 Scope: Native Core-only, synthetic/helper-smoke-oriented hardening that adds a dedicated
 malformed-stdout-line guard on the **normal** helper-runtime parse path, proving the parser rejects a
@@ -145,7 +145,7 @@ skipped or failed with the exact missing-binary / path reason rather than claime
   — prior slice adding the normal-path malformed-`ready` guard.
 - [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SCHEMA_VERSION_EXACT_BOUNDARY_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SCHEMA_VERSION_EXACT_BOUNDARY_CLOSEOUT.md)
   — slice introducing the shared exact-boundary check and the malformed-`result` guard.
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md)
   — owner decision approving this narrow Native Core helper-runtime slice family.
 - [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
   — H2 docs navigation / status index.

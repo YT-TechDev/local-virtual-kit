@@ -47,7 +47,7 @@
 //     empty and writes only safe [h2-state-machine-smoke] diagnostics to stderr.
 //   - this target is NOT wired into the lvk-tracker-core runtime.
 // See docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md and
-// docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md.
+// docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md.
 
 #include "helper_process_supervisor.h"
 

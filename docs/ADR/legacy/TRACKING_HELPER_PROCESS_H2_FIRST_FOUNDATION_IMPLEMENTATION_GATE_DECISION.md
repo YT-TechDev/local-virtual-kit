@@ -145,8 +145,8 @@ This decision does not approve, implement, or imply approval for:
 
 ## Cross-References
 
-- [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
-- [H2 Foundation Gate 1 inventory/map](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_INVENTORY_MAP.md)
+- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 Foundation Gate 1 inventory/map](../../TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_INVENTORY_MAP.md)
 - [H2 Foundation Gate 1 decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md)
 - [H2 foundation implementation planning decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md)
-- [H2 implementation gate requirements](TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
+- [H2 implementation gate requirements](../../TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)

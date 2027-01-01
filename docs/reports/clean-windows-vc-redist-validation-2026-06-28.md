@@ -16,7 +16,7 @@ directory. No vcpkg directory on `PATH`, no local OpenCV install, no Node, pnpm,
 CMake, Git, Visual Studio, or Build Tools were required.
 
 This validates the LVK v0.x VC++ Redistributable strategy documented in
-[`docs/WINDOWS_VC_REDIST_STRATEGY.md`](../WINDOWS_VC_REDIST_STRATEGY.md) for this
+[`docs/ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md`](../ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md) for this
 clean Sandbox pass.
 
 This report is documentation-only. It does not change runtime behavior, Native
@@ -197,7 +197,7 @@ The executable exited successfully (exit 0). No `STATUS_DLL_NOT_FOUND` /
 ## 8. Relationship to LVK v0.x VC++ Redistributable strategy
 
 The LVK v0.x strategy documented in
-[`docs/WINDOWS_VC_REDIST_STRATEGY.md`](../WINDOWS_VC_REDIST_STRATEGY.md) depends
+[`docs/ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md`](../ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md) depends
 on Microsoft Visual C++ Redistributable being installed on the user's machine. The
 VC++ runtime DLLs (`MSVCP140.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`,
 `CONCRT140.dll`) are not bundled app-locally and are not part of the OpenCV runtime
@@ -209,7 +209,7 @@ successfully, `opencvCameraSupport=true`, and no additional development toolchai
 is required at runtime.
 
 The clean-machine validation checklist items from
-`docs/WINDOWS_VC_REDIST_STRATEGY.md` that this pass addresses:
+`docs/ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md` that this pass addresses:
 
 - [x] Confirmed the packaged Native Core starts from `<resources>/native-runtime/bin/`
       without any vcpkg directory on `PATH`.

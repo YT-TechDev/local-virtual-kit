@@ -54,7 +54,7 @@ pnpm prep:native-runtime:verify:local
 - MotionFrame delivery through the in-process WebSocket bridge while packaged was not exercised in this pass.
 - Web Preview / OBS Browser Source visual rendering against the packaged app was not exercised in this pass.
 - OpenCV camera capture (real webcam) was not exercised in this pass.
-- Clean-machine / VC++ redistributable independence remains unvalidated (see `docs/WINDOWS_VC_REDIST_STRATEGY.md`).
+- Clean-machine / VC++ redistributable independence remains unvalidated (see `docs/ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md`).
 
 The most recent full owner-performed packaged GUI native-pipeline validation is
 `docs/reports/packaged-electron-gui-native-pipeline-validation-2026-06-30.md`

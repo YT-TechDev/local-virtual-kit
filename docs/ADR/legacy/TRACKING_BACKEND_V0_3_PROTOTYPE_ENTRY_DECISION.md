@@ -24,7 +24,7 @@ source-grounded prototype entry decision for #400.
   Pass 5 (2026-07-08) re-confirmation that the Native Core-owned helper-process H1 contract and H2
   synthetic smokes (`--helper-runtime-smoke`, `lvk-helper-result-mapping-smoke`,
   `lvk-helper-process-supervision-smoke`, `lvk-helper-h2-state-machine-smoke`) all pass on `main`.
-- `docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`: the project owner
+- `docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`: the project owner
   has already selected **Option B** for issue #405 — docs-only production-runtime planning may
   proceed, but production implementation, default runtime wiring, backend/model/runtime selection,
   real camera access, and readiness claims remain separately gated and not approved.
@@ -162,7 +162,7 @@ Without overclaiming product-quality tracking, the next slice should be consider
 
 - `docs/TRACKING_BACKEND_EVALUATION.md`
 - `docs/MEDIAPIPE_FACE_LANDMARKER_RESEARCH.md`
-- `docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`
+- `docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`
 - `docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md`
 - `docs/reports/packaged-electron-runtime-validation-follow-up-2026-07-08.md`
 - `docs/ROADMAP.md`

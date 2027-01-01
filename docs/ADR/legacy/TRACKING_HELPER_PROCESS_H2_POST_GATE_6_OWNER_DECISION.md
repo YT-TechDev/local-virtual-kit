@@ -1,9 +1,9 @@
-# Tracking Helper Process H2 Post-Gate-5 Owner Decision Boundary
+# Tracking Helper Process H2 Post-Gate-6 Owner Decision Boundary
 
 ## Status
 
-Status: docs-only post-Gate-5 owner decision boundary.
-Scope: records that H2 Narrow Implementation Gate 5 is closed and defines the next owner decision point.
+Status: docs-only post-Gate-6 owner decision boundary.
+Scope: records that H2 Narrow Implementation Gate 6 is closed and defines the next owner decision point.
 
 This document does not approve production H2 integration, default helper runtime wiring, default
 `lvk-tracker-core` H2 runtime wiring, production supervisor behavior, diagnostics-safety policy
@@ -13,13 +13,13 @@ claims.
 
 ## Purpose
 
-H2 Narrow Implementation Gate 5 is closed. Gates 1 through 5 remain closed and are not reopened by
-this document.
+H2 Narrow Implementation Gate 6 is closed at the synthetic/smoke checker level. Gates 1 through 6
+remain closed and are not reopened by this document.
 
 The next step is an owner decision boundary, not direct implementation. The repository must not move
-from Gate 5 closeout directly into production H2 integration, default helper runtime wiring,
-production supervisor behavior, diagnostics policy behavior, fallback MotionFrame emission, or any
-readiness claim.
+from Gate 6 closeout directly into additional implementation, production H2 integration, default
+helper runtime wiring, production supervisor behavior, diagnostics policy behavior, fallback
+MotionFrame emission, or any readiness claim.
 
 ## Closed Gate State
 
@@ -30,6 +30,7 @@ The following H2 Narrow Implementation Gates remain closed:
 - Gate 3: unsafe-diagnostic fail-closed on the public stdout path.
 - Gate 4: explicit failure-case public stdout guards.
 - Gate 5: helper runtime normal-path public stream guard coverage.
+- Gate 6: helper runtime normal-path frame-count variation public stream guard coverage.
 
 These closed gates recorded synthetic/smoke and checker evidence only. They do not approve production
 runtime behavior, local/manual readiness, webcam readiness, Electron readiness, OBS readiness, or
@@ -104,8 +105,8 @@ that choice is recorded, do not proceed to implementation or production H2 runti
 
 ## Cross-References
 
-- [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
-- [H2 Narrow Implementation Gate 5 decision](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
-- [H2 helper runtime normal stream guard closeout](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md)
-- [H2 implementation gate requirements](TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
-- [Motion Protocol](MOTION_PROTOCOL.md)
+- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 Narrow Implementation Gate 6 decision](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md)
+- [H2 helper runtime normal-path frame-count guard closeout](../../TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_FRAME_COUNT_GUARD_CLOSEOUT.md)
+- [H2 implementation gate requirements](../../TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
+- [Motion Protocol](../../MOTION_PROTOCOL.md)

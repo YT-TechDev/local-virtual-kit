@@ -194,23 +194,23 @@ Do not create those additional documents in this PR. Do not proceed directly to 
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
   — H2 docs navigation / status index.
-- [`docs/TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md`](TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md)
   — post-synthetic next-scope gate.
-- [`docs/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
   — frame / data-flow decision.
-- [`docs/TRACKING_HELPER_PROCESS_H2_SYNTHETIC_SMOKE_PHASE_HANDOFF.md`](TRACKING_HELPER_PROCESS_H2_SYNTHETIC_SMOKE_PHASE_HANDOFF.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_SYNTHETIC_SMOKE_PHASE_HANDOFF.md`](../../TRACKING_HELPER_PROCESS_H2_SYNTHETIC_SMOKE_PHASE_HANDOFF.md)
   — handoff for the completed H2 synthetic smoke phase.
 - H2 native helper contract: no current document exists in `docs/` with this title.
-- [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](../../TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
   — design-only pipe framing contract.
-- [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
   — Native helper prototype implementation gate.
-- [`docs/TRACKING_BACKEND_EVALUATION.md`](TRACKING_BACKEND_EVALUATION.md)
+- [`docs/TRACKING_BACKEND_EVALUATION.md`](../../TRACKING_BACKEND_EVALUATION.md)
   — tracking backend evaluation.
-- [`docs/TECH_STACK.md`](TECH_STACK.md) — dependency and package-layout reference.
-- [`docs/TRACKING_SPEC.md`](TRACKING_SPEC.md) — Native Core tracking output and fallback behavior.
-- [`docs/MOTION_PROTOCOL.md`](MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).
-- [`docs/LOCAL_RUNTIME_CHECKLIST.md`](LOCAL_RUNTIME_CHECKLIST.md) — local/manual validation claim
+- [`docs/TECH_STACK.md`](../../TECH_STACK.md) — dependency and package-layout reference.
+- [`docs/TRACKING_SPEC.md`](../../TRACKING_SPEC.md) — Native Core tracking output and fallback behavior.
+- [`docs/MOTION_PROTOCOL.md`](../../MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).
+- [`docs/LOCAL_RUNTIME_CHECKLIST.md`](../../LOCAL_RUNTIME_CHECKLIST.md) — local/manual validation claim
   rules.
