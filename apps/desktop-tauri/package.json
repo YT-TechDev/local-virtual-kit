@@ -14,6 +14,7 @@
     "lint": "eslint .",
     "pretest": "pnpm --filter @lvk/motion-protocol build",
     "test": "vitest run",
+    "test:e2e": "vitest run --config e2e/vitest.config.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
