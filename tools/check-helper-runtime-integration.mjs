@@ -24,25 +24,25 @@
 // helper diagnostic, raw child stderr, child stdout JSON, policy/error text,
 // unsafe child output, or smoke-only marker reaches any public stream. Helper
 // stdout/stderr stay private to Native Core. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md.
 //
 // Gate 6 guard: runs the same explicit normal/success smoke path for additional
 // source-supported small positive frame counts (1 and 5) and applies the same
 // public stdout/stderr boundary assertions. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_FRAME_COUNT_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_FRAME_COUNT_GUARD_CLOSEOUT.md.
 //
 // Gate 7 guard: runs the same explicit normal/success smoke path for the
 // source-supported zero-frame edge case (--frames 0) and applies the same public
 // stdout/stderr boundary assertions, with exactly zero public stdout lines.
 // Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md.
 //
 // Gate 2 guard: runs lvk-tracker-core WITHOUT --helper-runtime-smoke and proves
 // the default runtime path is unchanged -- helper supervision is not entered,
 // stdout is MotionFrame JSON only, and no helper smoke diagnostics or private
 // helper child output leak to stdout/stderr. Synthetic/smoke-only, CI-safe (the
 // default path uses the dummy camera; no real camera, no hardware). See
-// docs/TRACKING_HELPER_PROCESS_H2_SMOKE_PATH_ISOLATION_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_SMOKE_PATH_ISOLATION_GUARD_CLOSEOUT.md.
 //
 // Gate 3 guard: runs the explicit smoke path with --helper-runtime-smoke-case
 // unsafe-diagnostic, where the synthetic helper emits one unsafe stderr
@@ -50,7 +50,7 @@
 // stdout (no MotionFrame, no fallback frame), and no unsafe child output
 // forwarded to any public stream. The unsafe child stderr stays private to
 // Native Core. Synthetic/smoke-only, CI-safe (no camera). See
-// docs/TRACKING_HELPER_PROCESS_H2_UNSAFE_DIAGNOSTICS_PUBLIC_STDOUT_SMOKE_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_UNSAFE_DIAGNOSTICS_PUBLIC_STDOUT_SMOKE_CLOSEOUT.md.
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { parseNativeMotionFrameJson } from "../packages/motion-protocol/src/motion-frame-validation.js";
@@ -725,7 +725,7 @@ console.log(
 //       Native Core -- reuses the Gate 5/6/7 normal-path public stream guard.
 // It asserts EXISTING behavior only and makes NO new production runtime guarantee.
 // Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md.
 
 assertDefaultRuntimeIsolationGuard();
 assertNormalPathPublicStreamGuard(3, "Foundation boundary");
@@ -747,7 +747,7 @@ console.log(
 // boundary. The case only runs through explicit --helper-runtime-smoke invocation;
 // the default-runtime isolation guard above already proves the default path never
 // enters helper supervision. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_SMOKE_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_SMOKE_CLOSEOUT.md.
 
 const assertLifecycleHandshakeGuard = () => {
   const handshakeResult = spawnSync(
@@ -878,7 +878,7 @@ console.log(
 // smoke-only markers. Helper stdout/stderr stay private to Native Core. These
 // cases are explicit-smoke-only and add no fallback MotionFrame emission and no
 // default runtime behavior. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_FAILURE_GUARDS_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_FAILURE_GUARDS_CLOSEOUT.md.
 
 const assertLifecycleHandshakeFailureGuard = ({
   vectorLabel,
@@ -1100,7 +1100,7 @@ console.log(
 // produce ZERO public stdout lines (no MotionFrame, no fallback frame, no helper
 // output), and report the safe fail-closed reason on public stderr. It needs no
 // helper child and no camera, so it is synthetic/smoke-only and CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SMOKE_CASE_WITHOUT_PATH_GUARD_CLOSEOUT.md
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SMOKE_CASE_WITHOUT_PATH_GUARD_CLOSEOUT.md
 // and the narrow implementation gate decision
 // docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md.
 
@@ -1202,7 +1202,7 @@ console.log(
 // lifecycle marker, raw child stderr, child stdout JSON, unsafe child output, or
 // policy/error text on any public stream. Helper stdout/stderr stay private to
 // Native Core. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SCHEMA_VERSION_EXACT_BOUNDARY_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SCHEMA_VERSION_EXACT_BOUNDARY_CLOSEOUT.md.
 
 const assertNormalPathMalformedResultSchemaRejected = () => {
   const malformedResult = spawnSync(
@@ -1334,7 +1334,7 @@ console.log(
 // lifecycle marker, raw child stderr, child stdout JSON, unsafe child output, or
 // policy/error text on any public stream. Helper stdout/stderr stay private to
 // Native Core. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_MALFORMED_STOPPED_SCHEMA_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_MALFORMED_STOPPED_SCHEMA_GUARD_CLOSEOUT.md.
 
 const assertNormalPathMalformedStoppedSchemaRejected = () => {
   const malformedResult = spawnSync(
@@ -1469,7 +1469,7 @@ console.log(
 // parse error, and no helper lifecycle marker, raw child stderr, child stdout JSON,
 // unsafe child output, or policy/error text on any public stream. Helper
 // stdout/stderr stay private to Native Core. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_MALFORMED_READY_SCHEMA_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_MALFORMED_READY_SCHEMA_GUARD_CLOSEOUT.md.
 
 const assertNormalPathMalformedReadySchemaRejected = () => {
   const malformedResult = spawnSync(
@@ -1603,7 +1603,7 @@ console.log(
 // marker, raw child stderr, child stdout JSON, unsafe child output, or
 // policy/error text on any public stream. Helper stdout/stderr stay private to
 // Native Core. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_UNKNOWN_STDOUT_LINE_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_UNKNOWN_STDOUT_LINE_GUARD_CLOSEOUT.md.
 
 const assertNormalPathUnknownStdoutLineRejected = () => {
   const unknownResult = spawnSync(
@@ -1744,7 +1744,7 @@ console.log(
 // helper lifecycle marker, raw child stderr, child stdout JSON, unsafe child
 // output, or policy/error text on any public stream. Helper stdout/stderr stay
 // private to Native Core. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_MALFORMED_STDOUT_LINE_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_MALFORMED_STDOUT_LINE_GUARD_CLOSEOUT.md.
 
 const assertNormalPathMalformedStdoutLineRejected = () => {
   const malformedResult = spawnSync(
@@ -1891,7 +1891,7 @@ console.log(
 // stream. Helper stdout/stderr stay private to Native Core. This guard makes NO
 // production line-size policy, streaming parser, buffer management, or
 // memory-pressure claim. Synthetic/smoke-only, CI-safe. See
-// docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_BOUNDED_OVERSIZED_STDOUT_LINE_GUARD_CLOSEOUT.md.
+// docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_BOUNDED_OVERSIZED_STDOUT_LINE_GUARD_CLOSEOUT.md.
 
 const assertNormalPathBoundedOversizedStdoutLineRejected = () => {
   const oversizedResult = spawnSync(

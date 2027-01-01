@@ -9,7 +9,7 @@ This document records the **project-owner approval** required before a future sc
 prototype implementation PR may begin. It approves _starting that future PR_ within strict
 limits; it does **not** implement H2, IPC, tests, or any runtime behavior, and it performs no
 manual local validation. Approval is bounded by the existing implementation-gate document
-([`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md))
+([`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md))
 and limited to **synthetic-only** prototype work.
 
 ## Decision
@@ -17,7 +17,7 @@ and limited to **synthetic-only** prototype work.
 - **Approved:** a future PR may begin the scoped H2 prototype implementation **after this
   decision PR is merged**.
 - The future implementation PR **must satisfy**
-  [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md).
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md).
 - Approval is **limited to synthetic-only prototype work**. It grants no real frame access, no
   backend selection, and no schema change.
 - This decision does not itself authorize any code; it authorizes the _start_ of a future
@@ -81,7 +81,7 @@ The future scoped H2 prototype implementation PR must:
 
 - reference this owner decision document
 - reference
-  [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
 - list exact changed files
 - keep implementation scope synthetic-only
 - add no dependencies unless separately approved
@@ -100,11 +100,11 @@ The future scoped H2 prototype implementation PR must:
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
   — the implementation gate this decision binds to.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md)
   — H2 design-doc phase closeout / readiness review.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
   — H2 docs navigation / status index.
 - [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](../../TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
   — pipe message / framing contract.
@@ -112,7 +112,7 @@ The future scoped H2 prototype implementation PR must:
   — handshake and helper state machine.
 - [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](../../TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md)
   — automated-check plan and test vectors.
-- [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](../../TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md)
   — manual local validation checklist.
 - [`docs/TRACKING_SPEC.md`](../../TRACKING_SPEC.md) — Native Core tracking output and fallback
   behavior.

@@ -185,7 +185,7 @@ Before implementing any of these checks or tests:
 
 - The project owner reviews this automated-check plan and the test vectors.
 - The manual local validation checklist is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md).
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md).
 - A future **docs-only** PR may add **helper prototype cleanup / docs maintenance**, or — only
   under explicit owner approval — begin a **scoped H2 prototype design-to-implementation
   gate**.
@@ -201,7 +201,7 @@ Before implementing any of these checks or tests:
   — first H2 IPC direction (private parent-child pipe).
 - [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates and open questions.
 - [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
   — prototype design, startup/shutdown (§7), crash/hang (§9), diagnostics (§10).

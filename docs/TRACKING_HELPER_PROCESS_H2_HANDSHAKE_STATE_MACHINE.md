@@ -221,11 +221,11 @@ Before any implementation of this state machine:
 - The automated-check plan and state-machine test vectors are captured in
   [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md).
 - The manual local validation checklist is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md).
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md).
 - The latest H2 docs navigation / status is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
   and the H2 design readiness review in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
 - The next safe step is helper prototype cleanup / docs maintenance.
 - Implementation path: only under explicit project-owner approval, prepare a separate scoped
   H2 prototype implementation-gate prompt.
@@ -239,7 +239,7 @@ Before any implementation of this state machine:
   — first H2 IPC direction (private parent-child pipe).
 - [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates and open questions.
 - [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
   — prototype design, startup/shutdown (§7), crash/hang (§9), diagnostics (§10).

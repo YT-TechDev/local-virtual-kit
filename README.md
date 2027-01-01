@@ -141,6 +141,7 @@ Start with the [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.m
 
 - [Architecture decision records](docs/ADR/README.md) - design rationale and trade-offs.
 - [Release history](docs/releases/README.md) - version summaries and release-readiness notes.
+- [Documentation archive](docs/archive/README.md) - earlier helper-process plans, gates and validation records.
 - `docs/ROADMAP.md` - released milestones, tracking stabilization, and stable release plans.
 - `docs/LOCAL_RUNTIME_CHECKLIST.md` - local/manual validation boundaries and runtime checklist.
 

@@ -15,7 +15,7 @@ These retrospective records describe [the reviewed implementation](https://githu
 
 ## Earlier decisions
 
-The [historical index](legacy/README.md) separates technical choices from approvals for individual implementation steps. Each approval applies only to its recorded scope. The [H2 index](../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md) also covers proposals, tests and closeouts.
+The [historical index](legacy/README.md) separates technical choices from approvals for individual implementation steps. Each approval applies only to its recorded scope. The [H2 index](../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md) also covers proposals, tests and closeouts.
 
 ## Maintaining the record
 

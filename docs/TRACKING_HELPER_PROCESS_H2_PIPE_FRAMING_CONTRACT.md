@@ -15,7 +15,7 @@ This memo proposes the message / framing contract for the IPC direction selected
 (a Native Core-owned private parent-child pipe). It builds on the ownership decision in
 [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
 (Native Core owns camera capture) and the gates in
-[`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md).
+[`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md).
 
 ## Summary
 
@@ -211,9 +211,9 @@ Before any implementation of this contract:
 - The automated-check plan and state-machine test vectors are captured in
   [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md).
 - The latest H2 docs navigation / status is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
   and the H2 design readiness review in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
 - The next safe step is helper prototype cleanup / docs maintenance.
 - Implementation path: only under explicit project-owner approval, prepare a separate scoped
   H2 prototype implementation-gate prompt.
@@ -225,7 +225,7 @@ Before any implementation of this contract:
   — first H2 IPC direction (private parent-child pipe).
 - [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates, IPC options (§5), and open questions.
 - [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
   — prototype design, IPC stance (§5), startup/shutdown (§7), crash/hang (§9), diagnostics

@@ -28,7 +28,7 @@ source-grounded prototype entry decision for #400.
   has already selected **Option B** for issue #405 — docs-only production-runtime planning may
   proceed, but production implementation, default runtime wiring, backend/model/runtime selection,
   real camera access, and readiness claims remain separately gated and not approved.
-- `docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md`: confirms the same
+- `docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md`: confirms the same
   boundary — planning-only PRs (supervisor policy proposal, fallback MotionFrame behavior
   proposal, local/manual validation plan) are allowed; implementation and backend selection are not.
 - `docs/reports/packaged-electron-runtime-validation-follow-up-2026-07-08.md`: confirms the current
@@ -163,6 +163,6 @@ Without overclaiming product-quality tracking, the next slice should be consider
 - `docs/TRACKING_BACKEND_EVALUATION.md`
 - `docs/MEDIAPIPE_FACE_LANDMARKER_RESEARCH.md`
 - `docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`
-- `docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md`
+- `docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md`
 - `docs/reports/packaged-electron-runtime-validation-follow-up-2026-07-08.md`
 - `docs/ROADMAP.md`

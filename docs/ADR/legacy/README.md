@@ -1,6 +1,6 @@
 # Historical decisions
 
-These documents retain their original scope and terminology. For the implemented architecture, start with the [current records](../README.md). The [H2 index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md) gives the original reading order.
+These documents retain their original scope and terminology. For the implemented architecture, start with the [current records](../README.md). The [H2 index](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md) gives the original reading order.
 
 ## Backend and Windows runtime choices
 

@@ -134,9 +134,9 @@ plan, and non-goal list before work starts.
 
 ## Cross-References
 
-- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
-- [H2 production-runtime planning gate](../../TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md)
-- [H2 standalone smoke vector phase closeout](../../TRACKING_HELPER_PROCESS_H2_STANDALONE_SMOKE_VECTOR_PHASE_CLOSEOUT.md)
-- [H2 owner-decision gate](../../TRACKING_HELPER_PROCESS_H2_OWNER_DECISION_GATE.md)
-- [H2 production runtime scope gate](../../TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SCOPE_GATE.md)
-- [H2 validation scope gate](../../TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md)
+- [H2 docs index](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 production-runtime planning gate](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md)
+- [H2 standalone smoke vector phase closeout](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_STANDALONE_SMOKE_VECTOR_PHASE_CLOSEOUT.md)
+- [H2 owner-decision gate](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_OWNER_DECISION_GATE.md)
+- [H2 production runtime scope gate](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SCOPE_GATE.md)
+- [H2 validation scope gate](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md)
