@@ -29,3 +29,6 @@ native/**/build-*
 .lvk-native-runtime/
 
 CLAUDE.local.md
+
+# Local settings of scripts/windows/lvk-shell.bat
+/scripts/windows/env.local.bat

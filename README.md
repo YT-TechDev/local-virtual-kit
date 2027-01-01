@@ -60,6 +60,8 @@ pnpm install --frozen-lockfile
 pnpm dev:desktop
 ```
 
+On Windows, the optional [development scripts](scripts/windows/README.md) check these prerequisites, help to install what is missing, build Native Core, and keep local settings in a dedicated shell.
+
 Studio starts its own Vite server on port 1420 and compiles the Rust app on the first run. Leave the terminal open. Studio opens with Simulation stopped, with OBS output off. For the previous Electron workflow, run `pnpm dev:desktop:electron` instead.
 
 ### Web Preview
