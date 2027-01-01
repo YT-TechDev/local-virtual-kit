@@ -382,7 +382,7 @@ endif()
 # only safe [h2-state-machine-smoke] diagnostics go to stderr. Synthetic only:
 # no OpenCV, no camera, no temporary files, no new dependency, and it is NOT
 # wired into the lvk-tracker-core runtime. See
-# docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md and
+# docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md and
 # docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md.
 add_executable(lvk-helper-h2-state-machine-smoke
   src/helper_h2_state_machine_smoke.cpp

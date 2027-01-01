@@ -104,8 +104,8 @@ that choice is recorded, do not proceed to implementation or production H2 runti
 
 ## Cross-References
 
-- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 docs index](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
 - [H2 Narrow Implementation Gate 5 decision](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
-- [H2 helper runtime normal stream guard closeout](../../TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md)
-- [H2 implementation gate requirements](../../TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
+- [H2 helper runtime normal stream guard closeout](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md)
+- [H2 implementation gate requirements](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
 - [Motion Protocol](../../MOTION_PROTOCOL.md)

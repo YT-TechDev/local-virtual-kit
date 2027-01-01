@@ -105,7 +105,7 @@ required for this docs-only decision and must not be reported as passed unless a
 
 ## Cross-References
 
-- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 docs index](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
 - [H2 foundation implementation planning decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md)
-- [H2 helper runtime zero-frame guard closeout](../../TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md)
-- [H2 implementation gate requirements](../../TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
+- [H2 helper runtime zero-frame guard closeout](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md)
+- [H2 implementation gate requirements](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)

@@ -13,7 +13,7 @@ This memo narrows the first H2 IPC direction after the ownership decision. It is
 implementation plan and approves no IPC code. It builds on
 [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
 (Native Core camera ownership) and the IPC options enumerated in
-[`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+[`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
 §5 and [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](../../TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
 §6.
 
@@ -147,9 +147,9 @@ validation plan documented.
 - The startup / shutdown handshake and helper state machine is captured in
   [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](../../TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md).
 - The latest H2 docs navigation / status is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
   and the H2 design readiness review in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
+  [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
 - The next safe step is helper prototype cleanup / docs maintenance.
 - Implementation path: only under explicit project-owner approval, prepare a separate scoped
   H2 prototype implementation-gate prompt.
@@ -159,7 +159,7 @@ validation plan documented.
 
 - [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+- [`docs/archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../archive/helper-process/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates, IPC options (§5), and open questions.
 - [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](../../TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
   — helper-process boundary options and IPC tradeoffs (§6).
