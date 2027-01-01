@@ -136,7 +136,20 @@ export async function launchBrowser() {
     return {
       product,
       close,
-      openPage: (url) => openPage({ send, listeners }, url),
+      openPage: async (url) => {
+        const context = await send("Target.createBrowserContext");
+        const dispose = () => send("Target.disposeBrowserContext", context);
+        try {
+          return await openPage({ send, listeners, context, dispose }, url);
+        } catch (error) {
+          await dispose().catch((reason) =>
+            console.error(
+              `The browser context is still open: ${reason.message}`,
+            ),
+          );
+          throw error;
+        }
+      },
     };
   } catch (error) {
     await close();
@@ -145,11 +158,10 @@ export async function launchBrowser() {
 }
 
 /** Opens a page in a browser context of its own: nothing is shared. */
-async function openPage({ send, listeners }, url) {
-  const { browserContextId } = await send("Target.createBrowserContext");
+async function openPage({ send, listeners, context, dispose }, url) {
   const { targetId } = await send("Target.createTarget", {
     url: "about:blank",
-    browserContextId,
+    ...context,
   });
   const { sessionId } = await send("Target.attachToTarget", {
     targetId,
@@ -311,7 +323,7 @@ async function openPage({ send, listeners }, url) {
 
     async close() {
       listeners.delete(sessionId);
-      await send("Target.disposeBrowserContext", { browserContextId });
+      await dispose();
     },
   };
 }

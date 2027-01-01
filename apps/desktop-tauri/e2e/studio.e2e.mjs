@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import {
   afterAll,
   afterEach,
@@ -27,15 +28,36 @@ beforeAll(async () => {
 }, LAUNCH_TIMEOUT_MS);
 afterAll(() => browser?.close());
 
-beforeEach(async () => {
-  page = await browser.openPage(inject("studioUrl"));
+// A page that hangs cannot report what it shows, and is still closed.
+const REPORT_TIMEOUT_MS = 5_000;
+
+beforeEach(async ({ signal }) => {
+  const opened = await browser.openPage(inject("studioUrl"));
+  // After a timeout of this hook the next test may already have its own page.
+  if (signal.aborted) await opened.close();
+  else page = opened;
 });
 afterEach(async ({ task }) => {
-  if (task.result?.state === "fail") {
-    console.error(`Visible at the failure:\n${await page.text()}`);
+  // There is none if it could not be opened, and none is left for the next test.
+  const opened = page;
+  page = undefined;
+  if (!opened) return;
+  try {
+    if (task.result?.state === "fail") {
+      const text = await Promise.race([
+        opened.text(),
+        delay(REPORT_TIMEOUT_MS, "(the page does not answer)", { ref: false }),
+      ]);
+      console.error(`Visible at the failure:\n${text}`);
+    }
+  } catch (error) {
+    // Only logged: the failure of the test itself is the one to report.
+    console.error(`Nothing could be read from the page: ${error.message}`);
+  } finally {
+    // Soft, so that a failed close is reported next to the problems.
+    expect.soft(opened.problems).toEqual([]);
+    await opened.close();
   }
-  await page.close();
-  expect(page.problems).toEqual([]);
 });
 
 const disabled = (name) =>
