@@ -145,6 +145,7 @@ function Add-Venv {
 
 function Reset-Fixture {
     if ([IO.Directory]::Exists($work)) { [IO.Directory]::Delete($work, $true) }
+    $script:savedDirs = @()
     $script:fake = [IO.Path]::Combine($work, 'check out')
     $script:tools = [IO.Path]::Combine($work, 'to ols')
     $script:log = [IO.Path]::Combine($work, 'calls.log')
@@ -185,6 +186,7 @@ function Reset-Fixture {
 }
 
 # script: because the callers have local variables of the same names.
+function Get-LvkSavedToolDirectories { return $script:savedDirs }
 function Get-LvkPlatform { return $script:platform }
 function Get-LvkVisualStudio { return $script:studio }
 function Get-LvkWindowsSdkVersion { return $script:sdk }
@@ -607,7 +609,38 @@ try {
         $run = Invoke-Setup 'Camera'
         Assert-Equal 1 $run.Code
         Assert-Match 'failed \(exit code 9\)' $run.Text
+        Assert-Match 'pnpm.cmd install --frozen-lockfile --network-concurrency=4 --fetch-timeout=600000 --fetch-retries=5' $run.Text
         Assert-Equal 1 $calls.Count
+    }
+    Test 'setup: saved PATH prevents redundant Rust and CMake installs without changing the shell' {
+        Add-Tool 'winget'
+        $script:savedDirs = @([IO.Path]::Combine($work, 'saved tools'))
+        foreach ($name in @('rustc', 'cargo', 'cmake')) {
+            Remove-Tool $name
+            Write-File ([IO.Path]::Combine($savedDirs[0], "$name.exe")) 'not executable'
+        }
+        $before = $env:PATH
+        foreach ($id in @('rust', 'cmake')) {
+            $check = Get-Check $id 'NativeDummy'
+            Assert-Equal 'FAIL' $check.Status
+            Assert-Equal $false $check.Missing
+            Assert-Match 'saved PATH' $check.Detail
+        }
+        $run = Invoke-Setup 'NativeDummy'
+        Assert-Equal 1 $run.Code
+        Assert-Match 'Close all terminal windows' $run.Text
+        Assert-NoMatch 'winget install|private-marker' $run.Text
+        Assert-Equal 0 $calls.Count
+        Assert-Equal $before $env:PATH
+    }
+    Test 'setup: absent files on saved PATH still allow installation, MSVC before Rust' {
+        Add-Tool 'winget'
+        $script:savedDirs = @([IO.Path]::Combine($work, 'missing'))
+        $script:studio = [pscustomobject]@{ Installed = $false; Version = $null }
+        Remove-Tool 'rustc'; Remove-Tool 'cargo'; Remove-Tool 'cmake'
+        $run = Invoke-Setup 'NativeDummy' -DryRun
+        Assert-Match '(?s)Microsoft[.]VisualStudio[.]2022[.]BuildTools.*Rustlang[.]Rustup.*Kitware[.]CMake' $run.Text
+        Assert-Equal 0 $calls.Count
     }
     Test 'setup: missing tools are offered, unsuitable ones are left alone' {
         Add-Tool 'winget'; Add-Tool 'npm'

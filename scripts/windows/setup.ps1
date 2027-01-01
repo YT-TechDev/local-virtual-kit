@@ -348,6 +348,10 @@ function Invoke-LvkSetup {
         if ($result -ne 0) {
             Write-Host "error: step $($index + 1) failed (exit code $result). Later steps were not run."
             if ($index -lt $plan.Tools.Count) { Write-Host 'If it says that the program is already installed, open a new terminal and run setup again.' }
+            if ($step.Id -eq 'workspace') {
+                Write-Host 'Only for download timeouts or connection resets, retry from the repository root:'
+                Write-Host '  pnpm.cmd install --frozen-lockfile --network-concurrency=4 --fetch-timeout=600000 --fetch-retries=5'
+            }
             $failed = $true
             break
         }

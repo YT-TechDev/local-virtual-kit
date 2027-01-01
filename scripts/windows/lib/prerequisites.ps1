@@ -287,11 +287,50 @@ function Get-LvkRustupToolchain {
     return ''
 }
 
+# Only inspect local fixed drives. Never add persisted entries to this
+# process or execute a program found outside the current search path.
+function Get-LvkSavedToolDirectories {
+    if (-not (Test-LvkWindows)) { return }
+    foreach ($scope in @('User', 'Machine')) {
+        $saved = [Environment]::GetEnvironmentVariable('Path', $scope)
+        foreach ($entry in ($saved -split ';')) {
+            if (-not $entry) { continue }
+            $dir = $entry.Trim().Trim('"')
+            if ($dir -notmatch '^[A-Za-z]:[\\/]') { continue }
+            try {
+                $drive = [IO.DriveInfo]::new($dir.Substring(0, 3))
+                if ($drive.DriveType -eq [IO.DriveType]::Fixed) { $dir }
+            } catch { continue }
+        }
+    }
+}
+
+function Test-LvkSavedTool {
+    param([string]$Name)
+    foreach ($dir in (Get-LvkSavedToolDirectories)) {
+        try {
+            if ([IO.File]::Exists([IO.Path]::Combine($dir, "$Name.exe"))) { return $true }
+        } catch { continue }
+    }
+    return $false
+}
+
+function New-LvkStalePathCheck {
+    param([string]$Id, [string]$Name)
+    return New-LvkCheck $Id $Name 'FAIL' 'found on saved PATH but unavailable in this shell' `
+        'Close all terminal windows, reopen from Start and run doctor again. If needed, sign out and back in.'
+}
+
 function Test-LvkRust {
     param([string]$RepoRoot, $Requirements)
     $minimum = $Requirements.Rust
     $rustc = Find-LvkTool 'rustc'
-    if ($null -eq $rustc -or $null -eq (Find-LvkTool 'cargo')) {
+    $cargo = Find-LvkTool 'cargo'
+    if ($null -eq $rustc -or $null -eq $cargo) {
+        if (($null -ne $rustc -or (Test-LvkSavedTool 'rustc')) -and
+            ($null -ne $cargo -or (Test-LvkSavedTool 'cargo'))) {
+            return New-LvkStalePathCheck 'rust' 'Rust and Cargo'
+        }
         return New-LvkCheck 'rust' 'Rust and Cargo' 'FAIL' 'not found' "Install Rust $minimum or newer with rustup: https://rustup.rs" -Missing
     }
     $extension = [IO.Path]::GetExtension($rustc)
@@ -375,7 +414,10 @@ function Test-LvkCMake {
     param($Requirements, $VisualStudio)
     $fix = 'Install a current CMake and add it to PATH: https://cmake.org/download/'
     $cmake = Find-LvkTool 'cmake'
-    if ($null -eq $cmake) { return New-LvkCheck 'cmake' 'CMake' 'FAIL' 'not found' $fix -Missing }
+    if ($null -eq $cmake) {
+        if (Test-LvkSavedTool 'cmake') { return New-LvkStalePathCheck 'cmake' 'CMake' }
+        return New-LvkCheck 'cmake' 'CMake' 'FAIL' 'not found' $fix -Missing
+    }
     $version = Get-LvkToolVersion $cmake
     if ($null -eq $version) { return New-LvkCheck 'cmake' 'CMake' 'UNKNOWN' 'found, but its version is not readable' 'Run: cmake --version' }
     if ($version -lt $Requirements.CMake) {
@@ -588,9 +630,9 @@ function Get-LvkChecks {
     Test-LvkGit
     Test-LvkNode $requirements
     Test-LvkPnpm $requirements
-    Test-LvkRust $RepoRoot $requirements
     Test-LvkMsvc $studio
     Test-LvkWindowsSdk
+    Test-LvkRust $RepoRoot $requirements
     Test-LvkWebView2
     Test-LvkWorkspace $RepoRoot
     if ($level -lt 1) {
