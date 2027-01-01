@@ -194,12 +194,18 @@ async function openPage({ send, listeners, context, dispose }, url) {
       problems.push(`console.error: ${text.join(" ")}`);
     }
   });
-  await Promise.all(
-    ["Accessibility", "DOM", "Network", "Page", "Runtime"].map((domain) =>
-      call(`${domain}.enable`),
-    ),
-  );
-  await call("Page.navigate", { url });
+  try {
+    await Promise.all(
+      ["Accessibility", "DOM", "Network", "Page", "Runtime"].map((domain) =>
+        call(`${domain}.enable`),
+      ),
+    );
+    await call("Page.navigate", { url });
+  } catch (error) {
+    // No page.close() follows; the caller disposes of the context.
+    listeners.delete(sessionId);
+    throw error;
+  }
 
   const evaluate = async (params) => {
     const { result, exceptionDetails } = await call("Runtime.callFunctionOn", {
