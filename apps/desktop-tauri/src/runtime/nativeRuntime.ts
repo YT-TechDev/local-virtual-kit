@@ -225,6 +225,59 @@ export interface PoseDiagnostics {
 }
 
 /**
+ * What Native Core reports about its bounded replacement of the Pose helper,
+ * only after a recoverable timeout and only when it changed. Evidence as
+ * above; `exhausted` and `unrecoverable` are final for the session.
+ */
+export const POSE_RECOVERY_STATES = [
+  "idle",
+  "backoff",
+  "starting",
+  "recovered",
+  "exhausted",
+  "unrecoverable",
+] as const;
+export type PoseRecoveryState = (typeof POSE_RECOVERY_STATES)[number];
+
+export interface PoseRecovery {
+  readonly state: PoseRecoveryState;
+  /** Attempts that the current failure streak has used, of `limit`. */
+  readonly attempt: number;
+  readonly limit: number;
+  /** The latest failure of the lane; null only while nothing has failed. */
+  readonly failure: PoseFailureReason | null;
+  /** Counts since the session began. */
+  readonly timeouts: number;
+  readonly launched: number;
+  readonly recovered: number;
+  readonly resets: number;
+}
+
+/**
+ * What `failure` is to the recovery. Only a result timeout starts one, so any
+ * other failure came later. `notReported`: a recovery ended with a result
+ * timeout, and the record does not say whether it is the one that started it.
+ */
+export const POSE_RECOVERY_FAILURE_ROLES = [
+  "trigger",
+  "afterLastAttempt",
+  "laterFailure",
+  "notReported",
+] as const;
+export type PoseRecoveryFailureRole =
+  (typeof POSE_RECOVERY_FAILURE_ROLES)[number];
+
+export function poseRecoveryFailureRole({
+  state,
+  failure,
+}: PoseRecovery): PoseRecoveryFailureRole | null {
+  if (failure === null) return null;
+  if (state === "exhausted") return "afterLastAttempt";
+  if (state !== "unrecoverable") return "trigger";
+  return failure === "resultTimeout" ? "notReported" : "laterFailure";
+}
+
+/**
  * What Native Core recorded about a helper session: that it failed, how its
  * one recovery ended, and the timing of a result timeout. The backend rebuilds
  * each record from a closed grammar (`helper_diagnostics.rs`). They are
@@ -356,6 +409,11 @@ export interface NativeRuntimeSnapshot {
   readonly effectiveUpperBody: EffectiveUpperBody | null;
   /** The live session's latest Pose report; null until one has arrived. */
   readonly poseDiagnostics: PoseDiagnostics | null;
+  /**
+   * The live session's latest Pose recovery record. Null until one has
+   * arrived, which says nothing about a failure or a recovery.
+   */
+  readonly poseRecovery: PoseRecovery | null;
   /**
    * The helper records of the current, or most recent, session, also after its
    * end. Null for a route without a helper, and after a start that was refused
@@ -503,6 +561,37 @@ function parsePoseDiagnostics(value: unknown): PoseDiagnostics | null {
 }
 
 /** A fresh projection of a record, or null when anything is unexpected. */
+function parsePoseRecovery(value: unknown): PoseRecovery | null {
+  if (!isRecord(value)) return null;
+  const { state, attempt, limit, failure } = value;
+  const { timeouts, launched, recovered, resets } = value;
+  return isOneOf(POSE_RECOVERY_STATES, state) &&
+    isCount(attempt) &&
+    isCount(limit) &&
+    attempt <= limit &&
+    (failure === null || isOneOf(POSE_FAILURE_REASONS, failure)) &&
+    isCount(timeouts) &&
+    (failure === null) === (timeouts === 0) &&
+    isCount(launched) &&
+    launched <= timeouts &&
+    isCount(recovered) &&
+    recovered <= launched &&
+    isCount(resets) &&
+    resets <= recovered
+    ? {
+        state,
+        attempt,
+        limit,
+        failure,
+        timeouts,
+        launched,
+        recovered,
+        resets,
+      }
+    : null;
+}
+
+/** A fresh projection of a record, or null when anything is unexpected. */
 function parseHelperRecord(value: unknown): HelperRecord | null {
   if (!isRecord(value)) return null;
   const { event } = value;
@@ -631,6 +720,7 @@ export function parseNativeRuntimeSnapshot(
     frameAgeMs,
     effectiveUpperBody,
     poseDiagnostics,
+    poseRecovery,
     helperSessionDiagnostics,
     framesAccepted,
     framesRejected,
@@ -717,6 +807,11 @@ export function parseNativeRuntimeSnapshot(
     // Only the upper-body route has a Pose half.
     if (!parsedPose || sessionId === null || version !== 2) return null;
   }
+  let parsedRecovery: PoseRecovery | null = null;
+  if (poseRecovery !== null) {
+    parsedRecovery = parsePoseRecovery(poseRecovery);
+    if (!parsedRecovery || sessionId === null || version !== 2) return null;
+  }
   let parsedHelper: HelperSessionDiagnostics | null = null;
   if (helperSessionDiagnostics !== null) {
     parsedHelper = parseHelperSessionDiagnostics(
@@ -737,6 +832,7 @@ export function parseNativeRuntimeSnapshot(
     frameAgeMs,
     effectiveUpperBody: parsedBody,
     poseDiagnostics: parsedPose,
+    poseRecovery: parsedRecovery,
     helperSessionDiagnostics: parsedHelper,
     framesAccepted,
     framesRejected,

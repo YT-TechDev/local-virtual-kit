@@ -12,10 +12,12 @@ import { Button } from "../components/ui/button";
 import {
   POSE_TIMINGS,
   isCameraRoute,
+  poseRecoveryFailureRole,
   type HelperRecord,
   type HelperSessionDiagnostics,
   type NativeRoute,
   type PoseDiagnostics,
+  type PoseRecovery,
 } from "../runtime/nativeRuntime";
 import {
   canRefreshNative,
@@ -44,6 +46,8 @@ import {
   persistenceStatus,
   poseFailureKey,
   poseLaneKey,
+  poseRecoveryFailureRoleKey,
+  poseRecoveryStateKey,
   poseTimingKey,
   refreshOutcomeKey,
   reportBasisKey,
@@ -270,6 +274,54 @@ function PoseRows({
   );
 }
 
+/** The Pose recovery of an upper-body session, or that none was reported. */
+function PoseRecoveryRows({
+  recovery,
+  reported,
+}: {
+  recovery: PoseRecovery | null;
+  reported: (value: string) => string;
+}) {
+  const { t } = useTranslation();
+  const rows: (readonly [label: string, value: string])[] = [];
+  if (recovery === null) {
+    rows.push([t("poseRecoveryReport"), t("poseRecoveryReportNone")]);
+  } else {
+    const { failure } = recovery;
+    const role = poseRecoveryFailureRole(recovery);
+    rows.push(
+      [t("poseRecoveryState"), t(poseRecoveryStateKey(recovery.state))],
+      [
+        t("poseRecoveryAttempts"),
+        t("poseRecoveryAttemptsValue", { ...recovery }),
+      ],
+      [
+        t("poseRecoveryFailure"),
+        failure === null || role === null
+          ? t("none")
+          : t(poseRecoveryFailureRoleKey(role), {
+              reason: t(poseFailureKey(failure)),
+            }),
+      ],
+      [t("poseRecoveryTimeouts"), String(recovery.timeouts)],
+      [
+        t("poseRecoveryReplacements"),
+        t("poseRecoveryReplacementsValue", { ...recovery }),
+      ],
+      [t("poseRecoveryResets"), String(recovery.resets)],
+    );
+  }
+  return (
+    <>
+      <Rows
+        title={t("poseRecovery")}
+        rows={rows.map(([label, value]) => [label, reported(value)])}
+      />
+      <p className="muted small">{t("poseRecoveryNote")}</p>
+    </>
+  );
+}
+
 /** The diagnostic text as it is copied, and the button that copies it. */
 function DiagnosticsPreview({ text }: { text: string }) {
   const { t } = useTranslation();
@@ -464,7 +516,13 @@ export function DiagnosticsPanel() {
               <HelperRows session={status.helperSession} reported={reported} />
             )}
             {status.route === "cameraUpperBody" && (
-              <PoseRows pose={counters.pose} reported={reported} />
+              <>
+                <PoseRows pose={counters.pose} reported={reported} />
+                <PoseRecoveryRows
+                  recovery={status.poseRecovery}
+                  reported={reported}
+                />
+              </>
             )}
             <Rows title={t("obs")} rows={obsRows} />
             <p className="muted small">{t("diagCountsNote")}</p>

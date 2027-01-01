@@ -13,6 +13,8 @@ import {
   helperRecord,
   idleSnapshot,
   ipcDown,
+  POSE_RECOVERIES,
+  poseRecovery,
   poseReport,
   upperBodySnapshot,
 } from "../runtime/clockedSession.testkit";
@@ -180,7 +182,7 @@ describe("Diagnostics settings", () => {
       // Every value of the report is on the page, under a label of its own.
       const labels = Object.keys(page.rows).filter((label) =>
         Object.entries(texts).some(
-          ([key, text]) => key.startsWith("pose") && text === label,
+          ([key, text]) => /^pose(?!Recovery)/.test(key) && text === label,
         ),
       );
       expect(labels).toHaveLength(20);
@@ -213,6 +215,110 @@ describe("Diagnostics settings", () => {
     // The Face-only route has no such section.
     const face = await clockedSessionWith(cameraSnapshot());
     expect(show(face.session).shows("poseDiagnostics")).toBe(false);
+  });
+
+  it.each([
+    ["en", en],
+    ["ja", ja],
+  ] as const)(
+    "shows how far a Pose recovery is (%s)",
+    async (language, texts) => {
+      const env = await clockedSessionWith(upperBodySnapshot(1, 300));
+      const shown = async (name: Parameters<typeof poseRecovery>[0]) => {
+        await env.poll(
+          upperBodySnapshot(1, 300, { poseRecovery: poseRecovery(name) }),
+        );
+        const page = show(env.session, {}, language);
+        expect(page.shows("poseRecovery", "poseRecoveryNote")).toBe(true);
+        expect(page.html).not.toMatch(/{{|undefined|null|NaN/);
+        expect(page.preview).toBe(page.expected);
+        return page.rows;
+      };
+      const reason = (
+        role: string,
+        failure: string = texts.poseFailureResultTimeout,
+      ) => role.replace("{{reason}}", failure);
+
+      expect(await shown("recovered")).toMatchObject({
+        [texts.poseRecoveryState]: texts.poseRecoveryRecovered,
+        [texts.poseRecoveryAttempts]: texts.poseRecoveryAttemptsValue
+          .replace("{{attempt}}", "2")
+          .replace("{{limit}}", "3"),
+        [texts.poseRecoveryFailure]: reason(texts.poseRecoveryTrigger),
+        [texts.poseRecoveryTimeouts]: "6",
+        [texts.poseRecoveryReplacements]: texts.poseRecoveryReplacementsValue
+          .replace("{{launched}}", "5")
+          .replace("{{recovered}}", "4"),
+        [texts.poseRecoveryResets]: "1",
+      });
+      for (const [name, state, failure] of [
+        ["initial", texts.poseRecoveryIdle, texts.none],
+        ["backoff", texts.poseRecoveryBackoff, null],
+        ["starting", texts.poseRecoveryStarting, null],
+        ["reset", texts.poseRecoveryIdle, null],
+        [
+          "exhausted",
+          texts.poseRecoveryExhausted,
+          reason(texts.poseRecoveryAfterLastAttempt),
+        ],
+        [
+          "unrecoverable, later failure",
+          texts.poseRecoveryUnrecoverable,
+          reason(texts.poseRecoveryLaterFailure, texts.poseFailureReadyTimeout),
+        ],
+        [
+          "unrecoverable, result timeout",
+          texts.poseRecoveryUnrecoverable,
+          reason(texts.poseRecoveryRoleNotReported),
+        ],
+      ] as const) {
+        expect(await shown(name), name).toMatchObject({
+          [texts.poseRecoveryState]: state,
+          [texts.poseRecoveryFailure]:
+            failure ?? reason(texts.poseRecoveryTrigger),
+        });
+      }
+      // Each state and each role of the failure reads differently.
+      const pages: Record<string, string>[] = [];
+      for (const recovery of POSE_RECOVERIES) {
+        await env.poll(upperBodySnapshot(1, 300, { poseRecovery: recovery }));
+        pages.push(show(env.session, {}, language).rows);
+      }
+      const distinct = (label: string) =>
+        new Set(pages.map((rows) => rows[label])).size;
+      expect(distinct(texts.poseRecoveryState)).toBe(6);
+      expect(distinct(texts.poseRecoveryFailure)).toBe(5);
+    },
+  );
+
+  it("claims no Pose recovery that was not reported", async () => {
+    // A Pose half that runs again, or has failed, is no evidence of one.
+    for (const name of ["running", "failed"] as const) {
+      const env = await clockedSessionWith(
+        upperBodySnapshot(1, 300, { poseDiagnostics: poseReport(name) }),
+      );
+      const { rows } = show(env.session);
+      expect(rows[en.poseRecoveryReport]).toBe(en.poseRecoveryReportNone);
+      expect(rows).not.toHaveProperty([en.poseRecoveryState]);
+      expect(rows).not.toHaveProperty([en.poseRecoveryAttempts]);
+    }
+
+    // It is shown as it arrives, also without a Pose report.
+    const env = await clockedSessionWith(
+      upperBodySnapshot(1, 300, { poseRecovery: poseRecovery("starting") }),
+    );
+    expect(show(env.session).rows).toMatchObject({
+      [en.poseReport]: en.poseReportNone,
+      [en.poseRecoveryState]: en.poseRecoveryStarting,
+    });
+    env.advance(NATIVE_FRAME_STALE_MS + 1);
+    expect(show(env.session).rows[en.poseRecoveryState]).toBe(
+      `Last reported: ${en.poseRecoveryStarting}`,
+    );
+
+    // The Face-only route has no such section.
+    const face = await clockedSessionWith(cameraSnapshot());
+    expect(show(face.session).shows("poseRecovery")).toBe(false);
   });
 
   it.each([

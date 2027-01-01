@@ -73,6 +73,7 @@ function snapshot(
     frameAgeMs: null,
     effectiveUpperBody: null,
     poseDiagnostics: null,
+    poseRecovery: null,
     helperSessionDiagnostics: null,
     framesAccepted: 0,
     framesRejected: 0,

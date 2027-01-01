@@ -517,6 +517,35 @@ export const ja: Record<TranslationKey, string> = {
   poseObservationAge: "出力時の観測の古さ",
   poseTimingValue: "直近 {{last}} / 平均 {{mean}} / 最大 {{max}} ms",
   poseNotMeasured: "未計測",
+
+  // Diagnostics: the Pose recovery of an upper-body session
+  poseRecovery: "Pose の復旧（実験的）",
+  poseRecoveryNote:
+    "結果のタイムアウト後、Native Core は Pose ヘルパーを限られた回数だけ置き換えられます。報告が届くのは最初のタイムアウト以降、変化があったときだけです。そのため、未受信は復旧の成功を意味せず、短い段階は報告されないことがあります。件数はセッション全体の累計です。待ち時間と復旧にかかった時間は報告されません。体が映っていないだけの場合は復旧の対象ではありません。「Pose の結果」を確認してください。",
+  poseRecoveryReport: "復旧の報告",
+  poseRecoveryReportNone: "未受信",
+  poseRecoveryState: "復旧の状態",
+  poseRecoveryIdle: "復旧中ではありません（すべての試行回数を使用可能）",
+  poseRecoveryBackoff: "復旧中: ヘルパーの置き換え待ち",
+  poseRecoveryStarting: "復旧中: 新しいヘルパーを起動済み、結果はまだなし",
+  poseRecoveryRecovered: "復旧済み: 新しいヘルパーから結果を受信",
+  poseRecoveryExhausted:
+    "復旧に失敗: 試行回数の上限に到達（セッションの再開始が必要）",
+  poseRecoveryUnrecoverable:
+    "この失敗からは復旧できません（セッションの再開始が必要）",
+  poseRecoveryAttempts: "使用中の復旧の試行回数",
+  poseRecoveryAttemptsValue: "{{attempt}} / {{limit}}",
+  poseRecoveryFailure: "Pose の直近の失敗",
+  poseRecoveryTrigger: "{{reason}}（直近の復旧のきっかけ）",
+  poseRecoveryAfterLastAttempt: "{{reason}}（最後の試行後に再発）",
+  poseRecoveryLaterFailure:
+    "{{reason}}（直近の復旧のきっかけとなったタイムアウトとは別の、その後の失敗）",
+  poseRecoveryRoleNotReported:
+    "{{reason}}（直近の復旧のきっかけか、その後のタイムアウトかは報告されていません）",
+  poseRecoveryTimeouts: "復旧対象のタイムアウト",
+  poseRecoveryReplacements: "置き換えたヘルパー",
+  poseRecoveryReplacementsValue: "起動 {{launched}}、結果を受信 {{recovered}}",
+  poseRecoveryResets: "試行回数がすべて回復した回数",
   copyDiagnostics: "診断をコピー",
   copyPending: "コピー中…",
   copyDone: "クリップボードにコピーしました。",

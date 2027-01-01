@@ -141,7 +141,7 @@ fn lane(text: &str) -> Option<PoseLane> {
 }
 
 /// The outer `None` is not a label of the grammar.
-fn failure_reason(text: &str) -> Option<Option<PoseFailureReason>> {
+pub(super) fn failure_reason(text: &str) -> Option<Option<PoseFailureReason>> {
     Some(match text {
         "none" => None,
         "launch-failure" => Some(PoseFailureReason::LaunchFailure),
@@ -181,15 +181,24 @@ fn timing(text: &str, last_may_be_missing: bool) -> Option<Option<PoseTiming>> {
 }
 
 /// The fields of one line, taken in the order of the grammar.
-struct Fields<'a>(std::str::Split<'a, char>);
+pub(super) struct Fields<'a>(std::str::Split<'a, char>);
 
 impl<'a> Fields<'a> {
-    fn value(&mut self, key: &str) -> Option<&'a str> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self(text.split(' '))
+    }
+
+    pub(super) fn value(&mut self, key: &str) -> Option<&'a str> {
         self.0.next()?.strip_prefix(key)?.strip_prefix('=')
     }
 
-    fn count(&mut self, key: &str) -> Option<u64> {
+    pub(super) fn count(&mut self, key: &str) -> Option<u64> {
         number(self.value(key)?, MAX_COUNT)
+    }
+
+    /// Whether `end` is what is left, which closes every line.
+    pub(super) fn end(mut self) -> bool {
+        self.0.next() == Some("end") && self.0.next().is_none()
     }
 
     fn timing(&mut self, key: &str) -> Option<Option<PoseTiming>> {
@@ -199,7 +208,7 @@ impl<'a> Fields<'a> {
 
 /// Parses one complete line, or returns `None` if it is not exactly a report.
 pub fn parse_pose_report(line: &str) -> Option<PoseReport> {
-    let mut fields = Fields(line.strip_prefix(PREFIX)?.split(' '));
+    let mut fields = Fields::new(line.strip_prefix(PREFIX)?);
     // Struct fields are evaluated in the order written: that of the grammar.
     let report = PoseReport {
         lane: lane(fields.value("lane")?)?,
@@ -235,9 +244,8 @@ pub fn parse_pose_report(line: &str) -> Option<PoseReport> {
             observation_age: timing(fields.value("observation-age")?, true)?,
         },
     };
-    let complete = fields.0.next() == Some("end") && fields.0.next().is_none();
     let consistent = (report.lane == PoseLane::Failed) == report.failure_reason.is_some();
-    (complete && consistent).then_some(report)
+    (fields.end() && consistent).then_some(report)
 }
 
 #[cfg(test)]

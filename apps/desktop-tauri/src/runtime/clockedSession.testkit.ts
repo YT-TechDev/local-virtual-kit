@@ -5,6 +5,7 @@ import {
   type NativeRuntimeClient,
   type NativeRuntimeSnapshot,
   type PoseDiagnostics,
+  type PoseRecovery,
 } from "./nativeRuntime";
 import {
   NATIVE_POLL_INTERVAL_MS,
@@ -14,6 +15,7 @@ import {
 import { DEFAULT_SETTINGS } from "../settings/types";
 import helperRecords from "../../fixtures/helper-session/records.json";
 import poseReports from "../../fixtures/pose-diagnostics/reports.json";
+import poseRecoveries from "../../fixtures/pose-recovery/records.json";
 
 /**
  * Test support: a native session whose clock, timers and backend answers are
@@ -54,6 +56,7 @@ export const idleSnapshot = (
   frameAgeMs: null,
   effectiveUpperBody: null,
   poseDiagnostics: null,
+  poseRecovery: null,
   helperSessionDiagnostics: null,
   framesAccepted: 0,
   framesRejected: 0,
@@ -115,6 +118,24 @@ export const poseReport = (
 ): PoseDiagnostics =>
   poseReports.reports.find((report) => report.name === name)!
     .snapshot as PoseDiagnostics;
+
+/** The Pose recovery records that the Rust tests parse as well. */
+export const POSE_RECOVERIES = poseRecoveries.records.map(
+  ({ snapshot }) => snapshot as PoseRecovery,
+);
+export const poseRecovery = (
+  name:
+    | "initial"
+    | "backoff"
+    | "starting"
+    | "recovered"
+    | "reset"
+    | "exhausted"
+    | "unrecoverable, later failure"
+    | "unrecoverable, result timeout",
+): PoseRecovery =>
+  poseRecoveries.records.find((record) => record.name === name)!
+    .snapshot as PoseRecovery;
 
 /** Every kind of helper record, as the Rust tests parse them, with its line. */
 export const HELPER_CASES = helperRecords.records as readonly {

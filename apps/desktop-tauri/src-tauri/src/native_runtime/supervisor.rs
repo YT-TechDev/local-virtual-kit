@@ -23,10 +23,11 @@
 //!   other route is ever started instead.
 //! - The MotionFrame version of a session is fixed by its route before the
 //!   launch; frames of any other version are rejected.
-//! - Only the latest accepted projected frame, one upper-body observation and
-//!   one parsed Pose report (both v2 only), the newest parsed helper records
-//!   (camera routes only) and bounded counters are kept. Raw stdout, stderr,
-//!   paths and helper output never leave this module.
+//! - Only the latest accepted projected frame, one upper-body observation, one
+//!   parsed Pose report and one parsed Pose recovery record (all three v2
+//!   only), the newest parsed helper records (camera routes only) and bounded
+//!   counters are kept. Raw stdout, stderr, paths and helper output never leave
+//!   this module.
 //! - The runtime owns the application's one [`MotionBridge`]. A start that
 //!   asks for the OBS output opens it after every other check and before
 //!   anything is launched. Unless that output still listens when the start is
@@ -53,6 +54,7 @@ use super::helper_diagnostics::{parse_helper_record, HelperLog, HelperSessionDia
 use super::mediapipe_package::has_verified_mediapipe;
 use super::obs_output::{refusal, ObsOutputSnapshot, OutputState};
 use super::pose_diagnostics::{parse_pose_report, PoseDiagnostics, PoseReport};
+use super::pose_recovery::{parse_pose_recovery, PoseRecovery};
 use super::process::TrackerProcess;
 use super::process::{
     os_launcher, Containment, LaunchError, LaunchPlan, LaunchedTracker, Launcher, PreparedTracker,
@@ -202,6 +204,11 @@ pub struct NativeRuntimeSnapshot {
     /// has arrived, so always for the Face-only routes. It is evidence for
     /// display only and decides nothing.
     pub pose_diagnostics: Option<PoseDiagnostics>,
+    /// Native Core's latest record of the Pose recovery in the live session.
+    /// `None` until one has arrived, which is not before the first recoverable
+    /// timeout: it says neither that nothing failed nor that anything
+    /// recovered. Like the Pose report it decides nothing.
+    pub pose_recovery: Option<PoseRecovery>,
     /// The helper records of the current, or most recent, session, also after
     /// its end. Empty while Native Core has recorded nothing. `None` for the
     /// dummy route, and after a start attempt that was refused before it got a
@@ -273,6 +280,8 @@ struct Inner {
     upper_body: Option<UpperBodyFreshness>,
     /// The latest Pose report of the live session, and when it was received.
     pose_report: Option<(PoseReport, Instant)>,
+    /// The latest Pose recovery record of the live session.
+    pose_recovery: Option<PoseRecovery>,
     /// The helper records of the shown session; see [`Inner::end_records`].
     helper_log: Option<HelperLog>,
     frames_accepted: u64,
@@ -315,6 +324,7 @@ impl Inner {
             last_timestamp_ms: None,
             upper_body: None,
             pose_report: None,
+            pose_recovery: None,
             helper_log: None,
             frames_accepted: 0,
             frames_rejected: 0,
@@ -330,6 +340,7 @@ impl Inner {
         self.last_timestamp_ms = None;
         self.upper_body = None;
         self.pose_report = None;
+        self.pose_recovery = None;
         self.helper_log = None;
         self.frames_accepted = 0;
         self.frames_rejected = 0;
@@ -350,6 +361,7 @@ impl Inner {
             self.latest = None;
             self.upper_body = None;
             self.pose_report = None;
+            self.pose_recovery = None;
             (session.id, session.process)
         });
         let output = self.output.retire();
@@ -474,6 +486,7 @@ impl Inner {
                 age_ms: age_of(at),
                 report,
             }),
+            pose_recovery: self.pose_recovery,
             helper_session_diagnostics: self.helper_log.as_ref().map(HelperLog::diagnostics),
             frames_accepted: self.frames_accepted,
             frames_rejected: self.frames_rejected,
@@ -885,10 +898,10 @@ fn read_stdout(
 }
 
 /// Reads the stderr of a camera session to its end, like [`drain`], and keeps
-/// two kinds of line: the helper records and, on the upper-body route, the
-/// latest Pose report of the live session. Every other line, and one that
-/// exceeds the framer's bound, is discarded uncounted. Like the exit watcher it
-/// does not keep the runtime alive.
+/// three kinds of line: the helper records and, on the upper-body route, the
+/// latest Pose report and the latest Pose recovery record of the live session.
+/// Every other line, and one that exceeds the framer's bound, is discarded
+/// uncounted. Like the exit watcher it does not keep the runtime alive.
 fn read_diagnostics(
     shared: Weak<Shared>,
     id: u64,
@@ -911,7 +924,8 @@ fn read_diagnostics(
         framer.push(&buffer[..count], |line| {
             let record = parse_helper_record(line);
             let report = parse_pose_report(line).filter(|_| has_pose);
-            if record.is_none() && report.is_none() {
+            let recovery = parse_pose_recovery(line).filter(|_| has_pose);
+            if record.is_none() && report.is_none() && recovery.is_none() {
                 return;
             }
             let Some(shared) = shared.upgrade() else {
@@ -921,9 +935,15 @@ fn read_diagnostics(
             shared.passes(TestPoint::DiagnosticParsed { session: id });
             let now = (shared.clock)();
             let mut state = lock(&shared.state);
-            if let Some(report) = report {
-                if !retired.load(Ordering::Acquire) && state.is_live(id) {
+            if !retired.load(Ordering::Acquire) && state.is_live(id) {
+                if let Some(report) = report {
                     state.pose_report = Some((report, now));
+                }
+                if let Some(recovery) = recovery {
+                    let kept = state.pose_recovery.as_ref();
+                    if kept.is_none_or(|kept| recovery.can_follow(kept)) {
+                        state.pose_recovery = Some(recovery);
+                    }
                 }
             }
             if let Some((log, record)) = state.helper_log.as_mut().zip(record) {
@@ -1386,6 +1406,7 @@ mod tests {
     use crate::native_runtime::frame::{tests::same_json, UpperBodyRegion};
     use crate::native_runtime::framer::MAX_LINE_BYTES;
     use crate::native_runtime::pose_diagnostics::tests::{MEASURED, UNMEASURED};
+    use crate::native_runtime::pose_recovery::{tests::line as recovery_line, PoseRecoveryState};
     use crate::native_runtime::process::{ExitInfo, ResumeGate};
     use std::collections::VecDeque;
     use std::io;
@@ -2524,6 +2545,7 @@ mod tests {
                 "frameAgeMs": null,
                 "effectiveUpperBody": null,
                 "poseDiagnostics": null,
+                "poseRecovery": null,
                 "helperSessionDiagnostics": null,
                 "framesAccepted": 0,
                 "framesRejected": 0,
@@ -2998,6 +3020,203 @@ mod tests {
             assert_eq!(h.runtime.snapshot().pose_diagnostics, None);
             h.runtime.stop();
         }
+    }
+
+    // ---- the Pose recovery -------------------------------------------------
+
+    /// Writes the named lines of the fixture. Lines are read in order, so the
+    /// snapshot of a Pose report that is sent afterwards shows their effect.
+    fn write_recovery(h: &Harness, session: usize, names: &[&str]) {
+        for name in names {
+            let line = format!("{}\n", recovery_line(name));
+            h.launcher.process(session).error_output(line.as_bytes());
+        }
+    }
+
+    fn recovery_state(snapshot: &NativeRuntimeSnapshot) -> Option<PoseRecoveryState> {
+        snapshot.pose_recovery.map(|recovery| recovery.state)
+    }
+
+    #[test]
+    fn the_latest_recovery_record_is_shown_and_changes_nothing_else() {
+        let h = upper_body_session();
+        h.launcher.process(0).error_output(b"\n"); // ends the fake's first output
+
+        // No record is no recovery, whatever the Pose report says.
+        assert_eq!(send_report(&h, 0, 1).pose_recovery, None);
+        for (frames, name, state) in [
+            (2, "backoff", PoseRecoveryState::Backoff),
+            (3, "starting", PoseRecoveryState::Starting),
+            (4, "reset", PoseRecoveryState::Idle),
+            (5, "recovered", PoseRecoveryState::Recovered),
+        ] {
+            write_recovery(&h, 0, &[name]);
+            let snapshot = send_report(&h, 0, frames);
+            assert_eq!(recovery_state(&snapshot), Some(state));
+            assert_eq!(snapshot.phase, Phase::Starting);
+            assert_eq!(snapshot.error, None);
+            assert_eq!((snapshot.frames_accepted, snapshot.frames_rejected), (0, 0));
+            // The Face and the Pose helper sessions have records of their own.
+            let helper = snapshot.helper_session_diagnostics.unwrap();
+            assert_eq!(helper.records, []);
+        }
+        // Counts are cumulative: a lower one is older, and not taken.
+        write_recovery(&h, 0, &["reset", "backoff", "initial"]);
+        let kept = send_report(&h, 0, 6);
+        assert_eq!(recovery_state(&kept), Some(PoseRecoveryState::Recovered));
+        assert_eq!(kept.pose_recovery.unwrap().timeouts, 6);
+        // A record does not age, and a frame neither needs nor clears it.
+        h.clock.advance(60_000);
+        let running = send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+        assert_eq!(running.phase, Phase::Running);
+        assert_eq!(body_of(&running), state("partial", Some(400)));
+        assert_eq!(running.pose_recovery, kept.pose_recovery);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_final_recovery_record_stays_until_the_session_ends() {
+        for (name, state) in [
+            ("exhausted", PoseRecoveryState::Exhausted),
+            (
+                "unrecoverable, later failure",
+                PoseRecoveryState::Unrecoverable,
+            ),
+        ] {
+            let h = upper_body_session();
+            h.launcher.process(0).error_output(b"\n");
+            write_recovery(&h, 0, &["backoff", name, "recovered"]);
+            let ended = send_report(&h, 0, 1);
+            assert_eq!(recovery_state(&ended), Some(state));
+            // The Pose half has failed, not the session.
+            assert_eq!((ended.phase, ended.error), (Phase::Starting, None));
+            let running = send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+            assert_eq!(running.phase, Phase::Running);
+            assert_eq!(recovery_state(&running), Some(state));
+            assert_eq!(h.runtime.stop().pose_recovery, None);
+        }
+    }
+
+    #[test]
+    fn nothing_but_a_valid_recovery_record_is_taken() {
+        let h = upper_body_session();
+        let process = h.launcher.process(0);
+        process.error_output(b"\n");
+        let private = "/home/private/secret-model.task";
+        let line = recovery_line("recovered");
+        let mut noise = Vec::new();
+        for line in [
+            format!("[pose-recovery] v=1 state={private}"),
+            format!("{line} {private}"),
+            format!("{}{line}", "x".repeat(2 * MAX_LINE_BYTES)),
+            line.replace("v=1", "v=2"),
+            line.replace("attempt=2", "attempt=4"),
+            line.replace("timeouts=6", "timeouts=6 timeouts=6"),
+            line[..40].to_owned(),
+        ] {
+            noise.extend_from_slice(line.as_bytes());
+            noise.push(b'\n');
+        }
+        process.error_output(&noise);
+        assert_eq!(send_report(&h, 0, 1).pose_recovery, None);
+        // Split at every byte it is one record, and nothing invalid replaces it.
+        for byte in format!("{line}\n").into_bytes() {
+            process.error_output(&[byte]);
+        }
+        process.error_output(&noise);
+        let taken = send_report(&h, 0, 2);
+        assert_eq!(recovery_state(&taken), Some(PoseRecoveryState::Recovered));
+        let wire = serde_json::to_string(&taken).unwrap();
+        assert!(
+            !wire.contains("private") && !wire.contains("pose-recovery"),
+            "{wire}"
+        );
+        // One that the end of the stream cuts short is none.
+        let last = recovery_line("exhausted").replace("timeouts=4", "timeouts=9");
+        process.error_output(last.as_bytes());
+        lock(&process.stderr).take();
+        send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(h.runtime.snapshot().pose_recovery, taken.pose_recovery);
+        h.runtime.stop();
+    }
+
+    #[test]
+    fn a_recovery_record_never_crosses_into_another_session() {
+        let h = harness();
+        *lock(&h.launcher.behavior) = Behavior {
+            keep_stdout_after_exit: true,
+            ..Behavior::default()
+        };
+        let route = NativeRoute::CameraUpperBody;
+        let settle = || std::thread::sleep(Duration::from_millis(50));
+        h.runtime.start_route(route);
+        h.launcher.process(0).error_output(b"\n");
+        write_recovery(&h, 0, &["exhausted"]);
+        assert!(send_report(&h, 0, 1).pose_recovery.is_some());
+        assert_eq!(h.runtime.stop().pose_recovery, None);
+        write_recovery(&h, 0, &["exhausted"]);
+        settle();
+        assert_eq!(h.runtime.snapshot().pose_recovery, None);
+
+        // The next session begins without one, and takes only its own, however
+        // much the first one had counted.
+        assert_eq!(h.runtime.start_route(route).pose_recovery, None);
+        write_recovery(&h, 0, &["exhausted"]);
+        settle();
+        assert_eq!(h.runtime.snapshot().pose_recovery, None);
+        h.launcher.process(1).error_output(b"\n");
+        write_recovery(&h, 1, &["backoff"]);
+        let own = send_report(&h, 1, 2);
+        assert_eq!(own.session_id, Some(2));
+        assert_eq!(recovery_state(&own), Some(PoseRecoveryState::Backoff));
+        write_recovery(&h, 0, &["recovered"]);
+        settle();
+        assert_eq!(h.runtime.snapshot().pose_recovery, own.pose_recovery);
+
+        // An unexpected exit ends it with the session.
+        h.launcher.process(1).exit(Some(3));
+        let ended = wait_for(&h.runtime, "exit", |s| s.phase == Phase::Error);
+        assert_eq!(ended.pose_recovery, None);
+        write_recovery(&h, 1, &["recovered"]);
+        settle();
+        assert_eq!(h.runtime.snapshot().pose_recovery, None);
+        for index in 0..2 {
+            lock(&h.launcher.process(index).stdout).take();
+            lock(&h.launcher.process(index).stderr).take();
+        }
+    }
+
+    #[test]
+    fn face_helper_records_and_the_pose_recovery_stay_apart() {
+        // A route without a Pose half takes no recovery record.
+        for route in [NativeRoute::Dummy, NativeRoute::Camera] {
+            let h = harness();
+            h.runtime.start_route(route);
+            h.launcher.process(0).error_output(b"\n");
+            write_recovery(&h, 0, &["recovered"]);
+            send(&h, 0, &[frame(1)]);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(h.runtime.snapshot().pose_recovery, None);
+            h.runtime.stop();
+        }
+        // A helper record says nothing about the Pose recovery, nor the other
+        // way round, although both speak of a recovery.
+        let h = upper_body_session();
+        let process = h.launcher.process(0);
+        process.error_output(b"\n[helper-session] recovery succeeded\n");
+        let helper_only = send_report(&h, 0, 1);
+        assert_eq!(helper_only.pose_recovery, None);
+        let records = |snapshot: &NativeRuntimeSnapshot| {
+            let helper = snapshot.helper_session_diagnostics.clone().unwrap();
+            helper.records.len()
+        };
+        assert_eq!(records(&helper_only), 1);
+        write_recovery(&h, 0, &["exhausted"]);
+        let both = send_report(&h, 0, 2);
+        assert_eq!(recovery_state(&both), Some(PoseRecoveryState::Exhausted));
+        assert_eq!(records(&both), 1);
+        h.runtime.stop();
     }
 
     // ---- routes ------------------------------------------------------------

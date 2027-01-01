@@ -111,10 +111,10 @@ If the system freezes, the GPU resets, or resources run out, stop testing on tha
 
 Native Core can replace the Pose helper after an eligible result timeout ([`docs/TRACKING_SPEC.md`](./TRACKING_SPEC.md#188-bounded-automatic-recovery-676) §18.8). Record this only when it happens naturally. Do not overload the hardware or change production timeouts to force it, and record "not observed" otherwise.
 
-- [ ] In Settings > Diagnostics, distinguish a recovery from ordinary reacquisition. Press **Refresh status** before reading the counts. During a recovery, the Pose state leaves "Running", can show "Starting", and returns to "Running" in the same session. During ordinary detection loss it stays "Running" while results without a body or partial results increase. Returning arm movement alone does not show a recovery.
+- [ ] In Settings > Diagnostics, distinguish a recovery from ordinary reacquisition. Press **Refresh status** before reading the counts. **Pose recovery** shows the recovery state, the attempts in use, and the cumulative counts. During a recovery, the Pose state leaves "Running", can show "Starting", and returns to "Running" in the same session. During ordinary detection loss it stays "Running" while results without a body or partial results increase. Returning arm movement alone does not show a recovery.
 - [ ] Record whether Face tracking continued meanwhile.
 - [ ] Record a terminal failure separately, with the Pose state "Failed" and its failure reason.
-- [ ] State which evidence is incomplete or unavailable. Studio can miss brief state changes and discards Native Core's `[pose-recovery]` lines. These lines report the attempt number (`attempt`) and the number of budget resets (`resets`). They omit the backoff duration ([`docs/POSE_RUNTIME_DIAGNOSTICS.md`](./POSE_RUNTIME_DIAGNOSTICS.md) §5).
+- [ ] State which evidence is incomplete or unavailable. Studio shows only the latest recovery record and can miss brief states, which are still counted. "None received" is not a successful recovery. The record omits the backoff duration ([`docs/POSE_RUNTIME_DIAGNOSTICS.md`](./POSE_RUNTIME_DIAGNOSTICS.md) §5).
 
 #### Local OBS output (experimental)
 

@@ -22,6 +22,7 @@
         "frameAgeMs": null,
         "effectiveUpperBody": null,
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 0,
         "framesRejected": 0,
@@ -131,6 +132,7 @@
           "remainingMs": 380
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 1,
         "framesRejected": 0,
@@ -240,6 +242,7 @@
           "remainingMs": 273
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 2,
         "framesRejected": 0,
@@ -331,6 +334,7 @@
           "remainingMs": 390
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 3,
         "framesRejected": 0,
@@ -399,6 +403,7 @@
           "remainingMs": 0
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 3,
         "framesRejected": 0,
@@ -462,6 +467,7 @@
           "remainingMs": null
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 3,
         "framesRejected": 0,
@@ -571,6 +577,7 @@
           "remainingMs": 400
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 4,
         "framesRejected": 0,
@@ -686,6 +693,7 @@
           "remainingMs": null
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 6,
         "framesRejected": 0,
@@ -728,6 +736,7 @@
           "remainingMs": null
         },
         "poseDiagnostics": null,
+        "poseRecovery": null,
         "helperSessionDiagnostics": { "helper": "unknown", "records": [] },
         "framesAccepted": 6,
         "framesRejected": 0,
