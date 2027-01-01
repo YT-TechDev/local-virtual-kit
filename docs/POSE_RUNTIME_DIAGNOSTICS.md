@@ -2,7 +2,7 @@
 
 Issue: #673 (parent #672). Status: diagnostic only. Windows physical validation: **NOT RUN**.
 
-LVK Studio shows a small aggregate report about the Pose half of the experimental Face + Pose route (`--dev-multi-region`, MotionFrame v2). The report says why the Pose lane failed and where observation time is lost. A separate record says how far the automatic recovery of the Pose helper is (section 5). It changes no schedule, expiry, deadline, failure handling, model, or MotionFrame field, and nothing reads it to make a decision.
+LVK Studio shows a small aggregate report about the Pose half of the experimental Face + Pose route (`--dev-multi-region`, MotionFrame v2). The report says why the Pose lane failed and where observation time is lost. A separate record says how far the automatic recovery of the Pose helper is (section 5). Neither changes any schedule, expiry, deadline, failure handling, model, or MotionFrame field, and nothing reads them to make a decision.
 
 ## 1. Data flow
 
