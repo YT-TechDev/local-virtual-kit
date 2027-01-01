@@ -1406,7 +1406,10 @@ mod tests {
     use crate::native_runtime::frame::{tests::same_json, UpperBodyRegion};
     use crate::native_runtime::framer::MAX_LINE_BYTES;
     use crate::native_runtime::pose_diagnostics::tests::{MEASURED, UNMEASURED};
-    use crate::native_runtime::pose_recovery::{tests::line as recovery_line, PoseRecoveryState};
+    use crate::native_runtime::pose_recovery::{
+        tests::{line as recovery_line, IMPOSSIBLE},
+        PoseRecoveryState,
+    };
     use crate::native_runtime::process::{ExitInfo, ResumeGate};
     use std::collections::VecDeque;
     use std::io;
@@ -3064,7 +3067,7 @@ mod tests {
         write_recovery(&h, 0, &["reset", "backoff", "initial"]);
         let kept = send_report(&h, 0, 6);
         assert_eq!(recovery_state(&kept), Some(PoseRecoveryState::Recovered));
-        assert_eq!(kept.pose_recovery.unwrap().timeouts, 6);
+        assert_eq!(kept.pose_recovery.unwrap().timeouts, 4);
         // A record does not age, and a frame neither needs nor clears it.
         h.clock.advance(60_000);
         let running = send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);
@@ -3111,7 +3114,8 @@ mod tests {
             format!("{}{line}", "x".repeat(2 * MAX_LINE_BYTES)),
             line.replace("v=1", "v=2"),
             line.replace("attempt=2", "attempt=4"),
-            line.replace("timeouts=6", "timeouts=6 timeouts=6"),
+            line.replace("timeouts=4", "timeouts=4 timeouts=4"),
+            IMPOSSIBLE.into(),
             line[..40].to_owned(),
         ] {
             noise.extend_from_slice(line.as_bytes());
@@ -3132,7 +3136,10 @@ mod tests {
             "{wire}"
         );
         // One that the end of the stream cuts short is none.
-        let last = recovery_line("exhausted").replace("timeouts=4", "timeouts=9");
+        let last = recovery_line("exhausted")
+            .replace("timeouts=4 launched=3", "timeouts=7 launched=6")
+            .replace("resets=0", "resets=1");
+        assert!(parse_pose_recovery(&last).is_some());
         process.error_output(last.as_bytes());
         lock(&process.stderr).take();
         send(&h, 0, &[v2_frame(1, &partial_body(1, 0))]);

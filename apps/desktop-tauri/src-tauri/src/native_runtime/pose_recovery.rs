@@ -7,13 +7,13 @@
 //! is in `docs/POSE_RUNTIME_DIAGNOSTICS.md` §5.
 //!
 //! This parser accepts exactly that grammar and rebuilds every value, as that
-//! of the Pose report does. A record whose values contradict each other is
-//! refused too. Nothing here measures a delay, and a state that was too short
-//! to be reported shows only in the counts.
+//! of the Pose report does. A record whose values no session of Native Core can
+//! have is refused too. Nothing here measures a delay, and a state that was too
+//! short to be reported shows only in the counts.
 //!
 //! A record is evidence for display only and decides nothing.
 
-use super::pose_diagnostics::{failure_reason, Fields, PoseFailureReason};
+use super::pose_diagnostics::{failure_reason, Fields, PoseFailureReason, MAX_COUNT};
 use serde::Serialize;
 
 /// Attempts per failure streak; part of the grammar.
@@ -68,31 +68,67 @@ fn state(text: &str) -> Option<PoseRecoveryState> {
 }
 
 impl PoseRecovery {
-    /// Whether the values can be those of one session, by their definitions.
+    /// Whether one session can have these values. They follow from the worker in
+    /// Native Core and its budget (`pose_lane_worker.cpp`,
+    /// `pose_recovery_policy.h`):
+    ///
+    /// - A recoverable timeout consumes an attempt. Only the last one may not:
+    ///   none was left, or a stop came first.
+    /// - A consumed attempt launches one replacement. Only the last one may not
+    ///   have: it still waits, or the lane ended before.
+    /// - A reset ends a streak of one to `LIMIT` attempts whose last replacement
+    ///   returned a result.
     fn is_consistent(&self) -> bool {
+        use PoseFailureReason::{LaunchFailure, ReadyTimeout, ResultTimeout, Unknown};
         use PoseRecoveryState::*;
-        // A timeout comes before its launch, a launch before its result, and a
-        // healthy period after one.
-        let counts = self.attempt <= self.timeouts
-            && self.launched <= self.timeouts
-            && self.recovered <= self.launched
-            && self.resets <= self.recovered;
-        // Only a result timeout is recovered from, so any other failure ends
-        // the lane.
-        let failure = match self.failure {
-            None => self.timeouts == 0 && self.state == Idle,
-            Some(PoseFailureReason::ResultTimeout) => self.timeouts > 0,
-            Some(_) => self.timeouts > 0 && self.state == Unrecoverable,
+        let Self {
+            state,
+            attempt,
+            failure,
+            timeouts,
+            launched,
+            recovered,
+            resets,
+            ..
+        } = *self;
+        // One more than a count, as a line reports it: at the bound a line no
+        // longer tells them apart.
+        let next = |count: u64| (count + 1).min(MAX_COUNT);
+        // Whether the ended streaks and this one can have consumed so many. No
+        // count exceeds nine digits, so nothing here overflows.
+        let budget = |consumed: u64| {
+            (resets + attempt).min(MAX_COUNT) <= consumed && consumed <= resets * LIMIT + attempt
         };
-        let state = match self.state {
-            Idle => self.attempt == 0 && (self.resets > 0 || self.timeouts == 0),
-            Backoff => self.attempt > 0,
-            Starting => self.attempt > 0 && self.launched > 0,
-            Recovered => self.attempt > 0 && self.recovered > 0,
-            Exhausted => self.attempt == LIMIT && self.timeouts > LIMIT,
-            Unrecoverable => true,
+        let in_streak = attempt > 0;
+        let all_launched = launched == timeouts && budget(timeouts);
+        let last_not_launched = in_streak && timeouts == next(launched) && budget(timeouts);
+        let last_not_consumed = timeouts == next(launched) && budget(launched);
+        let last_without_result = in_streak && all_launched && next(recovered) <= launched;
+
+        let state = match (state, failure) {
+            (Idle, None | Some(ResultTimeout)) => !in_streak && all_launched,
+            (Backoff, Some(ResultTimeout)) => last_not_launched,
+            (Starting, Some(ResultTimeout)) => last_without_result,
+            (Recovered, Some(ResultTimeout)) => {
+                in_streak && all_launched && next(resets) <= recovered
+            }
+            (Exhausted, Some(ResultTimeout)) => attempt == LIMIT && last_not_consumed,
+            // The old helper was not released, or a stop came first, or the
+            // timeout was not a recoverable one.
+            (Unrecoverable, Some(ResultTimeout)) => {
+                last_not_launched || (attempt < LIMIT && last_not_consumed) || all_launched
+            }
+            // Only the start of a replacement fails like this.
+            (Unrecoverable, Some(LaunchFailure | ReadyTimeout)) => last_without_result,
+            // Also an error while the attempt waited.
+            (Unrecoverable, Some(Unknown)) => last_not_launched || all_launched,
+            (Unrecoverable, Some(_)) => all_launched,
+            // Only a result timeout is recovered from.
+            _ => false,
         };
-        self.attempt <= LIMIT && counts && failure && state
+        // Ended streaks with a result, and replacements with one.
+        let results = resets <= recovered && recovered <= launched;
+        state && results && (timeouts > 0) == failure.is_some() && attempt <= LIMIT
     }
 
     /// Whether this can be a later record of the same session: nothing follows
@@ -163,6 +199,11 @@ pub(super) mod tests {
         assert_eq!(parse_pose_recovery(line), None, "{line:?}");
     }
 
+    /// Native Core's formatter is tested with this line, whose counts its
+    /// worker cannot reach: two attempts after one reset are at most five.
+    pub const IMPOSSIBLE: &str = "[pose-recovery] v=1 state=recovered attempt=2 limit=3 \
+         failure=result-timeout timeouts=6 launched=5 recovered=4 resets=1 end";
+
     #[test]
     fn the_grammar_is_that_of_native_core() {
         let smoke = include_str!(concat!(
@@ -173,9 +214,12 @@ pub(super) mod tests {
         let (_, smoke) = smoke.split_once("void testRecoveryLine()").unwrap();
         let literals: String = smoke.split('"').skip(1).step_by(2).collect();
         // The two lines that Native Core's formatter is required to write.
-        for name in ["initial", "recovered"] {
-            assert!(literals.contains(&format!("{}\\n", line(name))), "{name}");
+        for line in [line("initial"), IMPOSSIBLE.into()] {
+            assert!(literals.contains(&format!("{line}\\n")), "{line}");
         }
+        // The second differs from a record in its numbers only.
+        let words = |line: &str| line.replace(|c: char| c.is_ascii_digit(), "");
+        assert_eq!(words(IMPOSSIBLE), words(&line("recovered")));
         let source = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../native/tracker-core/src/pose_runtime_diagnostics.cpp"
@@ -252,33 +296,29 @@ pub(super) mod tests {
 
     #[test]
     fn numbers_are_canonical_and_bounded() {
-        let saturated = changed("recovered", "timeouts=6", "timeouts=999999999");
-        assert_eq!(
-            parse_pose_recovery(&saturated).unwrap().timeouts,
-            999_999_999
-        );
-        for value in [
-            "",
-            "-",
-            "-1",
-            "+6",
-            "06",
-            "6.0",
-            "6e0",
-            "0x6",
-            "1000000000",
-            "NaN",
-            "\u{666}",
+        for field in [
+            "attempt=2",
+            "limit=3",
+            "timeouts=4",
+            "launched=4",
+            "recovered=3",
+            "resets=1",
         ] {
-            for field in [
-                "attempt=2",
-                "limit=3",
-                "timeouts=6",
-                "launched=5",
-                "recovered=4",
-                "resets=1",
+            let (key, number) = field.split_once('=').unwrap();
+            let arabic = char::from_u32(0x660 + number.parse::<u32>().unwrap()).unwrap();
+            for value in [
+                "".into(),
+                "-".into(),
+                "NaN".into(),
+                "1000000000".into(),
+                format!("-{number}"),
+                format!("+{number}"),
+                format!("0{number}"),
+                format!("{number}.0"),
+                format!("{number}e0"),
+                format!("0x{number}"),
+                arabic.to_string(),
             ] {
-                let (key, _) = field.split_once('=').unwrap();
                 assert_refused(&changed(
                     "recovered",
                     &format!(" {field}"),
@@ -288,6 +328,239 @@ pub(super) mod tests {
         }
         for limit in ["0", "2", "4"] {
             assert_refused(&changed("recovered", "limit=3", &format!("limit={limit}")));
+        }
+    }
+
+    /// Every record that can follow this one without one in between, by the
+    /// transitions of `PoseLaneWorker::State` in Native Core. The counts are
+    /// not saturated.
+    fn successors(record: PoseRecovery) -> Vec<PoseRecovery> {
+        use PoseFailureReason::*;
+        use PoseRecoveryState::*;
+        let ended = |failure| PoseRecovery {
+            state: Unrecoverable,
+            failure: Some(failure),
+            ..record
+        };
+        if matches!(record.state, Exhausted | Unrecoverable) {
+            return Vec::new();
+        }
+        if record.state == Backoff {
+            let starting = PoseRecovery {
+                state: Starting,
+                launched: record.launched + 1,
+                ..record
+            };
+            // admitReplacement(): launched, not released, or an exception.
+            return vec![starting, ended(ResultTimeout), ended(Unknown)];
+        }
+        // beginRecovery() counts the timeout first.
+        let timeout = PoseRecovery {
+            failure: Some(ResultTimeout),
+            timeouts: record.timeouts + 1,
+            ..record
+        };
+        let mut next = if record.attempt == LIMIT {
+            vec![PoseRecovery {
+                state: Exhausted,
+                ..timeout
+            }]
+        } else {
+            let backoff = PoseRecovery {
+                state: Backoff,
+                attempt: record.attempt + 1,
+                ..timeout
+            };
+            // Or a stop has closed the slot.
+            let refused = PoseRecovery {
+                state: Unrecoverable,
+                ..timeout
+            };
+            vec![backoff, refused]
+        };
+        if record.timeouts > 0 {
+            // An exchange failed otherwise; before a first timeout no such
+            // record is written.
+            next.extend(
+                [
+                    ResultTimeout,
+                    FrameWriteTimeout,
+                    FrameAckMismatch,
+                    MalformedMessage,
+                    ChildExit,
+                    StderrLimit,
+                    Unknown,
+                ]
+                .map(ended),
+            );
+        }
+        match record.state {
+            Starting => {
+                next.push(PoseRecovery {
+                    state: Recovered,
+                    recovered: record.recovered + 1,
+                    ..record
+                });
+                next.extend([LaunchFailure, ReadyTimeout].map(ended));
+            }
+            Recovered => next.push(PoseRecovery {
+                state: Idle,
+                attempt: 0,
+                resets: record.resets + 1,
+                ..record
+            }),
+            _ => {}
+        }
+        next
+    }
+
+    /// Every record from `first` on with at most so many timeouts.
+    fn reachable(first: PoseRecovery, timeouts: u64) -> Vec<PoseRecovery> {
+        let mut records = vec![first];
+        let mut at = 0;
+        while let Some(&record) = records.get(at) {
+            at += 1;
+            for next in successors(record) {
+                // Each is taken after the one before it. That holds over skipped
+                // ones too: counts only rise, and nothing follows a final state.
+                assert!(next.can_follow(&record), "{next:?} after {record:?}");
+                if next.timeouts <= timeouts && !records.contains(&next) {
+                    records.push(next);
+                }
+            }
+        }
+        records
+    }
+
+    #[test]
+    fn a_record_is_taken_exactly_when_native_core_can_reach_it() {
+        use PoseRecoveryState::*;
+        // Two resets and two attempts more.
+        const MOST: u64 = 8;
+        let records = reachable(parsed("initial"), MOST);
+        for record in &records {
+            assert!(record.is_consistent(), "{record:?}");
+        }
+        // So these are all there are, if there are no more of them.
+        let mut taken = 0;
+        let reasons = [
+            "none",
+            "launch-failure",
+            "ready-timeout",
+            "result-timeout",
+            "frame-write-timeout",
+            "frame-ack-mismatch",
+            "malformed-message",
+            "child-exit",
+            "stderr-limit",
+            "unknown",
+        ]
+        .map(|label| failure_reason(label).unwrap());
+        for state in [Idle, Backoff, Starting, Recovered, Exhausted, Unrecoverable] {
+            for failure in reasons {
+                for attempt in 0..=LIMIT + 1 {
+                    for counts in 0..(MOST + 1).pow(4) {
+                        let count = |place| counts / (MOST + 1).pow(place) % (MOST + 1);
+                        let record = PoseRecovery {
+                            state,
+                            attempt,
+                            limit: LIMIT,
+                            failure,
+                            timeouts: count(0),
+                            launched: count(1),
+                            recovered: count(2),
+                            resets: count(3),
+                        };
+                        taken += usize::from(record.is_consistent());
+                    }
+                }
+            }
+        }
+        assert_eq!(taken, records.len());
+    }
+
+    #[test]
+    fn the_budget_bounds_the_attempts_of_a_record() {
+        assert_refused(IMPOSSIBLE);
+        let recovered = |attempt: u64, counts: &str| {
+            format!(
+                "[pose-recovery] v=1 state=recovered attempt={attempt} limit=3 \
+                 failure=result-timeout {counts} end"
+            )
+        };
+        // Before a reset the counts are those of the one streak.
+        for (attempt, counts) in [
+            (1, "timeouts=1 launched=1 recovered=1 resets=0"),
+            (3, "timeouts=3 launched=3 recovered=1 resets=0"),
+            // After one they hold one to three attempts more, and after two
+            // twice as many.
+            (2, "timeouts=3 launched=3 recovered=2 resets=1"),
+            (2, "timeouts=5 launched=5 recovered=4 resets=1"),
+            (3, "timeouts=9 launched=9 recovered=9 resets=2"),
+        ] {
+            let line = recovered(attempt, counts);
+            assert!(parse_pose_recovery(&line).is_some(), "{line}");
+        }
+        for (attempt, counts) in [
+            (1, "timeouts=2 launched=2 recovered=1 resets=0"),
+            (2, "timeouts=2 launched=2 recovered=2 resets=1"),
+            (2, "timeouts=6 launched=6 recovered=4 resets=1"),
+            (3, "timeouts=10 launched=10 recovered=9 resets=2"),
+            // The timeout after the latest launch begins the next backoff.
+            (2, "timeouts=5 launched=4 recovered=4 resets=1"),
+            // The result that ended the earlier streak was another one.
+            (2, "timeouts=5 launched=5 recovered=1 resets=1"),
+        ] {
+            assert_refused(&recovered(attempt, counts));
+        }
+    }
+
+    #[test]
+    fn saturated_counts_are_compared_as_far_as_they_are_known() {
+        // Native Core counts on and writes the bound.
+        let written = |record: PoseRecovery| PoseRecovery {
+            timeouts: record.timeouts.min(MAX_COUNT),
+            launched: record.launched.min(MAX_COUNT),
+            recovered: record.recovered.min(MAX_COUNT),
+            resets: record.resets.min(MAX_COUNT),
+            ..record
+        };
+        let attempts = MAX_COUNT - 3;
+        // As few resets as so many attempts allow, and as many.
+        for (recovered, resets) in [
+            (attempts / LIMIT, attempts / LIMIT),
+            (attempts, attempts / LIMIT),
+            (attempts, attempts),
+        ] {
+            let first = PoseRecovery {
+                timeouts: attempts,
+                launched: attempts,
+                recovered,
+                resets,
+                ..parsed("reset")
+            };
+            let records = reachable(first, MAX_COUNT + 3);
+            assert!(records.iter().any(|record| record.launched > MAX_COUNT));
+            for record in records {
+                assert!(written(record).is_consistent(), "{record:?}");
+            }
+        }
+        let bound = |timeouts, launched, recovered, resets| PoseRecovery {
+            timeouts,
+            launched,
+            recovered,
+            resets,
+            ..parsed("recovered")
+        };
+        const MAX: u64 = MAX_COUNT;
+        assert!(bound(MAX, MAX, MAX, MAX).is_consistent());
+        for record in [
+            // One of them is below the bound, and so known.
+            bound(MAX, MAX - 1, MAX - 1, MAX / 3),
+            bound(MAX, MAX, MAX, MAX / 3 - 1),
+            bound(MAX - 1, MAX - 1, MAX - 1, MAX - 1),
+        ] {
+            assert!(!record.is_consistent(), "{record:?}");
         }
     }
 
@@ -304,13 +577,21 @@ pub(super) mod tests {
             ("unrecoverable, later failure", "attempt=1", "attempt=2"),
             // The timeout that exhausted the budget is counted too.
             ("exhausted", "timeouts=4", "timeouts=3"),
-            // What was counted in this state, and in this order.
+            ("exhausted", "timeouts=4", "timeouts=5"),
+            ("exhausted", "launched=3", "launched=4"),
+            // What was launched, and what returned a result, in this state.
+            ("backoff", "launched=0", "launched=1"),
             ("starting", "launched=1", "launched=0"),
-            ("recovered", "recovered=4 resets=1", "recovered=0 resets=0"),
+            ("starting", "recovered=0", "recovered=1"),
+            ("recovered", "recovered=3", "recovered=1"),
             ("reset", "resets=1", "resets=0"),
-            ("recovered", "timeouts=6", "timeouts=4"),
-            ("recovered", "launched=5", "launched=3"),
-            ("recovered", "resets=1", "resets=5"),
+            ("recovered", "timeouts=4", "timeouts=3"),
+            ("recovered", "launched=4", "launched=3"),
+            ("recovered", "recovered=3", "recovered=5"),
+            ("recovered", "resets=1", "resets=4"),
+            // A replacement that did not start returned no result.
+            ("unrecoverable, later failure", "recovered=0", "recovered=1"),
+            ("unrecoverable, later failure", "launched=1", "launched=0"),
             // Only a result timeout is recovered from.
             ("backoff", "result-timeout", "child-exit"),
             ("starting", "result-timeout", "unknown"),
@@ -349,7 +630,7 @@ pub(super) mod tests {
             changed("recovered", "attempt=2", "attempts=2"),
             changed("recovered", "[pose-recovery]", "[face-recovery]"),
             format!("{}{whole}", "x".repeat(4096)),
-            whole.replace("timeouts=6", &format!("timeouts={}", "6".repeat(4096))),
+            whole.replace("timeouts=4", &format!("timeouts={}", "4".repeat(4096))),
             MEASURED.into(),
             "[helper-session] recovery succeeded".into(),
         ] {
@@ -372,11 +653,21 @@ pub(super) mod tests {
         let next = PoseRecovery {
             state: PoseRecoveryState::Backoff,
             attempt: 1,
-            timeouts: 7,
+            timeouts: 5,
             resets: 2,
             ..recovered
         };
-        assert!(next.can_follow(&recovered));
+        assert!(next.is_consistent() && next.can_follow(&recovered));
+        // What was skipped is no contradiction: here two whole streaks.
+        let later = parsed("exhausted");
+        let later = PoseRecovery {
+            timeouts: 10,
+            launched: 9,
+            recovered: 5,
+            resets: 2,
+            ..later
+        };
+        assert!(later.is_consistent() && later.can_follow(&parsed("backoff")));
         let lower = |count: fn(&mut PoseRecovery) -> &mut u64| {
             let mut lower = recovered;
             *count(&mut lower) -= 1;

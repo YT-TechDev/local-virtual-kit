@@ -581,8 +581,8 @@ poseRecovery.state: recovered
 poseRecovery.attempts: used 2, limit 3
 poseRecovery.latestFailure: resultTimeout
 poseRecovery.latestFailureRole: trigger
-poseRecovery.recoverableTimeouts: 6
-poseRecovery.replacements: launched 5, recovered 4
+poseRecovery.recoverableTimeouts: 4
+poseRecovery.replacements: launched 4, recovered 3
 poseRecovery.budgetResets: 1`);
   });
 

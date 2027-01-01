@@ -560,7 +560,11 @@ function parsePoseDiagnostics(value: unknown): PoseDiagnostics | null {
   };
 }
 
-/** A fresh projection of a record, or null when anything is unexpected. */
+/**
+ * A fresh projection of a record, or null when anything is unexpected. Whether
+ * its counts fit the recovery budget is decided where the line is parsed
+ * (`pose_recovery.rs`).
+ */
 function parsePoseRecovery(value: unknown): PoseRecovery | null {
   if (!isRecord(value)) return null;
   const { state, attempt, limit, failure } = value;

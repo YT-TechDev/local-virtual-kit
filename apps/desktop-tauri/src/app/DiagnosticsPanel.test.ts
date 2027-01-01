@@ -245,10 +245,10 @@ describe("Diagnostics settings", () => {
           .replace("{{attempt}}", "2")
           .replace("{{limit}}", "3"),
         [texts.poseRecoveryFailure]: reason(texts.poseRecoveryTrigger),
-        [texts.poseRecoveryTimeouts]: "6",
+        [texts.poseRecoveryTimeouts]: "4",
         [texts.poseRecoveryReplacements]: texts.poseRecoveryReplacementsValue
-          .replace("{{launched}}", "5")
-          .replace("{{recovered}}", "4"),
+          .replace("{{launched}}", "4")
+          .replace("{{recovered}}", "3"),
         [texts.poseRecoveryResets]: "1",
       });
       for (const [name, state, failure] of [

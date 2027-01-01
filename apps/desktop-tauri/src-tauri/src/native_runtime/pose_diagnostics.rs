@@ -13,7 +13,7 @@
 use serde::Serialize;
 
 /// Native Core saturates every count here.
-const MAX_COUNT: u64 = 999_999_999;
+pub(super) const MAX_COUNT: u64 = 999_999_999;
 /// Native Core saturates every duration at `MAX_COUNT` microseconds.
 const MAX_DURATION_MS: u64 = 1_000_000;
 const PREFIX: &str = "[pose-diag] v=1 ";

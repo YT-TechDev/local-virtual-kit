@@ -72,9 +72,9 @@ describe("the Pose recovery of a snapshot", () => {
       { ...RECOVERED, timeouts: 0.5 },
       { ...RECOVERED, timeouts: Infinity },
       // Each of them needs one of those before it.
-      { ...RECOVERED, launched: 7 },
-      { ...RECOVERED, recovered: 6 },
-      { ...RECOVERED, resets: 5 },
+      { ...RECOVERED, launched: 5 },
+      { ...RECOVERED, recovered: 5 },
+      { ...RECOVERED, resets: 4 },
       { ...RECOVERED, resets: undefined },
     ]) {
       expect(parsed(recovery), JSON.stringify(recovery)).toBeNull();

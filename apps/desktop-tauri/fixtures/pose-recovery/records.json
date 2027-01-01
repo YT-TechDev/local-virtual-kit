@@ -44,15 +44,15 @@
     },
     {
       "name": "recovered",
-      "line": "[pose-recovery] v=1 state=recovered attempt=2 limit=3 failure=result-timeout timeouts=6 launched=5 recovered=4 resets=1 end",
+      "line": "[pose-recovery] v=1 state=recovered attempt=2 limit=3 failure=result-timeout timeouts=4 launched=4 recovered=3 resets=1 end",
       "snapshot": {
         "state": "recovered",
         "attempt": 2,
         "limit": 3,
         "failure": "resultTimeout",
-        "timeouts": 6,
-        "launched": 5,
-        "recovered": 4,
+        "timeouts": 4,
+        "launched": 4,
+        "recovered": 3,
         "resets": 1
       }
     },
