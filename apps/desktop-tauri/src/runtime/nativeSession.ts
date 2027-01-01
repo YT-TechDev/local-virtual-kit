@@ -20,6 +20,7 @@ import {
   type PoseDiagnostics,
   type PoseFailureReason,
   type PoseLane,
+  type PoseRecovery,
   type ObsOutputPhase,
 } from "./nativeRuntime";
 import {
@@ -142,6 +143,12 @@ export interface NativeSessionStatus {
    */
   readonly poseLane: PoseLane | null;
   readonly poseFailureReason: PoseFailureReason | null;
+  /**
+   * The latest Pose recovery record of the live session, null without one. The
+   * object stays the same until its values change, which is rare: Native Core
+   * reports only changes.
+   */
+  readonly poseRecovery: PoseRecovery | null;
   /**
    * The helper records of the session, also after its end; null without a
    * session of a route that has a helper. The object stays the same until its
@@ -337,6 +344,7 @@ function initialStatus(available: boolean): NativeSessionStatus {
     upperBody: null,
     poseLane: null,
     poseFailureReason: null,
+    poseRecovery: null,
     helperSession: null,
     noFrameWarning: false,
     obsPhase: "disabled",
@@ -359,10 +367,7 @@ function shallowEqual<T extends object>(a: T, b: T): boolean {
 }
 
 /** `next`, or `current` if it says the same. */
-function settledCapture(
-  current: CameraSettings | null,
-  next: CameraSettings | null,
-): CameraSettings | null {
+function settled<T extends object>(current: T | null, next: T | null) {
   return current && next && shallowEqual(current, next) ? current : next;
 }
 
@@ -581,7 +586,7 @@ export function createNativeSession(
       phase: snapshot.phase,
       route: snapshot.route,
       requestedRoute: snapshot.operationPending ? status.requestedRoute : null,
-      requestedCapture: settledCapture(
+      requestedCapture: settled(
         status.requestedCapture,
         snapshot.requestedCapture,
       ),
@@ -592,6 +597,7 @@ export function createNativeSession(
       ...statusAt(receivedAtMs),
       poseLane: snapshot.poseDiagnostics?.lane ?? null,
       poseFailureReason: snapshot.poseDiagnostics?.failureReason ?? null,
+      poseRecovery: settled(status.poseRecovery, snapshot.poseRecovery),
       helperSession: settledHelperSession(
         status.helperSession,
         snapshot.helperSessionDiagnostics,

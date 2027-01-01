@@ -10,11 +10,15 @@ import {
   OBS_OUTPUT_PHASES,
   POSE_FAILURE_REASONS,
   POSE_LANES,
+  POSE_RECOVERY_FAILURE_ROLES,
+  POSE_RECOVERY_STATES,
   isCameraRoute,
+  poseRecoveryFailureRole,
   type HelperRecord,
   type HelperSessionDiagnostics,
   type NativeRuntimeIpcErrorCode,
   type PoseDiagnostics,
+  type PoseRecovery,
   type PoseTiming,
 } from "../runtime/nativeRuntime";
 import {
@@ -238,6 +242,35 @@ function poseLines(
 }
 
 /**
+ * The Pose recovery of an upper-body session, as far as it was reported. No
+ * record is `none`: neither a recovery nor its absence follows from that.
+ */
+function poseRecoveryLines(
+  recovery: PoseRecovery | null,
+  reported: (value: string) => string,
+): Line[] {
+  if (recovery === null) return [["poseRecovery.report", reported("none")]];
+  const { attempt, limit, launched, recovered } = recovery;
+  const lines: Line[] = [
+    ["poseRecovery.report", "received"],
+    ["poseRecovery.state", word(POSE_RECOVERY_STATES, recovery.state)],
+    ["poseRecovery.attempts", counts({ used: attempt, limit })],
+    [
+      "poseRecovery.latestFailure",
+      word(POSE_FAILURE_REASONS, recovery.failure),
+    ],
+    [
+      "poseRecovery.latestFailureRole",
+      word(POSE_RECOVERY_FAILURE_ROLES, poseRecoveryFailureRole(recovery)),
+    ],
+    ["poseRecovery.recoverableTimeouts", count(recovery.timeouts)],
+    ["poseRecovery.replacements", counts({ launched, recovered })],
+    ["poseRecovery.budgetResets", count(recovery.resets)],
+  ];
+  return lines.map(([name, value]) => [name, reported(value)]);
+}
+
+/**
  * What the avatar of this window found at its rendered frames. Counted here,
  * not reported by the backend, so it is never outdated. The overlay of the Web
  * Preview has the same lines (`UPPER_BODY_PRESENTATION_DIAGNOSTICS.md`).
@@ -345,7 +378,11 @@ function runtimeLines({
     ...(cameraRoute ? helperLines(status.helperSession, reported) : []),
     // No other route has a Pose half.
     ...(status.route === "cameraUpperBody"
-      ? [...poseLines(counters.pose, reported), ...avatarLines(upperBodyReads)]
+      ? [
+          ...poseLines(counters.pose, reported),
+          ...poseRecoveryLines(status.poseRecovery, reported),
+          ...avatarLines(upperBodyReads),
+        ]
       : []),
     // As requested from the camera; nothing measures what it delivers.
     ["camera.requestedCapture", reported(capture(status.requestedCapture))],

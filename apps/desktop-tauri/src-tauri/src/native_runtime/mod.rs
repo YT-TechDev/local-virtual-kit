@@ -17,10 +17,11 @@
 //! field, and only the latest projected frame and bounded status cross the
 //! IPC boundary through three narrowly scoped commands. Camera frames, raw
 //! helper output, local paths and anything about the admission never do. Of the
-//! stderr of a camera route only two kinds of line are read, each in a closed
+//! stderr of a camera route only three kinds of line are read, each in a closed
 //! grammar: the bounded records of a helper session (`helper_diagnostics.rs`)
-//! and, on the upper-body route, the Pose report (`pose_diagnostics.rs`).
-//! Everything else on it is discarded.
+//! and, on the upper-body route, the Pose report (`pose_diagnostics.rs`) and
+//! the record of the Pose recovery (`pose_recovery.rs`). Everything else on it
+//! is discarded.
 //!
 //! A start of a camera route carries the requested capture (`capture.rs`): four
 //! bounded numbers, validated in Rust and fixed for that session.
@@ -46,6 +47,7 @@ mod helper_diagnostics;
 mod mediapipe_package;
 mod obs_output;
 mod pose_diagnostics;
+mod pose_recovery;
 mod process;
 mod route;
 mod supervisor;

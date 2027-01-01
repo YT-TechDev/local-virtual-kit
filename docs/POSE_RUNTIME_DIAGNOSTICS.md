@@ -2,7 +2,7 @@
 
 Issue: #673 (parent #672). Status: diagnostic only. Windows physical validation: **NOT RUN**.
 
-LVK Studio shows a small aggregate report about the Pose half of the experimental Face + Pose route (`--dev-multi-region`, MotionFrame v2). The report says why the Pose lane failed and where observation time is lost. It changes no schedule, expiry, deadline, failure handling, model, or MotionFrame field, and nothing reads it to make a decision.
+LVK Studio shows a small aggregate report about the Pose half of the experimental Face + Pose route (`--dev-multi-region`, MotionFrame v2). The report says why the Pose lane failed and where observation time is lost. A separate record says how far the automatic recovery of the Pose helper is (section 5). Neither changes any schedule, expiry, deadline, failure handling, model, or MotionFrame field, and nothing reads them to make a decision.
 
 ## 1. Data flow
 
@@ -22,7 +22,7 @@ own counters and durations
 - **Ownership.** A counter is written only by the thread that owns it. The worker's values cross threads only as a complete copy. There are three copies: the worker owns one, the capture thread another, and each swaps its own for the third with one atomic exchange. So neither thread ever waits for the other, a copy is never written while it is read, and the newest publication, such as that of a terminal failure, is never lost.
 - **No backpressure.** The line is written only if stderr is a pipe and only in a way that cannot wait for the reader. Otherwise that report is dropped and the next one, a second later, replaces it. The coordinator thread writes it, so there is no new thread and no new channel.
 - **Failure first.** The worker publishes the reason before it marks the lane as failed, so a report that says `failed` always carries its reason.
-- **Receiver.** Rust keeps the latest valid Pose report only for a live upper-body session. It clears the report on stop, exit, or replacement and ignores late reports from earlier sessions. Both camera routes also retain up to 20 of the most recent allowlisted `[helper-session]` records separately. Rust discards other stderr lines and sends only validated, typed diagnostic fields to the webview. The dummy route discards all stderr.
+- **Receiver.** Rust keeps the latest valid Pose report and the latest valid recovery record (section 5) only for a live upper-body session. It clears both on stop, exit, or replacement and ignores late lines from earlier sessions. Both camera routes also retain up to 20 of the most recent allowlisted `[helper-session]` records separately. Rust discards other stderr lines and sends only validated, typed diagnostic fields to the webview. The dummy route discards all stderr.
 - **Other routes.** Face-only, simulation, the Native dummy, and a coordinator without a diagnostics sink report nothing.
 
 ## 2. Grammar
@@ -44,7 +44,7 @@ One line, fixed fields in a fixed order, separated by single spaces:
 - `<reason>`: `none` unless the lane is `failed`; see section 4.
 - `end` closes the line, so a line that was cut short is not a report. A line is at most 1024 bytes.
 
-`pose_runtime_diagnostics_smoke.cpp`, `pose_diagnostics.rs`, and `apps/desktop-tauri/fixtures/pose-diagnostics/reports.json` hold the same lines, and tests compare them. A change of the grammar needs a new `v`.
+`pose_runtime_diagnostics_smoke.cpp`, `pose_diagnostics.rs`, and `apps/desktop-tauri/fixtures/pose-diagnostics/reports.json` hold the same lines, and tests compare them. The recovery line (section 5) is shared in the same way through `fixtures/pose-recovery/records.json`. A change of the grammar needs a new `v`.
 
 ## 3. Fields
 
@@ -138,7 +138,11 @@ Native Core replaces the Pose helper after a recoverable result timeout, a bound
 
 - The line appears only after the first recoverable timeout of the session, and then only when it changed. It is written in the same once-per-second slot as the Pose report, directly before it, under the same no-waiting rule. A refused line is offered again in the next slot, so a session writes at most two lines per second.
 - The counts are cumulative, so a state too short to be reported is still counted. On Windows a second line may be refused while the first is unread; the Pose report of that second is then dropped.
-- **LVK Studio does not show this line.** Its parser accepts only the lines of section 2 and of the helper sessions and discards the rest. During a recovery Studio shows the lane as `starting`, with `dispatched` and `completed` standing still, and after an exhausted recovery `failed` with `result-timeout`. The attempt number and the reset are visible only on Native Core's own stderr.
+- The counts follow from the budget. A recoverable timeout consumes an attempt, and an attempt launches one replacement. So `launched` equals `timeouts`, except that it is one less in `backoff`, in `exhausted`, and in an `unrecoverable` whose last timeout led to no launch. Each reset ended a streak of one to three attempts, so the attempts consumed are at least `resets + attempt` and at most `3 * resets + attempt`. At nine digits the counts saturate and no longer show a difference.
+- **LVK Studio** keeps the latest record of the live session in the snapshot field `poseRecovery`, apart from `poseDiagnostics` and from the helper records, and shows it on the Diagnostics page and in the copied text (`poseRecovery.*`). Its parser (`pose_recovery.rs`) accepts exactly this line and refuses one whose values no session can have by these rules. It ignores a record that lowers a cumulative count or follows a terminal state.
+- **No record is no statement.** It means neither that nothing failed nor that a recovery succeeded. Studio then shows that none was received, also while the Pose report says `starting` or `failed`.
+- **Which failure it is.** Only a result timeout starts a recovery. So `failure` names the timeout that started the latest one in `idle`, `backoff`, `starting`, and `recovered`, another timeout in `exhausted`, and in `unrecoverable` a later failure, unless it is `result-timeout`: the record then does not say which timeout it is, and neither does Studio.
+- The line contains no delay, no duration, and no history, and Studio derives none.
 - The recovery does not depend on this line, on the Pose report, or on a reader.
 
 ## 6. Limits

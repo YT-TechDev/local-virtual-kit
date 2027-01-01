@@ -515,6 +515,36 @@ export const en = {
   poseObservationAge: "Age of the observation at output",
   poseTimingValue: "last {{last}} / mean {{mean}} / max {{max}} ms",
   poseNotMeasured: "Not measured",
+
+  // Diagnostics: the Pose recovery of an upper-body session
+  poseRecovery: "Pose recovery (experimental)",
+  poseRecoveryNote:
+    "After a result timeout, Native Core can replace the Pose helper a limited number of times. It reports this only from the first such timeout on and only when something changes, so a missing report does not mean that a recovery succeeded, and short steps can be left out. Counts cover the whole session. Waiting times and the duration of a recovery are not reported. When only your body is out of view, nothing is recovered: see the Pose results.",
+  poseRecoveryReport: "Recovery report",
+  poseRecoveryReportNone: "None received",
+  poseRecoveryState: "Recovery state",
+  poseRecoveryIdle: "Not recovering; all attempts are available",
+  poseRecoveryBackoff: "Recovering: the helper is about to be replaced",
+  poseRecoveryStarting: "Recovering: new helper launched, no result yet",
+  poseRecoveryRecovered: "Recovered: the new helper returned a result",
+  poseRecoveryExhausted:
+    "Recovery failed: no attempt left; restart the session",
+  poseRecoveryUnrecoverable:
+    "Recovery not possible after this failure; restart the session",
+  poseRecoveryAttempts: "Recovery attempts in use",
+  poseRecoveryAttemptsValue: "{{attempt}} of {{limit}}",
+  poseRecoveryFailure: "Latest Pose failure",
+  poseRecoveryTrigger: "{{reason}} (started the latest recovery)",
+  poseRecoveryAfterLastAttempt: "{{reason}} (again, after the last attempt)",
+  poseRecoveryLaterFailure:
+    "{{reason}} (a later failure, not the timeout that started the latest recovery)",
+  poseRecoveryRoleNotReported:
+    "{{reason}} (not reported whether this timeout started the latest recovery or came later)",
+  poseRecoveryTimeouts: "Recoverable timeouts",
+  poseRecoveryReplacements: "Replacement helpers",
+  poseRecoveryReplacementsValue:
+    "{{launched}} started, {{recovered}} returned a result",
+  poseRecoveryResets: "Times all attempts were restored",
   copyDiagnostics: "Copy diagnostics",
   copyPending: "Copying…",
   copyDone: "Copied to the clipboard.",

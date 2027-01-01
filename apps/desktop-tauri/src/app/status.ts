@@ -8,6 +8,8 @@ import type {
   HelperFailure,
   PoseFailureReason,
   PoseLane,
+  PoseRecoveryFailureRole,
+  PoseRecoveryState,
   PoseTimingName,
 } from "../runtime/nativeRuntime";
 import {
@@ -258,6 +260,22 @@ const POSE_FAILURE_KEYS = {
   unknown: "poseFailureUnknown",
 } as const satisfies Record<PoseFailureReason, TranslationKey>;
 
+const POSE_RECOVERY_STATE_KEYS = {
+  idle: "poseRecoveryIdle",
+  backoff: "poseRecoveryBackoff",
+  starting: "poseRecoveryStarting",
+  recovered: "poseRecoveryRecovered",
+  exhausted: "poseRecoveryExhausted",
+  unrecoverable: "poseRecoveryUnrecoverable",
+} as const satisfies Record<PoseRecoveryState, TranslationKey>;
+
+const POSE_RECOVERY_FAILURE_ROLE_KEYS = {
+  trigger: "poseRecoveryTrigger",
+  afterLastAttempt: "poseRecoveryAfterLastAttempt",
+  laterFailure: "poseRecoveryLaterFailure",
+  notReported: "poseRecoveryRoleNotReported",
+} as const satisfies Record<PoseRecoveryFailureRole, TranslationKey>;
+
 /** The same categories as those of a Pose failure, and two more. */
 const HELPER_FAILURE_KEYS = {
   none: "helperFailureNone",
@@ -301,6 +319,14 @@ export function poseLaneKey(lane: PoseLane) {
 
 export function poseFailureKey(reason: PoseFailureReason) {
   return POSE_FAILURE_KEYS[reason];
+}
+
+export function poseRecoveryStateKey(state: PoseRecoveryState) {
+  return POSE_RECOVERY_STATE_KEYS[state];
+}
+
+export function poseRecoveryFailureRoleKey(role: PoseRecoveryFailureRole) {
+  return POSE_RECOVERY_FAILURE_ROLE_KEYS[role];
 }
 
 export function helperFailureKey(category: HelperFailure) {

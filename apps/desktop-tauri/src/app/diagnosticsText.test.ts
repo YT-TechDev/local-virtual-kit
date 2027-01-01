@@ -7,6 +7,8 @@ import {
   clockedSessionWith,
   helperRecord,
   ipcDown,
+  POSE_RECOVERIES,
+  poseRecovery,
   poseReport,
   upperBodySnapshot,
   type ClockedSession,
@@ -548,6 +550,114 @@ pose.observationAgeMs: last 120, mean 160, max 900`);
       "pose.exchangeMs":
         "last unrecognized, mean unrecognized, max unrecognized",
     });
+  });
+});
+
+describe("the Pose recovery in the diagnostic text", () => {
+  const recoveryText = (
+    recovery: NativeSessionStatus["poseRecovery"],
+    status: Partial<NativeSessionStatus> = {},
+  ) =>
+    textOf({
+      status: {
+        ...RUNNING,
+        route: "cameraUpperBody",
+        upperBody: "observed",
+        poseRecovery: recovery,
+        ...status,
+      },
+    });
+  const recoveryLinesOf = (text: string) =>
+    text
+      .split("\n")
+      .filter((line) => line.startsWith("poseRecovery."))
+      .join("\n");
+
+  it("is this for a replacement that returned a result", () => {
+    const text = recoveryText(poseRecovery("recovered"));
+    expectAllowlisted(text, 45);
+    expect(recoveryLinesOf(text)).toBe(`poseRecovery.report: received
+poseRecovery.state: recovered
+poseRecovery.attempts: used 2, limit 3
+poseRecovery.latestFailure: resultTimeout
+poseRecovery.latestFailureRole: trigger
+poseRecovery.recoverableTimeouts: 4
+poseRecovery.replacements: launched 4, recovered 3
+poseRecovery.budgetResets: 1`);
+  });
+
+  it("names every state, and the failure only as far as it is known", () => {
+    for (const recovery of POSE_RECOVERIES) {
+      const text = recoveryText(recovery);
+      expectAllowlisted(text, 45);
+      expect(text).not.toContain("unrecognized");
+      expect(valuesOf(text)["poseRecovery.state"]).toBe(recovery.state);
+    }
+    const failureOf = (name: Parameters<typeof poseRecovery>[0]) => {
+      const values = valuesOf(recoveryText(poseRecovery(name)));
+      return [
+        values["poseRecovery.latestFailure"],
+        values["poseRecovery.latestFailureRole"],
+      ];
+    };
+    expect(failureOf("initial")).toEqual(["none", "none"]);
+    expect(failureOf("backoff")).toEqual(["resultTimeout", "trigger"]);
+    expect(failureOf("reset")).toEqual(["resultTimeout", "trigger"]);
+    expect(failureOf("exhausted")).toEqual([
+      "resultTimeout",
+      "afterLastAttempt",
+    ]);
+    expect(failureOf("unrecoverable, later failure")).toEqual([
+      "readyTimeout",
+      "laterFailure",
+    ]);
+    expect(failureOf("unrecoverable, result timeout")).toEqual([
+      "resultTimeout",
+      "notReported",
+    ]);
+    const unknown = { ...poseRecovery("unrecoverable, later failure") };
+    expect(
+      valuesOf(recoveryText({ ...unknown, failure: "unknown" })),
+    ).toMatchObject({ "poseRecovery.latestFailure": "unknown" });
+  });
+
+  it("is said to be missing, outdated or unknown when it is", () => {
+    expect(recoveryLinesOf(recoveryText(null))).toBe(
+      "poseRecovery.report: none",
+    );
+    const exhausted = poseRecovery("exhausted");
+    const outdated = recoveryText(exhausted, { answerOverdue: true });
+    expectAllowlisted(outdated, 45);
+    expect(valuesOf(outdated)).toMatchObject({
+      "poseRecovery.state": "exhausted [last reported]",
+      "poseRecovery.attempts": "used 3, limit 3 [last reported]",
+    });
+    const unknown = recoveryText(exhausted, { uncertain: true });
+    expectAllowlisted(unknown, 45);
+    expect(valuesOf(unknown)["poseRecovery.state"]).toBe(
+      "unknown [last reported: exhausted]",
+    );
+    // No other route has a Pose half.
+    for (const route of [null, "dummy", "camera"] as const) {
+      expect(recoveryLinesOf(recoveryText(exhausted, { route }))).toBe("");
+    }
+  });
+
+  it("holds only listed words and numbers, whatever the record holds", () => {
+    const sentinel = "/home/someone/pose_landmarker.task" as never;
+    const text = recoveryText({
+      state: sentinel,
+      attempt: sentinel,
+      limit: sentinel,
+      failure: sentinel,
+      timeouts: sentinel,
+      launched: sentinel,
+      recovered: sentinel,
+      resets: sentinel,
+    });
+    expectAllowlisted(text, 45);
+    expect(text).not.toMatch(/someone|landmarker/);
+    expect(valuesOf(text)["poseRecovery.state"]).toBe("unrecognized");
   });
 });
 

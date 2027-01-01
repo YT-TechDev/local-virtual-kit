@@ -39,6 +39,7 @@ const RUNNING = {
   frameAgeMs: 10 as number | null,
   effectiveUpperBody: null as object | null,
   poseDiagnostics: null,
+  poseRecovery: null,
   helperSessionDiagnostics: null,
   framesAccepted: 5,
   framesRejected: 0,
