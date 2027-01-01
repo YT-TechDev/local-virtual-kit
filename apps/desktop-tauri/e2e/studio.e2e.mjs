@@ -16,10 +16,15 @@ import { launchBrowser } from "./browser.mjs";
 let browser;
 let page;
 
+// The first start of Chrome alone took 13 s on a CI runner.
+const LAUNCH_TIMEOUT_MS = 60_000;
+
 beforeAll(async () => {
+  const start = performance.now();
   browser = await launchBrowser();
-  console.log(`Browser: ${browser.product}`);
-});
+  const seconds = ((performance.now() - start) / 1000).toFixed(1);
+  console.log(`Browser: ${browser.product}, started in ${seconds} s`);
+}, LAUNCH_TIMEOUT_MS);
 afterAll(() => browser?.close());
 
 beforeEach(async () => {
