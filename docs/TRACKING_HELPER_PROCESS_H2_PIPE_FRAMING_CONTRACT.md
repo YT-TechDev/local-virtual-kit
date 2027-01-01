@@ -11,9 +11,9 @@ frame / pixel / tensor IPC, high-rate raw frame transport, production backend se
 production integration.
 
 This memo proposes the message / framing contract for the IPC direction selected in
-[`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
 (a Native Core-owned private parent-child pipe). It builds on the ownership decision in
-[`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
 (Native Core owns camera capture) and the gates in
 [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md).
 
@@ -221,9 +221,9 @@ Before any implementation of this contract:
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
   — first H2 IPC direction (private parent-child pipe).
-- [`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
 - [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates, IPC options (§5), and open questions.

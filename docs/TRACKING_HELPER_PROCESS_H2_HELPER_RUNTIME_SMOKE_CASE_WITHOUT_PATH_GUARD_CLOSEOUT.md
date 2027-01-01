@@ -3,7 +3,7 @@
 ## Status
 
 Status: H2 narrow implementation slice closeout under the approved narrow implementation gate
-([`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md),
+([`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md),
 issues #407 / #408).
 Scope: synthetic/smoke-only **checker** evidence that selecting a helper runtime smoke case via
 `--helper-runtime-smoke-case` **without** `--helper-runtime-smoke PATH` fails closed and does not fall
@@ -114,7 +114,7 @@ path reason rather than claimed as passed.
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md)
   — owner decision approving this narrow Native Core helper-runtime slice.
 - [`docs/TRACKING_HELPER_PROCESS_H2_SMOKE_PATH_ISOLATION_GUARD_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_SMOKE_PATH_ISOLATION_GUARD_CLOSEOUT.md)
   — Gate 2 default-runtime smoke-path isolation guard closeout (complementary direction).

@@ -194,7 +194,7 @@ future owner-approved implementation gate is reviewed and merged.
 ## Cross-References
 
 - [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
-- [H2 Foundation Gate 1 decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md)
-- [H2 foundation implementation planning decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md)
+- [H2 Foundation Gate 1 decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md)
+- [H2 foundation implementation planning decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md)
 - [H2 helper runtime zero-frame guard closeout](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md)
 - [H2 implementation gate requirements](TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)

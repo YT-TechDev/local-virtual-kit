@@ -5,8 +5,8 @@
 - Phase 6.5 planning / evaluation checklist.
 - No dependency or runtime changes in this PR.
 - No backend selected yet.
-- First v0.6.0 candidate spike route decision: `docs/TRACKING_BACKEND_V0_6_CANDIDATE_ROUTE_DECISION.md` recommends a MediaPipe Face Landmarker feasibility spike behind the Native Core boundary without selecting a production backend or approving dependencies.
-- See `docs/TRACKING_BACKEND_V0_3_IMPLEMENTATION_ENTRY_DECISION.md` for the #400 implementation-entry decision selecting a no-dependency synthetic backend/helper adapter slice as the next smallest implementation step.
+- First v0.6.0 candidate spike route decision: `docs/ADR/legacy/TRACKING_BACKEND_V0_6_CANDIDATE_ROUTE_DECISION.md` recommends a MediaPipe Face Landmarker feasibility spike behind the Native Core boundary without selecting a production backend or approving dependencies.
+- See `docs/ADR/legacy/TRACKING_BACKEND_V0_3_IMPLEMENTATION_ENTRY_DECISION.md` for the #400 implementation-entry decision selecting a no-dependency synthetic backend/helper adapter slice as the next smallest implementation step.
 
 ## Purpose
 
@@ -505,11 +505,11 @@ MediaPipe Face Landmarker output fields (478 landmarks, 52 blendshapes, 4×4 tra
   - Dummy/noop finite pass: 5 valid MotionFrame JSON lines on stdout; `resultSource=none`, `usedFallbackTracking`, and `hasFace=false` on stderr (#391/#392 diagnostics); sub-millisecond pipeline stages.
   - Helper synthetic smokes: `--helper-runtime-smoke` (`normal`, `helper-lifecycle-handshake`), `lvk-helper-result-mapping-smoke` (`mappedCaseCount=5`), `lvk-helper-process-supervision-smoke` (normal/failure/timeout/high-volume passed), `lvk-helper-h2-state-machine-smoke` (11 lifecycle cases passed). Public stdout stayed MotionFrame JSON; diagnostics stayed on stderr.
   - `pnpm format:check` and `pnpm test:motion-validator-import`: pass.
-- Decision impact: The recommended Native Core-owned helper-process boundary has moved from design to a passing synthetic prototype (H1 contract + H2 synthetic smokes). The in-process MediaPipe C++/ONNX route remains deferred and OpenCV Haar remains smoke/baseline only. The active boundary is the **H2 production-runtime planning gate**, which stays blocked behind the explicit owner Option A/B/C decision in [`TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md). No backend selected, no dependency added, no model/task file committed, no MotionFrame schema change, no production readiness claimed.
+- Decision impact: The recommended Native Core-owned helper-process boundary has moved from design to a passing synthetic prototype (H1 contract + H2 synthetic smokes). The in-process MediaPipe C++/ONNX route remains deferred and OpenCV Haar remains smoke/baseline only. The active boundary is the **H2 production-runtime planning gate**, which stays blocked behind the explicit owner Option A/B/C decision in [`TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md). No backend selected, no dependency added, no model/task file committed, no MotionFrame schema change, no production readiness claimed.
 
 ### v0.3 prototype entry decision for #400 (2026-07-08)
 
-The first v0.3 local tracking backend prototype entry decision for #400 is recorded in [`TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md`](TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md). It converts this evaluation's Pass 1-5 evidence into a smallest next PR-sized slice recommendation without selecting a backend, adding a dependency, or committing a model file.
+The first v0.3 local tracking backend prototype entry decision for #400 is recorded in [`TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md`](ADR/legacy/TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md). It converts this evaluation's Pass 1-5 evidence into a smallest next PR-sized slice recommendation without selecting a backend, adding a dependency, or committing a model file.
 
 ### v0.6.0 OpenCV Cascade Baseline Evidence (2026-07-09)
 

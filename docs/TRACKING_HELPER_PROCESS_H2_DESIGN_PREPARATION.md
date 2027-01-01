@@ -83,7 +83,7 @@ Recommended stance:
 - No option is approved for implementation in this PR.
 
 For the ownership decision, see
-[`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md).
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md).
 
 ## 5. IPC Options to Evaluate
 
@@ -169,7 +169,7 @@ Required stance:
 Open questions to resolve in a future H2 design decision:
 
 1. Given the recorded decision that Native Core owns camera capture (see
-   [`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)),
+   [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)),
    how does that ownership model constrain the future IPC design for the Native Core →
    helper frame handoff?
 2. Which IPC method best satisfies local-only and platform-security requirements?
@@ -216,10 +216,10 @@ A future H2 implementation PR may proceed only when all of the following are tru
 
 - The project owner reviews this H2 design preparation memo.
 - The frame ownership decision is captured separately in
-  [`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   (prefer Native Core camera ownership).
 - The first H2 IPC direction is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
   (prefer a Native Core-owned private parent-child pipe), so it is no longer an open choice
   for the next PR.
 - The proposed pipe message / framing contract is now captured in

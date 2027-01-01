@@ -28,7 +28,7 @@ docs rewrite. The preceding H2 helper lifecycle handshake success closeout remai
 [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_SMOKE_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_HELPER_LIFECYCLE_HANDSHAKE_SMOKE_CLOSEOUT.md).
 The preceding H2 Foundation Implementation
 Gate 2 decision remains closed:
-[`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md);
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md);
 it approved only the gate boundary, not implementation. The first foundation
 implementation slice was **explicit-smoke-only and Native Core bounded**
 (checker-only): it adds one named foundation-boundary consolidation assertion to
@@ -72,9 +72,9 @@ H2 implementation is approved by this index itself.
 
 1. [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
    — H2 design gates, frame-ownership options, and open questions.
-2. [`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+2. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
    — prefer Native Core camera ownership; helper-owned capture not approved.
-3. [`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+3. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
    — first IPC direction: a Native Core-owned private parent-child pipe.
 4. [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
    — UTF-8 newline-delimited JSON framing, channel roles, bounds, safe diagnostics.
@@ -89,7 +89,7 @@ H2 implementation is approved by this index itself.
 9. [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
    — scoped prototype implementation-gate: intended scope, anticipated changed files, and the
    gates a future implementation PR must satisfy (grants no approval).
-10. [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md)
+10. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md)
     — owner decision approving a future synthetic-only scoped prototype PR, bounded by the gate
     (records approval only; implements nothing).
 11. [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_SMOKE_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_SMOKE_CLOSEOUT.md)
@@ -175,10 +175,10 @@ H2 implementation is approved by this index itself.
     — docs-only post-synthetic next-scope gate defining decisions required before any production H2
     integration, default runtime wiring, real frame access, helper control-channel work, process
     lifecycle policy, or MotionFrame changes.
-30. [`docs/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
+30. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
     — docs-only frame / data-flow decision preserving Native Core camera ownership, MotionFrame-only
     public output, and the unapproved status of helper-owned capture and raw frame transport.
-31. [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md`](TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
+31. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
     — docs-only helper backend / runtime decision preserving the unapproved status of backend,
     runtime, model / task bundle, dependency, production integration, default runtime wiring, cloud
     inference, and external frame processing choices.
@@ -194,7 +194,7 @@ H2 implementation is approved by this index itself.
     — docs-only validation scope gate defining CI-safe, local/manual, privacy, public stdout, helper
     privacy, and evidence-claim boundaries required before production H2 runtime work; implements
     nothing.
-35. [`docs/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
+35. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
     — docs-only owner decision recording that H2 must not proceed directly to production runtime
     implementation yet, and that default `lvk-tracker-core` helper runtime wiring remains
     unapproved.
@@ -247,12 +247,12 @@ H2 implementation is approved by this index itself.
     explicit owner decision before planning or implementation, and keeps production runtime behavior,
     default runtime wiring, MotionFrame, Electron / Web Preview, dependency, telemetry, network,
     camera / frame, and readiness claims unapproved.
-46. [`docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md)
+46. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md)
     — docs-only owner-decision record / request after the production-runtime planning gate; records
     the pending owner decision options without selecting one, and keeps production-runtime planning,
     production implementation, default runtime wiring, runtime behavior, and readiness claims
     unapproved unless the owner explicitly chooses otherwise.
-47. [`docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md)
+47. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md)
     — docs-only owner decision selecting Option B: H2 may enter source-grounded production-runtime
     planning only; implementation, default runtime wiring, production behavior, runtime behavior
     changes, and readiness claims remain separately gated and unapproved.
@@ -283,7 +283,7 @@ H2 implementation is approved by this index itself.
     implementation gate while keeping implementation, default runtime wiring, production supervisor
     behavior, fallback MotionFrame behavior and emission, production diagnostics-safety policy
     behavior, MotionFrame schema changes, runtime behavior changes, and readiness claims unapproved.
-53. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
+53. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 1: Synthetic-only helper output safety
     hardening; authorizes only a future narrow source-grounded Native Core synthetic helper
     supervision safety hardening PR while keeping production H2 integration, default runtime wiring,
@@ -299,7 +299,7 @@ H2 implementation is approved by this index itself.
     default runtime when the smoke path is omitted. No production supervisor behavior,
     diagnostics-safety policy engine, fallback MotionFrame emission, MotionFrame schema change,
     default H2 runtime wiring, or readiness claim is added.
-55. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_2_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_2_DECISION.md)
+55. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_2_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_2_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 2: Explicit smoke-path isolation and
     default-runtime guard coverage; authorizes only a future narrow Native Core synthetic/smoke PR to
     strengthen or document evidence that helper supervision is entered only through explicit smoke
@@ -314,7 +314,7 @@ H2 implementation is approved by this index itself.
     and leaks no helper stdout/stderr. Records implementation state only; no Native Core runtime source
     was changed, and no default runtime wiring, production supervisor behavior, fallback MotionFrame
     emission, MotionFrame schema change, dependency, or readiness claim was added.
-57. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_3_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_3_DECISION.md)
+57. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_3_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_3_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 3: Unsafe helper diagnostics
     fail-closed smoke coverage; authorizes only a future narrow Native Core synthetic/smoke PR to
     add CI-safe evidence for unsafe helper diagnostics / unsafe helper-output fail-closed behavior,
@@ -333,7 +333,7 @@ H2 implementation is approved by this index itself.
     runtime wiring, production supervisor behavior, production diagnostics-safety policy engine,
     fallback MotionFrame emission, MotionFrame / Motion Protocol change, dependency, or readiness
     claim was added.
-59. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_4_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_4_DECISION.md)
+59. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_4_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_4_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 4: Helper runtime failure-case public
     stdout guard coverage; authorizes only a future narrow Native Core synthetic/smoke PR to add
     CI-safe public stdout guard evidence for existing explicit `--helper-runtime-smoke` failure cases
@@ -353,7 +353,7 @@ H2 implementation is approved by this index itself.
     Native Core. Records implementation state only; no C++ runtime change, no new fallback MotionFrame
     emission, no default runtime wiring, production supervisor behavior, production diagnostics-safety
     policy engine, MotionFrame / Motion Protocol change, dependency, or readiness claim was added.
-61. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
+61. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 5: Helper runtime normal-path public
     stream guard coverage; authorizes only a future narrow Native Core synthetic/smoke PR to add
     CI-safe public stream guard evidence for the existing explicit `--helper-runtime-smoke`
@@ -374,7 +374,7 @@ H2 implementation is approved by this index itself.
     only; no C++ runtime change, no new fallback MotionFrame emission, no default runtime wiring,
     production supervisor behavior, production diagnostics-safety policy engine, MotionFrame / Motion
     Protocol change, dependency, or readiness claim was added.
-63. [`docs/TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md)
+63. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md)
     — docs-only post-Gate-5 owner decision boundary; records that H2 Narrow Implementation Gate 5 is
     closed, Gates 1 through 5 remain closed and are not reopened, and the owner decision options were
     continued docs-only planning, drafting a future narrow implementation gate, or pausing H2
@@ -383,7 +383,7 @@ H2 implementation is approved by this index itself.
     production supervisor behavior, diagnostics-safety policy engine behavior, fallback MotionFrame
     emission, MotionFrame / Motion Protocol change, Electron / Web Preview change, dependency,
     network behavior, or readiness claim.
-64. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md)
+64. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 6: Helper runtime normal-path
     frame-count variation public stream guard coverage; authorizes only a future narrow
     synthetic/smoke-only checker implementation to extend explicit normal/success smoke public stream
@@ -400,7 +400,7 @@ H2 implementation is approved by this index itself.
     supervisor behavior, diagnostics-safety policy engine behavior, fallback MotionFrame emission,
     MotionFrame / Motion Protocol change, Electron / Web Preview change, dependency, network
     behavior, or readiness claim added.
-66. [`docs/TRACKING_HELPER_PROCESS_H2_POST_GATE_6_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_POST_GATE_6_OWNER_DECISION.md)
+66. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_GATE_6_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_GATE_6_OWNER_DECISION.md)
     — docs-only post-Gate-6 owner decision boundary; records that H2 Narrow Implementation Gate 6 is
     closed, Gates 1 through 6 remain closed and are not reopened, and the next active boundary is an
     owner decision among continued docs-only planning, drafting a future narrow implementation gate,
@@ -408,7 +408,7 @@ H2 implementation is approved by this index itself.
     default helper runtime wiring, production supervisor behavior, diagnostics-safety policy engine
     behavior, fallback MotionFrame emission, MotionFrame / Motion Protocol change, Electron / Web
     Preview change, dependency, network behavior, or readiness claim.
-67. [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_7_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_7_DECISION.md)
+67. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_7_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_7_DECISION.md)
     — owner decision approving H2 Narrow Implementation Gate 7: Helper runtime normal-path zero-frame
     public stream guard coverage; records the post-Gate-6 Option B choice and authorizes only a
     future narrow synthetic/smoke-only checker implementation for the explicit
@@ -429,7 +429,7 @@ H2 implementation is approved by this index itself.
     Web Preview change, dependency, network behavior, readiness claim, H2 foundation implementation
     planning approval, or H2 foundation implementation added.
 
-69. [`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md)
+69. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_PLANNING_DECISION.md)
     — docs-only owner decision boundary after Gate 7; records that H2 Narrow Implementation Gates 1
     through 7 are closed at the synthetic/smoke checker level and are not reopened, defines the next
     active boundary as H2 foundation implementation planning rather than direct implementation or
@@ -438,7 +438,7 @@ H2 implementation is approved by this index itself.
     behavior, diagnostics-safety policy engine behavior, fallback MotionFrame emission, MotionFrame /
     Motion Protocol changes, Electron / Web Preview changes, dependencies, network behavior,
     readiness claims, and foundation implementation unapproved.
-70. [`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md)
+70. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_DECISION.md)
     — docs-only owner decision for H2 Foundation Gate 1: source-grounded foundation inventory and
     runtime boundary map. Records that Gates 1 through 7 remain closed and are not reopened, requires
     the future inventory/map to recommend the smallest possible future foundation implementation
@@ -455,7 +455,7 @@ H2 implementation is approved by this index itself.
     implementation, production H2 integration, default helper runtime wiring, production supervisor
     behavior, diagnostics-safety policy engine behavior, fallback MotionFrame emission, dependencies,
     network behavior, readiness claims, and foundation implementation unapproved.
-72. [`docs/TRACKING_HELPER_PROCESS_H2_FIRST_FOUNDATION_IMPLEMENTATION_GATE_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FIRST_FOUNDATION_IMPLEMENTATION_GATE_DECISION.md)
+72. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FIRST_FOUNDATION_IMPLEMENTATION_GATE_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FIRST_FOUNDATION_IMPLEMENTATION_GATE_DECISION.md)
     — docs-only owner decision selecting H2 Foundation Implementation Gate 1: explicit-smoke-only
     foundation boundary assertion. Approves only a future Native Core-only explicit-smoke-only
     implementation gate and keeps implementation unstarted until a future implementation PR is
@@ -478,7 +478,7 @@ H2 implementation is approved by this index itself.
     diagnostics-safety policy engine behavior, fallback MotionFrame emission, MotionFrame / Motion
     Protocol changes, Electron / Web Preview changes, dependencies, network behavior, camera access
     changes, and readiness claims remain unapproved.
-74. [`docs/TRACKING_HELPER_PROCESS_H2_POST_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_DECISION.md`](TRACKING_HELPER_PROCESS_H2_POST_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_DECISION.md)
+74. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_DECISION.md)
     — docs-only owner decision record after PR #224 and the H2 Foundation Implementation Gate 1
     boundary assertion closeout. Records that the closeout is complete, checker-only,
     explicit-smoke-only, Native Core/checker bounded, and consolidation-based; Gates 1 through 7
@@ -486,7 +486,7 @@ H2 implementation is approved by this index itself.
     approved. Recommends Option B — drafting the next narrow foundation implementation gate — while
     requiring a future owner-approved implementation gate and later implementation PR before any
     implementation proceeds.
-75. [`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md)
+75. [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md)
     — docs-only owner decision for H2 Foundation Implementation Gate 2: next narrow foundation
     implementation gate proposal. Follows Option B from the post Foundation Gate 1 boundary
     assertion decision and approves only the next gate boundary, not implementation; implementation
@@ -700,11 +700,11 @@ Background:
 - The frame / data-flow decision has been added and still approves no helper-owned camera capture,
   raw frame IPC, tensor IPC, high-rate frame transport, MotionFrame changes, production H2
   integration, or default runtime wiring. See
-  [`docs/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md).
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md).
 - The helper backend / runtime decision has been added and still approves no backend / runtime /
   model / dependency selection, production H2 integration, default runtime wiring, cloud inference,
   or external frame processing. See
-  [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md`](TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md).
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md).
 - The process lifecycle scope gate has been added and still approves no production lifecycle
   behavior, real stop / control channel, production forced termination, shutdown timeout policy,
   restart / backoff, production H2 integration, or default runtime wiring. See
@@ -721,7 +721,7 @@ Background:
   [`docs/TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md`](TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md).
 - The runtime integration owner decision records that production H2 implementation and default
   `lvk-tracker-core` helper runtime wiring are not approved yet. See
-  [`docs/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md).
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md).
 - The local runtime validation plan has been added and still approves no production H2 integration,
   default runtime wiring, validation script implementation, CI job changes, real frame access, local
   runtime pass claim, or production readiness claim. See
@@ -749,7 +749,7 @@ Background:
   behavior, runtime behavior changes, MotionFrame changes, Electron / Web Preview / Motion Protocol
   changes, dependencies, telemetry, analytics, cloud upload, external frame processing, hidden network
   calls, new network behavior, and readiness claims remain unapproved. See
-  [`docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md).
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md).
 - The first Option B planning document now defines the H2 production-runtime scope and non-goals
   planning boundary, including allowed planning topics, forbidden implementation implications,
   deferred decisions, validation evidence requirements, and planning-only next candidates. See
@@ -809,7 +809,7 @@ Background:
   stream while helper stdout/stderr stay private to Native Core. No C++ runtime change, new fallback
   MotionFrame emission, default runtime wiring, production supervisor behavior, production
   diagnostics-safety policy engine, or readiness claim is added. The owner decision is
-  [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md);
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md);
   the implementation closeout is
   [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_NORMAL_STREAM_GUARD_CLOSEOUT.md).
 - The H2 Narrow Implementation Gate 4 slice is implemented at the synthetic/smoke (checker-only)
@@ -927,7 +927,7 @@ These boundaries are preserved across all H2 docs:
   It satisfied the implementation gate
   ([`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md))
   and the owner decision
-  ([`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md)).
+  ([`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md)).
 - **Startup-timeout vector merged:** the `startup_timeout_fallback` vector is implemented and
   merged (PR #149), recorded in
   [`docs/TRACKING_HELPER_PROCESS_H2_STARTUP_TIMEOUT_SMOKE_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_STARTUP_TIMEOUT_SMOKE_CLOSEOUT.md).
@@ -982,7 +982,7 @@ These boundaries are preserved across all H2 docs:
   There is no remaining standalone synthetic-smoke vector to add; this still does not imply production
   readiness.
 - **Option B decision recorded:** the owner has selected Option B, making
-  [`docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md)
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md)
   the current active H2 production-runtime planning boundary. The first Option B planning step, the
   H2 production-runtime scope and non-goals plan, has been added:
   [`docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SCOPE_AND_NONGOALS_PLAN.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SCOPE_AND_NONGOALS_PLAN.md).
@@ -998,7 +998,7 @@ These boundaries are preserved across all H2 docs:
   and are not reopened. The Gate 7 closeout is:
   [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_ZERO_FRAME_GUARD_CLOSEOUT.md).
   The current active boundary is the H2 Foundation Implementation Gate 2 decision:
-  [`docs/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md).
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md).
   H2 Foundation Gate 1 inventory/map is complete, the first foundation implementation gate boundary
   assertion closeout is closed, and the post Foundation Gate 1 owner decision is closed. The later
   narrow helper-runtime case-without-path, exact-boundary schema parsing, and malformed-`stopped`
@@ -1021,7 +1021,7 @@ These boundaries are preserved across all H2 docs:
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OPTION_B_DECISION.md)
   — current active H2 production-runtime planning boundary; records owner selection of Option B for
   source-grounded docs-only planning while keeping implementation, default runtime wiring, production
   behavior, runtime behavior changes, and readiness claims unapproved.
@@ -1049,16 +1049,16 @@ These boundaries are preserved across all H2 docs:
   — exact-boundary helper-runtime smoke `schemaVersion` parsing closeout from #411 / #410.
 - [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SMOKE_CASE_WITHOUT_PATH_GUARD_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SMOKE_CASE_WITHOUT_PATH_GUARD_CLOSEOUT.md)
   — narrow helper-runtime case-without-path fail-closed guard closeout from #409.
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_6_DECISION.md)
   — owner decision that approved only the now-closed narrow synthetic/smoke-only checker
   implementation, not production runtime behavior.
-- [`docs/TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_GATE_5_OWNER_DECISION.md)
   — post-Gate-5 owner decision boundary; records owner decision options and is resolved by the
   owner's Option B choice to draft a future narrow implementation gate.
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_5_DECISION.md)
   — owner decision approving only H2 Narrow Implementation Gate 5: Helper runtime normal-path public
   stream guard coverage for a future narrow implementation PR; Gate 5 is now closed.
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
   — owner decision approving only H2 Narrow Implementation Gate 1: Synthetic-only helper output
   safety hardening for a future narrow implementation PR.
 - [`docs/TRACKING_HELPER_PROCESS_H2_OWNER_DECISION_GATE.md`](TRACKING_HELPER_PROCESS_H2_OWNER_DECISION_GATE.md)
@@ -1067,7 +1067,7 @@ These boundaries are preserved across all H2 docs:
   — historical H2 design-doc phase status.
 - [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
   — scoped prototype implementation-gate (intended scope, anticipated changed files, gates).
-- [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_OWNER_DECISION.md)
   — owner decision approving a future synthetic-only scoped prototype PR (bounded by the gate).
 - [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_SMOKE_CLOSEOUT.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_SMOKE_CLOSEOUT.md)
   — closeout for the first implemented synthetic-only H2 slice (PR #147).
@@ -1114,10 +1114,10 @@ These boundaries are preserved across all H2 docs:
   — docs-only handoff for the completed H2 synthetic smoke phase and next scope decision boundary.
 - [`docs/TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md`](TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md)
   — docs-only post-synthetic next-scope gate; approves no production H2 work.
-- [`docs/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
   — docs-only frame / data-flow decision; preserves Native Core camera ownership and rejects default
   frame transport.
-- [`docs/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md`](TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
   — docs-only helper backend / runtime decision; keeps backend, runtime, model, dependency,
   production integration, default runtime wiring, cloud inference, and external frame processing
   unapproved.
@@ -1133,7 +1133,7 @@ These boundaries are preserved across all H2 docs:
   — docs-only validation scope gate; keeps CI-safe checks, local/manual evidence, public stdout
   safety, helper privacy, local-first privacy, and evidence claims bounded before future production
   runtime implementation.
-- [`docs/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md`](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
   — docs-only owner decision; keeps production H2 implementation and default runtime wiring
   unapproved while requiring explicit owner approval before any implementation gate.
 - [`docs/TRACKING_HELPER_PROCESS_H2_LOCAL_RUNTIME_VALIDATION_PLAN.md`](TRACKING_HELPER_PROCESS_H2_LOCAL_RUNTIME_VALIDATION_PLAN.md)

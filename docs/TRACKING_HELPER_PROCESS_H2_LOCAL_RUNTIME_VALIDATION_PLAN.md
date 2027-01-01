@@ -5,7 +5,7 @@
 Status: docs-only local runtime validation plan.
 Scope: defines local/manual validation expectations needed before any future H2 production runtime implementation gate can be considered.
 
-This document implements nothing. It follows the [H2 validation scope gate](TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md) and the [H2 runtime integration owner decision](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md).
+This document implements nothing. It follows the [H2 validation scope gate](TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md) and the [H2 runtime integration owner decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md).
 
 Local runtime validation is not yet complete. Production H2 integration remains unapproved.
 
@@ -147,11 +147,11 @@ Do not create those additional documents in this PR. Do not proceed directly to 
 
 - [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
 - [H2 validation scope gate](TRACKING_HELPER_PROCESS_H2_VALIDATION_SCOPE_GATE.md)
-- [H2 runtime integration owner decision](TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
+- [H2 runtime integration owner decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_RUNTIME_INTEGRATION_OWNER_DECISION.md)
 - [H2 production runtime scope gate](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_SCOPE_GATE.md)
 - [H2 process lifecycle scope gate](TRACKING_HELPER_PROCESS_H2_PROCESS_LIFECYCLE_SCOPE_GATE.md)
-- [H2 helper backend / runtime decision](TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
-- [H2 frame / data-flow decision](TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
+- [H2 helper backend / runtime decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_HELPER_BACKEND_RUNTIME_DECISION.md)
+- [H2 frame / data-flow decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FRAME_DATA_FLOW_DECISION.md)
 - [H2 post-synthetic next-scope gate](TRACKING_HELPER_PROCESS_H2_POST_SYNTHETIC_NEXT_SCOPE_GATE.md)
 - [H2 synthetic smoke phase handoff](TRACKING_HELPER_PROCESS_H2_SYNTHETIC_SMOKE_PHASE_HANDOFF.md)
 - [Local runtime checklist](LOCAL_RUNTIME_CHECKLIST.md)

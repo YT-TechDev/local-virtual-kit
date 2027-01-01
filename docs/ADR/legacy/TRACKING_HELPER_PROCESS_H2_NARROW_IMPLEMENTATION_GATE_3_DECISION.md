@@ -156,13 +156,13 @@ Do not proceed directly to production H2 integration.
 
 ## Cross-references
 
-- [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [H2 docs index](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
 - [H2 Narrow Implementation Gate 2 decision](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_2_DECISION.md)
-- [H2 smoke-path isolation guard closeout](TRACKING_HELPER_PROCESS_H2_SMOKE_PATH_ISOLATION_GUARD_CLOSEOUT.md)
+- [H2 smoke-path isolation guard closeout](../../TRACKING_HELPER_PROCESS_H2_SMOKE_PATH_ISOLATION_GUARD_CLOSEOUT.md)
 - [H2 Narrow Implementation Gate 1 decision](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
-- [H2 high-volume bounded-capture smoke closeout](TRACKING_HELPER_PROCESS_H2_HIGH_VOLUME_CAPTURE_SMOKE_CLOSEOUT.md)
-- [H2 implementation gate requirements](TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
-- [H2 helper supervisor policy proposal](TRACKING_HELPER_PROCESS_H2_HELPER_SUPERVISOR_POLICY_PROPOSAL.md)
-- [H2 diagnostics / stdout / stderr safety planning](TRACKING_HELPER_PROCESS_H2_DIAGNOSTICS_STDOUT_STDERR_SAFETY_PLANNING.md)
-- [Motion Protocol](MOTION_PROTOCOL.md)
-- [Development policy](DEVELOPMENT_POLICY.md)
+- [H2 high-volume bounded-capture smoke closeout](../../TRACKING_HELPER_PROCESS_H2_HIGH_VOLUME_CAPTURE_SMOKE_CLOSEOUT.md)
+- [H2 implementation gate requirements](../../TRACKING_HELPER_PROCESS_H2_IMPLEMENTATION_GATE_REQUIREMENTS.md)
+- [H2 helper supervisor policy proposal](../../TRACKING_HELPER_PROCESS_H2_HELPER_SUPERVISOR_POLICY_PROPOSAL.md)
+- [H2 diagnostics / stdout / stderr safety planning](../../TRACKING_HELPER_PROCESS_H2_DIAGNOSTICS_STDOUT_STDERR_SAFETY_PLANNING.md)
+- [Motion Protocol](../../MOTION_PROTOCOL.md)
+- [Development policy](../../DEVELOPMENT_POLICY.md)

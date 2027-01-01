@@ -121,6 +121,7 @@ Avoid duplicated instructions.
 - Keep global agent rules here.
 - Keep product scope in `REQUIREMENTS.md`.
 - Keep architecture in `ARCHITECTURE.md`.
+- Keep durable design decisions and their rationale in [the ADR index](ADR/README.md).
 - Keep dependencies and commands in `TECH_STACK.md`.
 - Keep native tracking behavior in `TRACKING_SPEC.md`.
 - Keep MotionFrame schema in `MOTION_PROTOCOL.md`.

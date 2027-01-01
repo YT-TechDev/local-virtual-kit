@@ -41,7 +41,7 @@
 // which is gated on LVK_HAS_OPENCV_CAMERA instead -- see
 // createMediaPipeHelperRouteConfig() and
 // MediaPipeFaceLandmarkerHelperTrackingBackend. See
-// docs/TRACKING_BACKEND_V0_6_CANDIDATE_ROUTE_DECISION.md.
+// docs/ADR/legacy/TRACKING_BACKEND_V0_6_CANDIDATE_ROUTE_DECISION.md.
 #ifndef LVK_HAS_MEDIAPIPE_FACE_LANDMARKER
 #define LVK_HAS_MEDIAPIPE_FACE_LANDMARKER 0
 #endif

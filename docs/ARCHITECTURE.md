@@ -2,6 +2,8 @@
 
 This document defines system boundaries. It should not duplicate Git workflow or coding-agent instructions.
 
+See the [architecture decision records](ADR/README.md) for the rationale, trade-offs and implementation evidence behind these boundaries.
+
 ---
 
 ## 1. Overview

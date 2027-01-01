@@ -139,6 +139,7 @@ LVK is local-first. Raw camera frames must remain local. Telemetry, analytics, c
 
 Start with the [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md). Earlier release notes describe their respective versions.
 
+- [Architecture decision records](docs/ADR/README.md) - design rationale and trade-offs.
 - [Release history](docs/releases/README.md) - version summaries and release-readiness notes.
 - `docs/ROADMAP.md` - released milestones, tracking stabilization, and stable release plans.
 - `docs/LOCAL_RUNTIME_CHECKLIST.md` - local/manual validation boundaries and runtime checklist.

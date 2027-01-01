@@ -1102,7 +1102,7 @@ console.log(
 // helper child and no camera, so it is synthetic/smoke-only and CI-safe. See
 // docs/TRACKING_HELPER_PROCESS_H2_HELPER_RUNTIME_SMOKE_CASE_WITHOUT_PATH_GUARD_CLOSEOUT.md
 // and the narrow implementation gate decision
-// docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md.
+// docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_DECISION.md.
 
 const caseWithoutPathReason =
   "--helper-runtime-smoke-case requires --helper-runtime-smoke PATH.";

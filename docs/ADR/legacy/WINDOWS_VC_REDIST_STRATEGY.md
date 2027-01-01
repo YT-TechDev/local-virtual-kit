@@ -16,7 +16,7 @@ C++ Redistributable preinstalled. Clean-machine independence — a machine witho
 the VC++ redistributable — was not proven.
 
 See the full smoke report:
-[`docs/reports/packaged-native-runtime-smoke-rerun-2026-06-28.md`](./reports/packaged-native-runtime-smoke-rerun-2026-06-28.md)
+[`docs/reports/packaged-native-runtime-smoke-rerun-2026-06-28.md`](../../reports/packaged-native-runtime-smoke-rerun-2026-06-28.md)
 
 ## DLL classification
 
@@ -177,12 +177,12 @@ its version is insufficient:
 
 ## Related documents
 
-- [`docs/NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md`](./NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md) — overall OpenCV runtime packaging strategy
-- [`docs/OPENCV_RUNTIME_DLL_MANIFEST_POLICY.md`](./OPENCV_RUNTIME_DLL_MANIFEST_POLICY.md) — manifest and allow-list policy
-- [`docs/ELECTRON_PACKAGED_NATIVE_RUNTIME_DIRECTORY.md`](./ELECTRON_PACKAGED_NATIVE_RUNTIME_DIRECTORY.md) — packaged native runtime directory layout
-- [`docs/LOCAL_RUNTIME_CHECKLIST.md`](./LOCAL_RUNTIME_CHECKLIST.md) — local validation checklist
-- [`docs/reports/packaged-native-runtime-smoke-rerun-2026-06-28.md`](./reports/packaged-native-runtime-smoke-rerun-2026-06-28.md) — PR #371 smoke report confirming vcpkg PATH independence and noting unproven clean-machine VC++ independence
-- [`docs/reports/clean-windows-vc-redist-validation-2026-06-28.md`](./reports/clean-windows-vc-redist-validation-2026-06-28.md) — Windows Sandbox validation confirming the packaged Native Core starts with only VC++ Redistributable x64 installed
+- [`docs/NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md`](../../NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md) — overall OpenCV runtime packaging strategy
+- [`docs/OPENCV_RUNTIME_DLL_MANIFEST_POLICY.md`](../../OPENCV_RUNTIME_DLL_MANIFEST_POLICY.md) — manifest and allow-list policy
+- [`docs/ELECTRON_PACKAGED_NATIVE_RUNTIME_DIRECTORY.md`](../../ELECTRON_PACKAGED_NATIVE_RUNTIME_DIRECTORY.md) — packaged native runtime directory layout
+- [`docs/LOCAL_RUNTIME_CHECKLIST.md`](../../LOCAL_RUNTIME_CHECKLIST.md) — local validation checklist
+- [`docs/reports/packaged-native-runtime-smoke-rerun-2026-06-28.md`](../../reports/packaged-native-runtime-smoke-rerun-2026-06-28.md) — PR #371 smoke report confirming vcpkg PATH independence and noting unproven clean-machine VC++ independence
+- [`docs/reports/clean-windows-vc-redist-validation-2026-06-28.md`](../../reports/clean-windows-vc-redist-validation-2026-06-28.md) — Windows Sandbox validation confirming the packaged Native Core starts with only VC++ Redistributable x64 installed
 
 ## Out of scope for this strategy document
 

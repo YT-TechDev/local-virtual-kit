@@ -176,6 +176,6 @@ backend / model / runtime selection; readiness claims; or any production behavio
 ## Cross-References
 
 - [H2 docs index](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
-- [H2 Foundation Implementation Gate 2 decision](TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md)
-- [H2 post Foundation Gate 1 boundary assertion decision](TRACKING_HELPER_PROCESS_H2_POST_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_DECISION.md)
+- [H2 Foundation Implementation Gate 2 decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_FOUNDATION_IMPLEMENTATION_GATE_2_DECISION.md)
+- [H2 post Foundation Gate 1 boundary assertion decision](ADR/legacy/TRACKING_HELPER_PROCESS_H2_POST_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_DECISION.md)
 - [H2 Foundation Gate 1 boundary assertion closeout](TRACKING_HELPER_PROCESS_H2_FOUNDATION_GATE_1_BOUNDARY_ASSERTION_CLOSEOUT.md)

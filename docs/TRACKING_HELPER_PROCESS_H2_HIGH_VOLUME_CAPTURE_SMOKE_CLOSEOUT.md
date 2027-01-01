@@ -9,7 +9,7 @@ synthetic supervision smoke case.
 This closeout records implementation state only. It **does not implement anything**, authorizes no
 production integration, grants no real frame access, adds no dependency, and changes no MotionFrame
 schema. The work is bounded by the owner decision
-([`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)),
+([`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)),
 which approved exactly one narrow slice: synthetic-only helper output safety hardening.
 
 Unlike the prior standalone synthetic-smoke vectors, this slice **does** make a small,
@@ -22,7 +22,7 @@ is omitted, and does **not** approve or add default H2 runtime wiring.
 ## Approved Gate
 
 This is the first implementation under
-[`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md).
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md).
 Approved intent included keeping child output capture **bounded, local, and private** and adding
 CI-safe synthetic smoke coverage for **high-volume** helper output that does not corrupt public
 stdout or cause unbounded capture.
@@ -150,7 +150,7 @@ The following remain **not implemented / not approved**:
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md`](ADR/legacy/TRACKING_HELPER_PROCESS_H2_NARROW_IMPLEMENTATION_GATE_1_DECISION.md)
   — owner decision approving this narrow gate.
 - [`docs/TRACKING_HELPER_PROCESS_H2_DIAGNOSTICS_STDOUT_STDERR_SAFETY_PLANNING.md`](TRACKING_HELPER_PROCESS_H2_DIAGNOSTICS_STDOUT_STDERR_SAFETY_PLANNING.md)
   — diagnostics / stdout / stderr safety planning (bounded capture principles).

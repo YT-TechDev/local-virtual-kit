@@ -11,7 +11,7 @@ production backend selection, or H3 production integration.
 This memo narrows the H2 ownership direction before any implementation work begins. It is
 **not** an implementation plan and selects no IPC mechanism or backend. It builds on the
 options enumerated in
-[`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+[`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
 §4.
 
 ## 1. Summary
@@ -19,7 +19,7 @@ options enumerated in
 - H1 validated the synthetic helper-process mechanics — lifecycle, supervision, internal
   result mapping, runtime smoke, and fallback — **without any camera, model, or raw
   frames** (see
-  [`docs/TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md`](TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md)).
+  [`docs/TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md)).
 - H2 design preparation identified **frame ownership** as a key decision and listed
   Options A/B/C without choosing.
 - This memo records the preferred ownership direction for future H2 evaluation:
@@ -143,14 +143,14 @@ Before any H2 implementation PR:
 ## 10. Next Recommended Step
 
 - The first H2 IPC direction is now captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
+  [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md`](TRACKING_HELPER_PROCESS_H2_IPC_DECISION.md)
   (prefer a Native Core-owned private parent-child pipe).
 - The pipe message / framing contract is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](../../TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
 - The latest H2 docs navigation / status is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
+  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
   and the H2 design readiness review in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
 - The next safe step is helper prototype cleanup / docs maintenance.
 - Implementation path: only under explicit project-owner approval, prepare a separate scoped
   H2 prototype implementation-gate prompt.
@@ -159,16 +159,16 @@ Before any H2 implementation PR:
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates, frame ownership options (§4), and open questions.
-- [`docs/TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md`](TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md)
+- [`docs/TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H1_CLOSEOUT_REVIEW.md)
   — H1 closeout review and next candidate work.
-- [`docs/TRACKING_HELPER_PROCESS_H1_COMPLETION.md`](TRACKING_HELPER_PROCESS_H1_COMPLETION.md)
+- [`docs/TRACKING_HELPER_PROCESS_H1_COMPLETION.md`](../../TRACKING_HELPER_PROCESS_H1_COMPLETION.md)
   — H1 completion criteria and slice status.
-- [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
+- [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](../../TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
   — prototype design, phases H0–H3, and H2 entry gates.
-- [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
+- [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](../../TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
   — helper-process boundary options and raw-frame IPC stance.
-- [`docs/TRACKING_SPEC.md`](TRACKING_SPEC.md) — Native Core tracking output and fallback
+- [`docs/TRACKING_SPEC.md`](../../TRACKING_SPEC.md) — Native Core tracking output and fallback
   behavior.
-- [`docs/MOTION_PROTOCOL.md`](MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).
+- [`docs/MOTION_PROTOCOL.md`](../../MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).

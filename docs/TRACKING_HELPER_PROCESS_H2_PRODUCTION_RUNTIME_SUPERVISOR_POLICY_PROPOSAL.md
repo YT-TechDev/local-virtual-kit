@@ -100,8 +100,8 @@ behavior, or POSIX / webcam / Electron / OBS readiness claims.
 
 ## Cross-References
 
-- [Tracking backend v0.3 prototype entry decision](TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md)
-- [H2 production-runtime owner decision record](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md)
+- [Tracking backend v0.3 prototype entry decision](ADR/legacy/TRACKING_BACKEND_V0_3_PROTOTYPE_ENTRY_DECISION.md)
+- [H2 production-runtime owner decision record](ADR/legacy/TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_OWNER_DECISION_RECORD.md)
 - [H2 production-runtime planning gate](TRACKING_HELPER_PROCESS_H2_PRODUCTION_RUNTIME_PLANNING_GATE.md)
 - [H2 fallback MotionFrame behavior proposal](TRACKING_HELPER_PROCESS_H2_FALLBACK_MOTIONFRAME_BEHAVIOR_PROPOSAL.md)
 - [H2 diagnostics / stdout / stderr safety planning](TRACKING_HELPER_PROCESS_H2_DIAGNOSTICS_STDOUT_STDERR_SAFETY_PLANNING.md)

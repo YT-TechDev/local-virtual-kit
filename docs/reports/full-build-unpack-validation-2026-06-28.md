@@ -255,7 +255,7 @@ SKIP / not performed. Out of scope for this packaged-runtime validation report.
   It does **not** prove clean-machine independence. A machine without the VC++
   redistributable preinstalled may still fail to start the packaged Native Core.
   That remains a separate packaging decision. See
-  [`docs/WINDOWS_VC_REDIST_STRATEGY.md`](../WINDOWS_VC_REDIST_STRATEGY.md).
+  [`docs/ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md`](../ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md).
 - The Windows symlink creation privilege was enabled at the OS level before this
   pass. This is an environment-level precondition, not a code change. Production
   packaging (installer builds, CI) will need this privilege or an equivalent
@@ -288,7 +288,7 @@ SKIP / not performed. Out of scope for this packaged-runtime validation report.
 
 1. **Clean-machine VC++ redistributable validation:** validate on a clean machine
    without the VC++ redistributable preinstalled once the installer strategy is
-   decided. See [`docs/WINDOWS_VC_REDIST_STRATEGY.md`](../WINDOWS_VC_REDIST_STRATEGY.md)
+   decided. See [`docs/ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md`](../ADR/legacy/WINDOWS_VC_REDIST_STRATEGY.md)
    for the checklist.
 2. **Installer build (`build:win`):** `electron-builder --win` (NSIS installer)
    has not been validated. Run in an environment with appropriate code-signing

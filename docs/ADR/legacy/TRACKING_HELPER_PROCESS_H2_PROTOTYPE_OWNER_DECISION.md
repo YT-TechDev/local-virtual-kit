@@ -9,7 +9,7 @@ This document records the **project-owner approval** required before a future sc
 prototype implementation PR may begin. It approves _starting that future PR_ within strict
 limits; it does **not** implement H2, IPC, tests, or any runtime behavior, and it performs no
 manual local validation. Approval is bounded by the existing implementation-gate document
-([`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md))
+([`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md))
 and limited to **synthetic-only** prototype work.
 
 ## Decision
@@ -17,7 +17,7 @@ and limited to **synthetic-only** prototype work.
 - **Approved:** a future PR may begin the scoped H2 prototype implementation **after this
   decision PR is merged**.
 - The future implementation PR **must satisfy**
-  [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md).
 - Approval is **limited to synthetic-only prototype work**. It grants no real frame access, no
   backend selection, and no schema change.
 - This decision does not itself authorize any code; it authorizes the _start_ of a future
@@ -30,14 +30,14 @@ The future implementation PR may evaluate **only**:
 - A Native Core-owned **helper child-process lifecycle prototype**.
 - A Native Core-owned **private parent-child pipe** (the first IPC direction already decided).
 - **UTF-8 newline-delimited JSON framing** as defined in
-  [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](../../TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
 - **Startup / liveness / shutdown** state-machine behavior as defined in
-  [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](../../TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md).
 - **Synthetic helper messages only** — no camera, no real frames, no pixels, no tensors.
 - **Fallback behavior** that preserves the current public MotionFrame output rules
-  ([`docs/TRACKING_SPEC.md`](TRACKING_SPEC.md)).
+  ([`docs/TRACKING_SPEC.md`](../../TRACKING_SPEC.md)).
 - **Targeted automated checks** for the state-machine and framing behavior, consistent with
-  [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](../../TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md).
 
 ## Not Approved
 
@@ -81,7 +81,7 @@ The future scoped H2 prototype implementation PR must:
 
 - reference this owner decision document
 - reference
-  [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
+  [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
 - list exact changed files
 - keep implementation scope synthetic-only
 - add no dependencies unless separately approved
@@ -96,24 +96,24 @@ The future scoped H2 prototype implementation PR must:
 - This PR is **documentation-only**.
 - No runtime, OBS, webcam, native hardware, or manual local validation is performed or claimed.
 - The only check expected for this docs-only change is `pnpm format:check`
-  ([`docs/DEVELOPMENT_POLICY.md`](DEVELOPMENT_POLICY.md) §4).
+  ([`docs/DEVELOPMENT_POLICY.md`](../../DEVELOPMENT_POLICY.md) §4).
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md`](../../TRACKING_HELPER_PROCESS_H2_PROTOTYPE_IMPLEMENTATION_GATE.md)
   — the implementation gate this decision binds to.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md)
   — H2 design-doc phase closeout / readiness review.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md)
   — H2 docs navigation / status index.
-- [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](../../TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md)
   — pipe message / framing contract.
-- [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](../../TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md)
   — handshake and helper state machine.
-- [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md`](../../TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_TEST_VECTORS.md)
   — automated-check plan and test vectors.
-- [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md`](../../TRACKING_HELPER_PROCESS_H2_STATE_MACHINE_MANUAL_VALIDATION.md)
   — manual local validation checklist.
-- [`docs/TRACKING_SPEC.md`](TRACKING_SPEC.md) — Native Core tracking output and fallback
+- [`docs/TRACKING_SPEC.md`](../../TRACKING_SPEC.md) — Native Core tracking output and fallback
   behavior.
-- [`docs/MOTION_PROTOCOL.md`](MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).
+- [`docs/MOTION_PROTOCOL.md`](../../MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).

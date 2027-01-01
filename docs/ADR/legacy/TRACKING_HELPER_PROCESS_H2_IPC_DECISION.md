@@ -11,10 +11,10 @@ tensor IPC, IPC implementation, production backend selection, or H3 production i
 
 This memo narrows the first H2 IPC direction after the ownership decision. It is **not** an
 implementation plan and approves no IPC code. It builds on
-[`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+[`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
 (Native Core camera ownership) and the IPC options enumerated in
-[`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
-§5 and [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
+[`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+§5 and [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](../../TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
 §6.
 
 ## Summary
@@ -143,13 +143,13 @@ validation plan documented.
 
 - The project owner reviews this first H2 IPC direction.
 - The proposed pipe message / framing contract is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md`](../../TRACKING_HELPER_PROCESS_H2_PIPE_FRAMING_CONTRACT.md).
 - The startup / shutdown handshake and helper state machine is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md`](../../TRACKING_HELPER_PROCESS_H2_HANDSHAKE_STATE_MACHINE.md).
 - The latest H2 docs navigation / status is captured in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
+  [`docs/TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md`](../../TRACKING_HELPER_PROCESS_H2_DOCS_INDEX.md),
   and the H2 design readiness review in
-  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
+  [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_READINESS_REVIEW.md).
 - The next safe step is helper prototype cleanup / docs maintenance.
 - Implementation path: only under explicit project-owner approval, prepare a separate scoped
   H2 prototype implementation-gate prompt.
@@ -157,14 +157,14 @@ validation plan documented.
 
 ## Cross-References
 
-- [`docs/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
+- [`docs/ADR/legacy/TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md`](TRACKING_HELPER_PROCESS_H2_OWNERSHIP_DECISION.md)
   — Native Core camera ownership decision.
-- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
+- [`docs/TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md`](../../TRACKING_HELPER_PROCESS_H2_DESIGN_PREPARATION.md)
   — H2 design gates, IPC options (§5), and open questions.
-- [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
+- [`docs/TRACKING_HELPER_PROCESS_ARCHITECTURE.md`](../../TRACKING_HELPER_PROCESS_ARCHITECTURE.md)
   — helper-process boundary options and IPC tradeoffs (§6).
-- [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
+- [`docs/TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md`](../../TRACKING_HELPER_PROCESS_PROTOTYPE_DESIGN.md)
   — prototype design, IPC stance (§5), and security checklist (§11).
-- [`docs/TRACKING_SPEC.md`](TRACKING_SPEC.md) — Native Core tracking output and fallback
+- [`docs/TRACKING_SPEC.md`](../../TRACKING_SPEC.md) — Native Core tracking output and fallback
   behavior.
-- [`docs/MOTION_PROTOCOL.md`](MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).
+- [`docs/MOTION_PROTOCOL.md`](../../MOTION_PROTOCOL.md) — MotionFrame schema (`schemaVersion: 1`).
