@@ -139,17 +139,7 @@ LVK is local-first. Raw camera frames must remain local. Telemetry, analytics, c
 
 Start with the [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md). Earlier release notes describe their respective versions.
 
-- [v0.15.0 release-readiness notes](docs/releases/v0.15.0.md) - Native tracking performance and reliability.
-- `docs/releases/v0.14.0.md` - Desktop Real Tracking Workflow release-readiness notes.
-- `docs/releases/v0.10.0.md` - earlier Local Avatar Preview Foundation release-readiness notes.
-- `docs/releases/v0.9.0.md` - previous OBS Browser Source Workflow Polish release-readiness notes.
-- `docs/releases/v0.8.0.md` - Renderer Calibration Workflow release-readiness notes.
-- `docs/releases/v0.7.0.md` - MediaPipe local feasibility foundation release-readiness notes.
-- `docs/releases/v0.6.0.md` - Local backend candidate validation spike release-readiness notes.
-- `docs/releases/v0.5.0.md` - Native Core backend evaluation foundation release-readiness notes.
-- `docs/releases/v0.4.0.md` - local runtime confidence and native pipeline readiness notes.
-- `docs/releases/v0.3.0.md` - local tracking quality and release-readiness notes.
-- `docs/releases/v0.2.0.md` - Local OpenCV Face-Following MVP baseline and known limitations.
+- [Release history](docs/releases/README.md) - version summaries and release-readiness notes.
 - `docs/ROADMAP.md` - released milestones, tracking stabilization, and stable release plans.
 - `docs/LOCAL_RUNTIME_CHECKLIST.md` - local/manual validation boundaries and runtime checklist.
 
