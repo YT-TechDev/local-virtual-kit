@@ -371,7 +371,7 @@ try {
             Add-Tool 'node' $case[0]; Assert-Check 'node' $case[1]
         }
         Assert-Check 'pnpm' 'PASS'
-        foreach ($case in @(@('10.28.0', 'WARN'), @('12.0.0', 'WARN'), @('9.15.0', 'FAIL'), @('11.5.0', 'WARN'), @('11.29.0', 'WARN'), @('11.29.1', 'PASS'))) {
+        foreach ($case in @(@('10.28.0', 'WARN'), @('12.0.0', 'WARN'), @('9.15.0', 'FAIL'), @('11.5.0', 'WARN'), @('11.29.1', 'WARN'), @('11.29.2', 'PASS'))) {
             Set-Pnpm $case[0]; Assert-Check 'pnpm' $case[1]
         }
         foreach ($case in @(@('rustc 1.92.0', 'PASS'), @('rustc 1.91.1', 'FAIL'))) { Add-Tool 'rustc' $case[0]; Assert-Check 'rust' $case[1] }
@@ -685,7 +685,7 @@ try {
         $script:answers = @('y', 'y')
         $run = Invoke-Setup
         Assert-Equal 4 $run.Code
-        Assert-Equal 'npm install --global pnpm@11.29.1' "$($calls[0].Name) $($calls[0].Line)"
+        Assert-Equal 'npm install --global pnpm@11.29.2' "$($calls[0].Name) $($calls[0].Line)"
         Assert-Equal 'winget install --id Rustlang.Rustup --exact --source winget --no-upgrade' "$($calls[1].Name) $($calls[1].Line)"
         Assert-Match 'Fix by hand first[^\n]*\n  - Node\.js: 20\.1\.0' $run.Text
         Assert-NoMatch 'OpenJS' $run.Text

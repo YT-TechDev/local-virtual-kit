@@ -7,7 +7,7 @@ $script:LvkWorkflows = @('Simulation', 'NativeDummy', 'Camera', 'UpperBody')
 
 # Not declared anywhere in the repository, so tied to the pnpm version it was
 # read from (engines.node of that release) and ignored for any other one.
-$script:LvkPnpmNodeMinimum = @{ Pnpm = '11.29.1'; Node = [version]'22.13' }
+$script:LvkPnpmNodeMinimum = @{ Pnpm = '11.29.2'; Node = [version]'22.13' }
 
 # Mirrors of source constants; the tests compare them with their source.
 # The highest Node.js 22 release in the engines.node of the locked packages, now
