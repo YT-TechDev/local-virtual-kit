@@ -14,7 +14,7 @@ An inventory before the removal found that Studio covers the supported workflows
 
 LVK Studio (`apps/desktop-tauri`, Rust / Tauri v2) is the only desktop app. `apps/desktop`, its Node-API Job owner, its packaging configuration, its dependencies, commands and checkers are removed. There is no second desktop framework and no compatibility layer.
 
-`pnpm dev:desktop` keeps its meaning, and `pnpm dev` is a shorter name for it. Before, `pnpm dev` started Electron and Web Preview together. Starting Studio opens no camera, tracker or port.
+`pnpm dev:desktop` keeps its meaning, and `pnpm dev` is a shorter name for it. Before, `pnpm dev` started Electron and Web Preview together. Starting Studio does not automatically activate the camera, tracking, or OBS output. Development mode starts a loopback-only Vite server.
 
 Checks of contracts that outlive Electron moved to the remaining components before the Electron checkers were removed.
 
@@ -52,9 +52,9 @@ The activation guard now permits the upper-body flag in exactly one source file,
 
 ## Verification evidence
 
-- [Activation guard](../../tools/check-multi-region-activation.mjs) — static checks of the single launch path, with 25 mutations that it must detect.
+- [Activation guard](../../tools/check-multi-region-activation.mjs) — static checks of the single launch path, with 26 mutations that it must detect.
 - [Native admission](../../tools/check-native-contained-admission.mjs) — Native Core's admission cases and production refusals, which only an Electron checker ran before.
-- [Launcher admission tests](../../apps/desktop-tauri/src-tauri/src/native_runtime/windows_admission_tests.rs) — the actual Rust launcher against Native Core's gate, including hosts that are refused before the capability is examined.
+- [Launcher admission tests](../../apps/desktop-tauri/src-tauri/src/native_runtime/windows_admission_tests.rs) — the actual Rust launcher against Native Core's gate, including complete admitted sessions with test qualification evidence, and hosts that are refused before the capability is examined.
 - [Bridge compatibility](../../tools/check-tauri-motion-bridge.mjs) — the Rust bridge against the Host and Origin vectors and the MotionFrame vectors that the Electron bridge was checked with.
 - [Tracking specification](../TRACKING_SPEC.md) §20.9 to §20.12 and [Motion protocol](../MOTION_PROTOCOL.md) §10.12 to §10.16 — the contracts, their current owners and the earlier Electron records.
 
