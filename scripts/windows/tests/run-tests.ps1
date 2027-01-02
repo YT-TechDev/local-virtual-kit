@@ -650,7 +650,7 @@ try {
         $script:answers = @('y', 'y')
         $run = Invoke-Setup
         Assert-Equal 4 $run.Code
-        Assert-Equal 'npm install --global pnpm@11.5.0' "$($calls[0].Name) $($calls[0].Line)"
+        Assert-Equal 'npm install --global pnpm@11.29.1' "$($calls[0].Name) $($calls[0].Line)"
         Assert-Equal 'winget install --id Rustlang.Rustup --exact --source winget --no-upgrade' "$($calls[1].Name) $($calls[1].Line)"
         Assert-Match 'Fix by hand first[^\n]*\n  - Node\.js: 20\.1\.0' $run.Text
         Assert-NoMatch 'OpenJS' $run.Text
