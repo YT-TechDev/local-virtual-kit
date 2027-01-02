@@ -859,10 +859,12 @@ const realSocket = (group, name, fn, timeoutMs) =>
     timeoutMs,
   );
 
-const startBridgeProcess = async () => {
-  const child = spawn(process.execPath, ["tools/motion-ws-bridge.mjs"], {
-    stdio: ["pipe", "ignore", "pipe"],
-  });
+const startBridgeProcess = async (nodeArgs = []) => {
+  const child = spawn(
+    process.execPath,
+    [...nodeArgs, "tools/motion-ws-bridge.mjs"],
+    { stdio: ["pipe", "ignore", "pipe"] },
+  );
   const state = { stderr: "", exit: null };
   const exited = new Promise((resolve) => {
     child.once("exit", (code, signal) => {
@@ -2491,6 +2493,35 @@ await realProcess(
         client?.socket.destroy();
         await bridge.stop();
       }
+    }
+  },
+);
+
+// Preloaded into the bridge process: reports how its listener is created. What
+// Nagle's algorithm costs depends on timing, so it is not measured here.
+const LISTENER_PROBE = `data:text/javascript,${encodeURIComponent(`
+  import net from "node:net";
+  const { createServer } = net;
+  net.createServer = (...args) => {
+    console.error("probe: noDelay=" + args[0]?.noDelay);
+    return createServer(...args);
+  };
+`)}`;
+
+await realProcess(
+  "F",
+  "real process: the listener disables Nagle's algorithm on accepted sockets",
+  async () => {
+    const bridge = await startBridgeProcess(["--import", LISTENER_PROBE]);
+
+    try {
+      assertEqual(
+        /^probe: (.*)$/m.exec(bridge.state.stderr)?.[1],
+        "noDelay=true",
+        "listener options",
+      );
+    } finally {
+      await bridge.stop();
     }
   },
 );
