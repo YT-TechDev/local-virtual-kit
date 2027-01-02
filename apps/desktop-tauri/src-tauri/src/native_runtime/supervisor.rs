@@ -1411,7 +1411,7 @@ mod tests {
         PoseRecoveryState,
     };
     use crate::native_runtime::process::{ExitInfo, ResumeGate};
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
     use std::io;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
@@ -2610,6 +2610,76 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(wire));
         }
+    }
+
+    /// Every `RuntimeErrorCode`. The names are listed once, for the result and
+    /// for a match without a wildcard: a new variant does not compile here
+    /// until it is listed, and then it is part of the result.
+    fn every_error_code() -> Vec<RuntimeErrorCode> {
+        macro_rules! every {
+            ($($variant:ident),+ $(,)?) => {{
+                let _exhaustive = |code: RuntimeErrorCode| match code {
+                    $(RuntimeErrorCode::$variant => (),)+
+                };
+                vec![$(RuntimeErrorCode::$variant),+]
+            }};
+        }
+        every![
+            ExecutableNotFound,
+            CameraUnsupported,
+            UpperBodyNotEnabled,
+            CameraConfigInvalid,
+            PythonNotConfigured,
+            PythonInvalid,
+            ModelNotConfigured,
+            ModelInvalid,
+            HelperUnavailable,
+            MediapipeUnverified,
+            PoseModelNotConfigured,
+            PoseModelInvalid,
+            PoseHelperUnavailable,
+            ChecksumLibraryUnavailable,
+            ContainmentFailed,
+            SpawnFailed,
+            StartupExit,
+            UnexpectedExit,
+            TerminationUnconfirmed,
+            PreviousSessionUnresolved,
+            ObsPortInUse,
+            ObsOutputFailed,
+            ObsCleanupUnresolved,
+        ]
+    }
+
+    /// The error codes that `src/runtime/nativeErrorCodes.test.ts` requires of
+    /// the webview: both sides use the same names, in any order.
+    #[test]
+    fn error_codes_match_the_shared_contract() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/native-runtime/error-codes.json"
+        )))
+        .unwrap();
+        let mut contract = BTreeSet::new();
+        for code in fixture["errorCodes"].as_array().unwrap() {
+            let code = code.as_str().unwrap().to_owned();
+            assert!(contract.insert(code.clone()), "{code} is listed twice");
+        }
+        let mut wire = BTreeSet::new();
+        for code in every_error_code() {
+            let value = serde_json::to_value(code).unwrap();
+            let name = value.as_str().unwrap().to_owned();
+            let variant = format!("{code:?}");
+            let (first, rest) = variant.split_at(1);
+            assert_eq!(name, first.to_ascii_lowercase() + rest, "{variant}");
+            assert!(wire.insert(name), "{variant} repeats a wire name");
+        }
+        let missing: Vec<_> = contract.difference(&wire).collect();
+        let unexpected: Vec<_> = wire.difference(&contract).collect();
+        assert!(
+            missing.is_empty() && unexpected.is_empty(),
+            "missing from the backend: {missing:?}; not in the contract: {unexpected:?}"
+        );
     }
 
     // ---- upper body --------------------------------------------------------
