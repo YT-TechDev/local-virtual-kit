@@ -1,122 +1,43 @@
 # Requirements
 
-This document defines product scope. It should not repeat agent workflow, Git rules, or implementation prompts.
+Local Virtual Kit (LVK) lets a user animate an avatar locally, inspect tracking in LVK Studio and optionally show the avatar in a browser or OBS Browser Source. The current distribution is a source-based development release. Camera tracking, upper-body tracking and OBS output remain experimental.
 
----
+## 1. Desktop workflow
 
-## 1. Product Identity
+[LVK Studio](../apps/desktop-tauri/README.md) is the default desktop app. The Electron app remains available in this checkout. The following requirements describe Studio.
 
-- Product name: **Local Virtual Kit**
-- Short name: **LVK**
-- Repository: `local-virtual-kit`
-- Purpose: local-first avatar tracking and rendering for VTuber and virtual character workflows.
+- Open with Simulation selected and stopped, the camera inactive and OBS output off. Selecting a source or enabling output must not start a session.
+- Let the user preview the built-in avatar with simulated motion without a camera, tracker build, model files or a Web Preview server.
+- Support one active source at a time. Offer Native Core with dummy input for camera-free integration checks. On Windows, offer camera tracking for Face and a separately opted-in Camera + Upper Body route.
+- Use the Face and Face + Upper Body mode controls for Simulation. The selected native source determines the actual tracking pipeline. Changing simulation mode must never activate a camera or launch a helper.
+- Provide local settings, face calibration, English and Japanese controls, and session diagnostics. Restore saved preferences without resuming a session or enabling OBS output.
+- Explain failed starts and missing prerequisites. Require confirmed cleanup before starting a replacement session.
 
----
+## 2. Tracking and privacy
 
-## 2. Product Goal
+Native Core owns capture, tracking and helper lifecycle. Keep camera frames, model inputs and private helper messages local. Do not upload frames, send telemetry, run remote inference, download models at runtime or start hidden network services.
 
-LVK should provide a stable starter foundation where a local native tracker emits normalized motion data and a web-based renderer animates an avatar from that data.
+The renderer consumes validated [MotionFrame](MOTION_PROTOCOL.md) data independently of the tracking backend. Face-only native routes use v1. The experimental upper-body route uses v2. Preserve facial motion when Pose observations are partial, stale or unavailable and Face is still producing valid results. Apply the [renderer mapping](MOTION_MAPPING.md) for missing observations.
 
-The first release is a developer-friendly foundation, not a complete consumer VTuber suite.
+Distinguish ordinary loss of detection from a failed helper. Show the latest available [Pose recovery evidence](POSE_RUNTIME_DIAGNOSTICS.md) for the current session. Missing evidence does not establish recovery. Native Core controls retries. Diagnostics must not expose camera images, raw landmarks, private paths or raw helper output.
 
----
+## 3. Web Preview and OBS
 
-## 3. Core Requirements
+Studio must support local preview without an output listener. For an explicitly enabled native session, publish validated motion on loopback only. If the output port is occupied, report the conflict and leave the other process alone. Stop output with the session.
 
-### Local-first privacy
+[Web Preview](OBS_BROWSER_SOURCE_GUIDE.md) renders its own avatar and requires a separate server in the development workflow. Its local GLB workspace belongs to the browser profile and origin. An OBS Browser Source has its own profile. Studio currently uses the built-in avatar.
 
-- Camera frames are processed locally.
-- Camera frames are not sent to external servers in v0.1.
-- Any network transport in v0.1 must be local by default.
+## 4. Success criteria
 
-### Native tracking foundation
+- A user can start and stop simulation, navigate Studio and change settings without opening a camera.
+- A dummy Native Core session drives the avatar and stops cleanly. The next session starts without stale motion or diagnostics.
+- On supported Windows hardware, a user can explicitly start and stop camera tracking. Face and upper-body behavior must be checked separately.
+- A user can enable local output and view motion in Web Preview. Verify OBS presentation and reconnection in an actual OBS Browser Source before claiming OBS compatibility.
 
-The Native Core should eventually estimate:
+These are acceptance criteria. See the [local runtime checklist](LOCAL_RUNTIME_CHECKLIST.md) for the evidence each check requires. Browser tests alone cannot establish desktop persistence, hardware behavior or broadcast stability.
 
-- tracking status and confidence
-- normalized face position
-- normalized head rotation as `face.rotation.pitch/yaw/roll`
-- eye openness as `eyes.leftOpen/rightOpen`
-- gaze as `eyes.gaze.x/y`
-- mouth values as `mouth.open/smile`
+## 5. Scope limits
 
-The renderer should not depend on native tracking internals.
+Current scope excludes full Live2D or VRM support, hand and full-body tracking, a native OBS plugin, accounts, payments, a marketplace and cloud sync. The separate R3F flow library remains optional. Do not assume a packaged installer or production readiness.
 
-### MotionFrame contract
-
-- `MotionFrame` is the shared data contract between Native Core and Renderer.
-- The current schema is defined in `docs/MOTION_PROTOCOL.md` and `packages/motion-protocol`.
-- Do not invent fields such as `face.detected`, `head.*`, or `eyes.blink` unless the protocol is intentionally changed in the same PR.
-
-### Avatar preview
-
-- Use React, Three.js, and React Three Fiber.
-- v0.1 uses plain handwritten R3F.
-- The user's separate R3F flow library is optional future work only.
-
-### Electron app
-
-Electron should provide:
-
-- launcher/app shell
-- tracking start/stop controls
-- settings UI
-- calibration UI
-- preview URL management
-- native process status
-
----
-
-## 4. v0.1 Scope
-
-v0.1 should include, in small reviewable steps:
-
-- pnpm workspace
-- `packages/motion-protocol`
-- dummy MotionFrame generator
-- basic R3F preview driven by dummy MotionFrame
-- native tracker skeleton
-- local WebSocket JSON transport draft
-- Electron shell integration
-- settings/calibration placeholders
-- OBS-compatible preview route draft
-
----
-
-## 5. v0.1 Non-goals
-
-Do not add these to core v0.1 unless the project owner explicitly changes scope:
-
-- full Live2D support
-- full VRM support
-- hand tracking
-- full body tracking
-- cloud sync
-- accounts
-- payments
-- marketplace
-- native OBS plugin
-- required dependency on the user's R3F flow library
-
----
-
-## 6. Success Criteria
-
-The MVP is successful when:
-
-1. The app runs locally.
-2. The renderer can animate an avatar from dummy MotionFrame data.
-3. The native process can emit MotionFrame-shaped data.
-4. The preview can receive MotionFrame data through local transport.
-5. The avatar reacts to head, eye, and mouth values.
-6. Electron can control the native process at a basic level.
-7. An OBS-friendly preview can be opened in a browser or OBS Browser Source.
-8. Architecture boundaries remain clear.
-
----
-
-## 7. Scope Control
-
-When adding a feature, prefer the smallest step that strengthens the foundation.
-
-If a task touches multiple layers, split it unless the change is required to keep the contract working end-to-end.
+See the [architecture](ARCHITECTURE.md) for ownership boundaries, the [roadmap](ROADMAP.md) for planned work and the [release history](releases/README.md) for earlier milestones.
