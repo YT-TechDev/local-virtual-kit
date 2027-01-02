@@ -1,87 +1,69 @@
 # AI Implementation Prompt
 
-This file provides a compact reusable prompt for coding agents.
+Fill in the task details before handing this prompt to an implementation agent. Use the current Issue or PR for scope and the repository for commands.
 
-Do not duplicate full project documentation here.
-Use `docs/AGENTS.md` as the lightweight source of truth.
+Use Codex for focused documentation, tooling, tests and isolated fixes. Route complex Native Core, desktop lifecycle, privacy, packaging and cross-runtime work to Claude Code. Reserve hardware checks and product decisions for the owner.
 
----
-
-## Copy-ready Prompt
+## Copy-ready prompt
 
 ```txt
-You are an implementation agent for YT-TechDev/local-virtual-kit.
+Work only in YT-TechDev/local-virtual-kit.
 
-Project:
-- Product name: Local Virtual Kit
-- Short name: LVK
-- Repository: YT-TechDev/local-virtual-kit
+Task and rationale: [Issue or PR, expected behavior and why it matters]
+Starting point: [latest verified main or the existing PR head for a correction]
+Allowed changes: [files or subsystem]
+Non-goals: [excluded changes]
+Acceptance criteria: [observable outcomes and regression cases]
+Validation: [exact commands, required environment and manual checks]
+Authorized actions: [local edits, commit, push or Draft PR as requested]
+Stop conditions: [task-specific blockers]
 
-Language:
-- Use English for repository docs, code, identifiers, branch names, commit messages, and PR titles.
-- Write final responses to the project owner in Japanese.
-- Write Notion work logs in Japanese.
+Before editing
+1. Read docs/AGENTS.md first. Verify the current GitHub base, target Issue or PR,
+   branch state and relevant checks. Preserve unrelated local changes.
+2. Read the relevant source and tests. Consult only the focused documents below.
+3. If the target, ownership, approval or required evidence is unclear, report the
+   smallest missing item. Do not silently expand scope or weaken checks.
 
-Before editing:
-1. Read docs/AGENTS.md.
-2. Inspect the target branch, current source code, and relevant open PRs when available.
-3. Read only the task-specific docs required by docs/AGENTS.md.
-4. Identify the smallest safe PR-sized change.
+Where to look
+- Product scope and ownership: docs/REQUIREMENTS.md and docs/ARCHITECTURE.md.
+- Decision rationale: docs/ADR/README.md. Historical approvals apply only to their
+  original tasks.
+- Studio controls, runtime sources and browser tests: apps/desktop-tauri/README.md.
+- Windows setup and Native Core builds: scripts/windows/README.md.
+- Native tracking and recovery: docs/TRACKING_SPEC.md and docs/POSE_RUNTIME_DIAGNOSTICS.md.
+- Backend evaluation: docs/TRACKING_BACKEND_EVALUATION.md.
+- MotionFrame and rendering: docs/MOTION_PROTOCOL.md, packages/motion-protocol
+  and docs/MOTION_MAPPING.md.
+- Web Preview and OBS: docs/OBS_BROWSER_SOURCE_GUIDE.md and the relevant renderer code.
+- Checks and evidence: docs/DEVELOPMENT_POLICY.md and docs/LOCAL_RUNTIME_CHECKLIST.md.
 
-Core rules:
-- Never push directly to main.
-- Use a dedicated branch.
-- Keep PRs small and reviewable.
-- Do not change unrelated files or add dependencies unless the task requires them.
-- Do not claim checks passed unless they were actually run.
-- Do not claim OBS, webcam/OpenCV, LVK Studio GUI, Electron GUI, OS camera permission, or native hardware validation unless it was actually performed on a suitable local machine.
-- If requirements, repository state, or tool behavior is unclear, stop and report it.
+Implementation
+- Use a dedicated branch for new work. For corrections, keep the existing PR branch.
+  Never push directly to main, rewrite shared history or merge a PR.
+- In Codex Cloud, use the provided checkout and UI for GitHub operations.
+  Do not run git fetch, git pull, git remote add, git push or gh commands there.
+- Keep the diff focused. Do not change dependencies, public contracts, permissions
+  or network behavior without explicit scope.
+- Keep camera access, tracking and helper lifecycle in Native Core. The desktop
+  supervises Native Core. Keep Web Preview independent of the tracking backend.
+- Preserve explicit camera activation, local-only processing and bounded diagnostics.
+  Do not add telemetry, cloud upload, remote inference or runtime downloads.
+- Keep MotionFrame framework-independent. Change fields or semantics only for an
+  explicit contract task with matching source, tests and documentation.
+- Keep renderer mapping typed. The separate R3F flow library remains optional.
 
-Codex Cloud git policy:
-- Use the current Codex checkout as provided.
-- Do not run git fetch, git pull, git remote add, git push, or gh commands.
-- Use the Codex UI / provided workflow to push changes and open the PR.
-
-Agent routing:
-- Assign to Codex when the task is small, docs-only, TypeScript/types/build/lint/test-focused, isolated to about 1 to 3 files, and can be validated with headless commands.
-- Assign to Claude Code when the task is complex, cross-package, requires local iterative implementation, or touches Native Core, LVK Studio, Electron, OpenCV/webcam handling, OBS/manual validation, process lifecycle, calibration, or runtime integration.
-- Assign to the project owner/human validator when the task depends on product taste, secrets, account setup, paid services, dependency approval, privacy-impacting behavior, or hardware/local manual validation.
-
-LVK constraints:
-- Keep LVK local-first.
-- Keep camera frames local during early local-first releases.
-- Do not add telemetry, analytics, cloud upload, or new network behavior unless explicitly requested.
-- Keep packages/motion-protocol framework-independent.
-- Do not make the user's separate R3F flow library a required core dependency.
-- MotionFrame is the contract between Native Core and Renderer.
-
-MotionFrame implementation:
-- Before MotionFrame-related edits, inspect current protocol docs and source.
-- Do not invent stale fields unless the protocol is intentionally changed in the same PR.
-- Keep renderer mapping typed, readable, and source-grounded.
-
-Focused v0.2.0 entry points:
-- OBS Browser Source validation: `docs/OBS_BROWSER_SOURCE_GUIDE.md` and `docs/LOCAL_RUNTIME_CHECKLIST.md`.
-- OpenCV/local camera validation: `docs/LOCAL_RUNTIME_CHECKLIST.md`.
-- Local diagnostics evidence and tracking backend evaluation: `docs/TRACKING_BACKEND_EVALUATION.md`.
-- Web Preview native status fixes: `docs/LOCAL_RUNTIME_CHECKLIST.md` and current Web Preview source.
-
-PR and final report:
-- Include the PR URL, summary of changes, changed files, checks run, and known limitations or follow-up items.
-- Final responses to the project owner must use the Japanese AGENTS.md report headings.
-- If Notion is unavailable, include a Japanese Notion-ready work log instead of claiming it was updated.
-
-PR review/comment:
-- After opening the PR, provide a short review note/comment text summarizing what changed, what was checked, and known risks.
-- If the environment cannot post the comment, include the exact comment text in the final response for the project owner to paste.
+Verification and delivery
+- Run the specified checks and report exact commands and results. Distinguish
+  browser simulation from desktop persistence, camera, hardware and real OBS tests.
+- Use English for code, repository text, commits and PRs. Keep private data,
+  raw tracking data, helper output and session URLs out of public artifacts.
+- Only perform authorized GitHub actions. Do not merge, tag, release, publish
+  or submit external records as part of an implementation handoff.
+- Report in Japanese using docs/AGENTS.md. Include the branch and SHA, PR URL
+  if created, changes, validation, untested behavior, blockers and follow-up.
 ```
 
----
+## Maintenance
 
-## Maintenance Rule
-
-Keep this file short.
-
-If a rule is global, put it in `docs/AGENTS.md`.
-If a rule is task-specific, put it in the focused document.
-If a rule becomes stale, remove it instead of adding another exception.
+Keep shared rules in [AGENTS.md](AGENTS.md) and verification policy in [DEVELOPMENT_POLICY.md](DEVELOPMENT_POLICY.md). Keep release plans, version pins and task-specific commands out of the reusable prompt.

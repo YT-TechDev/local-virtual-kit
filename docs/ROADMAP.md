@@ -28,15 +28,23 @@ Camera tracking, upper-body tracking, and OBS integration remain experimental. O
 
 ## v0.18.0 — Foundation & Stability
 
-Make the Windows development setup reproducible and make tracking interruptions easier to diagnose. Keep this release focused on the existing Studio workflow.
+Make Windows setup reproducible and tracking interruptions easier to diagnose. Track the remaining Windows checks in [#672](https://github.com/YT-TechDev/local-virtual-kit/issues/672).
 
-- **Windows setup** (#697): check prerequisites, build Native Core with a verifiable configuration, and keep personal settings local. Test a clean setup and a repeat run that preserves existing settings.
-- **Tracking reliability** (#586, #589, #624): exercise long sessions on Windows. Distinguish ordinary loss of detection from failed Face processing. Surface bounded Pose recovery status in Studio and measure replacement startup before considering timeout changes.
-- **Performance baseline** (#622, #623, #673): compare matched camera runs at different resolutions. Record observation age, frame cadence, and load with and without preview output. Keep measured browser behavior separate from actual OBS results.
-- **Dependencies**: review current advisories against the locked versions and reachable code paths. Keep fixes small and verify compatibility across both desktop apps and Web Preview.
-- **Regression coverage**: start with a short Studio UI flow covering simulation start and stop, navigation, and settings. Reuse existing Rust and Native Core integration tests. Browser-only checks cannot establish desktop persistence, camera access, or process cleanup.
+### Implemented on main
 
-Track Windows findings in #672. The diagnostic work in #616, the deadline investigation in #675, and bounded Pose recovery in #676 are complete. The result deadline is unchanged. Long-session Face reliability and the causes of timeouts remain open.
+- **Windows setup** ([#705](https://github.com/YT-TechDev/local-virtual-kit/pull/705), issue #697) adds [prerequisite checks, guided setup and Native Core build tools](../scripts/windows/README.md). Personal settings stay local.
+- **Pose diagnostics** ([#708](https://github.com/YT-TechDev/local-virtual-kit/pull/708), issue #700) adds the latest validated [recovery record](POSE_RUNTIME_DIAGNOSTICS.md) to Studio diagnostics and copied text. Native Core retains the retry policy and the existing result deadline.
+- **Studio browser tests** ([#707](https://github.com/YT-TechDev/local-virtual-kit/pull/707), issue #703) cover simulation start and stop, navigation, tracking mode, language and invalid camera settings. They run without a camera or Native Core.
+
+### Remaining work
+
+- **Windows verification** — Check a clean setup and repeat it with existing settings. Verify desktop persistence, process cleanup and camera access separately from the browser tests.
+- **Tracking reliability** (#586, #589, #624, #701) — Exercise long sessions. Distinguish detection loss from failed Face processing. Compare any naturally observed Pose recovery with Studio diagnostics and measure helper startup and replacement latency before changing deadlines.
+- **Performance** (#622, #623, #673, #704) — Compare matched Windows runs at different resolutions. Record observation age, frame cadence and load with and without preview output. Keep ordinary browser results separate from actual OBS measurements.
+- **Desktop migration** — Review supported workflows and Windows containment before retiring Electron. Studio is already the default. Electron remains available until the migration lands.
+- **Dependencies** (#702) — Review locked versions and reachable code paths. Recheck the dependency graph after the desktop migration and verify fixes against the remaining applications.
+
+The diagnostic work in #616, the deadline investigation in #675 and bounded Pose recovery in #676 are complete. Long-session Face reliability and the causes of timeouts remain open.
 
 ## Proposed milestones after v0.18.0
 
