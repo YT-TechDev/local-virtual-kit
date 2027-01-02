@@ -10,8 +10,8 @@ $script:LvkWorkflows = @('Simulation', 'NativeDummy', 'Camera', 'UpperBody')
 $script:LvkPnpmNodeMinimum = @{ Pnpm = '11.29.2'; Node = [version]'22.13' }
 
 # Mirrors of source constants; the tests compare them with their source.
-# The highest Node.js 22 release in the engines.node of the locked packages, now
-# of hashery and hookified, which ESLint uses. pnpm itself accepts an older one.
+# The Node.js that engines.node of the locked hashery and hookified asks for.
+# ESLint uses them. pnpm itself accepts an older one.
 $script:LvkWorkspaceNodeMinimum = [version]'22.18.0' # pnpm-lock.yaml
 $script:LvkPythonSeries = '3.11'        # mediapipe_package.rs
 $script:LvkUpperBodyMinimumBuild = 26200 # windows_multi_region_prerequisite.h

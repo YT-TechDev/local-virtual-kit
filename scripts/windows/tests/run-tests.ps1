@@ -285,12 +285,19 @@ try {
         # If this fails, read engines.node of the new pnpm release again.
         Assert-Equal (Get-LvkRequirements $repo).Pnpm $LvkPnpmNodeMinimum.Pnpm
     }
-    Test 'workspace Node.js minimum equals the lockfile' {
-        # Every 22.x bound of the locked packages; the highest is the minimum.
-        $ranges = [regex]::Matches([IO.File]::ReadAllText((Join-LvkPath $repo 'pnpm-lock.yaml')), '(?m)^    engines: \{.*\bnode: ([^}]*)\}')
-        $bounds = @($ranges | ForEach-Object { [regex]::Matches($_.Groups[1].Value, '(?<![\d.])22\.(\d+)(?:\.(\d+))?') } |
-                ForEach-Object { [version]"22.$($_.Groups[1].Value).$([int]$_.Groups[2].Value)" } | Sort-Object -Descending)
-        Assert-Equal $bounds[0] $LvkWorkspaceNodeMinimum
+    Test 'workspace Node.js minimum fits the locked packages that set it' {
+        # Every locked version of the two packages that need the newest Node.js,
+        # with its engines.node. The ranges are compared as they are written and
+        # never interpreted: a person decides what a changed one means.
+        $reviewed = @("hashery@1.5.1 node: '>=20'", "hashery@3.0.6 node: '>=22.18'", 'hookified@1.15.1', "hookified@3.3.1 node: '>=22.18.0'")
+        $entry = '(?m)^  ((?:hashery|hookified)@[^:\s]+):\r?\n    resolution: [^\r\n]*(?:\r?\n    engines: \{([^\r\n]*)\})?'
+        $locked = @([regex]::Matches([IO.File]::ReadAllText((Join-LvkPath $repo 'pnpm-lock.yaml')), $entry) |
+                ForEach-Object { "$($_.Groups[1].Value) $($_.Groups[2].Value)".Trim() })
+        if (($locked -join '; ') -cne ($reviewed -join '; ')) {
+            throw ("pnpm-lock.yaml now has [$($locked -join '; ')], reviewed was [$($reviewed -join '; ')]. Read these ranges, " +
+                'set LvkWorkspaceNodeMinimum in prerequisites.ps1 and the version in both READMEs to a Node.js that fits all of them, then update the list in this test.')
+        }
+        Assert-Equal '22.18.0' $LvkWorkspaceNodeMinimum
     }
     Test 'scripts stay ASCII, parse, and use no PowerShell 7 syntax' {
         $newer = @('AndAnd', 'OrOr', 'QuestionQuestion', 'QuestionQuestionEquals', 'QuestionDot', 'QuestionLBracket', 'QuestionMark')
