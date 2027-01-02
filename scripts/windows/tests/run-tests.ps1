@@ -682,13 +682,71 @@ try {
         Remove-Tool 'rustc'; Remove-Tool 'pnpm'
         [IO.Directory]::Delete([IO.Path]::Combine($tools, 'node_modules'), $true)
         Add-Tool 'node' 'v20.1.0'
-        $script:answers = @('y', 'y')
+        # Rust does not need Node.js, so it is still offered; pnpm is not.
+        $script:answers = @('y')
         $run = Invoke-Setup
         Assert-Equal 4 $run.Code
-        Assert-Equal 'npm install --global pnpm@11.29.2' "$($calls[0].Name) $($calls[0].Line)"
-        Assert-Equal 'winget install --id Rustlang.Rustup --exact --source winget --no-upgrade' "$($calls[1].Name) $($calls[1].Line)"
+        Assert-Equal 1 $calls.Count
+        Assert-Equal 'winget install --id Rustlang.Rustup --exact --source winget --no-upgrade' "$($calls[0].Name) $($calls[0].Line)"
         Assert-Match 'Fix by hand first[^\n]*\n  - Node\.js: 20\.1\.0' $run.Text
-        Assert-NoMatch 'OpenJS' $run.Text
+        Assert-NoMatch 'OpenJS|npm install' $run.Text
+    }
+    Test 'setup: pnpm is offered only for a suitable Node.js' {
+        Add-Tool 'npm'
+        Remove-Tool 'pnpm'
+        [IO.Directory]::Delete([IO.Path]::Combine($tools, 'node_modules'), $true)
+        [IO.Directory]::Delete((Join-LvkPath $fake 'node_modules'), $true)
+        foreach ($version in @('20.1.0', '22.17.9')) {
+            Add-Tool 'node' "v$version"
+            $before = Get-Snapshot $work
+            foreach ($dryRun in @($true, $false)) {
+                # A question would fail the test: no answer is prepared.
+                $run = Invoke-Setup -DryRun:$dryRun
+                Assert-Equal ([int](-not $dryRun)) $run.Code
+                Assert-Match "Fix by hand first[^\n]*\n  - Node\.js: $([regex]::Escape($version)); .*22\.18\.0 or newer\. Install the latest Node\.js 22" $run.Text
+                Assert-Match 'pnpm: run setup again when a suitable Node\.js is in place' $run.Text
+                Assert-NoMatch 'Planned steps|npm install' $run.Text
+            }
+            Assert-Equal 0 $calls.Count
+            Assert-NoMatch '(?m)^npm' (Get-Log)
+            [IO.File]::Delete($log) # Written by the fake tools themselves.
+            Assert-Equal $before (Get-Snapshot $work)
+        }
+        # Suitable, and a newer major version that is only a warning.
+        foreach ($version in @('v22.18.0', 'v24.1.0')) {
+            Add-Tool 'node' $version
+            $calls.Clear()
+            Assert-Match 'npm install --global pnpm@11\.29\.2' (Invoke-Setup -DryRun).Text
+            $script:answers = @('')
+            Assert-Equal 3 (Invoke-Setup).Code
+            Assert-Equal 0 $calls.Count
+            $script:answers = @('y')
+            $run = Invoke-Setup
+            Assert-Equal 4 $run.Code
+            Assert-Equal 1 $calls.Count
+            Assert-Equal 'npm install --global pnpm@11.29.2' "$($calls[0].Name) $($calls[0].Line)"
+            Assert-Match 'Workspace packages: run setup again' $run.Text
+        }
+        # The next run, with the right pnpm: only the packages are left.
+        Set-Pnpm '11.29.2'
+        $run = Invoke-Setup -DryRun
+        Assert-Match '- pnpm: 11\.29\.2' $run.Text
+        Assert-Match '1\. Install the workspace packages' $run.Text
+        Assert-NoMatch 'npm install --global' $run.Text
+    }
+    Test 'setup: a missing Node.js comes first, pnpm and the packages with later runs' {
+        Add-Tool 'winget'
+        Remove-Tool 'node'; Remove-Tool 'pnpm'
+        [IO.Directory]::Delete([IO.Path]::Combine($tools, 'node_modules'), $true)
+        [IO.Directory]::Delete((Join-LvkPath $fake 'node_modules'), $true)
+        $script:answers = @('y')
+        $run = Invoke-Setup
+        Assert-Equal 4 $run.Code
+        Assert-Equal 1 $calls.Count
+        Assert-Equal 'winget install --id OpenJS.NodeJS.22 --exact --source winget --no-upgrade' "$($calls[0].Name) $($calls[0].Line)"
+        Assert-Match 'Open a new terminal' $run.Text
+        Assert-Match 'pnpm: run setup again when a suitable Node\.js is in place' $run.Text
+        Assert-NoMatch 'Fix by hand first|npm install' $run.Text
     }
     Test 'setup: a Node.js below the workspace minimum is never ready and blocks its packages' {
         Add-Tool 'winget'

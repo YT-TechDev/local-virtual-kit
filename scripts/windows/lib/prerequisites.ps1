@@ -224,7 +224,7 @@ function Get-LvkPnpmFacts {
 function Test-LvkPnpm {
     param($Requirements)
     $wanted = $Requirements.Pnpm
-    $fix = "With Node.js installed, run: npm install --global pnpm@$wanted"
+    $fix = "With a suitable Node.js installed, run: npm install --global pnpm@$wanted"
     $pnpm = Find-LvkTool 'pnpm'
     if ($null -eq $pnpm) { return New-LvkCheck 'pnpm' 'pnpm' 'FAIL' 'not found' $fix -Missing }
     $facts = Get-LvkPnpmFacts $pnpm $wanted
