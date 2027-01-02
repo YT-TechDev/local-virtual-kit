@@ -1,10 +1,14 @@
 name: Native CI
 on: workflow_dispatch
+
+permissions:
+  contents: read
+
 jobs:
   native:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cmake -S native/tracker-core -B native/tracker-core/build
       - run: cmake --build native/tracker-core/build
       # v0.16.0 Phase E / E0b-R2 (OD-E0b-R2-04): every child-path executable
@@ -128,8 +132,8 @@ jobs:
     outputs:
       ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - run: cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
@@ -179,7 +183,7 @@ jobs:
       LVK_SANITIZER_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
       LVK_SANITIZER_LINK_FLAGS: -fsanitize=address,undefined
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: |
           uname -m
@@ -282,7 +286,7 @@ jobs:
       # or missing outcome fails. Reported as ACCEPTED-RESIDUAL-RISK, never OK.
       LVK_ACCEPTED_RESIDUAL: OD-E0b-R2-C-01
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Platform and toolchain record (G-L1)
         run: |
           set -euo pipefail
@@ -517,7 +521,7 @@ jobs:
     outputs:
       ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build
         run: |
           cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_DISABLE_FIND_PACKAGE_OpenCV=ON
@@ -590,7 +594,7 @@ jobs:
     outputs:
       ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Structural checks and oracle self-test
         run: |
           set -euo pipefail
@@ -667,7 +671,7 @@ jobs:
       LVK_TSAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
       LVK_ASAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Structural checks and oracle self-test
         run: |
           set -euo pipefail
@@ -799,7 +803,7 @@ jobs:
       LVK_TSAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
       LVK_ASAN_FLAGS: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Structural checks and oracle self-test
         run: |
           set -euo pipefail
@@ -990,7 +994,7 @@ jobs:
     outputs:
       ag-q-windows: ${{ steps.ag-q.outputs.windows }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Structural checks and AG-Q self-test
         run: |
           set -euo pipefail
@@ -1138,7 +1142,7 @@ jobs:
       - windows-qualification
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate AG-Q(win) evidence
         env:
           LVK_AG_Q_NEEDS: ${{ toJSON(needs) }}

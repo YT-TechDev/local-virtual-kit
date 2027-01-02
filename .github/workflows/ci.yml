@@ -19,15 +19,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -61,7 +61,7 @@ jobs:
         run: pnpm --filter @lvk/desktop-tauri test:e2e
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -152,11 +152,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           run_install: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -165,6 +165,27 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
       - run: rustup component add rustfmt clippy
+      # Compiled dependencies, crate archives, and the registry index; never the
+      # app crate, its executable, or the rest of the Cargo home. Cargo keeps one
+      # directory per package under target/<profile>/build and still checks every
+      # restored artifact. The key is exact, without restore-keys: a new runner OS
+      # release, compiler, manifest, or lockfile starts clean instead of adding to
+      # an old cache. Increase v1 after a change to compiler flags. A run saves
+      # only after every step passed; a pull request's cache stays in its scope.
+      - name: Rust toolchain identity
+        id: rust
+        run: |
+          toolchain="$(rustc -vV | sha256sum | cut -c1-16)"
+          echo "id=$ImageOS-$toolchain" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            apps/desktop-tauri/src-tauri/target/*/build/*
+            !apps/desktop-tauri/src-tauri/target/*/build/lvk-studio*
+          key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.id }}-${{ hashFiles('apps/desktop-tauri/src-tauri/Cargo.toml', 'apps/desktop-tauri/src-tauri/Cargo.lock') }}
       # The crate embeds ../dist at compile time, so build the frontend first.
       - run: pnpm --filter @lvk/desktop-tauri build
       - working-directory: apps/desktop-tauri/src-tauri
@@ -201,8 +222,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
       - run: python3 --version
@@ -371,8 +392,8 @@ jobs:
     env:
       LVK_NATIVE_BIN: native/tracker-core/build/Release
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
