@@ -165,6 +165,27 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev
       - run: rustup component add rustfmt clippy
+      # Compiled dependencies, crate archives, and the registry index; never the
+      # app crate, its executable, or the rest of the Cargo home. Cargo keeps one
+      # directory per package under target/<profile>/build and still checks every
+      # restored artifact. The key is exact, without restore-keys: a new runner OS
+      # release, compiler, manifest, or lockfile starts clean instead of adding to
+      # an old cache. Increase v1 after a change to compiler flags. A run saves
+      # only after every step passed; a pull request's cache stays in its scope.
+      - name: Rust toolchain identity
+        id: rust
+        run: |
+          toolchain="$(rustc -vV | sha256sum | cut -c1-16)"
+          echo "id=$ImageOS-$toolchain" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            apps/desktop-tauri/src-tauri/target/*/build/*
+            !apps/desktop-tauri/src-tauri/target/*/build/lvk-studio*
+          key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.id }}-${{ hashFiles('apps/desktop-tauri/src-tauri/Cargo.toml', 'apps/desktop-tauri/src-tauri/Cargo.lock') }}
       # The crate embeds ../dist at compile time, so build the frontend first.
       - run: pnpm --filter @lvk/desktop-tauri build
       - working-directory: apps/desktop-tauri/src-tauri
