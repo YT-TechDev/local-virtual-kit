@@ -56,8 +56,7 @@ export const CAMERA_FRAME_C_TO_PRIMITIVE_AVATAR = [
 /** Rest direction of every arm segment in its own local space. */
 export const UPPER_BODY_SEGMENT_REST_DIRECTION: Vector3Tuple = [0, -1, 0];
 
-/** Phase D §10.3 neutral directions in C, used for every unusable part. */
-export const NEUTRAL_SHOULDER_LINE_DIRECTION: Vector3Tuple = [1, 0, 0];
+/** Phase D §10.3 neutral direction in C, used for every unusable arm segment. */
 export const NEUTRAL_SEGMENT_DIRECTION: Vector3Tuple = [0, -1, 0];
 
 /**
