@@ -129,7 +129,7 @@ This must remain optional until the flow library is public and stable.
 
 ## 8. Upper-Body Mapping (F1, primitive avatar)
 
-F1 maps the effective MotionFrame v2 `upperBody` observation onto the built-in primitive avatar. The protocol is defined in `MOTION_PROTOCOL.md` §10, and observation freshness in §10.14 (P4). F1 is dormant consumer support (AL-0): no producer emits v2, so no body moves outside tests. The loaded GLB avatar does not use body data.
+F1 maps the effective MotionFrame v2 `upperBody` observation onto the built-in primitive avatar. The protocol is defined in `MOTION_PROTOCOL.md` §10, and observation freshness in §10.14 (P4). The mapping is part of every Web Preview, but the body moves only while the native source receives v2. The only producer is the experimental Windows upper-body route, which needs an explicit activation and is not formally qualified (`TRACKING_SPEC.md` §20.12). With v1, the body stays neutral. The loaded GLB avatar does not use body data.
 
 Code:
 
@@ -228,7 +228,7 @@ Durations are renderer-local presentation constants. They are not observation-ag
 
 - Face mapping, smoothing, calibration, lost fallback, idle approximation, root position, and head rotation are unchanged. The head, eyes, gaze, and mouth geometry and the torso mesh placement are unchanged.
 - `LoadedGlbAvatar` is unchanged and ignores body data.
-- The default dummy source still uses the v1 generator, so its body stays neutral. `createDummyMotionFrameV2` is used only in tests. There is no development flag, source selector, or activation route.
+- The default dummy source still uses the v1 generator, so its body stays neutral. `createDummyMotionFrameV2` is used only in tests. Web Preview has no development flag or source selector of its own for the upper body: it follows the version of the native session (`MOTION_PROTOCOL.md` §10.14).
 
 ### 8.9 Qualification status
 
@@ -239,4 +239,4 @@ On Node.js 24.16.0, `tools/check-web-preview-upper-body-mapping.mjs` passed 32 c
 - The checker also ran P4 and F1 together through the freshness, interpolation, reconnect, reset, and GLB-switch sequences, and checked the rendered hierarchy and the Face-independent body path.
 - The checker's cadence cases play synthetic v2 streams of 10 to 60 frames per second, with repeated, irregular, mixed, and short-lived observations, at 8 to 60 rendered frames per second. The arms must follow the observations at every combination.
 - The LVK Studio tests play the same random sessions through both presentations, with and without the time of the previous rendered frame, and require the same pose at every frame. They also render the real `Character` without WebGL at up to 250 ms per frame, including 5 Hz observations.
-- These are headless checks. Manual browser, WebGL, OBS, Electron, camera, and Native Core v2 rendering were not run.
+- These are headless checks. They include no manual browser, WebGL, OBS, Electron, camera, or Native Core v2 rendering. Manual observations of the experimental route are listed in `TRACKING_SPEC.md` §20.12; they are not part of this qualification.
