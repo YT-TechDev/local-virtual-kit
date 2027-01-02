@@ -285,6 +285,13 @@ try {
         # If this fails, read engines.node of the new pnpm release again.
         Assert-Equal (Get-LvkRequirements $repo).Pnpm $LvkPnpmNodeMinimum.Pnpm
     }
+    Test 'workspace Node.js minimum equals the lockfile' {
+        # Every 22.x bound of the locked packages; the highest is the minimum.
+        $ranges = [regex]::Matches([IO.File]::ReadAllText((Join-LvkPath $repo 'pnpm-lock.yaml')), '(?m)^    engines: \{.*\bnode: ([^}]*)\}')
+        $bounds = @($ranges | ForEach-Object { [regex]::Matches($_.Groups[1].Value, '(?<![\d.])22\.(\d+)(?:\.(\d+))?') } |
+                ForEach-Object { [version]"22.$($_.Groups[1].Value).$([int]$_.Groups[2].Value)" } | Sort-Object -Descending)
+        Assert-Equal $bounds[0] $LvkWorkspaceNodeMinimum
+    }
     Test 'scripts stay ASCII, parse, and use no PowerShell 7 syntax' {
         $newer = @('AndAnd', 'OrOr', 'QuestionQuestion', 'QuestionQuestionEquals', 'QuestionDot', 'QuestionLBracket', 'QuestionMark')
         foreach ($file in Get-ChildItem -LiteralPath $scripts -Recurse -File | Where-Object { @('.ps1', '.bat') -contains $_.Extension -and $_.Name -ne 'env.local.bat' }) {
@@ -359,15 +366,40 @@ try {
         Assert-Equal 1 (Watch { Invoke-LvkDoctor $fake 'Simulation' }).Code
     }
     Test 'doctor: versions are compared with CI and with real minimums' {
-        foreach ($case in @(@('v22.20.0', 'PASS'), @('v22.12.0', 'FAIL'), @('v20.19.0', 'FAIL'), @('v24.1.0', 'WARN'), @('nonsense', 'UNKNOWN'))) {
+        foreach ($case in @(@('v22.20.0', 'PASS'), @('v22.12.0', 'FAIL'), @('v20.19.0', 'FAIL'), @('v24.1.0', 'WARN'), @('nonsense', 'UNKNOWN'),
+                @('v22.13.0', 'FAIL'), @('v22.17.0', 'FAIL'), @('v22.17.9', 'FAIL'), @('v22.18.0', 'PASS'), @('v22.18.1', 'PASS'), @('v22.24.0', 'PASS'))) {
             Add-Tool 'node' $case[0]; Assert-Check 'node' $case[1]
         }
-        foreach ($case in @(@('10.28.0', 'WARN'), @('12.0.0', 'WARN'), @('9.15.0', 'FAIL'))) { Set-Pnpm $case[0]; Assert-Check 'pnpm' $case[1] }
+        Assert-Check 'pnpm' 'PASS'
+        foreach ($case in @(@('10.28.0', 'WARN'), @('12.0.0', 'WARN'), @('9.15.0', 'FAIL'), @('11.5.0', 'WARN'), @('11.29.0', 'WARN'), @('11.29.1', 'PASS'))) {
+            Set-Pnpm $case[0]; Assert-Check 'pnpm' $case[1]
+        }
         foreach ($case in @(@('rustc 1.92.0', 'PASS'), @('rustc 1.91.1', 'FAIL'))) { Add-Tool 'rustc' $case[0]; Assert-Check 'rust' $case[1] }
         foreach ($case in @(@('3.15.7', 'FAIL'), @('3.20.0', 'WARN'), @('3.21.0', 'PASS'))) { Add-Tool 'cmake' "cmake version $($case[0])"; Assert-Check 'cmake' $case[1] 'NativeDummy' }
         $script:studio = [pscustomobject]@{ Installed = $true; Version = $null }
         Assert-Check 'msvc' 'FAIL'
         Assert-Equal $false (Get-Check 'msvc').Missing
+    }
+    Test 'doctor: the higher of two independent Node.js minimums decides and is named' {
+        $workspace = 'LVK development dependencies require Node\.js 22\.18\.0 or newer$'
+        # Above the minimum of pnpm, below the one of the workspace.
+        Add-Tool 'node' 'v22.17.0'
+        Assert-Match "^22\.17\.0; $workspace" (Get-Check 'node').Detail
+        Assert-Match 'latest Node\.js 22 .*https://nodejs\.org' (Get-Check 'node').Fix
+        Assert-Equal $false (Get-Check 'node').Missing
+        $pinned = $LvkPnpmNodeMinimum.Node
+        try {
+            $LvkPnpmNodeMinimum.Node = [version]'22.19'
+            Add-Tool 'node' 'v22.18.0'
+            Assert-Match "^22\.18\.0; pnpm $([regex]::Escape($LvkPnpmNodeMinimum.Pnpm)) requires Node\.js 22\.19 or newer$" (Get-Check 'node').Detail
+            # Another pnpm has an unknown minimum; the workspace keeps its own.
+            Write-File (Join-LvkPath $fake 'package.json') '{"name":"local-virtual-kit","packageManager":"pnpm@11.99.0"}'
+            Assert-Check 'node' 'PASS'
+            Add-Tool 'node' 'v22.17.9'
+            Assert-Match "^22\.17\.9; $workspace" (Get-Check 'node').Detail
+        } finally {
+            $LvkPnpmNodeMinimum.Node = $pinned
+        }
     }
     Test 'doctor: never runs pnpm, a rustup proxy, or a version manager' {
         $rustup = $env:RUSTUP_HOME
@@ -386,6 +418,7 @@ try {
         Add-Tool 'node' 'v22.20.0' -Directory $volta
         Set-Variable-Process 'PATH' "$volta$([IO.Path]::PathSeparator)$tools"
         Assert-Check 'node' 'UNKNOWN'
+        Assert-Match '22\.18\.0 or newer' (Get-Check 'node').Fix
         Assert-NoMatch '(?m)^node' (Get-Log)
         Assert-Equal 3 (Watch { Invoke-LvkDoctor $fake 'Simulation' }).Code
     }
@@ -403,6 +436,8 @@ try {
     Test 'doctor: a Corepack shim is read, not run' {
         [IO.Directory]::Delete([IO.Path]::Combine($tools, 'node_modules'), $true)
         Add-Tool 'pnpm' 'node corepack pnpm.js'
+        Assert-Check 'pnpm' 'WARN'
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($env:COREPACK_HOME, 'v1', 'pnpm', '11.5.0'))
         Assert-Check 'pnpm' 'WARN'
         $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($env:COREPACK_HOME, 'v1', 'pnpm', (Get-LvkRequirements $fake).Pnpm))
         Assert-Check 'pnpm' 'PASS'
@@ -654,6 +689,28 @@ try {
         Assert-Equal 'winget install --id Rustlang.Rustup --exact --source winget --no-upgrade' "$($calls[1].Name) $($calls[1].Line)"
         Assert-Match 'Fix by hand first[^\n]*\n  - Node\.js: 20\.1\.0' $run.Text
         Assert-NoMatch 'OpenJS' $run.Text
+    }
+    Test 'setup: a Node.js below the workspace minimum is never ready and blocks its packages' {
+        Add-Tool 'winget'
+        Add-Tool 'node' 'v22.17.9'
+        foreach ($packages in @('installed', 'absent')) {
+            if ($packages -eq 'absent') { [IO.Directory]::Delete((Join-LvkPath $fake 'node_modules'), $true) }
+            $before = Get-Snapshot $fake
+            # A question would fail the test: no answer is prepared.
+            $run = Invoke-Setup
+            Assert-Equal 1 $run.Code
+            Assert-Match 'Fix by hand first[^\n]*\n  - Node\.js: 22\.17\.9; LVK development dependencies require Node\.js 22\.18\.0 or newer' $run.Text
+            Assert-NoMatch 'Planned steps|Nothing to do|OpenJS' $run.Text
+            Assert-Equal 1 (Watch { Invoke-LvkDoctor $fake 'Simulation' }).Code
+            Assert-Equal 0 $calls.Count
+            Assert-Equal $before (Get-Snapshot $fake)
+        }
+        Assert-Match 'run setup again when Node\.js and pnpm are in place' $run.Text
+        Add-Tool 'node' 'v22.18.0'
+        $script:answers = @('y')
+        $script:onRun = { Set-Workspace; return 0 }
+        Assert-Equal 0 (Invoke-Setup).Code
+        Assert-Equal 'pnpm install --frozen-lockfile' "$($calls[0].Name) $($calls[0].Line)"
     }
     Test 'setup: declining an optional tool does not block the repository steps' {
         Add-Tool 'winget'; Remove-Tool 'git'

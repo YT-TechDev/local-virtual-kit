@@ -24,7 +24,7 @@ Every script that takes `-Workflow` knows these four. Each one includes the need
 | `Camera`               | Native Core with a webcam, face only              | A Native Core build with OpenCV, a Python 3.11 environment with the pinned MediaPipe, a Face Landmarker model |
 | `UpperBody`            | The same with shoulders and arms, explicit opt-in | A Pose Landmarker model, the opt-in variable, and Windows 11 build 26200 or later                             |
 
-The scripts read the versions from the files that define them: `package.json` (pnpm), the CI workflow (Node.js), `Cargo.toml` (Rust), `CMakeLists.txt` (CMake), and the MediaPipe requirements file. The Node.js version of CI is a recommendation, so another newer one is only a warning. The others are minimums or exact pins.
+The scripts read the versions from the files that define them: `package.json` (pnpm), the CI workflow (Node.js), `Cargo.toml` (Rust), `CMakeLists.txt` (CMake), and the MediaPipe requirements file. The Node.js version of CI is a recommendation, so another newer one is only a warning. The others are minimums or exact pins. Node.js also has a minimum, the higher of what the pinned pnpm and the locked development packages require. It is kept in `lib/prerequisites.ps1`, and an older Node.js fails, even with the major version of CI.
 
 ## Running the PowerShell scripts
 
