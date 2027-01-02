@@ -157,8 +157,8 @@ cargo test --locked -- --ignored real_native_core
 Native and local transport examples:
 
 ```bash
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 node tools/check-native-tracker-output.mjs native/tracker-core/build/lvk-tracker-core
 pnpm test:motion-ws-bridge
 ```

@@ -305,7 +305,7 @@ const runCheck = async () => {
     "exact-once test registration: root test must not directly call checker file",
   );
   assert(
-    rootTest.includes("pnpm -r --if-present test"),
+    rootTest.includes("pnpm -r --workspace-concurrency=1 --if-present test"),
     "exact-once test registration: root test must still reach package tests",
   );
   assert(

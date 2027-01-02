@@ -50,9 +50,11 @@ Use the native workflow when OBS should render the Web Preview from the native M
 First build the native tracker when the native source is needed:
 
 ```bash
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 ```
+
+Both options select the optimized Release build, whichever CMake generator you use. LVK Studio can still start an older build that it finds first; see [how to confirm the executable](../native/tracker-core/README.md#confirm-the-release-executable).
 
 Then start the Web Preview if it is not already running:
 

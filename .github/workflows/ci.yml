@@ -15,6 +15,7 @@ jobs:
   ci:
     name: Build and test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -142,6 +143,7 @@ jobs:
   desktop-tauri:
     name: Desktop Tauri (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -197,6 +199,7 @@ jobs:
   linux-native:
     name: Linux Native
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -212,6 +215,17 @@ jobs:
       - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build
       - run: node tools/check-native-runtime-capabilities.mjs native/tracker-core/build/lvk-tracker-core
       - run: node tools/check-native-tracker-output.mjs native/tracker-core/build/lvk-tracker-core
+      # Without a path, the dummy backend check of `pnpm test` exits 0 when it
+      # finds no binary. Here the binaries are required and passed explicitly.
+      - name: Dummy route, tracker options, and synthetic helper contract
+        run: |
+          bin=native/tracker-core/build
+          for binary in "$bin/lvk-tracker-core" "$bin/lvk-synthetic-helper"; do
+            if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then echo "required binary is missing: $binary"; exit 1; fi
+          done
+          node tools/check-native-dummy-backend-boundary.mjs "$bin/lvk-tracker-core"
+          node tools/check-native-tracker-options.mjs "$bin/lvk-tracker-core"
+          node tools/check-synthetic-helper-output.mjs "$bin/lvk-synthetic-helper"
       - run: node tools/check-native-tracker-stdout-flush.mjs native/tracker-core/build/lvk-tracker-core native/tracker-core/build/lvk-synthetic-helper
       - run: node tools/check-native-backend-parity-motionframe.mjs native/tracker-core/build/lvk-tracker-core
       - run: node tools/check-helper-message-parse.mjs native/tracker-core/build/lvk-helper-message-parse-smoke
@@ -287,6 +301,14 @@ jobs:
       - run: node tools/check-native-motion-frame-v2.mjs native/tracker-core/build/lvk-multi-region-coordinator-smoke native/tracker-core/build/lvk-synthetic-helper
       - run: node tools/check-multi-region-activation.mjs --static
       - run: node tools/check-native-contained-admission.mjs --static
+      # Source-only checks that Native CI also runs; they need no binary.
+      - name: Launch, containment, Pose lane, and coordinator static checks
+        run: |
+          node tools/check-native-posix-launch.mjs --static
+          node tools/check-native-windows-job.mjs --static
+          node tools/check-native-containment-setup.mjs --static
+          node tools/check-native-pose-lane-worker.mjs --static
+          node tools/check-multi-region-coordinator.mjs --static
       # v0.16.0 Phase E / E4b (AL-0, dormant): strict private Pose envelope
       # parser (PP1-PP3, PN0-PN19, PV tables, pinned Face corpus), Pose session
       # identity S01-S19, Python-to-C++ composer parity, and S20 (the real E4a
@@ -324,12 +346,25 @@ jobs:
       - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement compromise
       - run: native/tracker-core/build-recovery-opencv/lvk-tracking-backend-result-timeout-recovery-smoke --e6d-contained-replacement exception
       - run: node tools/check-multi-region-activation.mjs native/tracker-core/build-recovery-opencv/lvk-tracker-core
+      # The Haar baseline of the binary that has the detector. Without the
+      # detector the check would only cover the unsupported build, so the
+      # capability is required first. The cascade-backed part stays skipped:
+      # it needs a local cascade file (LVK_TEST_FACE_CASCADE_PATH).
+      - name: OpenCV baseline detector boundary
+        run: |
+          set -euo pipefail
+          tracker=native/tracker-core/build-recovery-opencv/lvk-tracker-core
+          if [ ! -f "$tracker" ] || [ ! -x "$tracker" ]; then echo "required binary is missing: $tracker"; exit 1; fi
+          "$tracker" --print-runtime-capabilities | grep -x 'opencvFaceDetectorSupport=true'
+          node tools/check-native-opencv-baseline-boundary.mjs "$tracker"
       # E0b-R2 (OD-E0b-R2-04): the OpenCV-only child-path targets.
       - run: node tools/check-native-posix-launch.mjs --immediate-binding native/tracker-core/build-recovery-opencv
 
   windows-native:
     name: Windows Native
     runs-on: windows-latest
+    # Above the sum of the two 10-minute command limits below and the build.
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -340,6 +375,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      # scripts/windows in Windows PowerShell 5.1, with synthetic tools and
+      # temporary directories. Installs nothing and changes no machine setting;
+      # the execution policy applies to this process only.
+      - name: Windows developer setup tests
+        run: powershell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File scripts/windows/tests/run-tests.ps1
 
       - name: Build tracker and smoke targets
         run: |

@@ -53,6 +53,8 @@ The tracker should produce values that can fill the current MotionFrame shape:
 | gaze           | `eyes.gaze.x/y`                |
 | mouth values   | `mouth.open/smile`             |
 
+The experimental upper-body route (section 20.12) also fills `upperBody` of MotionFrame v2. Every other route emits v1 without it.
+
 Do not use older field names such as `face.detected`, `head.yaw`, or `eyes.blink` unless the protocol is intentionally changed in the same PR.
 
 ---
@@ -120,9 +122,13 @@ Do not block early dummy preview or native skeleton work on calibration.
 
 ---
 
+> **Reading sections 8 to 20.** They record the v0.16.0 units one by one. "Dormant", "AL-0", and "Status at merge" describe a unit when it was merged, not the current runtime. Section 20.12 has the current state: the upper-body route is implemented and compiled into `lvk-tracker-core`, runs only after an explicit experimental activation on Windows, and is not formally qualified.
+
 ## 8. Internal Region Model (v0.16.0 E3, dormant)
 
-Status: a pure, deterministic model qualified only by `lvk-region-model-smoke` and `tools/check-native-region-model.mjs`. It is not compiled into `lvk-tracker-core`, has no CLI, environment, desktop, persisted, or renderer setting, and nothing in it is serialized into MotionFrame. It is not multi-region tracking. Sources: `native/tracker-core/src/region_schedule_policy.h`, `region_observation.h`, `region_fusion.h`, `region_fusion.cpp`.
+Current state: compiled into `lvk-tracker-core` since E6-D, together with the coordinator. Only the experimental upper-body route uses it. The model still serializes nothing itself; the coordinator maps its records to the public `upperBody` (`MOTION_PROTOCOL.md` section 10.15).
+
+Status at merge: a pure, deterministic model qualified only by `lvk-region-model-smoke` and `tools/check-native-region-model.mjs`. It was not compiled into `lvk-tracker-core`, had no CLI, environment, desktop, persisted, or renderer setting, and nothing in it was serialized into MotionFrame. It was not multi-region tracking. Sources: `native/tracker-core/src/region_schedule_policy.h`, `region_observation.h`, `region_fusion.h`, `region_fusion.cpp`.
 
 ### 8.1 Schedule Policy
 
@@ -230,7 +236,7 @@ The ratio is undefined when completions = 0. Skipped, superseded, unfinished, ex
 
 ## 9. Immutable Captured Frame (v0.16.0 E1)
 
-Status: active for the frame-helper routes only (`synthetic-frame-helper`, `mediapipe-face-landmarker`). Default Face, noop/dummy, synthetic helper without frame transport, and OpenCV cascade routes keep the existing `NoopFramePreprocessor` path and their existing grayscale/BGRA handling. The route is resolved from the existing `--tracking-backend` value; there is no new option and no hidden fallback. Sources: `native/tracker-core/src/captured_frame.h`, `captured_frame.cpp`, `frame_preprocessor.h`, `frame_preprocessor.cpp`.
+Status: active for the frame-helper routes only (`synthetic-frame-helper`, `mediapipe-face-landmarker`), and since E6-D for the experimental upper-body route, whose coordinator prepares its captures the same way. Default Face, noop/dummy, synthetic helper without frame transport, and OpenCV cascade routes keep the existing `NoopFramePreprocessor` path and their existing grayscale/BGRA handling. The route is resolved from the existing `--tracking-backend` value; there is no new option and no hidden fallback. Sources: `native/tracker-core/src/captured_frame.h`, `captured_frame.cpp`, `frame_preprocessor.h`, `frame_preprocessor.cpp`.
 
 ### 9.1 Representation
 
@@ -310,7 +316,7 @@ The backend borrows a read-only `FramePixelView` for the single `trackWithFrame`
 
 ### 9.6 Remaining for E5
 
-E1 is synchronous and single-consumer. The following remain E5 ownership and concurrency qualification:
+E1 is synchronous and single-consumer. When it was merged, the following remained for E5, which has since covered them with synthetic frames (section 18):
 
 - the three-`CapturedFrame` multi-region bound;
 - the Pose-pending and Pose-inflight portions of T-F05-3;
@@ -330,11 +336,13 @@ The public pump, the short-lived worker's 25 ms polling loop, and the final tear
 
 The registry smoke uses deterministic resources on both platforms to exercise rollback, mixed commit order, generation attribution, concurrent accounting and teardown. The transport smoke uses synthetic child sessions for cross-lane child cleanup on Windows and POSIX. On Windows it also exercises unresolved writer cancellation and the real same-lane writer admission path.
 
-E5/E6 will qualify the coordinator's production topology (T-R2-02-3): at most one live child reservation per lane, two total, with at most two lifetime Face generations and one Pose generation. That topology permits at most three pending children, two reserved or pending writers, and five pending entries. E2 enforces the per-lane writer slot. The remaining limits depend on future session ownership by the coordinator.
+E2 left the coordinator's production topology (T-R2-02-3) to E5 and E6, which have since been merged (sections 18 and 19): at most one live child reservation per lane, two total, with at most two lifetime Face generations and one Pose generation. That topology permits at most three pending children, two reserved or pending writers, and five pending entries. E2 enforces the per-lane writer slot. The remaining limits depend on the session ownership of the coordinator.
 
 ## 11. Isolated Pose Landmarker helper (v0.16.0 E4a, dormant)
 
-Status: a Python helper qualified only by direct tests. No Native Core route launches it. E4b adds the C++ `poseResult` parser and the Pose ready identity to Native Core. E4c adds the Pose route factory. It has no CLI, desktop, environment, or renderer surface, and no MediaPipe installation or model is needed to qualify it. Sources: `native/tracker-core/helpers/mediapipe_face_landmarker/pose_landmarker_helper_session.py`, `pose_landmarker_runtime.py`, `pose_landmarker_direction_mapping.py`, `pose_landmarker_result_json.py`.
+Current state: the Pose worker of the experimental upper-body route launches this helper (sections 18 and 20.12). No other route does.
+
+Status at merge: a Python helper qualified only by direct tests. No Native Core route launched it. E4b added the C++ `poseResult` parser and the Pose ready identity to Native Core. E4c added the Pose route factory. It had no CLI, desktop, environment, or renderer surface, and no MediaPipe installation or model is needed to qualify it. Sources: `native/tracker-core/helpers/mediapipe_face_landmarker/pose_landmarker_helper_session.py`, `pose_landmarker_runtime.py`, `pose_landmarker_direction_mapping.py`, `pose_landmarker_result_json.py`.
 
 ### 11.1 Session
 
@@ -405,7 +413,9 @@ The envelope is Phase D-R1 §5.3, Option A. Directions use 6 fixed decimals and 
 
 ## 12. Private Pose envelope and session identity (v0.16.0 E4b, dormant)
 
-Status: AL-0. Native Core can parse a `poseResult` line and run a Pose frame exchange, but no production route, CLI flag, desktop setting, or renderer path selects the Pose result kind. E4c adds the route factory. Sources: `native/tracker-core/src/helper_message.h/.cpp` (`parsePoseResultEnvelope`, `correlatePoseResult`) and `helper_process_session.h/.cpp` (`HelperResultKind`, `trackPoseWithFrame`).
+Current state: the experimental upper-body route selects the Pose result kind for its Pose session (sections 13 and 18). No other route does.
+
+Status at merge: AL-0. Native Core could parse a `poseResult` line and run a Pose frame exchange, but no production route, CLI flag, desktop setting, or renderer path selected the Pose result kind. E4c added the route factory. Sources: `native/tracker-core/src/helper_message.h/.cpp` (`parsePoseResultEnvelope`, `correlatePoseResult`) and `helper_process_session.h/.cpp` (`HelperResultKind`, `trackPoseWithFrame`).
 
 ### 12.1 Identity and result kind
 
@@ -455,12 +465,16 @@ Result deadline (Face and Pose, #675). `resultTimeoutMs` bounds when the parent 
 - `lvk-helper-pose-session-smoke` runs S01-S19 against a synthetic self-exec child, and S20 against the real E4a helper (fake NumPy/MediaPipe, real `lvk-fnv1a32`).
 - S22 (#675) stalls the parent between two pumps across the result deadline, with the child's write ordered against it. A line buffered before the deadline is accepted. A line written before it, a line written after it, a partial line, and a malformed line all stay `ResultTimeout`. A stall inside a pump is not covered.
 - Ten lines from the real E4a composer parse field-for-field against an independent C++ table, including the 563-byte composable maximum. The PP1, PP2, and 563-byte texts are byte-identical to the fixtures, and the composer refuses PP3.
-- `tools/check-native-pose-envelope.mjs` runs all of the above in Linux and Windows Native CI, plus static checks that no production route references the Pose kind.
+- `tools/check-native-pose-envelope.mjs` runs all of the above in Linux and Windows Native CI, plus static checks that limit references to the Pose kind to named sources. Since E5 these include the Pose lane worker; `main.cpp` and the tracking backends stay excluded.
 - Not claimed: real-model execution, the route factory (E4c), the lane worker (E5), the coordinator (E6), MotionFrame v2 serialization (E7), or activation.
 
 ## 13. Pose route factory (v0.16.0 E4c, dormant)
 
-Status: AL-0. `createMediaPipePoseHelperRouteConfig()` in `native/tracker-core/src/mediapipe_helper_route_config.h/.cpp` builds the complete trusted session configuration for the E4a Pose helper. No production caller, CLI flag, desktop setting, or coordinator invokes it; only deterministic qualification does.
+`createMediaPipePoseHelperRouteConfig()` in `native/tracker-core/src/mediapipe_helper_route_config.h/.cpp` builds the complete trusted session configuration for the E4a Pose helper.
+
+Current state: since E6-D it has exactly one production caller, the contained multi-region branch of `main.cpp`, which only the experimental upper-body route reaches.
+
+Status at merge: AL-0. No production caller, CLI flag, desktop setting, or coordinator invoked it; only deterministic qualification did.
 
 ### 13.1 Configuration (Phase C R4)
 
@@ -485,7 +499,7 @@ Status: AL-0. `createMediaPipePoseHelperRouteConfig()` in `native/tracker-core/s
 - `lvk-mediapipe-helper-route-config-smoke` adds the configuration, per-path rejection tables, E4a-R1 agreement, Face field-for-field and generic-default locks, the Face/Pose path divergence, and acceptance of the resolved library path. Windows Native CI now runs it as well as Linux.
 - `lvk-helper-pose-session-smoke` S21 runs the unmodified factory configuration against the synthetic self-exec child. READY after 2500 ms (between the 2000 ms generic and 10000 ms R4 budgets), preceded by unprefixed native-style stderr, is accepted. With exactly 65536 cumulative opaque bytes, exchanges succeed and STOP is clean, and a withheld result ends as `ResultTimeout`. With 65537 bytes the exchange fails closed with `MalformedMessage`. The sentinel inside those bytes never reaches any output.
 - S20 takes its configuration, unmodified, from the factory and runs the real E4a helper (fake NumPy/MediaPipe, real `lvk-fnv1a32`). A derived run with the strict stderr policy keeps E4b's evidence that the helper itself writes only prefixed diagnostics.
-- Static checks: `check-native-mediapipe-helper-route-config.mjs` requires each R4 override exactly once in each of the two factory bodies and nowhere else in the route source. `check-native-pose-envelope.mjs` allows the factory name only in its own sources and the two smokes, and rejects it, and the Pose ready identity, in LVK Studio, Web Preview, and protocol sources.
+- Static checks: `check-native-mediapipe-helper-route-config.mjs` requires each R4 override exactly once in each of the two factory bodies and nowhere else in the route source. `check-native-pose-envelope.mjs` allows the factory name only in its own sources, the qualification smokes, and one call in the contained branch of `main.cpp` (E6-D), and rejects it, and the Pose ready identity, in LVK Studio, Web Preview, and protocol sources.
 - Not claimed: production activation, containment (E0), the lane worker (E5), coordination (E6), MotionFrame v2 output (E7), Pose recovery, or real-model execution.
 
 ## 14. POSIX pid-claim static lifetime (v0.16.0 E0a)
@@ -512,7 +526,9 @@ Status: AL-0. E0a fixes a pre-existing POSIX defect (Phase C R7, OD-16). It is i
 
 ## 15. POSIX launch hardening and Linux child contract (v0.16.0 E0b)
 
-Status: AL-0. E0b implements Phase C R5 (OD-13) and the bounded E0b part of R6 / C-R2 §5 (OD-11). No production route, CLI flag, environment variable, desktop setting, or public API selects containment, and `kMultiRegionQualifiedPlatforms` is neither introduced nor changed (it does not exist on the base). Platform qualification stays with E6-Q.
+Current state: no production route selects the Linux containment, because Native Core admits the multi-region route on Windows only (section 20.12).
+
+Status at merge: AL-0. E0b implements Phase C R5 (OD-13) and the bounded E0b part of R6 / C-R2 §5 (OD-11). No production route, CLI flag, environment variable, desktop setting, or public API selected containment, and `kMultiRegionQualifiedPlatforms` was neither introduced nor changed (it did not exist on the base). Platform qualification stays with E6-Q.
 
 E0b-R2 adopted owner decisions: OD-E0b-R2-01 (the session retains sole ownership of a child whose launch-time transfer failed, conditional on completing the whole ownership lifecycle; §15.3), OD-E0b-R2-02 (an undelivered child notification stays `NoFailureReported`; §15.2), OD-E0b-R2-03 (native ELF only, on the containment-enabled path only; §15.2), and OD-E0b-R2-04 (explicit target-scoped immediate binding; §15.6). E0b-R2-C closeout: OD-E0b-R2-C-01 (bounded residual-risk acceptance for four invariant-breaking ownership outcomes; §15.3). E0b-R closeout: OD-E0b-R-01 (combined G-L1 evidence accepted for the reference libc, for the current E0b merge gate only; §15.6). The independent runtime qualification is recorded in §15.8.
 
@@ -807,7 +823,9 @@ The results below were reported by the independent E0b-R Cloud Linux session (en
 
 ## 16. Windows Job Object containment (v0.16.0 E0c-W)
 
-Status: AL-0, dormant. E0c-W implements the Windows containment component of Phase C-R2 §3.1–§3.5 (OD-8). No production route, CLI flag, environment variable, desktop setting, protocol field, or public API selects or prepares it. `kMultiRegionQualifiedPlatforms` is neither introduced nor changed. The E0d coordinator (`ContainmentSetup`), E5, E6-D, and E6-Q are out of scope. The preserved behaviors are E0a, E2, #534, #592, the Face default, MotionFrame v1, Linux behavior, OD-E0b-R2-C-01, OD-E0b-R-01, and every cleanup deadline.
+Current state: the experimental upper-body route prepares this Job for its helpers, through the decision of section 17. No other route selects it.
+
+Status at merge: AL-0, dormant. E0c-W implements the Windows containment component of Phase C-R2 §3.1–§3.5 (OD-8). No production route, CLI flag, environment variable, desktop setting, protocol field, or public API selected or prepared it. `kMultiRegionQualifiedPlatforms` was neither introduced nor changed. The E0d coordinator (`ContainmentSetup`), E5, E6-D, and E6-Q were out of scope. The preserved behaviors are E0a, E2, #534, #592, the Face default, MotionFrame v1, Linux behavior, OD-E0b-R2-C-01, OD-E0b-R-01, and every cleanup deadline.
 
 ### 16.1 Policy
 
@@ -952,7 +970,9 @@ The cases:
 
 ## 17. Containment-mode selection (v0.16.0 E0d)
 
-Status: AL-0, dormant. E0d implements the pre-launch `ContainmentSetup` decision of Phase C-R2 §3.1 (R-CONT-1), §3.4, and §8.1 with the adopted OD-17(b) transition, and applies the Phase D-R2 §3.2 platform fail-closed rule (OD-D14). It composes the existing E0b (`LinuxParentDeathSignal`) and E0c-W (`WindowsJobObject`) primitives without changing them. `containment_setup.{h,cpp}` is compiled only into the qualification target `lvk-helper-containment-setup-smoke`. `lvk-tracker-core` does not compile it, and `main.cpp`, `tracking_backend.cpp`, every other production source, Electron, the Web Preview, and MotionFrame v1 are unchanged. No CLI flag, environment variable, desktop setting, protocol field, or public API reaches it. `kMultiRegionQualifiedPlatforms` is not introduced (E6-D).
+Current state: compiled into `lvk-tracker-core` since E6-D. The startup gate of the multi-region route uses it (sections 19.1, 20.10, and 20.12), and no other route does.
+
+Status at merge: AL-0, dormant. E0d implements the pre-launch `ContainmentSetup` decision of Phase C-R2 §3.1 (R-CONT-1), §3.4, and §8.1 with the adopted OD-17(b) transition, and applies the Phase D-R2 §3.2 platform fail-closed rule (OD-D14). It composes the existing E0b (`LinuxParentDeathSignal`) and E0c-W (`WindowsJobObject`) primitives without changing them. `containment_setup.{h,cpp}` was compiled only into the qualification target `lvk-helper-containment-setup-smoke`. `lvk-tracker-core` did not compile it, and `main.cpp`, `tracking_backend.cpp`, every other production source, Electron, the Web Preview, and MotionFrame v1 were unchanged. No CLI flag, environment variable, desktop setting, protocol field, or public API reached it. `kMultiRegionQualifiedPlatforms` was not introduced (E6-D).
 
 ### 17.1 Decision
 
@@ -1021,6 +1041,8 @@ The Native CI job `containment-selection` runs all of this on `windows-latest` a
 
 ### 17.5 AL-0
 
+These are the checks at merge. Since E6-D, CS05, S11, and WS07 let `lvk-tracker-core` compile the selection source only together with the coordinator, and limit `main.cpp` to the startup gate.
+
 - CS05: only the component and its smoke refer to the selector symbols. `lvk-tracker-core` does not compile `containment_setup.cpp`, the qualification target is the only one that does, and `main.cpp` and `tracking_backend.cpp` do not refer to it.
 - CS06: the simulated-platform path and the counters exist only under `LVK_HELPER_LIFECYCLE_TEST_SEAM`, which only qualification targets define. The smoke is in the Linux immediate-binding list (S19).
 - S11 and WS07 allow exactly the three new files, and their patterns now also cover the selector symbols. S11 and WS07 also require that `lvk-tracker-core` compiles no selection source.
@@ -1040,7 +1062,9 @@ The rows above are component evidence only. They are not counted as integrated t
 
 ## 18. Native Pose lane worker (v0.16.0 E5)
 
-Status: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 and §7, with the Phase D-R2 §6.3 terminal latch. It composes E1 (`FrameRef`), E3 (grid gate, dispatch predicate, observation slot, transition predicates, saturated counters), E4 (`trackPoseWithFrame`, the Pose route factory), E0d (`ContainmentDecision::authorizeLaunch`), and the E2 `UpperBody` lane, and changes none of their contracts. `pose_lane_worker.{h,cpp}` is compiled only into the qualification target `lvk-pose-lane-worker-smoke`. `lvk-tracker-core` does not compile it, and `main.cpp`, `tracking_backend.cpp`, every other production source, Electron, the Web Preview, and MotionFrame v1 are unchanged. No CLI flag, environment variable, desktop setting, protocol field, or public API reaches it.
+Current state: compiled into `lvk-tracker-core` since E6-D. The coordinator, its only production owner, creates one worker in a session of the experimental upper-body route (section 20.12).
+
+Status at merge: AL-0, dormant. E5 implements the Pose lane worker of Phase C-R2 §6.4 and §7, with the Phase D-R2 §6.3 terminal latch. It composes E1 (`FrameRef`), E3 (grid gate, dispatch predicate, observation slot, transition predicates, saturated counters), E4 (`trackPoseWithFrame`, the Pose route factory), E0d (`ContainmentDecision::authorizeLaunch`), and the E2 `UpperBody` lane, and changes none of their contracts. `pose_lane_worker.{h,cpp}` was compiled only into the qualification target `lvk-pose-lane-worker-smoke`. `lvk-tracker-core` did not compile it, and `main.cpp`, `tracking_backend.cpp`, every other production source, Electron, the Web Preview, and MotionFrame v1 were unchanged. No CLI flag, environment variable, desktop setting, protocol field, or public API reached it.
 
 ### 18.1 Worker and ownership
 
@@ -1219,7 +1243,9 @@ Not claimed: recovery with a real Pose model or camera, and any cause of the tim
 
 ## 19. Multi-region coordinator integration (v0.16.0 E6-D, AL-0)
 
-Status: AL-0, dormant. E6-D integrates the E0–E5 components into one coordinator (`multi_region_coordinator.{h,cpp}`) and adds the process containment-integrity latch (`containment_integrity.{h,cpp}`). It does not activate multi-region tracking on any platform. OD-D11 Option C stays in force and R-D2-1 is not resolved here. Electron, the Web Preview, packaging, the public protocol, and MotionFrame v1 are unchanged; there is no v2 output.
+Current state: this coordinator runs the experimental upper-body route on Windows and emits MotionFrame v2 there (section 20.12, `MOTION_PROTOCOL.md` section 10.15).
+
+Status at merge: AL-0, dormant. E6-D integrates the E0–E5 components into one coordinator (`multi_region_coordinator.{h,cpp}`) and adds the process containment-integrity latch (`containment_integrity.{h,cpp}`). It did not activate multi-region tracking on any platform. OD-D11 Option C stayed in force and R-D2-1 was not resolved here. Electron, the Web Preview, packaging, the public protocol, and MotionFrame v1 were unchanged; there was no v2 output.
 
 ### 19.1 Activation boundary
 
@@ -1260,7 +1286,7 @@ Section 20.12 supersedes the activation statements of sections 19–20.11 for ex
 ### 19.3 Coordinator
 
 - Startup: decision (caller) → authorized contained Face start → exactly one Pose worker (`PoseLaneWorker::create` with the same decision) → camera start. A Pose refusal or ordinary Pose failure is lane-local and Face continues contained. The worker's bounded recovery of a result timeout (§18.8) reuses its authorized configuration; there is no second worker and no retry with weaker containment. A Face start failure with `P` compromised, whether returned or thrown (E6-D-R2), starts no camera, holds ownership, and exits 1. A camera start or read failure ends through the shutdown checkpoints with status 1.
-- Per frame: one capture read prepared by E1 (`createPreparedCoordinatorCapture`), one synchronous Face exchange on the coordinator thread, the same `FrameRef` offered to the Pose mailbox (never waits), then the LP-INT write cycle: P1 (`P` acquire) → `trySnapshot` (suppress if the lane terminal is `ContainmentIntegrityFailure`) → serialize the v1 line into a buffer → P2 (`P` again) → write + flush. A compromise stored before P2 discards that frame; at most one admitted frame completes after the store.
+- Per frame: one capture read prepared by E1 (`createPreparedCoordinatorCapture`), one synchronous Face exchange on the coordinator thread, the same `FrameRef` offered to the Pose mailbox (never waits), then the LP-INT write cycle: P1 (`P` acquire) → `trySnapshot` (suppress if the lane terminal is `ContainmentIntegrityFailure`) → serialize the line into a buffer, in the one MotionFrame version of the run → P2 (`P` again) → write + flush. A compromise stored before P2 discards that frame; at most one admitted frame completes after the store.
 - #589 replacement under containment rebuilds each generation from the backend's retained, authorized configuration (no downgrade, one attempt, budget unchanged).
 - T0 (Phase C-R2 §6.2, E6-D-R1 F02) is read immediately at the main thread's first end observation, which is the stop flag, a camera start failure, a capture read failure, integrity, or completion. It is read before any diagnostic is written and passed into shutdown, which derives the single deadline from it once and never re-reads, resets, or extends it.
 - Shutdown (one absolute deadline `J_lane` from T0, never reset): C0 `requestStop` → C1 deadline check, camera stop → C2 deadline check, Face stop → C3 `timedJoin(remaining)`; only `Joined` confirms termination (completion, timeout, and join error do not) → C4 normal destruction. `J_lane` is 15000 ms on Windows and 17000 ms on POSIX (compile-time).
@@ -1342,7 +1368,7 @@ The S11, WS07, CS05, PW01/PW04, region-model, Pose-envelope, and frame-bridge gu
 
 ## 20. Windows activation qualification evidence (v0.16.0 E6-QW-A / E6-QW-B1, AL-0)
 
-Section 20.12 enables an experimental Windows development route separately from this qualification evidence. Where sections 20–20.11 say that production rejects every multi-region request or never evaluates the prerequisite, section 20.12 applies instead.
+Section 20.12 enables an experimental Windows development route separately from this qualification evidence. Where sections 20–20.11 say that production rejects every multi-region request, never evaluates the prerequisite, or requires the admission capability only for a qualified host, section 20.12 applies instead.
 
 Status: AL-0. `kMultiRegionQualifiedPlatforms` stays empty, so `--dev-multi-region` still writes the fixed OD-17(b) line and exits 1 on every host. E6-QW-A adds the Windows runtime prerequisite predicate, the missing integrated lifecycle cases, and the AG-Q(win) evidence pipeline. It does not activate Windows (AL-1), does not change MotionFrame, the helper protocol, the Job mechanism, or ownership, and accepts no residual risk. E6-QW-B1 revises the prerequisite to the Windows 11 25H2 x64 client policy and validates the activation profiles from observed evidence (N01, section 20.6).
 
@@ -1859,6 +1885,18 @@ Owner direction (2026-12-20): enable Windows upper-body tracking as an explicitl
 
 **Status.** Formal Windows qualification is UNVERIFIED. `kMultiRegionQualifiedPlatforms` stays empty, and the AG-Q client requirements stay NOT RUN. This route is not release, packaged-app, or platform-support evidence. Exact-build qualification, client runners, and full AG-Q evidence are deferred to stable release preparation.
 
+**Current state.** What holds for the upper-body route now, unlike the units of sections 8 to 20.11 when they were merged:
+
+| Question           | Answer                                                                                                                                                                                                                                                                                                            |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Implemented        | Yes: the coordinator, Pose lane, and v2 output of Native Core, the launcher and preview of LVK Studio, and the mapping of Web Preview.                                                                                                                                                                            |
+| Compiled           | Into every `lvk-tracker-core`. A start also needs a build with OpenCV camera support.                                                                                                                                                                                                                             |
+| Activation         | Explicit only: the development opt-in below, then the source, then Start.                                                                                                                                                                                                                                         |
+| Automatic          | Never. Every other route stays Face-only and emits MotionFrame v1.                                                                                                                                                                                                                                                |
+| Tested in CI       | Components, the coordinator, and v2 lines, with synthetic capture and helpers; the full campaigns run only in the manually started Native CI. Admission with a test-only target on Windows Server, where the production tracker always refuses. No camera, real Pose model, or admitted production tracker.       |
+| Observed manually  | Owner-run webcam sessions on Windows 11, in LVK Studio and a browser Web Preview ([record](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527)). Observations can be partial or interrupted. The record does not independently verify the exact build, and it does not cover OBS. |
+| Formally qualified | No platform.                                                                                                                                                                                                                                                                                                      |
+
 **Native Core eligibility.** `kMultiRegionExperimentalPlatforms` holds exactly Windows. `multiRegionQualificationForHost()` reports `platformQualified` and `platformExperimental` separately. A multi-region start needs all of these, in order:
 
 1. An eligible platform: qualified or experimental.
@@ -1870,7 +1908,7 @@ Any failure writes the fixed OD-17(b) line and exits 1 before any helper, camera
 
 **Ownership.** OD-D11-B1-WIN applies unchanged: suspended creation, outer Job membership, the final barrier, confirmed release, and restart fencing. One desktop owner implements it: since v0.17.0, the Rust launcher of LVK Studio (below). The Electron adapter of section 20.9 was the other until it was retired ([ADR 0007](ADR/0007-retire-electron.md)). There is no fallback to an uncontained start. The remaining limits of section 20.11 still apply.
 
-**Output.** The route emits MotionFrame v2 for its whole producer session (`MOTION_PROTOCOL.md` section 10.15). Every other route emits v1.
+**Output.** The route emits MotionFrame v2 for its whole producer session (`MOTION_PROTOCOL.md` section 10.15). Every other route emits v1. LVK Studio accepts only v2 in this session, shows its upper body in the built-in preview, and sends the same frames to Web Preview when its OBS output is on (`MOTION_PROTOCOL.md` section 10.16).
 
 **Development opt-in.** It applies only to a source checkout on Windows. Nothing is downloaded.
 

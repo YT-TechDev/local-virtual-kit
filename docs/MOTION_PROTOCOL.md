@@ -378,7 +378,7 @@ The v2 contract does not by itself enable multi-region tracking, Pose inference,
 
 ### 10.11 Standalone bridge transport (P2)
 
-`tools/motion-ws-bridge.mjs` keeps its endpoint (`ws://127.0.0.1:45731/motion`), its unmasked single-frame server-to-client text framing, and its single-chunk handshake. It imports `parsePublicMotionFrameText` from the source module, so it still runs before `@lvk/motion-protocol/dist` exists. It relays v1, and v2 for synthetic input. No producer emits v2.
+`tools/motion-ws-bridge.mjs` keeps its endpoint (`ws://127.0.0.1:45731/motion`), its unmasked single-frame server-to-client text framing, and its single-chunk handshake. It imports `parsePublicMotionFrameText` from the source module, so it still runs before `@lvk/motion-protocol/dist` exists. It relays canonical v1 and v2. Its v2 path has been checked with synthetic input only: the one v2 producer, the experimental Windows route of LVK Studio (§10.10), publishes through the Rust bridge (§10.16), not through this one.
 
 **Input (stdin).** Input is framed at the byte level on LF. A line may be at most 2048 bytes, and a trailing CR counts toward the limit; the CR is stripped only after the size check. An oversized line is dropped and counted once, and parsing resumes after the next LF. Retained carry never exceeds 2048 bytes. Each complete line is decoded with a fatal UTF-8 decoder, so invalid UTF-8 is dropped rather than replaced. An unterminated final line at EOF is dropped. Empty and whitespace-only lines are ignored.
 
@@ -429,7 +429,7 @@ This is **not** a process memory limit. It excludes Node.js runtime overhead, tr
 - Clients and handshakes are capped, and slow clients are disconnected.
 - On SIGINT, open connections are destroyed instead of ended.
 
-**Not in this unit.** The desktop app's bridge (P3), Web Preview acceptance (P4), and stateful body freshness rules are out of scope. The Host and Origin policy is added by P2-O (§10.12). Revert this unit only while no v2 producer is enabled.
+**Not in this unit.** The desktop app's bridge (P3), Web Preview acceptance (P4), and stateful body freshness rules are out of scope. The Host and Origin policy is added by P2-O (§10.12). This unit could be reverted only while no v2 producer was enabled, which no longer holds (§10.15).
 
 ### 10.12 Bridge Host and Origin policy
 
@@ -464,7 +464,7 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 
 **Resource rules unchanged.** Policy rejections use the existing `Rejecting` lifecycle: a fixed response, 1000 ms linger, then `destroy()`. The record keeps its total capacity until `'close'`. All §10.11 bounds, the connection-record rules, the D-N03 Open-charge retention, and the 106 240 B retained-payload budget are unchanged.
 
-**Compatibility.** Node.js checkers and native tools that send `Host: 127.0.0.1:45731` and no `Origin` still connect. A Web Preview page loaded from `http://localhost:5173` (the OBS guide's URLs, such as `http://localhost:5173/?mode=obs&source=native`) or `http://127.0.0.1:5173` is expected to send an allowlisted `Origin`. This is **unverified**: no browser or OBS Browser Source run has exercised it. That manual check (AG-Priv-M) remains open. Pages on other ports, including `vite preview` on 4173, are rejected.
+**Compatibility.** Node.js checkers and native tools that send `Host: 127.0.0.1:45731` and no `Origin` still connect. A Web Preview page loaded from `http://localhost:5173` (the OBS guide's URLs, such as `http://localhost:5173/?mode=obs&source=native`) or `http://127.0.0.1:5173` is expected to send an allowlisted `Origin`. This is **unverified**. An [owner-run Windows session](https://github.com/YT-TechDev/local-virtual-kit/issues/672#issuecomment-8194806527) showed one browser Web Preview that received frames from LVK Studio, but the record states neither the page URL nor the `Host` and `Origin` values, and does not independently verify the build. No OBS Browser Source run is recorded. That manual check (AG-Priv-M) remains open. Pages on other ports, including `vite preview` on 4173, are rejected.
 
 **Trust limits.** This policy is not authentication.
 
@@ -525,7 +525,7 @@ The Face path receives the existing Face fields with their actual schema version
 
 **Deterministic evidence.** On Node.js 24.22.3, `tools/check-web-preview-motionframe-v2-acceptance.mjs` passed 34 cases against the production acceptance, freshness, connection, and hook code with an injected clock and fake WebSockets. Phase D-R1 S1–S14 passed, including the inclusive deadline, S9's deadline of 1314.2 ms and S10's deadline of 380 ms. N18 rejected both ASCII and multibyte input at 2049 bytes before `JSON.parse` and the checker accepted schema-valid 2048-byte input. The checker also covered both version-mix directions, the accepted-frame metrics, sticky failure, and retired socket and timer isolation.
 
-**Gates.** P4 and F1 are dormant consumer support (AL-0). AG-P requires integration and verification of P1 through P4 on `main`. AG-Priv is satisfied by P2-O and P3-O. AG-Priv-M remains unqualified, and AL-1 through AL-4 remain blocked for stable release. The experimental Windows development route (`TRACKING_SPEC.md` §20.12) is separate from these levels. AG-F (F1 green, GLB unchanged) needs the project owner's acceptance of the F1 evidence. Renderer-visible body (AL-3) also needs AL-1 and AL-2. The 400 ms observation freshness contract is unchanged, and no physical end-to-end latency guarantee or #626 (AG-G) qualification is claimed.
+**Gates.** P4 and F1 are implemented and part of every Web Preview. P4 applies to every native connection. The body rules and F1 take effect only in a v2 session, which needs the experimental Windows development route (`TRACKING_SPEC.md` §20.12). That route is separate from the activation levels below. AG-P requires integration and verification of P1 through P4 on `main`. AG-Priv is satisfied by P2-O and P3-O. AG-Priv-M remains unqualified, and AL-1 through AL-4 remain blocked for stable release. AG-F (F1 green, GLB unchanged) needs the project owner's acceptance of the F1 evidence. Renderer-visible body (AL-3) also needs AL-1 and AL-2. The 400 ms observation freshness contract is unchanged, and no physical end-to-end latency guarantee or #626 (AG-G) qualification is claimed.
 
 ### 10.15 Native Core v2 output (E7a)
 
@@ -548,7 +548,7 @@ Each frame maps the existing non-blocking Pose snapshot. The first matching row 
 - The age limit is compared in nanoseconds, inclusive. `ageMs` is then rounded down to whole milliseconds.
 - Directions are written with 17 significant digits, so rounding cannot move a valid direction outside V-DIR or V-HEMI. The near-worst-case frame in the qualification smoke is 966 bytes, within the 2048-byte limit.
 
-`tools/check-native-motion-frame-v2.mjs` parses the native lines with `parsePublicMotionFrameText` and checks the session rules of §10.5. It uses synthetic capture and helpers only. No camera, real Pose model, bridge, or Web Preview was used with native v2 output.
+`tools/check-native-motion-frame-v2.mjs` parses the native lines with `parsePublicMotionFrameText` and checks the session rules of §10.5. It uses synthetic capture and helpers only: no camera, real Pose model, bridge, or Web Preview is part of this check. What was observed manually, and what is not qualified, is listed in `TRACKING_SPEC.md` §20.12.
 
 ### 10.16 Rust bridge of LVK Studio
 

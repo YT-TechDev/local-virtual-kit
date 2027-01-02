@@ -89,9 +89,11 @@ See [Studio setup and runtime sources](apps/desktop-tauri/README.md#native-core-
 Build the native tracker for the dummy route (see the [camera prerequisites](apps/desktop-tauri/README.md#native-core-camera-experimental-prerequisites) for OpenCV):
 
 ```bash
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 ```
+
+These commands make an optimized build with every CMake generator. Before you judge tracking performance, [confirm the executable](native/tracker-core/README.md#confirm-the-release-executable).
 
 For native preview development, build the tracker, start `pnpm dev:web`, then run LVK Studio. Select a Native Core source, turn on the OBS output, and press Start. The output uses `127.0.0.1:45731`, so only one LVK Studio or standalone bridge (`pnpm dev:motion-bridge`) can send motion at a time. Raw camera frames stay local, and `MotionFrame` transport is localhost-only.
 

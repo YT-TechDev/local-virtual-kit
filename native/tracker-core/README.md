@@ -7,9 +7,30 @@ The executable can always run with the safest default dummy camera source. When 
 ## Build
 
 ```bash
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 ```
+
+Use a Release build for tracking, runtime evaluation, and measurements. The two options make the same commands work with every CMake generator:
+
+| Generator                                               | Uses               | Without it  | Executable                           |
+| ------------------------------------------------------- | ------------------ | ----------- | ------------------------------------ |
+| Single-config (Unix Makefiles, Ninja)                   | `CMAKE_BUILD_TYPE` | Unoptimized | `native/tracker-core/build/`         |
+| Multi-config (Visual Studio, Xcode, Ninja Multi-Config) | `--config`         | Debug       | `native/tracker-core/build/Release/` |
+
+CMake may warn that `CMAKE_BUILD_TYPE` is unused with a multi-config generator; that is harmless. The commands below use the single-config location. On Windows, [`build-native.ps1`](../../scripts/windows/README.md#native-core) builds Release by default. For debugging, choose another configuration on purpose.
+
+### Confirm the Release executable
+
+LVK Studio starts the first existing file of `native/tracker-core/build/` + (none, `Debug/`, `Release/`, `RelWithDebInfo/`, `MinSizeRel/`) + `lvk-tracker-core(.exe)`, no matter which one is newest. An older unoptimized or Debug build can therefore hide the new Release build. Before you measure anything:
+
+- Check which of these files exist. The one that you just built must be the first.
+- With a single-config generator, `cmake -L -N native/tracker-core/build` must list `CMAKE_BUILD_TYPE:STRING=Release`. If it does not, run both build commands again; they convert the existing build directory.
+- On Windows, `build-native.ps1 -VerifyOnly` checks the existing build and reports `MISMATCH` if LVK Studio would start another executable than the Release one.
+- If another build comes first, rename it or move it out of `native/tracker-core/build`. LVK Studio has no setting for the executable.
+- To measure Native Core without LVK Studio, you can also build into a separate directory, such as `-B native/tracker-core/build-release`, and run that executable by its path. The native check tools in `tools/` take the path as their first argument. LVK Studio does not search there.
+
+### Optional components
 
 The dummy camera source builds without OpenCV. Optional OpenCV camera and face-detector paths are gated separately: camera capture is enabled when CMake finds OpenCV `core` + `videoio`, while the face detector is enabled when CMake finds OpenCV `core` + `imgproc` + `objdetect`. CMake configure prints a short OpenCV feature summary showing which optional Native Core paths are enabled. When found, OpenCV is linked only into the native `lvk-tracker-core` executable; LVK Studio, Web Preview, and `packages/motion-protocol` do not gain OpenCV dependencies.
 
@@ -114,8 +135,8 @@ Use this workflow when manually verifying the optional OpenCV camera and face-de
 
 ```bash
 pnpm install --frozen-lockfile
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 ```
 
 ### 1. Dummy native smoke
@@ -222,8 +243,8 @@ The [local runtime checklist](../../docs/LOCAL_RUNTIME_CHECKLIST.md#lvk-studio-d
 Example finite smoke test:
 
 ```bash
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 ./native/tracker-core/build/lvk-tracker-core --camera-source opencv --frames 3 --log-camera-status
 ```
 
@@ -399,8 +420,8 @@ Camera frames remain local to Native Core memory. Raw frames are not written to 
 For local Web Preview development with `?source=native`, pipe the native dummy stdout into the development-only MotionFrame WebSocket bridge:
 
 ```bash
-cmake -S native/tracker-core -B native/tracker-core/build
-cmake --build native/tracker-core/build
+cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/tracker-core/build --config Release
 ./native/tracker-core/build/lvk-tracker-core --camera-source dummy --continuous --realtime --log-pipeline-status --pipeline-status-interval 60 | node tools/motion-ws-bridge.mjs
 ```
 
