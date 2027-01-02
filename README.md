@@ -51,7 +51,7 @@ packages/
 
 ### Desktop quick start
 
-From the repository root, use Node.js 22 (as in CI) and the pnpm version in `package.json`. For Studio, install Rust 1.92 or newer. Windows also needs Microsoft C++ Build Tools and the WebView2 Runtime. Linux needs `libwebkit2gtk-4.1-dev`.
+From the repository root, use Node.js 22, version 22.18.0 or a newer 22.x, and the pnpm version in `package.json`. Node.js 22 is the supported development line and the one in CI. For Studio, install Rust 1.92 or newer. Windows also needs Microsoft C++ Build Tools and the WebView2 Runtime. Linux needs `libwebkit2gtk-4.1-dev`.
 
 ```bash
 pnpm install --frozen-lockfile
