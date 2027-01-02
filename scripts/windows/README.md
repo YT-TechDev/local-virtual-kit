@@ -24,7 +24,7 @@ Every script that takes `-Workflow` knows these four. Each one includes the need
 | `Camera`               | Native Core with a webcam, face only              | A Native Core build with OpenCV, a Python 3.11 environment with the pinned MediaPipe, a Face Landmarker model |
 | `UpperBody`            | The same with shoulders and arms, explicit opt-in | A Pose Landmarker model, the opt-in variable, and Windows 11 build 26200 or later                             |
 
-The scripts read the versions from the files that define them: `package.json` (pnpm), the CI workflow (Node.js), `Cargo.toml` (Rust), `CMakeLists.txt` (CMake), and the MediaPipe requirements file. The Node.js version of CI is a recommendation, so another newer one is only a warning. The others are minimums or exact pins.
+The scripts read the versions from the files that define them: `package.json` (pnpm), the CI workflow (Node.js), `Cargo.toml` (Rust), `CMakeLists.txt` (CMake), and the MediaPipe requirements file. The Node.js version of CI is a recommendation, so another newer one is only a warning. The others are minimums or exact pins. Node.js also has a minimum, now 22.18.0: the higher of what the pinned pnpm and the locked development packages require. It is kept in `lib/prerequisites.ps1`, and an older Node.js fails, even with the major version of CI. Only the major version of CI is supported and tested.
 
 ## Running the PowerShell scripts
 
@@ -48,7 +48,7 @@ On a new computer:
 4. `doctor.ps1` should end without `FAIL`.
 5. `pnpm dev:desktop`, then click **Start simulation**.
 
-On a computer that is already set up, start with `doctor.ps1`. `setup.ps1` keeps every tool that it finds. It installs a missing one, but never replaces, upgrades, or removes one that is unsuitable; it lists it for you to fix. The scripts do not edit `PATH`, but the installers that you confirm can add their program to it.
+On a computer that is already set up, start with `doctor.ps1`. `setup.ps1` keeps every tool that it finds. It installs a missing one, but never replaces, upgrades, or removes one that is unsuitable; it lists it for you to fix. While the doctor reports Node.js as `FAIL`, setup offers neither pnpm nor the workspace packages. The scripts do not edit `PATH`, but the installers that you confirm can add their program to it.
 
 ### Reading the doctor's output
 
@@ -168,7 +168,7 @@ Keep your existing file; no script looks for it, runs it, or changes it. Copy on
 | Tool             | Source                                                                                                                                                           |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Git              | <https://git-scm.com/download/win>                                                                                                                               |
-| Node.js          | <https://nodejs.org/en/download>, the major version that CI uses                                                                                                 |
+| Node.js          | <https://nodejs.org/en/download>, the latest release of the major version that CI uses                                                                           |
 | pnpm             | `npm install --global pnpm@<version>`, with the version of `packageManager` in `package.json`                                                                    |
 | Rust             | <https://rustup.rs>                                                                                                                                              |
 | MSVC and SDK     | [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++"                                  |

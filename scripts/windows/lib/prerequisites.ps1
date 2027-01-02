@@ -7,9 +7,12 @@ $script:LvkWorkflows = @('Simulation', 'NativeDummy', 'Camera', 'UpperBody')
 
 # Not declared anywhere in the repository, so tied to the pnpm version it was
 # read from (engines.node of that release) and ignored for any other one.
-$script:LvkPnpmNodeMinimum = @{ Pnpm = '11.5.0'; Node = [version]'22.13' }
+$script:LvkPnpmNodeMinimum = @{ Pnpm = '11.29.2'; Node = [version]'22.13' }
 
 # Mirrors of source constants; the tests compare them with their source.
+# The Node.js that engines.node of the locked hashery and hookified asks for.
+# ESLint uses them. pnpm itself accepts an older one.
+$script:LvkWorkspaceNodeMinimum = [version]'22.18.0' # pnpm-lock.yaml
 $script:LvkPythonSeries = '3.11'        # mediapipe_package.rs
 $script:LvkUpperBodyMinimumBuild = 26200 # windows_multi_region_prerequisite.h
 $script:LvkPythonVariable = 'LVK_MEDIAPIPE_SMOKE_PYTHON'          # camera.rs
@@ -164,19 +167,24 @@ function Test-LvkGit {
 function Test-LvkNode {
     param($Requirements)
     $major = $Requirements.NodeCiMajor
-    $fix = "Install Node.js $major (64-bit): https://nodejs.org/en/download"
+    $fix = "Install the latest Node.js $major (64-bit): https://nodejs.org/en/download"
+    # Two independent minimums. The higher one decides, and the result names it.
+    $minimum = $script:LvkWorkspaceNodeMinimum
+    $source = 'LVK development dependencies require'
+    if ($Requirements.Pnpm -eq $script:LvkPnpmNodeMinimum.Pnpm -and $script:LvkPnpmNodeMinimum.Node -gt $minimum) {
+        $minimum = $script:LvkPnpmNodeMinimum.Node
+        $source = "pnpm $($Requirements.Pnpm) requires"
+    }
     $node = Find-LvkTool 'node'
     if ($null -eq $node) { return New-LvkCheck 'node' 'Node.js' 'FAIL' 'not found' $fix -Missing }
     if (Test-LvkVersionManagerShim $node) {
         return New-LvkCheck 'node' 'Node.js' 'UNKNOWN' 'provided by a version manager, not run because it may download' `
-            "Check that node --version reports $major.x."
+            "Check that node --version reports $major.x, $minimum or newer."
     }
     $version = Get-LvkToolVersion $node
     if ($null -eq $version) { return New-LvkCheck 'node' 'Node.js' 'UNKNOWN' 'found, but its version is not readable' 'Run: node --version' }
-    $minimum = $null
-    if ($Requirements.Pnpm -eq $script:LvkPnpmNodeMinimum.Pnpm) { $minimum = $script:LvkPnpmNodeMinimum.Node }
-    if ($null -ne $minimum -and $version -lt $minimum) {
-        return New-LvkCheck 'node' 'Node.js' 'FAIL' "$version; pnpm $($Requirements.Pnpm) needs $minimum or newer" $fix
+    if ($version -lt $minimum) {
+        return New-LvkCheck 'node' 'Node.js' 'FAIL' "$version; $source Node.js $minimum or newer" $fix
     }
     if ($version.Major -ne $major) {
         return New-LvkCheck 'node' 'Node.js' 'WARN' "$version; CI uses $major" "If something fails, try Node.js $major before reporting it."
@@ -216,7 +224,7 @@ function Get-LvkPnpmFacts {
 function Test-LvkPnpm {
     param($Requirements)
     $wanted = $Requirements.Pnpm
-    $fix = "With Node.js installed, run: npm install --global pnpm@$wanted"
+    $fix = "With a suitable Node.js installed, run: npm install --global pnpm@$wanted"
     $pnpm = Find-LvkTool 'pnpm'
     if ($null -eq $pnpm) { return New-LvkCheck 'pnpm' 'pnpm' 'FAIL' 'not found' $fix -Missing }
     $facts = Get-LvkPnpmFacts $pnpm $wanted

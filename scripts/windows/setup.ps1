@@ -216,13 +216,15 @@ function Get-LvkSetupPlan {
     $packages = Get-LvkPackages $requirements
     $winget = [string](Find-LvkTool 'winget')
     $checks = @(Get-LvkChecks $RepoRoot $Workflow)
+    # What runs on a tool that is missing or unsuitable waits for a later run.
+    $failed = @($checks | Where-Object { $_.Status -eq 'FAIL' } | ForEach-Object { $_.Id })
     foreach ($check in $checks) {
         if ($check.Status -eq 'SKIP') { continue }
         if ($check.Status -eq 'PASS') { $plan.Kept.Add("$($check.Name): $($check.Detail)"); continue }
         if ($check.Id -eq 'python') { continue } # Below, with -VenvPath.
         if ($check.Id -eq 'workspace') {
             $pnpm = [string](Find-LvkTool 'pnpm')
-            if ($pnpm -ne '' -and @($checks | Where-Object { @('node', 'pnpm') -contains $_.Id -and $_.Status -eq 'FAIL' }).Count -eq 0) {
+            if ($pnpm -ne '' -and $failed -notcontains 'node' -and $failed -notcontains 'pnpm') {
                 $plan.Steps.Add((New-LvkWorkspaceStep $RepoRoot $pnpm))
             } else {
                 $plan.Later.Add('Workspace packages: run setup again when Node.js and pnpm are in place.')
@@ -233,8 +235,8 @@ function Get-LvkSetupPlan {
         if ($check.Stage -ne 'Tool') { $plan.Later.Add($text); continue }
         if ($check.Missing -and $check.Id -eq 'pnpm') {
             $npm = [string](Find-LvkTool 'npm')
-            if ($npm -ne '') { $plan.Tools.Add((New-LvkPnpmStep $requirements $npm)) }
-            else { $plan.Later.Add('pnpm: run setup again when Node.js is in place.') }
+            if ($npm -ne '' -and $failed -notcontains 'node') { $plan.Tools.Add((New-LvkPnpmStep $requirements $npm)) }
+            else { $plan.Later.Add('pnpm: run setup again when a suitable Node.js is in place.') }
         } elseif ($check.Missing -and $winget -ne '' -and $packages.ContainsKey($check.Id)) {
             $plan.Tools.Add((New-LvkPackageStep $RepoRoot $check $packages[$check.Id] $winget))
         } elseif ($check.Id -eq 'windows-sdk' -and @($plan.Tools | Where-Object { $_.Id -eq 'msvc' }).Count -gt 0) {

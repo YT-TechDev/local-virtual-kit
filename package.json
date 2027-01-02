@@ -2,7 +2,7 @@
   "name": "local-virtual-kit",
   "version": "0.3.0",
   "private": true,
-  "packageManager": "pnpm@11.5.0",
+  "packageManager": "pnpm@11.29.2",
   "scripts": {
     "dev": "pnpm dev:desktop",
     "dev:desktop": "pnpm --filter @lvk/desktop-tauri tauri:dev",
