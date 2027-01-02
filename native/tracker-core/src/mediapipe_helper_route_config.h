@@ -54,7 +54,7 @@ inline constexpr char kMediaPipeHelperNativeFnvLibraryFileName[] =
 // three are caller-supplied. nativeFnvLibraryPath is NOT a caller
 // value: Native Core derives it from its own running executable location
 // (resolveMediaPipeHelperNativeFnvLibraryPath() below); no CLI flag,
-// environment variable, or Electron setting can supply or override it.
+// environment variable, or desktop setting can supply or override it.
 struct MediaPipeHelperRouteConfigInput {
   std::string pythonInterpreterPath;
   std::string helperScriptPath;

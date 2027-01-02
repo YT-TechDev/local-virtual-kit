@@ -511,7 +511,7 @@ std::size_t countOccurrences(
 
 // ---------------------------------------------------------------------------
 // #616 timing-line helpers. The pattern below is the exact closed grammar
-// from #616 (and the Electron preservation matcher): fixed keys, order,
+// from #616 (and LVK Studio's record parser): fixed keys, order,
 // ", " delimiters, generation 1|2, U = 0|[1-9][0-9]{0,8}, V = U|na, and
 // whole-line anchors.
 // ---------------------------------------------------------------------------

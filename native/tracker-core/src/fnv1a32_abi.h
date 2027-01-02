@@ -9,7 +9,7 @@
  * as the standalone `lvk-fnv1a32` shared library. It exists so a future,
  * separately approved caller can compute the private frame-transport
  * checksum without reimplementing it. Nothing in Native Core, the Python
- * helper, Electron, or Web Preview loads this library today.
+ * helper, LVK Studio, or Web Preview loads this library today.
  *
  * Exported symbols (exactly these three, nothing else):
  *   lvk_fnv1a32_abi_version()  -> LVK_FNV1A32_ABI_VERSION (1)

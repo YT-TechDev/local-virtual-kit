@@ -753,6 +753,10 @@ fn native_core() -> ResolvedTracker {
 /// The production gate of Native Core with test qualification evidence, and a
 /// real helper in Native Core's own inner Job.
 fn fixture_plan(stop_file: &Path) -> LaunchPlan {
+    fixture_plan_with("both", stop_file)
+}
+
+fn fixture_plan_with(qualification: &str, stop_file: &Path) -> LaunchPlan {
     let tracker = native_core();
     let sibling = |name| {
         let path = tracker.executable.with_file_name(name);
@@ -764,7 +768,7 @@ fn fixture_plan(stop_file: &Path) -> LaunchPlan {
         args: vec![
             "--tracker-role".into(),
             "--qualification".into(),
-            "both".into(),
+            qualification.into(),
             "--helper".into(),
             sibling(HELPER_FIXTURE).into(),
             "--stop-file".into(),
@@ -888,6 +892,45 @@ fn real_native_core_gate_admits_only_a_signaled_capability() {
     assert_eq!(errors.trim_end(), STARTUP_ABORT);
     assert_eq!(prepared.tracker.wait_exit(WAIT).unwrap().code, Some(1));
     assert_released(&prepared.tracker);
+}
+
+/// Native Core decides on the platform and its prerequisite first, and then
+/// never looks at a capability, not even at a valid one.
+#[test]
+#[ignore = "requires a local Native Core build"]
+fn real_native_core_gate_decides_eligibility_before_the_capability() {
+    const ADMITTED: &str = "[admission] gate verdict=admitted decision=contained";
+    let never_written = stop_file("eligibility");
+    for qualification in ["unqualified", "prerequisite-unmet", "host-prerequisite"] {
+        let Prepared {
+            tracker,
+            stdout,
+            mut stderr,
+            gate,
+        } = prepare(&fixture_plan_with(qualification, &never_written));
+        assert_eq!(pass(gate, true), Ok(()));
+        let mut stdout = BufReader::new(stdout);
+        let mut verdict = String::new();
+        stdout.read_line(&mut verdict).unwrap();
+        // The real prerequisite, which this host may meet.
+        if qualification == "host-prerequisite" && verdict.trim_end() == ADMITTED {
+            tracker.terminate();
+            assert_released(&tracker);
+            continue;
+        }
+        assert_eq!(
+            verdict.trim_end(),
+            "[admission] gate verdict=not-examined decision=none",
+            "{qualification}"
+        );
+        let (mut output, mut errors) = (String::new(), String::new());
+        stdout.read_to_string(&mut output).unwrap();
+        stderr.read_to_string(&mut errors).unwrap();
+        assert!(output.is_empty(), "{qualification}: {output}");
+        assert_eq!(errors.trim_end(), STARTUP_ABORT);
+        assert_eq!(tracker.wait_exit(WAIT).unwrap().code, Some(1));
+        assert_released(&tracker);
+    }
 }
 
 /// The supervisor with the same fixture. It emits no MotionFrame, so its

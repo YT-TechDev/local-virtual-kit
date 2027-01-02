@@ -969,7 +969,7 @@ jobs:
   # the AL-0 activation guard against the OpenCV-enabled production binary,
   # the flag-off differential against the main baseline in both
   # configurations, and the E6-QW-A negative controls on isolated copies.
-  # No camera, MediaPipe, OBS, Electron, or hardware is exercised. E6-QW-B1:
+  # No camera, MediaPipe, OBS, desktop app, or hardware is exercised. E6-QW-B1:
   # windows-latest is a Windows Server, which the admission predicate rejects;
   # it is CI evidence, never client qualification. The activation profiles
   # (Windows 11 25H2 x64 client, Windows 11 24H2 rejection) are not available

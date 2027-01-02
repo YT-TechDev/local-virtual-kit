@@ -3,7 +3,7 @@
  * Dev/local helper: copies Windows/vcpkg OpenCV runtime DLLs into an
  * app-owned output directory.
  *
- * Does NOT modify PATH, download dependencies, or implement Electron
+ * Does NOT modify PATH, download dependencies, or implement desktop
  * packaging behavior. For local and development use only.
  *
  * Usage:
@@ -78,7 +78,7 @@ function printHelp() {
 
 Dev/local helper: copies Windows/vcpkg OpenCV runtime DLLs into an app-owned directory.
 
-Does NOT modify PATH, download dependencies, or implement Electron packaging behavior.
+Does NOT modify PATH, download dependencies, or implement desktop packaging behavior.
 
 Usage:
   node tools/copy-opencv-runtime-dlls.mjs --source-dir <dir> --dest-dir <dir> [--dry-run]

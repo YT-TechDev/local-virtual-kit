@@ -517,9 +517,10 @@ endif()
 # v0.16.0 Phase E / E6-QW-B4 (AL-0): contained tracker admission
 # qualification. Windows only; test seam only. Runs the shared startup gate
 # with named qualification evidence, in-process admission vectors, and the
-# tracker role that the Electron adapter launches
-# (tools/check-electron-contained-tracker-admission.mjs). No production
-# target is changed except that lvk-tracker-core compiles the gate.
+# tracker role that LVK Studio's launcher tests start
+# (tools/check-native-contained-admission.mjs and windows_admission_tests.rs).
+# No production target is changed except that lvk-tracker-core compiles the
+# gate.
 if(WIN32)
   add_executable(lvk-contained-admission-smoke
     src/contained_admission_smoke.cpp
@@ -730,7 +731,7 @@ endif()
 # (helper_frame_packet.cpp, reused unchanged) through the minimal, versioned C
 # ABI in src/fnv1a32_abi.h: lvk_fnv1a32_abi_version, lvk_fnv1a32_max_len, and
 # lvk_fnv1a32_v1. Standard library only: no OpenCV, no camera, no network. It
-# is NOT linked into lvk-tracker-core, Electron, or Web Preview, and no
+# is NOT linked into lvk-tracker-core, LVK Studio, or Web Preview, and no
 # install or packaging rule exists.
 #
 # P2-C runtime use: the mediapipe-face-landmarker route's Python helper loads

@@ -1167,7 +1167,7 @@ int main(int argc, char *argv[]) {
     // P2-C: the helper's native FNV-1a32 library path is derived by Native
     // Core alone, from its own running executable location (never argv[0],
     // the working directory, PATH, an environment variable, or any CLI/
-    // Electron value). This is a path derivation only: the library is not
+    // desktop value). This is a path derivation only: the library is not
     // loaded or existence-checked here, so a configured capability query
     // stays side-effect free. An unsupported platform or an underivable
     // location fails the route closed, with a fixed path-free diagnostic,

@@ -6,7 +6,7 @@
 // (adopted Phase C original §8.1 with OD-6 and OD-7, R1 §7.4, R2 §7.6). It is
 // NOT linked into lvk-tracker-core: E3 is qualified only by
 // lvk-region-model-smoke until a later authorized integration unit wires it.
-// No CLI, environment, Electron, persisted, or renderer setting exists for
+// No CLI, environment, desktop, persisted, or renderer setting exists for
 // any value here, and no value is ever serialized into MotionFrame.
 //
 // All time values are Native Core steady-clock nanoseconds (std::int64_t),

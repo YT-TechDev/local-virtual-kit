@@ -15,8 +15,8 @@
 // production eligibility evidence keeps both apart and evaluates the platform
 // prerequisite; the gate is main()'s first statement after the signal
 // handlers and consults no environment, file, or remote input; the test seam
-// is never defined for lvk-tracker-core; only the opted-in Electron and Tauri
-// development routes pass the dev flag; that native route selects
+// is never defined for lvk-tracker-core; only the opted-in upper-body route of
+// LVK Studio's Rust backend passes the dev flag; that native route selects
 // MotionFrame v2 once, and nothing else does; --help does not document the
 // flag. E6-D-R1 (F03):
 // the dev flag is recognized only as an option token; the scanner's table of
@@ -112,6 +112,8 @@ const FILES = {
   admissionHeader: `${SRC}/contained_tracker_admission.h`,
   admission: `${SRC}/contained_tracker_admission.cpp`,
   admissionSmoke: `${SRC}/contained_admission_smoke.cpp`,
+  // The launch plans of LVK Studio, the only desktop app.
+  devRoute: "apps/desktop-tauri/src-tauri/src/native_runtime/process.rs",
 };
 
 const MUTATIONS = {
@@ -376,6 +378,42 @@ const MUTATIONS = {
       },
     ],
   },
+  // Negative controls of the approved launch path (MA-S05). Their isolated
+  // trees also need `apps`.
+  MA23: {
+    property: "the webview never names the dev flag",
+    static: "MA-S05",
+    edits: [
+      {
+        file: "apps/desktop-tauri/src/runtime/nativeRuntime.ts",
+        find: '  start: "native_runtime_start",\n',
+        replace:
+          '  start: "native_runtime_start",\n  startArgument: "--dev-multi-region",\n',
+      },
+    ],
+  },
+  MA24: {
+    property: "the face-only camera plan never carries the dev flag",
+    static: "MA-S05",
+    edits: [
+      {
+        file: FILES.devRoute,
+        find: "        args.extend(NATIVE_CAMERA_TRACKING_ARGS.map(OsString::from));\n",
+        replace:
+          "        args.extend(NATIVE_CAMERA_TRACKING_ARGS.map(OsString::from));\n        args.push(NATIVE_UPPER_BODY_ARG.into());\n",
+      },
+    ],
+  },
+  MA25: {
+    property: "the launch path of the retired Electron app stays closed",
+    static: "MA-S05",
+    edits: [
+      {
+        file: "apps/desktop/src/main/upperBodyDevelopmentRoute.ts",
+        create: 'export const args = ["--dev-multi-region"];\n',
+      },
+    ],
+  },
 };
 
 function fail(message) {
@@ -411,9 +449,10 @@ function functionBody(text, signature) {
   return null;
 }
 
-function listFiles(dir, out = []) {
+function listFiles(dir, out = [], recursive = true) {
   if (!existsSync(dir)) return out;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory() && !recursive) continue;
     if (
       entry.isDirectory() &&
       ["node_modules", "dist", "build", "out", "release", ".turbo"].includes(
@@ -540,44 +579,42 @@ function runStatic(root) {
       ),
   );
 
-  // MA-S05: only the opted-in development routes of the two desktop apps pass
-  // the dev flag: the Electron main process, and the launch plans of the Tauri
-  // backend. No other Electron, Tauri (its webview included), Web Preview,
-  // package, or packaging file does.
-  const devRouteFiles = new Set([
-    "apps/desktop/src/main/upperBodyDevelopmentRoute.ts",
-    "apps/desktop-tauri/src-tauri/src/native_runtime/process.rs",
-  ]);
-  const offenders = [];
-  for (const dir of ["apps", "packages", "scripts"]) {
-    for (const file of listFiles(join(root, dir))) {
-      const rel = relative(root, file).replaceAll("\\", "/");
-      if (
-        !devRouteFiles.has(rel) &&
-        readFileSync(file, "utf8").includes("dev-multi-region")
-      ) {
-        offenders.push(rel);
-      }
-    }
-  }
-  for (const name of [
-    "package.json",
-    "electron-builder.yml",
-    "electron-builder.json",
-  ]) {
-    const path = join(root, name);
-    if (
-      existsSync(path) &&
-      readFileSync(path, "utf8").includes("dev-multi-region")
-    ) {
-      offenders.push(name);
-    }
-  }
+  // MA-S05: only the opted-in upper-body route of LVK Studio passes the dev
+  // flag, and only in its launch plan in the Rust backend. No other file of
+  // the app (its webview included), Web Preview, a package, a script, or the
+  // configuration at the repository root names it, and neither does any other
+  // desktop app.
+  const offenders = [
+    ...["apps", "packages", "scripts"].flatMap((dir) =>
+      listFiles(join(root, dir)),
+    ),
+    ...listFiles(root, [], false),
+  ]
+    .map((file) => relative(root, file).replaceAll("\\", "/"))
+    .filter(
+      (rel) =>
+        rel !== FILES.devRoute &&
+        /dev-multi-region|NATIVE_UPPER_BODY_ARG/.test(read(rel)),
+    );
+  // An isolated tree without the apps (the native negative-control archives)
+  // has no route to check.
+  const studioRoute = stripComments(read(FILES.devRoute));
+  const studioRoutePlan = functionBody(
+    studioRoute,
+    "fn native_camera_upper_body(",
+  );
+  const studioRouteOk =
+    !existsSync(join(root, "apps")) ||
+    (studioRoute.includes(
+      'pub const NATIVE_UPPER_BODY_ARG: &str = "--dev-multi-region";',
+    ) &&
+      studioRoute.split("NATIVE_UPPER_BODY_ARG").length - 1 === 2 &&
+      (studioRoutePlan ?? "").split("NATIVE_UPPER_BODY_ARG").length - 1 === 1);
   check(
     "MA-S05",
     "dev-route-only-wiring",
-    offenders.length === 0,
-    `offending-files=${offenders.length}`,
+    offenders.length === 0 && studioRouteOk,
+    `offending-files=${offenders.length} approved-route=${studioRouteOk ? "ok" : "changed"}`,
   );
 
   // MA-S06: the output version defaults to V1 and the coordinator fixes it
@@ -1147,6 +1184,12 @@ function applyMutation(id, rootArgument) {
   }
   for (const edit of mutation.edits) {
     const file = join(root, edit.file);
+    if (edit.create !== undefined) {
+      if (existsSync(file)) fail(`mutation ${id}: ${edit.file} exists`);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, edit.create);
+      continue;
+    }
     const text = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
     const occurrences = text.split(edit.find).length - 1;
     if (occurrences !== 1) {

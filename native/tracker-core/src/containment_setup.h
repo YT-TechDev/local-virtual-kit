@@ -9,7 +9,7 @@
 // into one immutable, process-wide decision, made before the first helper
 // launch. It is dormant at AL-0: no production source includes this header,
 // lvk-tracker-core does not compile containment_setup.cpp, and no CLI flag,
-// environment variable, Electron setting, protocol field, or public API
+// environment variable, desktop setting, protocol field, or public API
 // reaches it. The production integration (dev-flag parsing and the empty
 // compiled qualified-platform set) belongs to E6-D, and platform enablement to
 // E6-Q(p).

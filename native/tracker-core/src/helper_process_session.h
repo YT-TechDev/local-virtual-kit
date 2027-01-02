@@ -236,7 +236,7 @@ enum class HelperResultKind {
 // a value outside the closed set (MalformedMessage) and an unavailable policy
 // (LaunchFailure; the policy exists only on Linux) before any child exists.
 // At AL-0 only qualification configurations select LinuxParentDeathSignal:
-// no CLI flag, environment variable, Electron setting, or production route
+// no CLI flag, environment variable, desktop setting, or production route
 // selects it. Mode selection belongs to E0d. Never serialized into
 // MotionFrame.
 //
