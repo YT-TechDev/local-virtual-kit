@@ -414,6 +414,18 @@ const MUTATIONS = {
       },
     ],
   },
+  MA26: {
+    property: "the face-only camera plan never spells out the dev flag",
+    static: "MA-S05",
+    edits: [
+      {
+        file: FILES.devRoute,
+        find: "        args.extend(NATIVE_CAMERA_TRACKING_ARGS.map(OsString::from));\n",
+        replace:
+          '        args.extend(NATIVE_CAMERA_TRACKING_ARGS.map(OsString::from));\n        args.push("--dev-multi-region".into());\n',
+      },
+    ],
+  },
 };
 
 function fail(message) {
@@ -423,6 +435,13 @@ function fail(message) {
 
 function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+}
+
+// A Rust source without its `mod tests`, which ends at the first `}` that
+// starts a line (rustfmt). Nothing is removed if there is no such module, and
+// what follows it always stays.
+function withoutRustTests(text) {
+  return text.replace(/^#\[cfg\(test\)\]\nmod tests \{\n[\s\S]*?^\}$/m, "");
 }
 
 function functionBody(text, signature) {
@@ -580,10 +599,11 @@ function runStatic(root) {
   );
 
   // MA-S05: only the opted-in upper-body route of LVK Studio passes the dev
-  // flag, and only in its launch plan in the Rust backend. No other file of
-  // the app (its webview included), Web Preview, a package, a script, or the
-  // configuration at the repository root names it, and neither does any other
-  // desktop app.
+  // flag, and only in its launch plan in the Rust backend, through one
+  // constant. Outside its tests that file spells the flag out only in the
+  // definition of the constant. No other file of the app (its webview
+  // included), Web Preview, a package, a script, or the configuration at the
+  // repository root names it, and neither does any other desktop app.
   const offenders = [
     ...["apps", "packages", "scripts"].flatMap((dir) =>
       listFiles(join(root, dir)),
@@ -603,11 +623,14 @@ function runStatic(root) {
     studioRoute,
     "fn native_camera_upper_body(",
   );
+  const studioRouteLiterals =
+    withoutRustTests(read(FILES.devRoute)).split("dev-multi-region").length - 1;
   const studioRouteOk =
     !existsSync(join(root, "apps")) ||
     (studioRoute.includes(
       'pub const NATIVE_UPPER_BODY_ARG: &str = "--dev-multi-region";',
     ) &&
+      studioRouteLiterals === 1 &&
       studioRoute.split("NATIVE_UPPER_BODY_ARG").length - 1 === 2 &&
       (studioRoutePlan ?? "").split("NATIVE_UPPER_BODY_ARG").length - 1 === 1);
   check(

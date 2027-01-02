@@ -423,7 +423,7 @@ jobs:
         run: |
           timeout 600 node tools/check-native-contained-admission.mjs "$LVK_NATIVE_BIN"
           tmp="$(cygpath -u "$RUNNER_TEMP")"
-          for mutation in MA19 MA20 MA21 MA22 MA23 MA24 MA25; do
+          for mutation in MA19 MA20 MA21 MA22 MA23 MA24 MA25 MA26; do
             work="$tmp/contained-admission-$mutation"
             mkdir -p "$work"
             git archive HEAD native/tracker-core tools .github apps packages scripts | tar -x -C "$work"
