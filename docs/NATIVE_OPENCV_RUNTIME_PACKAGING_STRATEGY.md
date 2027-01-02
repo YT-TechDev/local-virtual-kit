@@ -1,5 +1,7 @@
 # Native OpenCV Runtime Packaging Strategy
 
+> **Historical.** This document was written for the packaging of the Electron app, which has since been retired ([ADR 0007](ADR/0007-retire-electron.md)). LVK Studio does not package Native Core; Windows distribution is planned in the [roadmap](ROADMAP.md). The DLL analysis and the copy tool do not depend on a desktop framework.
+
 This document defines the packaging strategy for Windows/vcpkg OpenCV runtime DLL handling before any implementation changes are made. It is intentionally documentation-only: it does not copy DLLs, change Electron packaging, change Native Core build behavior, or alter runtime process launch behavior.
 
 ## Purpose

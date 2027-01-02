@@ -4,7 +4,7 @@ Local Virtual Kit (LVK) lets a user animate an avatar locally, inspect tracking 
 
 ## 1. Desktop workflow
 
-[LVK Studio](../apps/desktop-tauri/README.md) is the default desktop app. The Electron app remains available in this checkout. The following requirements describe Studio.
+[LVK Studio](../apps/desktop-tauri/README.md) is the only desktop app. The Electron app was retired ([ADR 0007](ADR/0007-retire-electron.md)).
 
 - Open with Simulation selected and stopped, the camera inactive and OBS output off. Selecting a source or enabling output must not start a session.
 - Let the user preview the built-in avatar with simulated motion without a camera, tracker build, model files or a Web Preview server.

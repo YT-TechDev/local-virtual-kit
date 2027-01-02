@@ -2,6 +2,8 @@
 
 Status — Implemented (retrospective)
 
+Later change — [ADR 0007](0007-retire-electron.md) retires the separate Electron command described below. The original text is unchanged.
+
 ## Context
 
 The desktop needs a local 3D preview and controls for starting and stopping a native session. Those controls must also work when OBS and Web Preview are absent.

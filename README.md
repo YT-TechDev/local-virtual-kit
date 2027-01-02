@@ -2,7 +2,7 @@
 
 Local Virtual Kit is a local-first avatar tracking and rendering kit for VTuber and virtual character workflows.
 
-These instructions follow `main`, where **LVK Studio (Tauri v2)** is the default desktop app for development. Electron remains available. For version-specific notes and source archives, see [GitHub Releases](https://github.com/YT-TechDev/local-virtual-kit/releases).
+These instructions follow `main`, where **LVK Studio (Tauri v2)** is the only desktop app. The earlier Electron app was [retired](docs/ADR/0007-retire-electron.md); releases up to v0.17.0 still contain its source. For version-specific notes and source archives, see [GitHub Releases](https://github.com/YT-TechDev/local-virtual-kit/releases).
 
 To try the avatar without a camera, follow the [desktop quick start](#desktop-quick-start) and select **Start simulation**. For local webcam tracking, see the [Windows camera setup](apps/desktop-tauri/README.md#native-core-camera-experimental-prerequisites).
 
@@ -31,8 +31,7 @@ Native Core captures and tracks locally. The desktop app validates MotionFrames 
 
 ```txt
 apps/
-  desktop-tauri/  LVK Studio, the default desktop app for development (Tauri v2)
-  desktop/        Electron desktop shell
+  desktop-tauri/  LVK Studio, the desktop app (Tauri v2)
   web-preview/    React / Three.js / R3F preview
 native/
   tracker-core/   C++ / CMake native tracker skeleton
@@ -42,12 +41,11 @@ packages/
 
 ## Packages
 
-- `@lvk/desktop-tauri` is LVK Studio, the default desktop app for development. It owns the desktop shell, settings, calibration UI, and native process lifecycle.
-- `@lvk/desktop` is the Electron desktop app, which remains available. It has its own implementation of the same responsibilities.
+- `@lvk/desktop-tauri` is LVK Studio, the desktop app. It owns the desktop shell, settings, calibration UI, and native process lifecycle.
 - `@lvk/web-preview` owns MotionFrame consumption, mapping, and avatar rendering.
 - `@lvk/motion-protocol` owns shared MotionFrame types, constants, and dummy MotionFrame generation.
 
-`@lvk/motion-protocol` must remain framework-independent. It should not depend on React, Three.js, React Three Fiber, Electron, OpenCV, or native platform APIs.
+`@lvk/motion-protocol` must remain framework-independent. It should not depend on React, Three.js, React Three Fiber, Tauri, OpenCV, or native platform APIs.
 
 ## Development
 
@@ -62,7 +60,7 @@ pnpm dev:desktop
 
 On Windows, the optional [development scripts](scripts/windows/README.md) check these prerequisites, help to install what is missing, build Native Core, and keep local settings in a dedicated shell.
 
-Studio starts its own Vite server on port 1420 and compiles the Rust app on the first run. Leave the terminal open. Studio opens with Simulation stopped, with OBS output off. For the previous Electron workflow, run `pnpm dev:desktop:electron` instead.
+Studio starts its own Vite server on port 1420 and compiles the Rust app on the first run. Leave the terminal open. Studio opens with Simulation stopped, with OBS output off. `pnpm dev` is a shorter name for the same command: it starts LVK Studio only, and no camera, Native Core session, OBS output, or Web Preview server.
 
 ### Web Preview
 
@@ -88,8 +86,6 @@ See [Studio setup and runtime sources](apps/desktop-tauri/README.md#native-core-
 - The OBS output is off at every launch. Turn it on for a session to send its motion to the Web Preview.
 - `pnpm --filter @lvk/desktop-tauri dev:web` shows only the LVK Studio UI in a browser, with mock settings and without Native Core. It is neither the desktop app nor the Web Preview.
 
-The Electron desktop app shows the preview URLs above, provides focused Copy/Open actions for both OBS routes, and can start or stop the development native pipeline after the native tracker has been built.
-
 Build the native tracker for the dummy route (see the [camera prerequisites](apps/desktop-tauri/README.md#native-core-camera-experimental-prerequisites) for OpenCV):
 
 ```bash
@@ -97,9 +93,7 @@ cmake -S native/tracker-core -B native/tracker-core/build
 cmake --build native/tracker-core/build
 ```
 
-For native preview development, build the tracker, start `pnpm dev:web`, then run one of the desktop apps. In LVK Studio, select a Native Core source, turn on the OBS output, and press Start. In the Electron app, start the development native pipeline. Both use `127.0.0.1:45731`, so only one can send motion at a time. Raw camera frames stay local, and `MotionFrame` transport is localhost-only.
-
-`pnpm dev` runs the `dev` script of every package that has one: the Electron app and the Web Preview, not LVK Studio.
+For native preview development, build the tracker, start `pnpm dev:web`, then run LVK Studio. Select a Native Core source, turn on the OBS output, and press Start. The output uses `127.0.0.1:45731`, so only one LVK Studio or standalone bridge (`pnpm dev:motion-bridge`) can send motion at a time. Raw camera frames stay local, and `MotionFrame` transport is localhost-only.
 
 Build all packages:
 
@@ -149,7 +143,7 @@ Start contributor or agent work with `docs/AGENTS.md`, then read only the focuse
 
 Architecture, MotionFrame, and development policy references remain focused here:
 
-- `docs/ARCHITECTURE.md` - Native Core, Motion Protocol, Web Preview, LVK Studio, and Electron boundaries.
+- `docs/ARCHITECTURE.md` - Native Core, Motion Protocol, Web Preview, and LVK Studio boundaries.
 - `docs/TECH_STACK.md` - workspace packages, dependencies, and commands.
 - `docs/MOTION_PROTOCOL.md` - stable `MotionFrame` schema and compatibility rules.
 - `docs/MOTION_MAPPING.md` - renderer-side mapping from `MotionFrame` values.

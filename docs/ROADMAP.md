@@ -18,7 +18,7 @@ Both the MediaPipe Face Landmarker and Face + Pose routes require explicit opt-i
 
 [v0.17.0](https://github.com/YT-TechDev/local-virtual-kit/releases/tag/v0.17.0) made LVK Studio, built with Rust and Tauri v2, the default desktop application for development. It is a source-based development release without prebuilt binaries or installers.
 
-- [The desktop switch](https://github.com/YT-TechDev/local-virtual-kit/pull/690) made Studio the default for `pnpm dev:desktop`. Electron remains available via `pnpm dev:desktop:electron`.
+- [The desktop switch](https://github.com/YT-TechDev/local-virtual-kit/pull/690) made Studio the default for `pnpm dev:desktop`. The Electron app was still available in this release.
 - Studio provides desktop controls, runtime configuration, settings, calibration, and diagnostics. It supervises Native Core and preserves Windows process containment, confirmed cleanup, restart fencing, and privacy boundaries.
 - An explicitly enabled OBS output sends the motion data of Native Core sessions to Web Preview over localhost.
 - Tracking diagnostics cover Pose timing, freshness, and failure reasons, as well as helper session failures.
@@ -35,14 +35,14 @@ Make Windows setup reproducible and tracking interruptions easier to diagnose. T
 - **Windows setup** ([#705](https://github.com/YT-TechDev/local-virtual-kit/pull/705), issue #697) adds [prerequisite checks, guided setup and Native Core build tools](../scripts/windows/README.md). Personal settings stay local.
 - **Pose diagnostics** ([#708](https://github.com/YT-TechDev/local-virtual-kit/pull/708), issue #700) adds the latest validated [recovery record](POSE_RUNTIME_DIAGNOSTICS.md) to Studio diagnostics and copied text. Native Core retains the retry policy and the existing result deadline.
 - **Studio browser tests** ([#707](https://github.com/YT-TechDev/local-virtual-kit/pull/707), issue #703) cover simulation start and stop, navigation, tracking mode, language and invalid camera settings. They run without a camera or Native Core.
+- **Desktop migration** ([ADR 0007](ADR/0007-retire-electron.md)) retires the Electron app. LVK Studio is the only desktop app, and the verification of Native Core, containment, admission, and the local bridge that Electron checks provided moved to Studio and Native Core checks.
 
 ### Remaining work
 
 - **Windows verification** — Check a clean setup and repeat it with existing settings. Verify desktop persistence, process cleanup and camera access separately from the browser tests.
 - **Tracking reliability** (#586, #589, #624, #701) — Exercise long sessions. Distinguish detection loss from failed Face processing. Compare any naturally observed Pose recovery with Studio diagnostics and measure helper startup and replacement latency before changing deadlines.
 - **Performance** (#622, #623, #673, #704) — Compare matched Windows runs at different resolutions. Record observation age, frame cadence and load with and without preview output. Keep ordinary browser results separate from actual OBS measurements.
-- **Desktop migration** — Review supported workflows and Windows containment before retiring Electron. Studio is already the default. Electron remains available until the migration lands.
-- **Dependencies** (#702) — Review locked versions and reachable code paths. Recheck the dependency graph after the desktop migration and verify fixes against the remaining applications.
+- **Dependencies** (#702) — Review locked versions and reachable code paths of the remaining applications. The desktop migration removed the Electron toolchain from the dependency graph.
 
 The diagnostic work in #616, the deadline investigation in #675 and bounded Pose recovery in #676 are complete. Long-session Face reliability and the causes of timeouts remain open.
 
@@ -178,9 +178,9 @@ ws://127.0.0.1:45731/motion
 
 ---
 
-## Phase 5 - Electron Shell
+## Phase 5 - Electron Shell (retired)
 
-Goal:
+LVK Studio replaced this shell in v0.17.0 and v0.18.0. The original goal was:
 
 - start/stop native tracker process
 - display preview URL and tracker status
@@ -229,7 +229,7 @@ Goal:
 - add smoothing
 - add deadzone
 - add neutral pose calibration
-- expose basic calibration UI through Electron
+- expose basic calibration UI through the desktop app
 
 ---
 
@@ -378,4 +378,4 @@ Use these focused documents instead of expanding `docs/AGENTS.md` with issue det
 - Local diagnostics evidence and tracking backend evaluation: `docs/TRACKING_BACKEND_EVALUATION.md`.
 - Web Preview native status fixes: `docs/LOCAL_RUNTIME_CHECKLIST.md`, then current Web Preview source.
 
-OBS, webcam/OpenCV, Electron GUI, OS camera permission, and native hardware validation are local/manual checks. Do not claim them from Codex Cloud or headless CI alone.
+OBS, webcam/OpenCV, LVK Studio GUI, OS camera permission, and native hardware validation are local/manual checks. Do not claim them from Codex Cloud or headless CI alone.

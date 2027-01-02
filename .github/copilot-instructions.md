@@ -29,10 +29,9 @@ Respect these ownership lines. Do not move responsibilities across them.
 - **Native Core (C++)** — owns camera access, tracking, smoothing, helper
   lifecycle, native performance, and runtime boundaries. Emits `MotionFrame`
   output.
-- **Desktop apps** — LVK Studio (Rust / Tauri) is the default for development.
-  Electron remains available. Each app owns its shell, settings, calibration UI,
-  and Native Core lifecycle. Neither processes camera frames or runs tracking
-  algorithms.
+- **Desktop app** — LVK Studio (Rust / Tauri) is the only desktop app. It owns
+  its shell, settings, calibration UI, and Native Core lifecycle. It does not
+  process camera frames or run tracking algorithms.
 - **Web Preview (React / Three.js / R3F)** — consumes `MotionFrame` only and
   renders the avatar / OBS-friendly preview. It does not do native tracking or
   camera frame processing.
@@ -48,7 +47,7 @@ Respect these ownership lines. Do not move responsibilities across them.
 ## Dependency rules
 
 - Keep tracking backend dependencies out of Studio.
-- Electron and Web Preview must not gain backend/native runtime dependencies.
+- Web Preview must not gain backend/native runtime dependencies.
 - Do not add new dependencies unless the project owner explicitly approves.
 
 ## Change workflow

@@ -14,7 +14,7 @@ It must remain:
 - normalized
 - framework-independent
 - transport-friendly
-- independent from React, Three.js, R3F, Electron, OpenCV, MediaPipe, and native platform APIs
+- independent from React, Three.js, R3F, Tauri, OpenCV, MediaPipe, and native platform APIs
 
 MotionFrame is a data contract, not a rendering contract.
 
@@ -205,7 +205,7 @@ MotionFrame v2 follows steps 1 and 3. For step 2 it uses the consumer-first exce
 
 ## 10. MotionFrame v2 (experimental)
 
-**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Electron in-process bridge can relay canonical v1 and v2 (§10.11, §10.13). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core emits v1 by default. Only the explicitly selected experimental Windows development route emits v2 (§10.15, `TRACKING_SPEC.md` §20.12).
+**Status.** The shared protocol defines v2 and provides a synthetic v2 dummy generator. The standalone development bridge and the Rust bridge of LVK Studio can relay canonical v1 and v2 (§10.11, §10.16). Web Preview accepts both versions on the native path and renders their Face fields through the existing mapping (§10.14). Native Core emits v1 by default. Only the explicitly selected experimental Windows development route emits v2 (§10.15, `TRACKING_SPEC.md` §20.12).
 
 ### 10.1 v1 compatibility
 
@@ -340,7 +340,7 @@ Processing order:
 
 Failure reasons are fixed strings. They never contain input text. The parser does not log.
 
-**UTF-8 accounting.** The limit counts UTF-8 bytes, not UTF-16 string length. Surrogate pairs count 4 bytes. Unpaired surrogates count 3 bytes, as if encoded as U+FFFD. Input longer than 2048 code units is rejected without scanning. The implementation uses only ECMAScript string operations, with no DOM, Node.js, Electron, React, or Three.js dependency.
+**UTF-8 accounting.** The limit counts UTF-8 bytes, not UTF-16 string length. Surrogate pairs count 4 bytes. Unpaired surrogates count 3 bytes, as if encoded as U+FFFD. Input longer than 2048 code units is rejected without scanning. The implementation uses only ECMAScript string operations, with no DOM, Node.js, Tauri, React, or Three.js dependency.
 
 ### 10.7 Canonical projection and privacy
 
@@ -367,7 +367,7 @@ Failure reasons are fixed strings. They never contain input text. The parser doe
 
 ### 10.9 Migration and rollback boundaries
 
-Consumer-first sequence (OD-D2): this shared protocol unit first, then the standalone bridge, the Electron bridge, and Web Preview acceptance, each adopting `parsePublicMotionFrameText`. Only after every consumer accepts v2, and every other required gate is satisfied, may a producer emit v2. Native output checkers keep using `parseNativeMotionFrameJson` for v1 output.
+Consumer-first sequence (OD-D2): this shared protocol unit first, then the standalone bridge, the desktop app's bridge, and Web Preview acceptance, each adopting `parsePublicMotionFrameText`. Only after every consumer accepts v2, and every other required gate is satisfied, may a producer emit v2. Native output checkers keep using `parseNativeMotionFrameJson` for v1 output.
 
 - **Version selection.** A producer process chooses its schema version once at startup. The bridges lock the version per producer session. Web Preview locks the version per WebSocket connection (§10.14).
 - **Rollback:** before any dependent unit adopts it, this protocol unit can be reverted without affecting runtime behavior. After a v2 producer runs, returning to v1 needs a new producer session (and, for the standalone bridge, a bridge restart).
@@ -429,11 +429,11 @@ This is **not** a process memory limit. It excludes Node.js runtime overhead, tr
 - Clients and handshakes are capped, and slow clients are disconnected.
 - On SIGINT, open connections are destroyed instead of ended.
 
-**Not in this unit.** Electron bridge changes (P3), Web Preview acceptance (P4), and stateful body freshness rules are out of scope. The Host and Origin policy is added by P2-O (§10.12). Revert this unit only while no v2 producer is enabled.
+**Not in this unit.** The desktop app's bridge (P3), Web Preview acceptance (P4), and stateful body freshness rules are out of scope. The Host and Origin policy is added by P2-O (§10.12). Revert this unit only while no v2 producer is enabled.
 
-### 10.12 Bridge Host and Origin policy (P2-O standalone, P3-O Electron)
+### 10.12 Bridge Host and Origin policy
 
-**Status:** implemented in both bridges: the standalone `tools/motion-ws-bridge.mjs` (P2-O) and the Electron in-process `apps/desktop/src/main/motionBridgeServer.ts` (P3-O). Both use the same allowlists, header parsing, rejection precedence, and fixed responses described below. Neither allowlist can be configured, extended, or bypassed through the environment. The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only.
+**Status:** implemented in both bridges: the standalone `tools/motion-ws-bridge.mjs` (P2-O) and the Rust bridge of LVK Studio, `apps/desktop-tauri/src-tauri/src/motion_bridge/` (§10.16). Both use the same allowlists, header parsing, rejection precedence, and fixed responses described below. Neither allowlist can be configured, extended, or bypassed through the environment. The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only.
 
 The policy is checked during the handshake, before any upgrade. A rejected connection gets no `101`, no cached v1 frame, and no live v1 or v2 frame. It takes no Open-client charge and changes no producer-session state (version lock, timestamp, or cache). The policy applies to v1 and v2 alike, and the version lock is never consulted. This changes existing v1 behavior (owner decision OD-D7).
 
@@ -477,118 +477,35 @@ Steps 3 and 4 keep the existing `404` and `426` responses for ordinary non-WebSo
 **Automated qualification.** The two bridges are checked against one set of synthetic request vectors, `tools/motion-ws-origin-policy-cases.mjs`. That module writes the expected outcomes and the exact response bytes as literals and imports nothing from either bridge. Phase D-R1 refers to fixtures "O1–O15" and "H1–H5", but no design artifact defines them, so explicit case tables are used instead.
 
 - `tools/check-motion-ws-origin-policy.mjs` (P2-O) checks the standalone bridge with in-memory sockets, real loopback sockets, and the bridge process on the production endpoint.
-- `tools/check-electron-motion-bridge-origin-policy.mjs` (P3-O) builds the Electron bridge with electron-vite into a temporary directory outside the repository and checks the built output with in-memory sockets and fake timers, and with real loopback sockets.
-- The P3-O checker runs 410 vectors against both the actual standalone bridge and the built Electron bridge, in memory and over real loopback. It compares each bridge with the expected contract, not with the other bridge. It compares the outcome, the exact response bytes, the `Sec-WebSocket-Accept` value, frame visibility (replay and live), Open-client capacity use, and producer-session state.
+- `tools/check-tauri-motion-bridge.mjs` checks the actual Rust bridge over real loopback sockets at the production endpoint, in a v1 and a v2 session (§10.16).
+- Each checker compares its bridge with the expected contract, not with the other bridge: the outcome, the exact response bytes, the `Sec-WebSocket-Accept` value, and frame visibility (replay and live).
 - The vectors cover all allowed combinations of both Host values, both Origin values or no Origin, header-name case, SP/HTAB trimming, and header order. They also cover the rejected Host, Origin, duplicate, malformed, and precedence cases.
-- P3-O ran on Node.js 24.16.0 and on Electron 39.8.10's embedded Node.js 22.22.1 (`ELECTRON_RUN_AS_NODE=1`).
-- No browser, OBS Browser Source, Electron window, packaged app, tracker, or camera was used.
+- No browser, OBS Browser Source, LVK Studio window, or camera was used.
 
-**Gates.** AG-Priv requires both P2-O and P3-O on `main`, under the adopted gate contract (OD-D7). AG-Priv-M, the manual check that a browser and the OBS Browser Source connect with an allowlisted `Origin`, is not qualified. Synthetic HTTP requests do not establish browser or OBS compatibility. This policy does not activate v2.
+**Gates.** AG-Priv required P2-O and the policy in the Electron bridge (P3-O) on `main`, under the adopted gate contract (OD-D7). It was satisfied before that bridge was retired (§10.13). The Rust bridge passes the same vectors. AG-Priv-M, the manual check that a browser and the OBS Browser Source connect with an allowlisted `Origin`, is not qualified. Synthetic HTTP requests do not establish browser or OBS compatibility. This policy does not activate v2.
 
-### 10.13 Electron in-process bridge (P3a) and pipeline producer (P3b)
+### 10.13 Producer session and tracker stdout
 
-**Status:** `apps/desktop/src/main/motionBridgeServer.ts` validates, projects, and bounds its output like the standalone bridge (P3a). The endpoint is unchanged: `ws://127.0.0.1:45731/motion`, IPv4 loopback only. The exported functions and their synchronous call model are unchanged: `startMotionBridgeServer(onError?)`, `stopMotionBridgeServer()`, and `publishMotionFrameLine(line): boolean`. P3b changes only the producer side, in `nativePipeline.ts` and its internal stdout framer `trackerStdoutFramer.ts`: tracker stdout is framed with the bounded rules of §10.11 (TB-1), each line is published once (TB-2), and every pipeline run owns its tracker and its bridge session (P3b-F01, P3b-F02). P3b does not change the bridge module. P3-O adds the Host and Origin policy of §10.12 to this bridge's handshake, with the same allowlists, parsing, precedence, and fixed responses as the standalone bridge.
+**Status:** implemented in LVK Studio (§10.16). A desktop app that supervises Native Core and owns the bridge follows these rules in addition to §10.11 and §10.12. They were introduced with the in-process bridge (P3a) and the pipeline producer (P3b) of the Electron app, which was retired ([ADR 0007](ADR/0007-retire-electron.md)). The design and qualification records of that implementation are in [this section at the last commit with Electron](https://github.com/YT-TechDev/local-virtual-kit/blob/37cf798dea9aa765c451ebc826a9c0acdceafc5c/docs/MOTION_PROTOCOL.md#1013-electron-in-process-bridge-p3a-and-pipeline-producer-p3b).
 
-**Shared parser (OD-D5, OD-D8).** `@lvk/desktop` lists `@lvk/motion-protocol` (`workspace:*`) in `devDependencies`. electron-vite bundles `devDependencies` into the main-process output and externalizes only `dependencies`, so the parser is inlined into `out/main/index.js`. At runtime the app needs neither the workspace package, its `dist` directory, nor any repository path. Typechecking and building the desktop app therefore require `@lvk/motion-protocol` to be built first (`pnpm --filter @lvk/motion-protocol build`, as CI already does).
+**Per frame.** Only a canonical frame (§10.6) with `source === "native"`, the version of the session, and a strictly increasing `timestampMs` is published. Only its canonical projection is serialized, once per frame, and a payload over 1229 bytes is refused. Rejected input changes no state, is never logged, and does not count as a received MotionFrame, so it never clears the warning about a missing first frame.
 
-**Per line.** `publishMotionFrameLine` passes the line to `parsePublicMotionFrameText` (§10.6). It then requires `source === "native"`, the session's version lock, and a strictly increasing `timestampMs`. It serializes only the canonical projection, checks the 1229-byte payload bound, and encodes the frame once. It then commits the session state and writes the same buffer to each Open client of the current session.
-
-- It returns `true` when the frame was accepted into the active producer session, whether or not a client is connected.
-- It returns `false` for rejected input and when no session is active. Rejected input changes no state and is never logged.
-- Rejected input includes JSON objects that only carry a `timestampMs`, dummy-source frames, and lines over 2048 bytes. Native Core always writes `source: "native"`.
-
-**Producer session.** One bridge start is one producer session and one server generation. In the desktop app, one pipeline run starts exactly one bridge session and spawns at most one tracker (see **Pipeline ownership** below).
+**Producer session.** One bridge start is one producer session and one generation, and one native session starts at most one tracker and one bridge session.
 
 - The first accepted frame fixes the schema version. Frames of the other version are rejected.
-- `timestampMs` must strictly increase within the session.
 - v1: the latest accepted projected frame is replayed to each new client of the same session. v2: nothing is cached or replayed.
-- A repeated start while a session is active changes nothing: same session, server, and error callback.
 - Stop resets the version lock, the timestamp high-water mark, and the cache. The next start opens a new timestamp domain and may use the other version.
+- A later session never sees the frames, cache, timestamps, or version lock of an earlier one, and late events of an ended session change nothing.
 
-**Connection bounds.** The bounds, states, and rules of §10.11 apply unchanged: 24 records, 8 Open, 8 Handshaking, a 4096 B first chunk, a 2000 ms handshake timeout, 8192 B pending output per client, responses of at most 160 B, a 1000 ms linger, and CR-1 to CR-9. Pending output includes an unsent `101` response. The existing Electron handshake checks are kept; their `400`, `404`, and `426` responses are now fixed constants. A valid upgrade beyond 8 Open clients gets the new fixed `503`. P3-O inserts the §10.12 checks in the adopted order, with the fixed 116-byte `403`. Policy rejections use the same `Rejecting` lifecycle, the shared cross-generation record table, and the D-N03 Open-charge rule. A rejected request takes no Open charge, gets no `101`, replay, or live frame, and changes no version lock, timestamp, or cache. The non-policy upgrade test keeps its existing Electron semantics: the `Upgrade` value must contain `websocket`, while the standalone bridge requires exactly `websocket`. This difference only affects `426`; every upgrade in either bridge still passes the Host and Origin policy first.
-
-**Shared ownership across server generations.** The bridge runs in the Electron main process. A stop does not end that process, and old sockets can outlive their server.
-
-- The connection-record table and its Open and Handshaking charges are module-scoped and shared by every server generation. A restart never gets a fresh budget.
-- Every record carries its owning generation. Only Open records of the current generation receive frames.
-- Stop retires the session at once: no further publication or upgrade for that generation. It closes the listener, resets the session state, cancels timers, and destroys every record in any state without waiting for peers.
-- A destroyed record keeps its total capacity until its socket's `'close'`. An Open record that moves to Closing also keeps its Open charge until then (D-N03). Each record is released exactly once.
-- A new session may start while old records are still Closing. It can use only the capacity they do not hold. It never sees their frames, cache, timestamps, or version lock.
-- Late events from an old generation are ignored. Its listener errors never reach the current `onError`. A late `'listening'` closes that listener again, and its connections are destroyed without a record. Socket data, errors, write-callback errors, and timers of its records change nothing. Its listener's `'close'` changes nothing.
-- A bind error of the current listener still reaches `onError`. There are no retries, fallbacks, or extra listeners.
-- No list of retired servers or sessions is kept.
-
-**Stop status and resource release.** `stopMotionBridgeServer()` is a synchronous request. When the pipeline reports `motionBridgeStatus: "exited"`, the listener is closed, but old sockets may still be closing. Their capacity is released on their `'close'` events. The pipeline status contract is unchanged.
-
-**Tracker stdout (P3b, TB-1 and TB-2).** The pipeline reads tracker stdout with a byte-level framer instead of `readline`. Tracker stderr keeps its `readline` reader. The framing rules are those of §10.11 for stdin:
+**Tracker stdout (TB-1, TB-2).** The framing rules are those of §10.11 for stdin:
 
 - LF is the only delimiter. A line may be at most 2048 bytes, and a trailing CR counts toward the limit; the CR is stripped only after the size check.
 - An oversized line is counted once and dropped, and framing resumes after the next LF. An oversized line still being discarded at EOF is not counted again.
-- Each complete line is decoded with a fatal UTF-8 decoder, including multibyte sequences split across chunks. Invalid UTF-8 is counted and dropped, never replaced. A BOM is not stripped, as in P2: a BOM-only line is blank, and a BOM-prefixed frame is rejected by the parser.
+- Each complete line is decoded with strict UTF-8 validation, including multibyte sequences split across chunks. Invalid UTF-8 is counted and dropped, never replaced. A BOM is not stripped, so a BOM-prefixed frame is rejected by the parser.
 - Empty and whitespace-only lines are ignored. An unterminated line at stdout EOF is counted and dropped, never parsed.
 - The carry is one owned 2048-byte allocation. Input chunks are never retained.
-- Each eligible line is passed to `publishMotionFrameLine` exactly once and synchronously. Only a `true` result counts as a received MotionFrame, so rejected lines never clear the no-frame startup warning.
-- Stdout is never paused, throttled, or queued because of clients. There is no drain wait and no retry queue; a slow client is disconnected by the bridge (§10.11).
-- The overflow, invalid-UTF-8, and EOF-partial counters are private bounded integers. They are not status fields, are never logged, and raw stdout is never stored or logged.
-
-**Pipeline ownership (P3b-F01).** The bridge API carries no session token, so the pipeline enforces ownership. Each start opens a new run, which owns the tracker it spawns, that tracker's stdout and stderr readers, its no-frame startup timer, and the bridge session it starts.
-
-- A retired run's callbacks change nothing: stdout data and EOF, stderr lines, tracker `'error'` and `'exit'`, bridge `onError`, and the startup timer. Only the current run's own tracker changes tracker status.
-- Retiring a run detaches its stdout reader, resets its framing state, closes its stderr reader, and clears its timer. A retired tracker's stdout keeps draining and its output is discarded.
-- One stop owns cleanup at a time; a repeated stop returns the same pending result. Stop retires the run before signalling, terminates only the tracker it captured, stops only the bridge session it captured, and clears the pipeline's tracker reference only while it still refers to that tracker. Old cleanup cannot stop a newer bridge session or clear a newer tracker.
-- Termination escalation is unchanged: `SIGTERM`, then `SIGKILL` after 1500 ms. Each tracker has exactly one termination sequence. A stop that follows a bridge failure joins the sequence the failure started, and a sequence that already escalated is not restarted. The force-kill timeout is not treated as a confirmed exit. A tracker without a confirmed `'exit'` stays owned, the stop result keeps the `exited` status values but says in `lastMessage` that the exit is unconfirmed, and `start()` changes nothing except a fixed `lastError` until that tracker exits.
-- Quit cleanup kills the tracker, retires the run, and stops the bridge session it owns.
-- Every tracker keeps its `'error'` listener, and its stdout keeps an error absorber, so a late error is never an unhandled event.
-- The public API stays synchronous, and the status contract is unchanged.
-
-**Startup failures (P3b-F02).** If spawning the tracker throws synchronously after the bridge session started, the run is retired and that bridge session is stopped directly. This does not depend on status values. The status keeps the spawn error (`error` for both components), and a later stop changes nothing. An asynchronous spawn failure (`'error'` without `'exit'`) also retires the run and stops its bridge session. A bridge bind failure detaches the run's stdout reader, stops its bridge session, and terminates its tracker. The run ends when that tracker exits, and the tracker stays owned until then. The next start opens a fresh session: a new listener, clean framing, a new version lock and timestamp domain, and no replayed frame. There are no retries or fallbacks.
-
-**Retained payload budget.** The adopted budget is 106 240 B (§10.11). It applies once to all server generations and pipeline runs together, not once per generation or run. The Electron path retains at most:
-
-- Open client queues: 8 × 8192 B.
-- Handshake input: 8 × 4096 B.
-- Rejection output: 24 × 160 B.
-- Producer carry: 2048 B. At most one stdout reader is attached at a time, and a retired reader holds no carry.
-- One cached v1 frame: 1233 B or less, budgeted as 2048 B.
-
-This is **not** a process memory limit. It does not cover Node.js and Electron runtime overhead or transient per-chunk and per-line allocations. It also does not cover the bounded number of records, timers, listeners, and retained tracker handles, or OS socket and pipe buffers and browser queues. Tracker stderr is outside the budget: its `readline` reader is unchanged and has no line bound. Event-loop delay and stdout pipe backpressure are not eliminated. No process memory, latency, or shutdown-time limit is claimed.
-
-**Runtime qualification.** `tools/check-electron-motion-bridge-bounds.mjs` builds the bridge with electron-vite into a temporary directory outside the repository. It runs the built output with in-memory fake sockets and with real loopback sockets. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1 (`ELECTRON_RUN_AS_NODE=1`). On both, `destroy()` leaves queued output and pending write callbacks in place, all of them are released by `'close'`, and none run after it. Node's own connection count drops at `destroy()`, so it is not relied on. No Electron window, packaged app, tracker, or camera was used.
-
-`tools/check-electron-motion-bridge-origin-policy.mjs` (P3-O, §10.12) checks the same electron-vite build of the bridge. Besides the shared vectors, it qualifies session isolation before the first frame, in a v1 session with a cached frame, in a v2-locked session, and across stop and restart. It also qualifies resource accounting for policy rejections:
-
-- Rejection linger and delayed `'close'`.
-- 24 lingering rejections exhausting record capacity.
-- 10,000 repeated rejections with delayed closes.
-- Stop while records are `Rejecting`.
-- Restart while rejected records are still `Closing`.
-- Late events from a retired generation.
-
-Over real loopback, it checks the fixed endpoint, allowed and rejected requests, a half-open rejected peer destroyed by the linger, and stop and restart with a lingering peer.
-
-`tools/check-electron-native-stdout-framing.mjs` (P3b) builds the stdout framer and the pipeline with electron-vite into a temporary directory outside the repository. It builds the pipeline twice: once with the bridge module external, so calls into the real built bridge can be recorded, and once with the bridge inlined as in the app. It runs them with fake processes, streams, sockets, and timers. It compares the framer with the P2 framer over seeded random streams and also spawns a local Node.js fixture over real pipes. It was run with Node.js 24.16.0 and with Electron 39.8.10's embedded Node.js 22.22.1. On Windows, a child's stdout EOF reaches the parent only when the child exits, and that exit retires the run first. EOF accounting is therefore qualified with fake streams. No Electron window, packaged app, native tracker, camera, or OBS was used.
-
-**Known limits.**
-
-- A tracker that never confirms its exit keeps `start()` refused until it exits or the app quits. There is no automatic recovery.
-- Tracker stderr is still read by `readline` without a line bound.
-- The stdout reader never pauses the tracker, so event-loop delay and OS pipe buffering remain the only backpressure. No latency bound is claimed.
-- The Host and Origin policy filters browser origins; it is not authentication. Any local process can omit or forge `Origin`, and another local application serving from an allowlisted origin cannot be told apart from the Web Preview (§10.12, trust limits).
-
-**Approved v1 behavior changes (OD-D5, OD-D7, OD-D12).**
-
-- Unknown v1 properties are no longer relayed.
-- Non-MotionFrame JSON, dummy-source frames, and lines over 2048 bytes are rejected. Such lines no longer clear the pipeline's no-frame startup warning.
-- Clients and handshakes are capped, and slow clients are disconnected.
-- Rejected sockets are destroyed after a 1000 ms linger.
-- Stop destroys every connection, not only upgraded clients.
-- Handshakes with a missing or non-allowlisted `Host`, a present non-allowlisted `Origin`, a duplicate `Host` or `Origin`, or a malformed header line are rejected (OD-D7). Clients that send `Host: 127.0.0.1:45731` and no `Origin` still connect.
-
-**Tracker stdout behavior changes (P3b, TB-1).**
-
-- Only LF ends a line; a lone CR no longer does.
-- Lines over 2048 bytes and lines with invalid UTF-8 are dropped before publication.
-- An unterminated final line at stdout EOF is dropped.
+- Each accepted line is published exactly once. Stdout is never paused, throttled, or queued because of clients; a slow client is disconnected (§10.11).
+- The counters are private bounded integers, and raw stdout is never stored or logged.
 
 ### 10.14 Web Preview native acceptance and observation freshness (P4)
 
@@ -635,13 +552,13 @@ Each frame maps the existing non-blocking Pose snapshot. The first matching row 
 
 ### 10.16 Rust bridge of LVK Studio
 
-**Status:** implemented in `apps/desktop-tauri/src-tauri/src/motion_bridge/` and used by LVK Studio for its OBS output. The public contract does not change: the endpoint, the message format, the §10.12 policy, and the §10.11 bounds are those of the existing bridges.
+**Status:** implemented in `apps/desktop-tauri/src-tauri/src/motion_bridge/` and used by LVK Studio for its OBS output. The endpoint, the message format, the §10.12 policy, and the §10.11 bounds are those of the standalone bridge. The session and framing rules are those of §10.13.
 
 **Activation.** Off by default. No port is open at launch, for the simulation, after selecting a source or the OBS output, or in a native session started without it. Only an explicit start of a native session with the OBS output opens the bridge, for exactly that session. The webview passes one boolean; the address is fixed.
 
-**Handshake.** The same allowlists, header parsing, precedence, and fixed responses as §10.12. Like the Electron bridge that it is meant to replace, it requires the `Upgrade` value to contain `websocket`, ignores bytes after the header terminator of the first chunk, and does not check the HTTP version, `Sec-WebSocket-Version`, or the form of `Sec-WebSocket-Key`.
+**Handshake.** The same allowlists, header parsing, precedence, and fixed responses as §10.12. It requires the `Upgrade` value to contain `websocket`, while the standalone bridge requires exactly `websocket`. This difference only affects `426`. It ignores bytes after the header terminator of the first chunk, and does not check the HTTP version, `Sec-WebSocket-Version`, or the form of `Sec-WebSocket-Key`.
 
-**Publication.** It takes only frames that the Rust native runtime has validated (`NativeMotionFrame`), never text. The rules are those of §10.13: the first published frame fixes the version, `timestampMs` strictly increases, the serialized projection is at most 1229 bytes, v1 replays its latest frame to a new client of the same session, and v2 is never cached. A refused frame changes nothing. Each frame is serialized once. The text can differ from the Electron bridge in how a number is written (`5.0` for `5`, `-0.0` for `0`), never in its numeric value, key order, or keys.
+**Publication.** It takes only frames that the Rust native runtime has validated (`NativeMotionFrame`), never text. The rules are those of §10.13: the first published frame fixes the version, `timestampMs` strictly increases, the serialized projection is at most 1229 bytes, v1 replays its latest frame to a new client of the same session, and v2 is never cached. A refused frame changes nothing. Each frame is serialized once. The text can differ from the standalone bridge in how a number is written (`5.0` for `5`, `-0.0` for `0`), never in its numeric value, key order, or keys.
 
 **Producer.** The producer is the stdout reader of one native session. It publishes each frame after the runtime has accepted it: valid, of the version of the session's route (v1 for the dummy and the face-only camera route, v2 for the upper-body route), and with a greater `timestampMs` than the one before. Rejected and repeated lines are never published. Nothing is synthesized: when Native Core sends nothing, for example after it has ended, clients get nothing. A v2 frame is sent with the `upperBody` of Native Core as defined in §10.3; the private `effectiveUpperBody` of the app is not part of it.
 
