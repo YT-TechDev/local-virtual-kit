@@ -89,6 +89,10 @@ const assertNotContainsAny = (source, needles, label) => {
   }
 };
 
+// What ties code to LVK Studio's Tauri shell: the globals that Tauri injects
+// (`__TAURI__`, `__TAURI_INTERNALS__`, and others; `isTauri`) and its packages.
+const TAURI_TOKENS = ["__TAURI", "isTauri", "@tauri-apps/"];
+
 const assertOrdered = (source, needles, label) => {
   let previousIndex = -1;
   for (const needle of needles) {
@@ -928,6 +932,7 @@ const runCheck = async () => {
       "FileSystemFileHandle",
       "window.electron",
       "ipcRenderer",
+      ...TAURI_TOKENS,
       "http://",
       "https://",
     ],
@@ -962,6 +967,12 @@ const runCheck = async () => {
       `renderer-owned memory-only framing: ${framingIdentifier}`,
     );
   }
+  // The whole file: the framing scopes above begin after most of its imports.
+  assertNotContainsAny(
+    previewSource,
+    TAURI_TOKENS,
+    "renderer-owned framing: backend-independent renderer",
+  );
 
   assert(
     loadedSource.includes("AvatarMotionState"),
@@ -1789,6 +1800,7 @@ const runCheck = async () => {
       "FileSystemFileHandle",
       "window.electron",
       "ipcRenderer",
+      ...TAURI_TOKENS,
       "http://",
       "https://",
     ],
