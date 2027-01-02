@@ -34,11 +34,12 @@ use super::windows_tree_tests::{
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::{size_of_val, zeroed};
+use std::ops::Deref;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -778,10 +779,72 @@ fn fixture_plan_with(qualification: &str, stop_file: &Path) -> LaunchPlan {
     }
 }
 
-fn stop_file(name: &str) -> std::path::PathBuf {
+/// The file whose existence asks the fixture to stop. It is removed again,
+/// whatever the outcome of the test.
+struct StopFile(PathBuf);
+
+impl StopFile {
+    fn write(&self) {
+        std::fs::write(&self.0, "").unwrap();
+    }
+}
+
+impl Deref for StopFile {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StopFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn stop_file(name: &str) -> StopFile {
     let path = std::env::temp_dir().join(format!("lvk-admission-{}-{name}", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    path
+    StopFile(path)
+}
+
+/// One output stream of a fixture. A thread reads it, so that no wait for it
+/// is longer than [`WAIT`].
+struct Lines(Receiver<io::Result<String>>);
+
+impl Lines {
+    fn of(stream: impl Read + Send + 'static) -> Self {
+        let (sender, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self(lines)
+    }
+
+    /// The next lines up to the first that `is_last`, or up to the end of the
+    /// stream.
+    fn until(&self, is_last: impl Fn(&str) -> bool) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        let mut lines: Vec<String> = Vec::new();
+        while !lines.last().is_some_and(|line| is_last(line)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.0.recv_timeout(left) {
+                Ok(line) => lines.push(line.unwrap()),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("no further output after {lines:?}"),
+            }
+        }
+        lines
+    }
+
+    fn rest(&self) -> Vec<String> {
+        self.until(|_| false)
+    }
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -813,54 +876,97 @@ fn handles_to_object(handle: &OwnedHandle) -> u32 {
     basic[2]
 }
 
+const ADMITTED: &str = "[admission] gate verdict=admitted decision=contained";
+
+/// A fixture that passed the gate of its launcher. If a test fails, dropping
+/// the tracker closes its Job, which ends the whole tree.
+struct FixtureSession {
+    tracker: Arc<AdmittedTracker>,
+    capability: OwnedHandle,
+    stdout: Lines,
+    stderr: Lines,
+    /// What Native Core's gate decided.
+    verdict: String,
+}
+
+impl FixtureSession {
+    fn start(plan: &LaunchPlan) -> Self {
+        let Prepared {
+            tracker,
+            stdout,
+            stderr,
+            gate,
+        } = prepare(plan);
+        let capability = gate.event.try_clone().unwrap();
+        // Of the gate, of this test, and the one that the tracker inherited.
+        assert!(handles_to_object(&capability) >= 3);
+        assert_eq!(pass(gate, true), Ok(()));
+        let (stdout, stderr) = (Lines::of(stdout), Lines::of(stderr));
+        let verdict = stdout.until(|_| true).concat();
+        Self {
+            tracker,
+            capability,
+            stdout,
+            stderr,
+            verdict,
+        }
+    }
+
+    /// Waits until the admitted tracker is ready, which it reports only after
+    /// its helper runs. Returns exact handles of its tree.
+    fn await_ready(&self) -> Vec<OwnedHandle> {
+        assert_eq!(self.verdict, ADMITTED);
+        let mut lines = self.stdout.until(|line| line == "[admission] ready");
+        // Process ids for Native Core's own checker.
+        lines.retain(|line| !line.starts_with("[admission-internal]"));
+        assert_eq!(
+            lines,
+            [
+                "[admission] helper started=yes verified=yes inner-active=1",
+                // The capability was closed before anything could inherit it.
+                // The probe's parent compares objects, not only handle values.
+                "[admission] probe started=yes capability=absent",
+                "[admission] console window=none processes=3",
+                "[admission] ready",
+            ]
+        );
+        // Whatever the probe reports: only this test still has a handle. A
+        // process that another test started meanwhile may have inherited one
+        // and ends soon.
+        let deadline = Instant::now() + WAIT;
+        while handles_to_object(&self.capability) != 1 {
+            assert!(Instant::now() < deadline, "the capability is still open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The tracker, its helper in the nested inner Job, and the probe.
+        let programs = [ADMISSION_FIXTURE, HELPER_FIXTURE].map(OsStr::new);
+        let tree = witnesses_of(&self.tracker.contained.job, &programs);
+        assert_eq!(tree.len(), 3);
+        tree
+    }
+
+    /// The end of a tracker that was asked to stop. Nothing is terminated
+    /// here: it has to report a confirmed release of its helper, exit with 0
+    /// and leave no process behind, all by itself.
+    fn assert_ends_gracefully(&self, tree: &[OwnedHandle]) {
+        let code = self.tracker.wait_exit(WAIT).map(|exit| exit.code);
+        assert_eq!(code, Some(Some(0)), "exit of a graceful stop");
+        assert_released(&self.tracker);
+        assert_all_ended(tree);
+        assert_eq!(
+            self.stdout.rest(),
+            ["[admission] done stopped=yes disposition=confirmed-release"]
+        );
+        assert!(self.stderr.rest().is_empty());
+    }
+}
+
 /// One launch through the gate, until its whole tree has ended.
 fn admitted_launch(plan: &LaunchPlan) {
-    let Prepared {
-        tracker,
-        stdout,
-        stderr: _stderr,
-        gate,
-    } = prepare(plan);
-    let capability = gate.event.try_clone().unwrap();
-    // Of the gate, of this test, and the one that the tracker inherited.
-    assert!(handles_to_object(&capability) >= 3);
-    assert_eq!(pass(gate, true), Ok(()));
-    let mut lines = Vec::new();
-    for line in BufReader::new(stdout).lines() {
-        let line = line.unwrap();
-        // Process ids for Native Core's own checker.
-        if !line.starts_with("[admission-internal]") {
-            lines.push(line);
-        }
-        if lines.last().is_some_and(|line| line == "[admission] ready") {
-            break;
-        }
-    }
-    assert_eq!(
-        lines,
-        [
-            "[admission] gate verdict=admitted decision=contained",
-            "[admission] helper started=yes verified=yes inner-active=1",
-            // The capability was closed before anything could inherit it. The
-            // probe's parent compares objects, not only handle values.
-            "[admission] probe started=yes capability=absent",
-            "[admission] console window=none processes=3",
-            "[admission] ready",
-        ]
-    );
-    // Whatever the probe reports: only this test still has a handle. A process
-    // that another test started meanwhile may have inherited one and ends soon.
-    let deadline = Instant::now() + WAIT;
-    while handles_to_object(&capability) != 1 {
-        assert!(Instant::now() < deadline, "the capability is still open");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // The tracker, its helper in the nested inner Job, and the probe.
-    let programs = [ADMISSION_FIXTURE, HELPER_FIXTURE].map(OsStr::new);
-    let tree = witnesses_of(&tracker.contained.job, &programs);
-    assert_eq!(tree.len(), 3);
-    tracker.terminate();
-    assert_released(&tracker);
+    let session = FixtureSession::start(plan);
+    let tree = session.await_ready();
+    session.tracker.terminate();
+    assert_released(&session.tracker);
     assert_all_ended(&tree);
 }
 
@@ -894,42 +1000,87 @@ fn real_native_core_gate_admits_only_a_signaled_capability() {
     assert_released(&prepared.tracker);
 }
 
+/// A complete admitted session, from the gate to an exit by itself. The
+/// qualification is test evidence, so this runs on every Windows host and
+/// says nothing about the eligibility of this one.
+#[test]
+#[ignore = "requires a local Native Core build"]
+fn real_native_core_admitted_session_ends_gracefully() {
+    let stop_file = stop_file("graceful");
+    let session = FixtureSession::start(&fixture_plan(&stop_file));
+    let tree = session.await_ready();
+    stop_file.write();
+    session.assert_ends_gracefully(&tree);
+}
+
+/// Negative control: an admission alone is not a successful session.
+#[test]
+#[ignore = "requires a local Native Core build"]
+#[should_panic(expected = "helper started=no")]
+fn real_native_core_session_without_its_helper_is_rejected() {
+    let never_written = stop_file("no-helper");
+    let mut plan = fixture_plan(&never_written);
+    let helper = plan.args.iter().position(|arg| arg == "--helper").unwrap() + 1;
+    plan.args[helper] = never_written.as_os_str().into();
+    FixtureSession::start(&plan).await_ready();
+}
+
+/// Negative control: being ended after the start is not a graceful end.
+#[test]
+#[ignore = "requires a local Native Core build"]
+#[should_panic(expected = "exit of a graceful stop")]
+fn real_native_core_session_that_was_terminated_is_rejected() {
+    let never_written = stop_file("terminated");
+    let session = FixtureSession::start(&fixture_plan(&never_written));
+    let tree = session.await_ready();
+    session.tracker.terminate();
+    session.assert_ends_gracefully(&tree);
+}
+
+/// Negative control: an exit with 0 is no release while the Job still holds a
+/// process.
+#[test]
+#[ignore = "requires a local Native Core build"]
+fn real_native_core_session_that_leaves_a_process_is_not_released() {
+    let stop_file = stop_file("left-behind");
+    let session = FixtureSession::start(&fixture_plan(&stop_file));
+    session.await_ready();
+    let stranger = add_stranger(&session.tracker.contained.job);
+    stop_file.write();
+    assert_eq!(session.tracker.wait_exit(WAIT).unwrap().code, Some(0));
+    assert!(!session.tracker.confirm_released());
+    assert!(is_alive(&stranger));
+    session.tracker.terminate();
+    assert_released(&session.tracker);
+    assert_all_ended(&[stranger]);
+}
+
 /// Native Core decides on the platform and its prerequisite first, and then
 /// never looks at a capability, not even at a valid one.
 #[test]
 #[ignore = "requires a local Native Core build"]
 fn real_native_core_gate_decides_eligibility_before_the_capability() {
-    const ADMITTED: &str = "[admission] gate verdict=admitted decision=contained";
-    let never_written = stop_file("eligibility");
+    let stop_file = stop_file("eligibility");
     for qualification in ["unqualified", "prerequisite-unmet", "host-prerequisite"] {
-        let Prepared {
-            tracker,
-            stdout,
-            mut stderr,
-            gate,
-        } = prepare(&fixture_plan_with(qualification, &never_written));
-        assert_eq!(pass(gate, true), Ok(()));
-        let mut stdout = BufReader::new(stdout);
-        let mut verdict = String::new();
-        stdout.read_line(&mut verdict).unwrap();
-        // The real prerequisite, which this host may meet.
-        if qualification == "host-prerequisite" && verdict.trim_end() == ADMITTED {
-            tracker.terminate();
-            assert_released(&tracker);
+        let session = FixtureSession::start(&fixture_plan_with(qualification, &stop_file));
+        // The real prerequisite. A host that meets it, which the Windows
+        // Server of CI does not, has to complete the session.
+        if qualification == "host-prerequisite" && session.verdict == ADMITTED {
+            let tree = session.await_ready();
+            stop_file.write();
+            session.assert_ends_gracefully(&tree);
             continue;
         }
         assert_eq!(
-            verdict.trim_end(),
-            "[admission] gate verdict=not-examined decision=none",
+            session.verdict, "[admission] gate verdict=not-examined decision=none",
             "{qualification}"
         );
-        let (mut output, mut errors) = (String::new(), String::new());
-        stdout.read_to_string(&mut output).unwrap();
-        stderr.read_to_string(&mut errors).unwrap();
-        assert!(output.is_empty(), "{qualification}: {output}");
-        assert_eq!(errors.trim_end(), STARTUP_ABORT);
-        assert_eq!(tracker.wait_exit(WAIT).unwrap().code, Some(1));
-        assert_released(&tracker);
+        let code = session.tracker.wait_exit(WAIT).unwrap().code;
+        assert_eq!(code, Some(1), "{qualification}");
+        assert_released(&session.tracker);
+        let output = session.stdout.rest();
+        assert!(output.is_empty(), "{qualification}: {output:?}");
+        assert_eq!(session.stderr.rest(), [STARTUP_ABORT], "{qualification}");
     }
 }
 
