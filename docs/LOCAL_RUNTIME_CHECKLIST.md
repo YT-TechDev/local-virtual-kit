@@ -45,8 +45,8 @@ Run these checks from the repository root when preparing a full local runtime ve
 | Type checks                    | `pnpm typecheck`                                                                        | TypeScript checks complete successfully.                                                                                          |
 | Tests                          | `pnpm test`                                                                             | Workspace and tool tests complete successfully.                                                                                   |
 | Lint                           | `pnpm lint`                                                                             | Lint scripts complete successfully where present.                                                                                 |
-| Native configure               | `cmake -S native/tracker-core -B native/tracker-core/build`                             | CMake configures the native tracker build. OpenCV may be reported unavailable on machines without local OpenCV development files. |
-| Native build                   | `cmake --build native/tracker-core/build`                                               | The `lvk-tracker-core` executable builds.                                                                                         |
+| Native configure               | `cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release`  | CMake configures the native tracker build. OpenCV may be reported unavailable on machines without local OpenCV development files. |
+| Native build                   | `cmake --build native/tracker-core/build --config Release`                              | The Release `lvk-tracker-core` executable builds.                                                                                 |
 | Native dummy output smoke      | `node tools/check-native-tracker-output.mjs native/tracker-core/build/lvk-tracker-core` | The native executable emits MotionFrame-shaped dummy output accepted by the checker.                                              |
 | Motion WebSocket bridge smoke  | `pnpm test:motion-ws-bridge`                                                            | The development bridge accepts valid MotionFrame JSON over localhost-only transport.                                              |
 
@@ -152,8 +152,9 @@ OBS integration remains experimental. A successful check covers only the tested 
 
 ### 2. Native tracker build
 
-- [ ] Run `cmake -S native/tracker-core -B native/tracker-core/build`.
-- [ ] Run `cmake --build native/tracker-core/build`.
+- [ ] Run `cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release`.
+- [ ] Run `cmake --build native/tracker-core/build --config Release`.
+- [ ] [Confirm the Release executable](../native/tracker-core/README.md#confirm-the-release-executable) that will run, above all before a performance measurement.
 - [ ] Record whether CMake found OpenCV. If OpenCV is unavailable, continue with dummy pipeline checks and mark OpenCV camera checks as not run.
 
 ### 3. Native dummy pipeline
@@ -320,8 +321,8 @@ Automated checks:
 - pnpm typecheck:
 - pnpm test:
 - pnpm lint:
-- cmake -S native/tracker-core -B native/tracker-core/build:
-- cmake --build native/tracker-core/build:
+- cmake -S native/tracker-core -B native/tracker-core/build -DCMAKE_BUILD_TYPE=Release:
+- cmake --build native/tracker-core/build --config Release:
 - node tools/check-native-tracker-output.mjs native/tracker-core/build/lvk-tracker-core:
 - pnpm test:motion-ws-bridge:
 
