@@ -10,7 +10,7 @@
 
 ## Purpose
 
-LVK needs a source-grounded scorecard for comparing local-only tracking backend candidates before the Face Tracking MVP. The goal is to choose a product-quality path for landmark, pose, eye, mouth, and expression tracking without weakening the existing Native Core, MotionFrame, Electron, and Web Preview boundaries.
+LVK needs a source-grounded scorecard for comparing local-only tracking backend candidates before the Face Tracking MVP. The goal is to choose a product-quality path for landmark, pose, eye, mouth, and expression tracking without weakening the existing Native Core, MotionFrame, desktop, and Web Preview boundaries.
 
 This document also prevents the optional OpenCV Haar rectangle detector from being treated as product-quality VTuber tracking. Haar detection is useful as a smoke/baseline path, but it does not satisfy LVK's planned tracking pipeline by itself.
 
@@ -75,7 +75,7 @@ Future local backend candidate evidence must record, at minimum:
 - Raw camera frames stay local to Native Core memory.
 - No upload, telemetry, analytics, or external frame processing.
 - Backend logic stays behind Native Core abstractions such as camera source, preprocessing, detector/tracker, and MotionFrame writer seams.
-- Electron, Web Preview, and Motion Protocol must not gain backend runtime dependencies.
+- LVK Studio, Web Preview, and Motion Protocol must not gain backend runtime dependencies.
 - The current MotionFrame schema must remain unless a schema change is intentionally coordinated across Motion Protocol documentation, validation, and renderer compatibility work.
 
 ## Candidate Comparison Scorecard

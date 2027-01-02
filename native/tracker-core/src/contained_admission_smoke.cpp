@@ -1,7 +1,9 @@
 // v0.16.0 Phase E / E6-QW-B4 (AL-0): qualification target for the contained
 // tracker admission capability and the multi-region startup gate
 // (contained_tracker_admission.h). Windows only; test seam only; never a
-// production binary. Driven by tools/check-electron-contained-tracker-admission.mjs.
+// production binary. The cases are driven by
+// tools/check-native-contained-admission.mjs, the tracker role by LVK Studio's
+// windows_admission_tests.rs (apps/desktop-tauri/src-tauri).
 //
 //   lvk-contained-admission-smoke --case <name> <synthetic-helper>
 //       One in-process case per process (the E0d decision latch is
@@ -11,8 +13,8 @@
 //   lvk-contained-admission-smoke [<locator>] --tracker-role
 //       --qualification both|host-prerequisite|unqualified|prerequisite-unmet
 //       --helper <synthetic-helper> --stop-file <path> [--pause-in-gate]
-//       The connected Native Core path, launched by the actual Electron
-//       adapter (apps/desktop/native/windows-job-owner) with its locator at
+//       The connected Native Core path, launched by the actual LVK Studio
+//       launcher (native_runtime/windows_admission.rs) with its locator at
 //       argv[1]. It runs the production gate function with the named
 //       qualification evidence (the only test seam: the compiled
 //       qualified-platform set stays empty), then on a Contained decision

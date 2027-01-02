@@ -2,8 +2,7 @@
 //!
 //! Native Core runs its multi-region pipeline only for an owner that proves
 //! contained ownership. This is the owner's side of that contract
-//! (`docs/TRACKING_SPEC.md` §20.9 and §20.10), the same as in the Electron
-//! adapter and without depending on it:
+//! (`docs/TRACKING_SPEC.md` §20.9 and §20.10):
 //!
 //! 1. P1: the owner's own Job situation must be readable and supported. It is
 //!    observed again right before the creation (P2) and before the resume.

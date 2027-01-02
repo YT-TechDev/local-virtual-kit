@@ -155,7 +155,7 @@ Keep your existing file; no script looks for it, runs it, or changes it. Copy on
 ## Privacy and trust
 
 - No script opens or lists a camera, starts tracking, downloads a model, or sends data about you or the computer. The doctor and `build-native.ps1` run Native Core only with `--print-runtime-capabilities`.
-- The doctor uses no network. `setup.ps1` marks each step that does. These steps contact winget and the publishers' servers, the npm registry, GitHub (for Electron), or PyPI, and those programs follow their own privacy settings.
+- The doctor uses no network. `setup.ps1` marks each step that does. These steps contact winget and the publishers' servers, the npm registry, or PyPI, and those programs follow their own privacy settings.
 - The scripts' own messages contain no absolute paths and no values of variables. The output of CMake, pnpm, pip, and winget does contain local paths; check it before you post it.
 - `env.local.bat` is a program. `lvk-shell.bat` runs everything in it with your rights, so put only your own commands into it. The PowerShell scripts never run or read it.
 - `lvk-shell.bat` starts `cmd.exe` with `/d`, so AutoRun commands from the registry do not run in the new prompt.
@@ -183,12 +183,12 @@ Then run `pnpm install --frozen-lockfile` in the repository root.
 - **A step was declined, cancelled, or failed.** Finished steps stay, and `setup.ps1` lists them. Run it again: it plans only what is still missing. A partly filled Python environment is completed; one without `Scripts\python.exe` has to be deleted by you, or choose a new folder.
 - **Rust or CMake is on the saved PATH but unavailable in this shell.** Close all terminal windows and launch a fresh terminal from Start. If needed, sign out and back in. Run `rustc --version`, `cargo --version`, `cmake --version` and the doctor again. Setup skips reinstalling these tools when it finds the missing executables on the saved user or machine PATH on a local fixed drive. It does not change PATH or launch those files.
 - **Rustup warns about missing MSVC prerequisites.** Setup offers MSVC before Rust when both are missing. If the warning persists, check the C++ workload and Windows SDK in Visual Studio Installer.
-- **Workspace downloads time out or connections reset.** For a network timeout, `UND_ERR_SOCKET` or `ECONNRESET`, retry from the repository root with `pnpm.cmd install --frozen-lockfile --network-concurrency=4 --fetch-timeout=600000 --fetch-retries=5`. This uses the network and runs the normal install scripts. The options apply to this invocation only. After success, run setup again.
+- **Workspace downloads time out or connections reset.** For a network timeout, `UND_ERR_SOCKET` or `ECONNRESET`, retry from the repository root with `pnpm.cmd install --frozen-lockfile --network-concurrency=4 --fetch-timeout=600000 --fetch-retries=5`. This uses the network. The options apply to this invocation only. After success, run setup again.
 - **Cargo reports OS error 4551.** Windows application control can block a generated `build_script_build.exe` even when the doctor finds Rust. Check the matching event 3077 in Event Viewer under Applications and Services Logs > Microsoft > Windows > CodeIntegrity > Operational. Compare the policy ID with [Microsoft's built-in policies](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/operations/inbox-wdac-policies) before attributing it to Smart App Control. Keep protection enabled and use an approved build environment. Signing the final app does not sign Cargo's intermediate executables.
 - **pnpm shows as `WARN` or `UNKNOWN`.** A pnpm of another version, and Corepack, download the version of `package.json` when they first run in this repository. That is harmless, but uses the network. The doctor does not run them there for this reason.
 - **"The build tree does not fit this request."** The CMake cache comes from another checkout, computer, toolchain, or configuration. Rename `native/tracker-core/build` to `native/tracker-core/build-previous` and build again. To go back, rename it again.
 - **`nonzero-exit` in the OpenCV check.** The executable did not start, usually because a DLL next to it is missing (`0xC0000135`). Build again with `-OpenCV`. A tree that was first configured without vcpkg cannot be repaired; start a new one.
-- **The linker cannot write `lvk-tracker-core.exe`.** Stop the Native Core session in LVK Studio or the Electron app first.
+- **The linker cannot write `lvk-tracker-core.exe`.** Stop the Native Core session in LVK Studio first.
 - **LVK Studio does not offer or start a camera source.** Start it from `lvk-shell.bat`, because it reads the variables only at its start.
 
 ## Cleaning up

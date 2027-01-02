@@ -2,9 +2,9 @@
 // (Phase D-R1 OP-1..OP-6, owner decision OD-D7).
 //
 // Pure synthetic data. Used by the standalone P2-O checker
-// (`check-motion-ws-origin-policy.mjs`) and the Electron P3-O checker
-// (`check-electron-motion-bridge-origin-policy.mjs`), so both bridges are
-// qualified against the same requests. The expected contract is written out
+// (`check-motion-ws-origin-policy.mjs`) and the checker of LVK Studio's Rust
+// bridge (`check-tauri-motion-bridge.mjs`), so both bridges are qualified
+// against the same requests. The expected contract is written out
 // here as literals and is never imported from a bridge implementation.
 // Importing this module has no side effects.
 import crypto from "node:crypto";

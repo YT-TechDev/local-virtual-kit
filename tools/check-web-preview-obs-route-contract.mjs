@@ -2,7 +2,7 @@
 // Focused Web Preview OBS route contract checker.
 //
 // This is a source/behavior contract checker, not a real OBS Browser Source,
-// Electron GUI, webcam, or native runtime validation. It protects the current
+// desktop GUI, webcam, or native runtime validation. It protects the current
 // intended OBS route contract without changing any production behavior:
 //
 //   - mode / source / debug query helpers stay independent

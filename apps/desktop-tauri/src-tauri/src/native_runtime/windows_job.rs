@@ -1,8 +1,6 @@
 //! Windows launcher: the tracker runs inside a Rust-owned Job Object.
 //!
-//! Admission follows the ownership rules of the Electron adapter
-//! (`apps/desktop/native/windows-job-owner`), reduced to the two Face-only
-//! routes, without depending on Electron or its Node-API addon:
+//! Admission of the two Face-only routes:
 //!
 //! 1. One unnamed Job with a non-inheritable handle; its limits are set and
 //!    read back as exactly `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.

@@ -6,8 +6,7 @@
 //! line has one of five fixed forms: closed labels, and counts and whole
 //! milliseconds of at most nine digits.
 //!
-//! This parser accepts exactly these forms, as Electron does
-//! (`apps/desktop/src/main/nativePipeline.ts`), and rebuilds every value, so no
+//! This parser accepts exactly these forms and rebuilds every value, so no
 //! text of the stream can reach the renderer. Whatever else the stream holds,
 //! the `shutdown incomplete` line of the same prefix included, is not a record
 //! and leaves no trace.
@@ -19,7 +18,7 @@ use super::route::NativeRoute;
 use serde::Serialize;
 use std::collections::VecDeque;
 
-/// As in Electron: the newest records of a session, however many it writes.
+/// The newest records of a session are kept, however many it writes.
 pub const MAX_HELPER_RECORDS: usize = 20;
 /// Native Core saturates every count and duration here.
 const MAX_VALUE: u64 = 999_999_999;

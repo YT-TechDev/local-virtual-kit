@@ -4,7 +4,7 @@ Read the [architecture](../ARCHITECTURE.md) for current responsibilities. These 
 
 ## Implemented decisions
 
-These retrospective records describe [the reviewed implementation](https://github.com/YT-TechDev/local-virtual-kit/tree/662a64e3a399fe343ebd52db1cc1ff62f9b5e766). Numbers identify records, not the order in which features shipped.
+Records 0001 to 0006 are retrospective and describe [the reviewed implementation](https://github.com/YT-TechDev/local-virtual-kit/tree/662a64e3a399fe343ebd52db1cc1ff62f9b5e766). Numbers identify records, not the order in which features shipped.
 
 - [0001 — Keep capture and helper IPC inside Native Core](0001-local-tracking.md)
 - [0002 — Use MotionFrame as the renderer contract](0002-motionframe.md)
@@ -12,6 +12,7 @@ These retrospective records describe [the reviewed implementation](https://githu
 - [0004 — Require contained Windows tracking sessions](0004-windows-containment.md)
 - [0005 — Make OBS output an explicit local session](0005-obs-output.md)
 - [0006 — Bound Pose recovery in Native Core](0006-pose-recovery.md)
+- [0007 — Retire Electron](0007-retire-electron.md)
 
 ## Earlier decisions
 

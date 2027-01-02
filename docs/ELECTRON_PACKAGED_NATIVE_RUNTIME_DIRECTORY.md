@@ -1,5 +1,7 @@
 # Electron Packaged Native Runtime Directory
 
+> **Historical.** This document was written for the packaging of the Electron app, which has since been retired ([ADR 0007](ADR/0007-retire-electron.md)). LVK Studio does not package Native Core; Windows distribution is planned in the [roadmap](ROADMAP.md). Nothing uses this layout.
+
 This document defines the intended app-owned packaged Native Core runtime directory layout before connecting OpenCV runtime DLL copying to Electron packaging. It is documentation-only and does not implement packaging behavior, change Electron runtime code, change Native Core C++, change CMake behavior, change helper behavior, add package scripts, add dependencies, or alter the `MotionFrame` schema or Motion Protocol.
 
 ## Purpose

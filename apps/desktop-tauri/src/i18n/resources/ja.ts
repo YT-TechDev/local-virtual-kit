@@ -219,7 +219,7 @@ export const ja: Record<TranslationKey, string> = {
   nativeErrorPreviousSessionUnresolved:
     "以前の Native Core セッションがまだ終了していないため、新しいセッションを開始しませんでした。",
   nativeErrorObsPortInUse:
-    "別のプログラムが 127.0.0.1:45731 を使用しているため、OBS 出力を開けませんでした。Native Core もカメラも起動していません。そのプログラム（Electron 版の LVK など）を終了するか、OBS 出力をオフにしてから、もう一度開始してください。",
+    "別のプログラムが 127.0.0.1:45731 を使用しているため、OBS 出力を開けませんでした。Native Core もカメラも起動していません。そのプログラム（別の LVK Studio や単体の MotionFrame ブリッジなど）を終了するか、OBS 出力をオフにしてから、もう一度開始してください。",
   nativeErrorObsOutputFailed:
     "OBS 出力を開けませんでした。Native Core もカメラも起動していません。もう一度開始するか、先に OBS 出力をオフにしてください。",
   nativeErrorObsCleanupUnresolved:

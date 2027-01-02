@@ -152,7 +152,6 @@ Native Core replaces the Pose helper after a recoverable result timeout, a bound
 - Means cover the whole session, so a short disturbance shows in `last` and `max` first.
 - The delivered camera resolution is not measured. Studio shows the requested capture.
 - The counts on the Diagnostics page are those of the latest status change or refresh.
-- Electron's development route does not parse the line. It can appear there as the latest tracker message, like other bracketed tracker lines. It holds only the fields above.
 
 ## 7. Windows check (NOT RUN)
 

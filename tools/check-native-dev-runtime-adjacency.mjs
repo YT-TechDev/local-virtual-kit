@@ -16,7 +16,7 @@
 // runtime adjacency on those routes. Run this script with an explicit
 // `--config <cfg>` matching the configuration actually built to complete
 // Route B proof. The no-argument candidate search below remains only for
-// testing Electron's own candidate resolution order and never completes
+// testing LVK Studio's own candidate resolution order and never completes
 // Route B proof.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -126,7 +126,7 @@ function resolveExplicitConfigExecutable(requestedConfig) {
 }
 
 // No-argument candidate search: useful only for testing the same candidate
-// order Electron's development spawn uses. It must never be described or
+// order LVK Studio's executable discovery uses. It must never be described or
 // accepted as completing Route B proof.
 function resolveCandidateExecutable() {
   const buildDir = join(repoRoot, "native", "tracker-core", "build");

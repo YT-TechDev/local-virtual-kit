@@ -4,8 +4,8 @@
 // contained multi-region tracker launch, and the multi-region startup gate
 // that composes it with the compiled qualification and E0d.
 //
-// The external owner (the Electron main-process adapter,
-// apps/desktop/native/windows-job-owner, TRACKING_SPEC section 20.10) owns the
+// The external owner (LVK Studio's launcher, apps/desktop-tauri/src-tauri/src/
+// native_runtime/windows_admission.rs, TRACKING_SPEC section 20.10) owns the
 // tracker's outer Job. Before it creates the tracker it makes one unnamed,
 // initially unsignaled event per launch. It hands the tracker exactly one
 // inherited handle to that event, restricted to SYNCHRONIZE, through the

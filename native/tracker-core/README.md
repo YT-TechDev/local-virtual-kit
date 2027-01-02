@@ -2,7 +2,7 @@
 
 This is the first minimal C++ Native Tracker skeleton for LVK.
 
-The executable can always run with the safest default dummy camera source. When CMake finds OpenCV, it can also build a local OpenCV camera source for Native Core-only webcam capture. The default `noop` face detector still passes frame metadata to `DummyMotionTracker` and writes deterministic MotionFrame-shaped dummy JSON lines to stdout so later Electron process lifecycle and local transport work can integrate against the current protocol shape. Explicit non-noop detectors use the existing MotionFrame schema and report lost tracking when no face is detected instead of hiding that state behind dummy motion.
+The executable can always run with the safest default dummy camera source. When CMake finds OpenCV, it can also build a local OpenCV camera source for Native Core-only webcam capture. The default `noop` face detector still passes frame metadata to `DummyMotionTracker` and writes deterministic MotionFrame-shaped dummy JSON lines to stdout so that the desktop app and the local transport can integrate against the current protocol shape. Explicit non-noop detectors use the existing MotionFrame schema and report lost tracking when no face is detected instead of hiding that state behind dummy motion.
 
 ## Build
 
@@ -11,7 +11,7 @@ cmake -S native/tracker-core -B native/tracker-core/build
 cmake --build native/tracker-core/build
 ```
 
-The dummy camera source builds without OpenCV. Optional OpenCV camera and face-detector paths are gated separately: camera capture is enabled when CMake finds OpenCV `core` + `videoio`, while the face detector is enabled when CMake finds OpenCV `core` + `imgproc` + `objdetect`. CMake configure prints a short OpenCV feature summary showing which optional Native Core paths are enabled. When found, OpenCV is linked only into the native `lvk-tracker-core` executable; Electron, Web Preview, and `packages/motion-protocol` do not gain OpenCV dependencies.
+The dummy camera source builds without OpenCV. Optional OpenCV camera and face-detector paths are gated separately: camera capture is enabled when CMake finds OpenCV `core` + `videoio`, while the face detector is enabled when CMake finds OpenCV `core` + `imgproc` + `objdetect`. CMake configure prints a short OpenCV feature summary showing which optional Native Core paths are enabled. When found, OpenCV is linked only into the native `lvk-tracker-core` executable; LVK Studio, Web Preview, and `packages/motion-protocol` do not gain OpenCV dependencies.
 
 Building `lvk-tracker-core` also builds the standalone `lvk-fnv1a32` checksum library next to it in the same output directory (`lvk-fnv1a32.dll` per Windows configuration, `liblvk-fnv1a32.so` on Linux); it is a build-order dependency, never linked into the tracker. The opt-in development `mediapipe-face-landmarker` route requires it: Native Core derives the library path from its own running executable location (never `argv[0]`, the working directory, `PATH`, or an environment variable) and passes it to the Python helper through the private startup contract `--model-asset-path <model> --native-fnv-library-path <library>`. The helper loads and self-tests the library once before `ready` and uses it for both mandatory frame checksums; a missing or incompatible library fails the route closed before `ready`, with no pure-Python fallback. There is no CLI flag or environment variable to override the location, and Windows paths must be representable in the active ANSI code page. The route remains development-only: the packaged native-runtime staging (`.lvk-native-runtime/bin`) does not include `lvk-fnv1a32`, so a packaged tracker fails this route closed rather than enabling it.
 
@@ -94,7 +94,7 @@ For desktop-managed development pipelines that should keep running until stopped
 
 ## Local OpenCV face detection smoke workflow
 
-Use this workflow when manually verifying the optional OpenCV camera and face-detection pipeline before deeper native camera or tracking work. It is intentionally smoke-test oriented: confirm the process boundaries, CLI flags, Electron-started pipeline behavior, and MotionFrame-compatible output without adding new tracking behavior.
+Use this workflow when manually verifying the optional OpenCV camera and face-detection pipeline before deeper native camera or tracking work. It is intentionally smoke-test oriented: confirm the process boundaries, CLI flags, desktop-started pipeline behavior, and MotionFrame-compatible output without adding new tracking behavior.
 
 ### Local-first privacy expectations
 
@@ -106,7 +106,7 @@ Use this workflow when manually verifying the optional OpenCV camera and face-de
 ### Prerequisites
 
 - Install workspace dependencies: `pnpm install --frozen-lockfile`.
-- Build the native tracker before Electron tries to start it.
+- Build the native tracker before LVK Studio tries to start it.
 - OpenCV must be available locally for `--camera-source opencv` and `--face-detector opencv` smoke checks.
 - A Haar cascade XML path is user-provided for face detection and must not be committed. Use placeholder paths in docs and scripts, for example `/path/to/haarcascade.xml`.
 
@@ -147,13 +147,7 @@ Direct CLI runs must pass the cascade path with `--face-cascade`:
   --log-face-status
 ```
 
-Electron-started runs read `LVK_FACE_CASCADE_PATH` and pass it to Native Core only when the OpenCV camera source is selected:
-
-```bash
-LVK_FACE_CASCADE_PATH=/path/to/haarcascade.xml pnpm dev:desktop:electron
-```
-
-The environment variable alone is not a direct CLI substitute; direct CLI validation still requires `--face-cascade /path/to/haarcascade.xml`.
+LVK Studio does not offer this detector, and no environment variable selects it.
 
 ### 4. Local bridge smoke
 
@@ -177,11 +171,11 @@ http://localhost:5173/?source=native
 
 Expected result: Web Preview connects to the localhost bridge and consumes native MotionFrame JSON. Only MotionFrame JSON is piped to the bridge; raw frames are not piped.
 
-Stop the manual bridge process from Terminal 2 before starting the Electron smoke. Electron starts its own MotionFrame bridge, and leaving the manual bridge running will keep `127.0.0.1:45731` bound and can cause a port-in-use error.
+Stop the manual bridge process from Terminal 2 before starting the LVK Studio smoke. Studio's OBS output uses the same address, `127.0.0.1:45731`, and refuses to start while it is in use.
 
-### 5. Electron-started native pipeline smoke
+### 5. LVK Studio native session smoke
 
-This is an alternative to the manual bridge smoke above when validating Electron-managed startup and shutdown.
+This is an alternative to the manual bridge smoke above when validating startup and shutdown by the desktop app.
 
 Terminal 1:
 
@@ -192,22 +186,23 @@ pnpm dev:web
 Terminal 2:
 
 ```bash
-pnpm dev:desktop:electron
+pnpm dev:desktop
 ```
 
-In the desktop shell, start the native pipeline and verify:
+In LVK Studio, select **Native Core (Dummy)**, turn on the OBS output, start the session, and verify:
 
-- Native tracker status changes from `Not started`/`Starting` to `Running`, or reports a clear error.
-- Motion bridge status changes from `Manual dev tool`/`Starting` to `Running`, or reports a clear error.
-- Face detector status is `Noop face detector` by default.
-- With `LVK_FACE_CASCADE_PATH=/path/to/haarcascade.xml` set before `pnpm dev:desktop:electron` and `OpenCV camera` selected, the desktop can report `OpenCV face detection` mode.
+- The session reports received MotionFrames, or a clear error.
+- The Web Preview at `http://localhost:5173/?source=native` follows the session.
+- Stop ends the session, the output, and the `lvk-tracker-core` process.
+
+The [local runtime checklist](../../docs/LOCAL_RUNTIME_CHECKLIST.md#lvk-studio-desktop-app) has the full set of checks, including the camera sources.
 
 ### Troubleshooting
 
 - **OpenCV reported OFF during CMake**: install or expose local OpenCV development files, then re-run CMake configure. Dummy mode should still build.
-- **Camera permission denied**: grant OS camera permission to the terminal/Electron host process, then retry.
-- **Camera index not found**: try a different `--camera-index` value; Electron currently starts OpenCV with index `0`.
-- **Cascade path missing**: locate a trusted local Haar cascade XML and pass it with `--face-cascade` for CLI runs or `LVK_FACE_CASCADE_PATH` for Electron-started runs. Do not commit cascade XML assets.
+- **Camera permission denied**: grant OS camera permission to the terminal or LVK Studio process, then retry.
+- **Camera index not found**: try a different `--camera-index` value, or another camera number in LVK Studio's camera settings.
+- **Cascade path missing**: locate a trusted local Haar cascade XML and pass it with `--face-cascade`. Do not commit cascade XML assets.
 - **Bridge port already in use**: stop the existing `tools/motion-ws-bridge.mjs` process using `127.0.0.1:45731`, then restart the smoke flow.
 - **Web Preview not running**: start `pnpm dev:web` before opening `http://localhost:5173/?source=native` or before using the desktop preview links.
 
@@ -218,7 +213,7 @@ In the desktop shell, start the native pipeline and verify:
 - No eye, gaze, or mouth tracking yet.
 - Face bounds may only drive coarse MotionFrame-compatible values.
 - Real tracking quality is not the goal of this smoke workflow.
-- This workflow does not change the MotionFrame schema, native tracking behavior, Electron APIs, renderer behavior, dependencies, CI, or camera automation.
+- This workflow does not change the MotionFrame schema, native tracking behavior, desktop app, renderer behavior, dependencies, CI, or camera automation.
 
 ## OpenCV camera source
 
@@ -250,7 +245,7 @@ To choose a camera device explicitly:
 ./native/tracker-core/build/lvk-tracker-core --camera-source opencv --camera-index 0 --continuous --realtime --log-camera-status --camera-status-interval 60
 ```
 
-This is local camera capture only unless `--face-detector opencv` is explicitly selected. The default detector remains `noop`; only that noop path falls back to `DummyMotionTracker` when no face is detected so deterministic development output stays unchanged. Explicit non-noop detectors such as `opencv` emit `tracking.status: "lost"` with the existing MotionFrame schema when no face is detected. If the required OpenCV components are not found at configure time, dummy builds still succeed; requesting `--camera-source opencv` without camera support or `--face-detector opencv` without detector support fails clearly at runtime. Electron, Web Preview, and `packages/motion-protocol` do not gain OpenCV dependencies.
+This is local camera capture only unless `--face-detector opencv` is explicitly selected. The default detector remains `noop`; only that noop path falls back to `DummyMotionTracker` when no face is detected so deterministic development output stays unchanged. Explicit non-noop detectors such as `opencv` emit `tracking.status: "lost"` with the existing MotionFrame schema when no face is detected. If the required OpenCV components are not found at configure time, dummy builds still succeed; requesting `--camera-source opencv` without camera support or `--face-detector opencv` without detector support fails clearly at runtime. LVK Studio, Web Preview, and `packages/motion-protocol` do not gain OpenCV dependencies.
 
 ## OpenCV face detector local validation
 
@@ -373,7 +368,7 @@ Only MotionFrame JSON is piped to the bridge. Diagnostics still appear on stderr
 
 ### Local-first privacy note
 
-Camera frames remain local to Native Core memory. Raw frames are not written to disk, printed to stdout or stderr, exposed to Electron renderer, exposed to Web Preview, or sent to external servers. The cascade path is local-only and is used only by Native Core to load the local OpenCV classifier.
+Camera frames remain local to Native Core memory. Raw frames are not written to disk, printed to stdout or stderr, exposed to the LVK Studio webview, exposed to Web Preview, or sent to external servers. The cascade path is local-only and is used only by Native Core to load the local OpenCV classifier.
 
 ### Current limitations
 
@@ -417,11 +412,11 @@ For OpenCV-backed local capture in builds configured with OpenCV support:
 
 The bridge binds only to `ws://127.0.0.1:45731/motion`, accepts newline-delimited MotionFrame JSON from stdin, and broadcasts valid native frames to connected browser previews. It is temporary development tooling, not the final production native transport.
 
-## Desktop Shell development pipeline
+## Desktop development pipeline
 
-After the native tracker has been built, the LVK Desktop Shell can start and stop the current development native pipeline from Electron Main Process. The shell can choose either `--camera-source dummy` or the Native Core-only `--camera-source opencv --camera-index 0` path, adds `--log-pipeline-status --pipeline-status-interval 60` for safe timing diagnostics, keeps `--camera-status-interval 60` for OpenCV camera diagnostics, pipes stdout into `tools/motion-ws-bridge.mjs`, and serves frames at `ws://127.0.0.1:45731/motion` for the Web Preview native source URL.
+After the native tracker has been built, LVK Studio can start and stop it. Studio chooses the arguments of a fixed set of routes, reads the MotionFrames from stdout, and, with its OBS output on, serves them at `ws://127.0.0.1:45731/motion` for the Web Preview native source URL. See [the sources of LVK Studio](../../apps/desktop-tauri/README.md#native-core-sources).
 
-This Desktop Shell control is development-only. With the default `noop` face detector, `DummyMotionTracker` still provides deterministic MotionFrame values. Explicit non-noop face detectors can report existing-schema lost tracking when no face is detected, but product-quality face tracking and the final production native transport remain out of scope.
+With the default `noop` face detector, `DummyMotionTracker` provides deterministic MotionFrame values. Explicit non-noop face detectors can report existing-schema lost tracking when no face is detected. Product-quality face tracking and the final production native transport remain out of scope.
 
 ## Camera input status
 
@@ -431,7 +426,7 @@ Native camera input supports a local dummy abstraction and, when enabled at conf
 
 The native pipeline now includes a small `FramePreprocessor` seam between `CameraSource` and `MotionTracker`. The current implementation uses `NoopFramePreprocessor`, which returns metadata matching the original `CameraFrame` dimensions and, in OpenCV-enabled native builds, passes along optional Native Core-only image data without exposing it outside the native process.
 
-This boundary intentionally does not resize, crop, color-convert, grayscale-convert, equalize, extract landmarks, or produce real VTuber tracking values yet. Raw camera frames remain local to Native Core and are not exposed to Electron, Web Preview, stdout, stderr, or disk. Future local preprocessing should live behind this Native Core abstraction after the pipeline boundary is stable; real-device camera validation is intentionally deferred until then.
+This boundary intentionally does not resize, crop, color-convert, grayscale-convert, equalize, extract landmarks, or produce real VTuber tracking values yet. Raw camera frames remain local to Native Core and are not exposed to LVK Studio, Web Preview, stdout, stderr, or disk. Future local preprocessing should live behind this Native Core abstraction after the pipeline boundary is stable; real-device camera validation is intentionally deferred until then.
 
 ## Face tracking pipeline boundary
 
@@ -441,7 +436,7 @@ The native pipeline now includes a generic `FaceDetector` interface and a `FaceT
 
 The default `NoopFaceDetector` still returns no face, so the pipeline keeps falling back to `DummyMotionTracker` for the same deterministic MotionFrame values as before. Explicit non-noop detectors, including the optional OpenCV detector when requested and configured with a user-provided cascade, emit the existing lost sample (`tracking.status: "lost"`, confidence `0`) when no face is detected. Landmark extraction and product-quality VTuber tracking values are not implemented yet.
 
-Raw frames remain local to Native Core memory and are not exposed to Electron, Web Preview, stdout, stderr, or disk. Opt-in face diagnostics report safe metadata only, including stderr-only detector timing via `detectionDurationMs`, and keep the MotionFrame schema unchanged. This timing supports Phase 6.5 backend evaluation before adding heavier local backends, but it does not make the OpenCV Haar path product-quality VTuber tracking. Local real-device validation remains deferred until the camera, preprocessing, and tracking boundaries are stable.
+Raw frames remain local to Native Core memory and are not exposed to LVK Studio, Web Preview, stdout, stderr, or disk. Opt-in face diagnostics report safe metadata only, including stderr-only detector timing via `detectionDurationMs`, and keep the MotionFrame schema unchanged. This timing supports Phase 6.5 backend evaluation before adding heavier local backends, but it does not make the OpenCV Haar path product-quality VTuber tracking. Local real-device validation remains deferred until the camera, preprocessing, and tracking boundaries are stable.
 
 ## Tracking abstraction
 
@@ -466,5 +461,5 @@ MotionFrame JSON serialization is handled by the native MotionFrame writer modul
 - Real VTuber tracking values beyond optional coarse OpenCV face bounds.
 - MediaPipe, ONNX Runtime, or other face-tracking dependencies.
 - Production native WebSocket or localhost transport.
-- Production Electron/native transport packaging.
+- Production desktop/native transport packaging.
 - Remote processing, telemetry, analytics, or cloud upload.

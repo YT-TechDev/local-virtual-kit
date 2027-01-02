@@ -8,7 +8,7 @@
 // references that it shares no code with:
 //
 //   - the bridge alone, with frames given by this script: the Host/Origin
-//     policy vectors that both existing bridges are checked with
+//     policy vectors that the standalone bridge is checked with too
 //     (tools/motion-ws-origin-policy-cases.mjs), the shared MotionFrame
 //     vectors, and the shared public parser;
 //   - the native runtime as LVK Studio owns it, with the repository's Native

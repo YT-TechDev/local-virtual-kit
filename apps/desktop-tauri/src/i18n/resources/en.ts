@@ -218,7 +218,7 @@ export const en = {
   nativeErrorPreviousSessionUnresolved:
     "An earlier Native Core session has not ended yet, so no new session was started.",
   nativeErrorObsPortInUse:
-    "The OBS output could not open because another program uses 127.0.0.1:45731. Neither Native Core nor a camera was started. Close that program, for example the Electron version of LVK, or turn the OBS output off, then start again.",
+    "The OBS output could not open because another program uses 127.0.0.1:45731. Neither Native Core nor a camera was started. Close that program, for example another LVK Studio or the standalone MotionFrame bridge, or turn the OBS output off, then start again.",
   nativeErrorObsOutputFailed:
     "The OBS output could not open. Neither Native Core nor a camera was started. Start again, or turn the OBS output off first.",
   nativeErrorObsCleanupUnresolved:

@@ -22,7 +22,7 @@
 // AL-0: no production source includes this header and lvk-tracker-core does
 // not compile pose_lane_worker.cpp. Only the qualification target
 // lvk-pose-lane-worker-smoke does. There is no CLI flag, environment
-// variable, Electron setting, protocol field, or MotionFrame field for any of
+// variable, desktop setting, protocol field, or MotionFrame field for any of
 // it. Coordinator integration, shutdown checkpoints, fast exit, the
 // process-integrity latch, and platform qualification belong to E6-D/E6-Q.
 //

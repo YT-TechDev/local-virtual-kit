@@ -12,7 +12,7 @@
 //      route factory (mediapipe_helper_route_config.cpp) references the Pose
 //      result kind, the Pose ready identity, or the Pose parse/track entry
 //      points; the Pose route factory has no caller outside its own
-//      qualification smokes (no native production entry point, Electron,
+//      qualification smokes (no native production entry point, LVK Studio,
 //      Web Preview, or public protocol package); lvk-tracker-core compiles
 //      no E4b smoke source;
 //    - the test-only fixture reuses the E4a production entry points, never
@@ -131,7 +131,7 @@ const poseFactoryOwners = new Set([
   // E6-QW-A: the integrated Windows qualification cases (test target only).
   "tracking_backend_result_timeout_recovery_smoke.cpp",
 ]);
-// Electron, Web Preview, and the public protocol package must never name the
+// LVK Studio, Web Preview, and the public protocol package must never name the
 // Pose route factory or the private Pose ready identity.
 const nonNativeRoots = [join(repoRoot, "apps"), join(repoRoot, "packages")];
 const nonNativeSkippedDirectories = new Set([
@@ -200,7 +200,7 @@ function checkPoseFactoryCallers() {
   }
   const sources = nonNativeRoots.flatMap((root) => listNonNativeSources(root));
   if (sources.length === 0) {
-    fail("no Electron, Web Preview, or protocol sources found to scan");
+    fail("no LVK Studio, Web Preview, or protocol sources found to scan");
   }
   for (const path of sources) {
     const text = readFileSync(path, "utf8");

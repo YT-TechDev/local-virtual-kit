@@ -1,9 +1,8 @@
 //! Localhost MotionFrame WebSocket bridge: the transport of the OBS output.
 //!
 //! Sends the validated MotionFrames of one producer session to browser
-//! sources on this machine, at exactly `ws://127.0.0.1:45731/motion`. It is
-//! the Rust counterpart of the Electron in-process bridge and keeps the
-//! transport contract of `docs/MOTION_PROTOCOL.md` §10.11 to §10.13.
+//! sources on this machine, at exactly `ws://127.0.0.1:45731/motion`. It keeps
+//! the transport contract of `docs/MOTION_PROTOCOL.md` §10.11 to §10.13.
 //!
 //! The native runtime owns the application's only [`MotionBridge`]. Creating
 //! it opens nothing: only [`MotionBridge::start`] binds the port, and the

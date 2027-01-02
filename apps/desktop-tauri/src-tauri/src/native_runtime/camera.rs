@@ -30,14 +30,14 @@ use super::supervisor::RuntimeErrorCode;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// The approved private variables (shared with the Electron route).
+/// The approved private variables of the camera route.
 pub const PYTHON_ENV: &str = "LVK_MEDIAPIPE_SMOKE_PYTHON";
 pub const MODEL_ENV: &str = "LVK_MEDIAPIPE_MODEL_ASSET_PATH";
 
 pub const POSE_MODEL_ENV: &str = "LVK_MEDIAPIPE_POSE_MODEL_ASSET_PATH";
 
-/// The explicit local opt-in of the upper-body route (shared with the
-/// Electron route): exactly `1`, nothing else.
+/// The explicit local opt-in of the upper-body route: exactly `1`, nothing
+/// else.
 pub const UPPER_BODY_OPT_IN_ENV: &str = "LVK_DEV_UPPER_BODY_TRACKING";
 
 /// Repository-owned helper scripts; their location is not configurable.
@@ -154,7 +154,7 @@ fn configured(value: Option<OsString>) -> Option<Option<PathBuf>> {
     let Some(text) = value.to_str() else {
         return Some(None);
     };
-    // Surrounding whitespace is ignored, as in the Electron route.
+    // Surrounding whitespace is ignored.
     let text = text.trim();
     (!text.is_empty()).then(|| local_file(text))
 }

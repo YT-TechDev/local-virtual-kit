@@ -1,5 +1,7 @@
 # OpenCV Runtime DLL Manifest Policy
 
+> **Historical.** This document was written for the packaging of the Electron app, which has since been retired ([ADR 0007](ADR/0007-retire-electron.md)). LVK Studio does not package Native Core; Windows distribution is planned in the [roadmap](ROADMAP.md). The manifest and the copy tool do not depend on a desktop framework.
+
 This document defines the policy for OpenCV runtime DLL manifests before the dev/local copy helper is connected to Electron packaging. It is documentation-only and does not change helper behavior, package scripts, Electron packaging configuration, Electron runtime code, Native Core C++, CMake behavior, Web Preview behavior, dependencies, the `MotionFrame` schema, or the Motion Protocol.
 
 ## Purpose

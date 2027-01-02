@@ -1,6 +1,6 @@
 # LVK Studio (Tauri v2)
 
-Run `pnpm dev:desktop` from the repository root to launch Studio. For the Electron app, use `pnpm dev:desktop:electron`. Both commands run from a source checkout.
+Run `pnpm dev:desktop` from the repository root to launch Studio from a source checkout.
 
 Studio previews a built-in avatar. For Native Core sessions, you can also [send motion to Web Preview](#obs-output) for rendering in OBS.
 
@@ -87,7 +87,7 @@ cargo test --locked
 cargo test --locked -- --ignored real_native_core
 ```
 
-The tests of the OBS output use its real port, 127.0.0.1:45731, so the Electron app, the standalone bridge, and an LVK Studio session with the OBS output must not run at the same time. Its compatibility check also needs the Native Core build and runs from the repository root:
+The tests of the OBS output use its real port, 127.0.0.1:45731, so the standalone bridge and an LVK Studio session with the OBS output must not run at the same time. Its compatibility check also needs the Native Core build and runs from the repository root:
 
 ```bash
 pnpm test:tauri-motion-bridge
@@ -197,7 +197,7 @@ Limits of this safeguard:
 
 - It checks files, not traffic. LVK neither observes nor blocks network traffic. Real Windows behavior has to be confirmed there with a network trace.
 - It checks only the native library and version of the MediaPipe package. The other packages are pinned by the requirements file, not checked at start.
-- It covers this app only. The Electron app and its development routes accept any MediaPipe version.
+- It covers this app only, not a helper that you start through Native Core's own command line.
 - 0.10.33 is from March 2026 and will not get fixes. Of the 18 pinned packages, only `pillow` 13.0.0 has a known advisory, CVE-2026-137940 (a crash in `ImageMath`), without a fixed version. No package of the set other than Pillow itself uses `ImageMath`.
 
 To move to another version, repeat both checks above, check the resolved packages for known advisories, and then change the constant in `src-tauri/src/native_runtime/mediapipe_package.rs` and the requirements file together.
@@ -251,7 +251,7 @@ What to expect:
 
 - **Off by default, for one session at a time.** The choice is kept in memory only and applies to sessions started while it is on. To change it, stop the session. The simulation has no OBS output.
 - **Motion only.** OBS gets the validated MotionFrames, not the picture in LVK Studio. The Web Preview draws its own avatar; the avatar, background, and canvas size chosen in LVK Studio are not sent. LVK Studio does not control OBS.
-- **If the port is in use**, for example by the Electron app, the start is refused before Native Core or a camera starts, with a message. Nothing is retried, no other port is tried, and the other program is left alone. Close it, or start with the OBS output off.
+- **If the port is in use**, for example by another LVK Studio or the standalone bridge, the start is refused before Native Core or a camera starts, with a message. Nothing is retried, no other port is tried, and the other program is left alone. Close it, or start with the OBS output off.
 - **If the output ends on its own** during a session, the page says so. Tracking in LVK Studio goes on. It is not reopened: stop and start again.
 - **Stop, an exit of Native Core, and closing LVK Studio** close the listener and every connection. Only when both the process and the output are confirmed as ended can the next session start and the window close; otherwise Stop, or closing again, retries.
 

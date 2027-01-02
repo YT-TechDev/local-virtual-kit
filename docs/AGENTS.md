@@ -70,7 +70,7 @@ If documents conflict, prefer this order:
 - If an implementation conflicts with documentation, inspect the current code first, then propose the smallest documentation or code adjustment needed.
 - Do not treat documentation as more authoritative than working source code when the two differ.
 - Do not claim that checks passed unless they were actually run.
-- Do not claim OBS, webcam/OpenCV, LVK Studio GUI, Electron GUI, OS camera permission, or native hardware validation from Codex Cloud, headless CI, or any machine where that local/manual check was not actually performed.
+- Do not claim OBS, webcam/OpenCV, LVK Studio GUI, OS camera permission, or native hardware validation from Codex Cloud, headless CI, or any machine where that local/manual check was not actually performed.
 - If changes are made, create a PR.
 
 ---
@@ -92,8 +92,8 @@ These are fixed unless the project owner explicitly changes them:
 - Camera frames must stay local and must not be sent to external servers during early local-first releases.
 - Do not add telemetry, analytics, cloud upload, or new network behavior unless explicitly requested.
 - C++ Native Core is the tracking/performance layer.
-- LVK Studio (Rust / Tauri v2) is the default desktop app for development. Electron remains available as an existing desktop implementation.
-- Each desktop app owns its own shell, settings, calibration UI, runtime configuration, and Native Core orchestration. Neither owns tracking algorithms or processes camera frames.
+- LVK Studio (Rust / Tauri v2) is the only desktop app. Electron was retired ([ADR 0007](ADR/0007-retire-electron.md)); do not add a second desktop framework.
+- LVK Studio owns the desktop shell, settings, calibration UI, runtime configuration, and Native Core orchestration. It does not own tracking algorithms or process camera frames.
 - React / Three.js / React Three Fiber are the Web Preview and avatar renderer layer. Studio owns its React UI and built-in preview; Web Preview remains a separate renderer consumer.
 - `MotionFrame` is the contract between Native Core and Renderer.
 - Plain handwritten R3F remains the stable Web Preview baseline.
@@ -104,13 +104,12 @@ These are fixed unless the project owner explicitly changes them:
 
 ## 5. Responsibility Boundaries
 
-| Area                 | Owns                                                                                                              | Must not own                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Native Core          | camera access, tracking, helper lifecycle, smoothing, MotionFrame output                                          | React UI, avatar rendering, cloud sync                                               |
-| Motion Protocol      | shared types, dummy frames, schema compatibility                                                                  | React, Three.js, Electron, Tauri, OpenCV runtime logic                               |
-| Web Preview          | MotionFrame consumption, mapping, R3F rendering, OBS-friendly preview                                             | native tracking, camera frame processing, desktop settings                           |
-| LVK Studio (default) | app shell, settings, calibration UI, runtime configuration, Native Core orchestration, React UI, built-in preview | tracking algorithms, camera access, camera frame processing, camera upload           |
-| Electron App         | app shell, settings, calibration UI, runtime configuration, Native Core orchestration                             | tracking algorithms, camera frame processing, deep renderer internals, camera upload |
+| Area            | Owns                                                                                                              | Must not own                                                               |
+| --------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Native Core     | camera access, tracking, helper lifecycle, smoothing, MotionFrame output                                          | React UI, avatar rendering, cloud sync                                     |
+| Motion Protocol | shared types, dummy frames, schema compatibility                                                                  | React, Three.js, Tauri, OpenCV runtime logic                               |
+| Web Preview     | MotionFrame consumption, mapping, R3F rendering, OBS-friendly preview                                             | native tracking, camera frame processing, desktop settings                 |
+| LVK Studio      | app shell, settings, calibration UI, runtime configuration, Native Core orchestration, React UI, built-in preview | tracking algorithms, camera access, camera frame processing, camera upload |
 
 ---
 

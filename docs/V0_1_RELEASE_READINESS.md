@@ -1,5 +1,7 @@
 # v0.1 Release Readiness Checklist
 
+> **Historical.** This checklist belongs to v0.1. The Electron app and its commands have since been retired ([ADR 0007](ADR/0007-retire-electron.md)); `pnpm dev:desktop` now starts LVK Studio. Use the [local runtime checklist](LOCAL_RUNTIME_CHECKLIST.md) for current checks.
+
 ## Purpose
 
 Use this checklist to decide whether Local Virtual Kit (LVK) v0.1 is ready to tag or announce.

@@ -13,7 +13,7 @@ LVK v0.1 is local-first:
 - OBS should point to a `localhost` Web Preview URL.
 - Raw camera frames must stay on the local machine.
 - Native tracker, Web Preview, and MotionFrame transport runtime paths are local.
-- The local GLB avatar workspace (file, scale, vertical offset, yaw) is stored only in the browser profile's own IndexedDB. It is never uploaded, transferred, or served by Electron.
+- The local GLB avatar workspace (file, scale, vertical offset, yaw) is stored only in the browser profile's own IndexedDB. It is never uploaded, transferred, or served by LVK Studio.
 - This guide does not add or describe cloud upload, telemetry, analytics, remote camera processing, or external camera frame transmission.
 
 ## Start the Web Preview
@@ -60,25 +60,15 @@ Then start the Web Preview if it is not already running:
 pnpm dev:web
 ```
 
-Start the Electron desktop app in another terminal:
-
-```bash
-pnpm dev:desktop:electron
-```
-
-After the native tracker has been built, the native pipeline can be started from the desktop app. The desktop app manages the development native process and local MotionFrame bridge for the native preview path.
-
-### With LVK Studio (Tauri) instead of the Electron app
-
-LVK Studio (`apps/desktop-tauri`) can take the place of the Electron app in this workflow. The Web Preview, its URLs, and everything below stay the same. Run only one of the two desktop apps with OBS output at a time: both use `127.0.0.1:45731`.
+Then start a native session in LVK Studio:
 
 1. Start the Web Preview (`pnpm dev:web`). LVK Studio does not start it.
-2. Start LVK Studio (`pnpm --filter @lvk/desktop-tauri tauri:dev`) and choose a Native Core source.
+2. Start LVK Studio in another terminal (`pnpm dev:desktop`) and choose a Native Core source.
 3. On the **OBS Output** page, turn on **OBS output for the next session**. It is off at every launch and opens nothing by itself.
 4. Press Start. The page shows whether the output is open and how many clients are connected.
 5. To turn the output on or off, stop the session first.
 
-If the start is refused because `127.0.0.1:45731` is in use, close the program that uses it, such as the Electron app or the standalone bridge, or start without the OBS output. If the page says that the output ended unexpectedly, stop and start the session.
+If the start is refused because `127.0.0.1:45731` is in use, close the program that uses it, such as another LVK Studio or the standalone bridge (`pnpm dev:motion-bridge`), or start without the OBS output. If the page says that the output ended unexpectedly, stop and start the session.
 
 The OBS Output page also has a canvas size and background. They change only the preview in LVK Studio, not the Browser Source.
 
@@ -274,11 +264,11 @@ Webcam/OpenCV validation requires:
 - a compatible native build, and
 - the intended native camera source configuration.
 
-Codex/cloud environments are not expected to validate webcam, Electron GUI, OBS, or native hardware behavior.
+Codex/cloud environments are not expected to validate webcam, LVK Studio GUI, OBS, or native hardware behavior.
 
 ### Native pipeline requires local hardware validation
 
-Native dummy paths can be useful for development, but real camera validation requires a local machine with the required hardware and OS permissions. Mark Electron, OBS, webcam, and native hardware checks as manual/local unless they were actually performed on such a machine.
+Native dummy paths can be useful for development, but real camera validation requires a local machine with the required hardware and OS permissions. Mark LVK Studio, OBS, webcam, and native hardware checks as manual/local unless they were actually performed on such a machine.
 
 ## Recommended Browser Source dimensions
 

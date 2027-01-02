@@ -129,7 +129,7 @@ const canonicalText = (frame) => {
 };
 
 // ---- request construction and case tables -----------------------------------
-// Shared with the Electron P3-O checker: tools/motion-ws-origin-policy-cases.mjs.
+// Shared with the LVK Studio bridge checker: tools/motion-ws-origin-policy-cases.mjs.
 
 // ---- decoding -----------------------------------------------------------------
 

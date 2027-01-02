@@ -4,14 +4,16 @@ This checklist verifies the current post-v0.2 LVK local runtime validation scope
 
 ## Scope and privacy rule
 
-- Verify only local runtime behavior: Web Preview, LVK Studio and Electron startup, Native Core startup/build, localhost MotionFrame transport, OBS Browser Source preview, and optional local camera access.
+- Verify only local runtime behavior: Web Preview, LVK Studio startup, Native Core startup/build, localhost MotionFrame transport, OBS Browser Source preview, and optional local camera access.
 - Preserve LVK's local-first rule: raw camera frames must stay on the local machine and must not be sent to external servers during local-first releases.
 - Do not claim real webcam/OpenCV validation unless it was performed on a local machine with a camera, OS camera permission, and an OpenCV-enabled native build.
-- LVK Studio, Electron, webcam, OBS, and OS camera permission checks are local/manual checks. They are not expected to pass in headless CI, Codex, cloud runners, or machines without camera forwarding.
+- LVK Studio, webcam, OBS, and OS camera permission checks are local/manual checks. They are not expected to pass in headless CI, Codex, cloud runners, or machines without camera forwarding.
 
-## Current local runtime verification status
+## Recorded verification passes
 
-The completed 2026-06-26 local verification pass is recorded in [`docs/reports/local-runtime-verification-2026-06-26.md`](./reports/local-runtime-verification-2026-06-26.md). That pass confirmed automated checks, native dummy output, MotionFrame bridge smoke, Web Preview dummy/native modes, and Electron native pipeline start/stop for the current local-first dummy/native-dummy runtime paths.
+These passes from June and July 2026 used the Electron app, which has since been retired ([ADR 0007](ADR/0007-retire-electron.md)). They are historical evidence and do not qualify LVK Studio, packaged builds, or the current `main`.
+
+The completed 2026-06-26 local verification pass is recorded in [`docs/reports/local-runtime-verification-2026-06-26.md`](./reports/local-runtime-verification-2026-06-26.md). That pass confirmed automated checks, native dummy output, MotionFrame bridge smoke, Web Preview dummy/native modes, and Electron native pipeline start/stop for the local-first dummy/native-dummy runtime paths of that time.
 
 OBS Browser Source validation and OpenCV camera validation remain environment-dependent follow-up checks. Do not claim OBS, webcam/OpenCV, or OS camera permission validation unless those checks are performed in an environment that provides the required local tools, hardware, and permissions.
 
@@ -27,7 +29,7 @@ The 2026-07-01 Web Preview renderer approximation local smoke after PR #388 is r
 
 The 2026-07-02 Native OpenCV stability and Electron dev root local smoke is recorded in [`docs/reports/native-opencv-stability-and-electron-dev-root-local-smoke-2026-07-02.md`](./reports/native-opencv-stability-and-electron-dev-root-local-smoke-2026-07-02.md). That owner-performed local validation recorded Native Core OpenCV stabilization and `resultSource=fresh|held|none` diagnostics after PR #391 and PR #392, plus Electron dev native runtime root-resolution validation after PR #393. It also records that the mouth-open position jump was improved/fixed in Web Preview behavior while movement remains angular/blocky.
 
-For future packaged Electron builds, see [`docs/NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md`](./NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md) for the Windows/vcpkg OpenCV runtime DLL handling strategy. Local/dev validation keeps the explicit `PATH` guidance below; packaged app behavior should be addressed in a separate implementation PR.
+LVK Studio has no packaged build that contains Native Core. See [`docs/NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md`](./NATIVE_OPENCV_RUNTIME_PACKAGING_STRATEGY.md) for the earlier strategy for Windows/vcpkg OpenCV runtime DLLs. Local/dev validation keeps the explicit `PATH` guidance below.
 
 The 2026-07-08 packaged Electron runtime validation follow-up is recorded in [`docs/reports/packaged-electron-runtime-validation-follow-up-2026-07-08.md`](./reports/packaged-electron-runtime-validation-follow-up-2026-07-08.md). That pass found the local `.lvk-native-runtime/bin/lvk-tracker-core.exe` staging binary was stale relative to the H2 helper-runtime guard work merged through 2026-07-08, refreshed it locally (git-ignored, not committed), and confirmed the packaged build (`apps/desktop` `npm run build:unpack`), the packaged tracker binary's dummy-mode output, and packaged-app process launch/clean-exit all succeed on this machine. It does not claim in-app native-pipeline GUI validation or browser/OBS visual observation against current `main`; the most recent full owner-performed pass for those remains the 2026-06-30 reports above, which predate the H2 helper-runtime guard commits.
 
@@ -52,20 +54,19 @@ Run these checks from the repository root when preparing a full local runtime ve
 
 These commands start long-running local development processes. They are automated commands, but their visual/runtime confirmation is manual.
 
-| Runtime path             | Command                     | Confirm locally                                                                                                                                 |
-| ------------------------ | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Web Preview dummy mode   | `pnpm dev:web`              | Open `http://localhost:5173/?source=dummy` and confirm the preview animates from frontend dummy MotionFrame data.                               |
-| Web Preview native mode  | `pnpm dev:web`              | With the native bridge running, open `http://localhost:5173/?source=native` and confirm frames are consumed from `ws://127.0.0.1:45731/motion`. |
-| LVK Studio startup       | `pnpm dev:desktop`          | Confirm the LVK Studio window opens with Simulation stopped, no camera open, and the OBS output off.                                            |
-| Electron desktop startup | `pnpm dev:desktop:electron` | Confirm the Electron window opens, shows preview URLs/status, and does not require external network or camera upload.                           |
+| Runtime path            | Command            | Confirm locally                                                                                                                                 |
+| ----------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Web Preview dummy mode  | `pnpm dev:web`     | Open `http://localhost:5173/?source=dummy` and confirm the preview animates from frontend dummy MotionFrame data.                               |
+| Web Preview native mode | `pnpm dev:web`     | With the native bridge running, open `http://localhost:5173/?source=native` and confirm frames are consumed from `ws://127.0.0.1:45731/motion`. |
+| LVK Studio startup      | `pnpm dev:desktop` | Confirm the LVK Studio window opens with Simulation stopped, no camera open, and the OBS output off.                                            |
 
 ## Local/manual checks
 
 Use this section for machine-local smoke testing. Mark each item with the OS, hardware, and whether the check was actually performed.
 
-### LVK Studio (default desktop app)
+### LVK Studio (desktop app)
 
-This is the primary desktop workflow for development. It is a local/manual check because Studio requires a graphical desktop session. The Electron workflow in section 5 remains available and is checked separately. The dated passes above did not test Studio, and an Electron result does not qualify Studio.
+This is the desktop workflow. It is a local/manual check because Studio requires a graphical desktop session. The dated passes above did not test Studio.
 
 See the [LVK Studio README](../apps/desktop-tauri/README.md) for prerequisites, sources, and settings. Run the parts that your change affects and your machine supports, and report the others as not run. The browser-only UI (`pnpm --filter @lvk/desktop-tauri dev:web`) has mock settings and no Native Core, so it is not evidence for the desktop app.
 
@@ -176,16 +177,9 @@ OBS integration remains experimental. A successful check covers only the tested 
 - [ ] Confirm the bridge binds to localhost for development (`127.0.0.1:45731`) and broadcasts validated MotionFrame JSON to native-source previews.
 - [ ] Confirm this smoke path does not add or require new MotionFrame fields.
 
-### 5. Electron desktop startup
+### 5. Desktop startup
 
-This is a local/manual check because Electron requires a graphical desktop session. It covers the Electron app only; see [LVK Studio](#lvk-studio-default-desktop-app) for the default desktop app.
-
-- [ ] Build the native tracker first if testing Electron-started native pipeline controls.
-- [ ] Run `pnpm dev:web` in one terminal.
-- [ ] Run `pnpm dev:desktop:electron` in another terminal.
-- [ ] Confirm the Electron window opens.
-- [ ] Confirm native pipeline controls can start/stop the current development native pipeline or report a clear local error.
-- [ ] Confirm the preview URLs shown by Electron remain local, including `http://localhost:5173/?source=native` and `http://localhost:5173/?mode=obs&source=native`.
+Follow [LVK Studio](#lvk-studio-desktop-app) above, at least its Startup, Native Core (Dummy), and Lifecycle parts.
 
 ### 6. OpenCV camera pipeline when available
 
@@ -196,7 +190,7 @@ Use [`docs/reports/opencv-camera-smoke-template.md`](./reports/opencv-camera-smo
 - [ ] Confirm CMake found OpenCV during native configure.
 - [ ] **Windows development runtime DLL adjacency contract (#603):** the supported Windows OpenCV-enabled Native Core development build configures with the vcpkg CMake toolchain and `-DVCPKG_APPLOCAL_DEPS=ON` (for example `-DCMAKE_TOOLCHAIN_FILE=<vcpkg-root>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_APPLOCAL_DEPS=ON`). vcpkg app-local deployment is the supported staging route: it copies the complete dependent runtime DLL set beside the built `lvk-tracker-core.exe`. **Real execution — not a configure-time cache variable — is the authoritative proof** that the runtime closure is actually complete; CMake does not attempt to authenticate which package manager produced the artifact.
 - [ ] **Route A (default build, no `--target`):** `cmake --build <dir> --config <Debug|Release|RelWithDebInfo|MinSizeRel>` is the repository's standard Windows OpenCV-enabled Native Core development build and includes a mandatory automatic `ALL`-target gate. That gate runs only after `lvk-tracker-core` (including vcpkg's app-local `POST_BUILD` staging) has finished, executes the exact built `lvk-tracker-core.exe --print-runtime-capabilities` under a deliberately minimal Windows-only PATH (no vcpkg/OpenCV directory), and fails the build with one fixed safe category if that real execution proof does not pass. A successful Route A build is therefore authoritative evidence of runtime adjacency for that configuration; the gate re-runs on every build, including no-op rebuilds.
-- [ ] **Route B (explicit target or direct IDE project build):** `cmake --build <dir> --target lvk-tracker-core --config <cfg>`, or building the executable project directly from an IDE, can bypass the Route A automatic gate by construction. **Route B build success alone is INCOMPLETE / UNVERIFIED** for runtime adjacency. Before a Route B artifact is used by Electron development startup, direct runtime commands, or reported as runtime-adjacency-safe, run the matching explicit-configuration checker command:
+- [ ] **Route B (explicit target or direct IDE project build):** `cmake --build <dir> --target lvk-tracker-core --config <cfg>`, or building the executable project directly from an IDE, can bypass the Route A automatic gate by construction. **Route B build success alone is INCOMPLETE / UNVERIFIED** for runtime adjacency. Before a Route B artifact is used by LVK Studio, direct runtime commands, or reported as runtime-adjacency-safe, run the matching explicit-configuration checker command:
 
 ```bash
 pnpm smoke:native-dev-runtime-adjacency:local -- --config Debug
@@ -205,19 +199,19 @@ pnpm smoke:native-dev-runtime-adjacency:local -- --config RelWithDebInfo
 pnpm smoke:native-dev-runtime-adjacency:local -- --config MinSizeRel
 ```
 
-Only the command matching the configuration actually built is required. Its real minimal-PATH execution PASS completes the Route B proof. **The no-argument form of the checker (below) does not substitute for this exact-configuration Route B proof** — it only exercises the same candidate-resolution order Electron's development spawn uses, and could silently accept a stale executable from a different configuration.
+Only the command matching the configuration actually built is required. Its real minimal-PATH execution PASS completes the Route B proof. **The no-argument form of the checker (below) does not substitute for this exact-configuration Route B proof** — it only exercises the same candidate-resolution order that LVK Studio uses, and could silently accept a stale executable from a different configuration.
 
 - [ ] The explicit `PATH` guidance below is still required for legacy, externally supplied, CMake-unmanaged, or otherwise unstaged binaries (for example a binary built without the app-local contract, or moved outside its build output directory). For those cases, confirm the relevant vcpkg OpenCV DLL directory is available on `PATH` before running native runtime commands. Placeholder examples: `<vcpkg-root>/installed/x64-windows/bin` for release builds or `<vcpkg-root>/installed/x64-windows/debug/bin` for debug builds. If this runtime DLL path is missing for such a binary, it can fail to start with `STATUS_DLL_NOT_FOUND` / `0xC0000135`.
 - [ ] Do not commit local absolute vcpkg paths to docs, PR bodies, reports, logs, or source comments; use placeholders such as `<vcpkg-root>/installed/x64-windows/bin` instead.
-- [ ] For Electron-candidate-order testing only (not a substitute for Route A or the Route B exact-`--config` proof above), the owner-local real-execution smoke can also be run with no arguments. It spawns the resolved `lvk-tracker-core.exe --print-runtime-capabilities` with a deliberately minimal Windows-only child `PATH` (no vcpkg/OpenCV directory) and requires real process success:
+- [ ] For candidate-order testing only (not a substitute for Route A or the Route B exact-`--config` proof above), the owner-local real-execution smoke can also be run with no arguments. It spawns the resolved `lvk-tracker-core.exe --print-runtime-capabilities` with a deliberately minimal Windows-only child `PATH` (no vcpkg/OpenCV directory) and requires real process success:
 
 ```bash
 pnpm smoke:native-dev-runtime-adjacency:local
 ```
 
-- [ ] OpenCV-disabled Windows builds and non-Windows builds (macOS/Linux) are unchanged by this contract: no cross-compiling rejection, no build-time gate, and no `--config` requirement apply to them. Packaged (Release manifest / `extraResources`) runtime staging is also unchanged; this contract governs only Windows OpenCV-enabled Native Core development builds.
+- [ ] OpenCV-disabled Windows builds and non-Windows builds (macOS/Linux) are unchanged by this contract: no cross-compiling rejection, no build-time gate, and no `--config` requirement apply to them. Runtime staging for packaged builds (Release manifest) is also unchanged; this contract governs only Windows OpenCV-enabled Native Core development builds.
 
-- [ ] Confirm the OS grants camera permission to the terminal or Electron host process being tested.
+- [ ] Confirm the OS grants camera permission to the terminal or LVK Studio process being tested.
 - [ ] Run a finite local camera smoke only when a webcam is available. Use the helper script (which first checks `--print-runtime-capabilities` and skips honestly when OpenCV is unavailable):
 
 ```bash
@@ -246,7 +240,7 @@ Alternatively, run the raw smoke command directly:
 
 ### Native runtime staging for packaged builds (local prep)
 
-This stages the required Windows x64 **release** OpenCV runtime DLLs into the git-ignored `.lvk-native-runtime/bin/` directory so that Electron packaging (`extraResources`) and the later packaged runtime smoke PR have a verified set of DLLs to copy and check. It is local prep only and does not perform packaged runtime smoke.
+This stages the required Windows x64 **release** OpenCV runtime DLLs into the git-ignored `.lvk-native-runtime/bin/` directory so that a packaged build has a verified set of DLLs to copy and check. It is local prep only and does not perform packaged runtime smoke. No current app reads this directory: the Electron packaging that did was retired, and LVK Studio runs the development build of Native Core.
 
 The authoritative release manifest lives at `native/tracker-core/manifests/opencv-runtime-windows-x64-release.json` and lists the verified static transitive runtime DLL set for the current Windows x64 Release OpenCV-enabled Native Core build: the 4 direct OpenCV modules (`core`, `imgproc`, `videoio`, `objdetect`), 5 additional OpenCV transitive modules (`imgcodecs`, `dnn`, `calib3d`, `features2d`, `flann`), and 12 non-OpenCV vcpkg runtime DLLs (`z`, `jpeg62`, `libpng16`, `tiff`, `liblzma`, `libwebp`, `libwebpdecoder`, `libwebpdemux`, `libwebpmux`, `libsharpyuv`, `libprotobuf`, `abseil_dll`). Windows platform DLLs are not included. VC++ redistributable DLLs remain a separate packaging decision.
 
@@ -344,7 +338,6 @@ Local/manual checks:
 - LVK Studio OBS output, ordinary browser:
 - LVK Studio OBS output, actual OBS Browser Source:
 - LVK Studio stop, restart, quit, and process cleanup:
-- Electron desktop startup:
 - Native dummy pipeline:
 - OpenCV camera pipeline:
 - MotionFrame bridge smoke path:

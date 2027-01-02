@@ -100,7 +100,7 @@ function New-LvkPnpmStep {
 function New-LvkWorkspaceStep {
     param([string]$RepoRoot, [string]$Pnpm)
     return New-LvkStep 'workspace' 'Install the workspace packages' 'pnpm install --frozen-lockfile' `
-        'yes, the npm registry, and GitHub for the Electron binary' 'no' `
+        'yes, the npm registry' 'no' `
         @{ File = $Pnpm; Arguments = @('install', '--frozen-lockfile'); Directory = $RepoRoot; Environment = $null }
 }
 
