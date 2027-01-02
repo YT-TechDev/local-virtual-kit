@@ -1,8 +1,6 @@
 //! Development-only discovery of the repository-owned Native Core build.
 //!
-//! Mirrors the Electron conventions (`apps/desktop/src/main/nativePipeline.ts`:
-//! `isLvkRepoRoot`, `findRepoRoot`, `getTrackerExecutableCandidates`): the
-//! LVK monorepo root is the nearest ancestor whose `package.json` is named
+//! The LVK monorepo root is the nearest ancestor whose `package.json` is named
 //! `local-virtual-kit` and that owns `native/tracker-core`; the executable is
 //! the first existing file among the CMake build locations below it. The walk
 //! starts at the running LVK Studio executable. Nothing here reads input from
@@ -17,8 +15,8 @@ pub const EXECUTABLE_NAME: &str = if cfg!(windows) {
     "lvk-tracker-core"
 };
 
-/// CMake output folders below `native/tracker-core/build`, in Electron's
-/// order: single-config generators first, then multi-config ones.
+/// CMake output folders below `native/tracker-core/build`, in search order:
+/// single-config generators first, then multi-config ones.
 const CONFIG_DIRS: [&str; 5] = ["", "Debug", "Release", "RelWithDebInfo", "MinSizeRel"];
 
 const MAX_ROOT_SEARCH_DEPTH: usize = 8;
@@ -135,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_follow_the_electron_order() {
+    fn candidates_follow_the_search_order() {
         let root = fake_repo("order");
         let names: Vec<_> = candidate_paths(&root)
             .iter()

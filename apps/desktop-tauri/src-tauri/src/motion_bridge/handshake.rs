@@ -1,10 +1,10 @@
 //! The opening handshake: one bounded request, the Host and Origin policy,
 //! and fixed responses (`docs/MOTION_PROTOCOL.md` §10.12).
 //!
-//! The rules are those of the Electron bridge
-//! (`apps/desktop/src/main/motionBridgeServer.ts`), which this replaces. They
-//! include what that bridge does not check: the HTTP version,
-//! `Sec-WebSocket-Version`, and the form of `Sec-WebSocket-Key`.
+//! The Host and Origin policy is that of the standalone bridge
+//! (`tools/motion-ws-bridge.mjs`), and both are checked with the same vectors
+//! (`tools/motion-ws-origin-policy-cases.mjs`). Neither checks the HTTP
+//! version, `Sec-WebSocket-Version`, or the form of `Sec-WebSocket-Key`.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha1::{Digest, Sha1};

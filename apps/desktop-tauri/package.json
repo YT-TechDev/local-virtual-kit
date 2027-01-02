@@ -2,7 +2,7 @@
   "name": "@lvk/desktop-tauri",
   "private": true,
   "version": "0.17.0",
-  "description": "LVK Studio is the default desktop app for Local Virtual Kit development, built with Tauri v2. Preview simulated motion or connect to a local Native Core session.",
+  "description": "LVK Studio is the desktop app for Local Virtual Kit, built with Tauri v2. Preview simulated motion or connect to a local Native Core session.",
   "type": "module",
   "scripts": {
     "predev:web": "pnpm --filter @lvk/motion-protocol build",

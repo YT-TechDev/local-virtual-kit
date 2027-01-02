@@ -20,7 +20,7 @@ pub const PERCENT_MAX: u8 = 100;
 pub const PREVIEW_FPS_VALUES: [u16; 2] = [30, 60];
 
 /// Bounds of the requested camera capture: those of Native Core's own option
-/// parser (`native/tracker-core/src/main.cpp`) and of the Electron route.
+/// parser (`native/tracker-core/src/main.cpp`).
 pub const CAMERA_INDEX_MAX: u8 = 16;
 pub const CAMERA_WIDTH_MAX: u16 = 7680;
 pub const CAMERA_HEIGHT_MAX: u16 = 4320;

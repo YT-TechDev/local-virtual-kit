@@ -1,8 +1,7 @@
 //! Bounded LF framing of the tracker's MotionFrame stdout stream.
 //!
-//! The semantics match the Electron producer framer
-//! (`apps/desktop/src/main/trackerStdoutFramer.ts`) and the standalone bridge
-//! (`docs/MOTION_PROTOCOL.md` §10.11):
+//! The semantics match the standalone bridge (`docs/MOTION_PROTOCOL.md`
+//! §10.11):
 //!
 //! - LF is the only delimiter. A line holds at most [`MAX_LINE_BYTES`] bytes
 //!   before its LF, and a trailing CR counts toward that bound. One trailing
