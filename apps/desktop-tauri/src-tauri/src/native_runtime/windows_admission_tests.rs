@@ -37,7 +37,7 @@ use std::mem::{size_of_val, zeroed};
 use std::ops::Deref;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -199,8 +199,9 @@ fn restrict_ui(job: &OwnedHandle) {
     assert_ne!(ok, 0);
 }
 
-/// Puts another live process into a Job and returns its exact handle.
-fn add_stranger(job: &OwnedHandle) -> OwnedHandle {
+/// Puts another live process into a Job. Returns its exact handle, and its
+/// pipes: once nobody can read its output any more, it ends by itself.
+fn add_stranger(job: &OwnedHandle) -> (OwnedHandle, Child) {
     let stranger = spawn_node("leaf");
     let process = stranger.as_handle().try_clone_to_owned().unwrap();
     // SAFETY: valid handles.
@@ -208,7 +209,7 @@ fn add_stranger(job: &OwnedHandle) -> OwnedHandle {
         unsafe { AssignProcessToJobObject(raw(job), raw(&process)) },
         0
     );
-    process
+    (process, stranger)
 }
 
 // ---- preparation and resume -------------------------------------------------
@@ -437,7 +438,7 @@ fn a_failed_creation_is_released_only_when_its_job_is_empty() {
     // A Job that is not empty although no process was returned: it is ended
     // and retained, and its end is the end of the process in it.
     let job = create_job().unwrap_or_else(|error| panic!("{error:?}"));
-    let stranger = add_stranger(&job);
+    let (stranger, _pipes) = add_stranger(&job);
     let Err(LaunchError::Containment {
         retained: Some(outer),
         ..
@@ -1045,7 +1046,7 @@ fn real_native_core_session_that_leaves_a_process_is_not_released() {
     let stop_file = stop_file("left-behind");
     let session = FixtureSession::start(&fixture_plan(&stop_file));
     session.await_ready();
-    let stranger = add_stranger(&session.tracker.contained.job);
+    let (stranger, _pipes) = add_stranger(&session.tracker.contained.job);
     stop_file.write();
     assert_eq!(session.tracker.wait_exit(WAIT).unwrap().code, Some(0));
     assert!(!session.tracker.confirm_released());
