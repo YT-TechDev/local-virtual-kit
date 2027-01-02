@@ -807,7 +807,9 @@ const isMainModule = () => {
 const main = () => {
   const log = (message) => console.error(`[motion-ws-bridge] ${message}`);
   const bridge = createMotionBridge({ log });
-  const server = net.createServer(bridge.handleConnection);
+  // Without Nagle's algorithm, a frame is sent at once instead of waiting for the
+  // client's (delayed) acknowledgment of the previous one.
+  const server = net.createServer({ noDelay: true }, bridge.handleConnection);
 
   server.on("error", (error) => {
     console.error(`[motion-ws-bridge] server error: ${error.message}`);

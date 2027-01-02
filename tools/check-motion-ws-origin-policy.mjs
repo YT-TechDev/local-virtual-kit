@@ -34,10 +34,12 @@ import {
   ALLOWED_HOST_LINE,
   ALLOWED_SYNTAX_VARIANTS,
   DUPLICATE_CASES,
+  EXPECTED_REJECTION_RESPONSES,
   MALFORMED_CASES,
   REJECTED_HOST_VALUES,
   REJECTED_ORIGIN_VALUES,
   SECRET_MARKER,
+  buildPolicyVectors,
   buildRequest,
   hostLine,
   originLine,
@@ -1453,6 +1455,87 @@ await runTest(
   30000,
 );
 
+// ===========================================================================
+// J. Shared policy vectors (deterministic)
+// ===========================================================================
+
+// The flat corpus that also qualifies LVK Studio's Rust bridge
+// (tools/check-tauri-motion-bridge.mjs), with its literal outcomes and response
+// bytes. Every vector gets its own bridge, once in an established v1 session
+// (latest frame replayed) and once in an established v2 session (no replay).
+const policyVectors = buildPolicyVectors();
+
+const switchingProtocols = (key) =>
+  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+  `Connection: Upgrade\r\nSec-WebSocket-Accept: ${createWebSocketAccept(key)}\r\n\r\n`;
+
+const checkPolicyVector = (env, { request, expected }, makeFrame, replays) => {
+  env.push(frameLine(makeFrame(5)));
+  const session = sessionState(env);
+  const socket = env.request(request);
+  assertEqual(socket.outcome(), expected, "outcome");
+  assertEqual(sessionState(env), session, "session state");
+
+  if (expected === "101") {
+    const key = /^Sec-WebSocket-Key: (.*)\r$/m.exec(request.toString())[1];
+    const replayed = replays ? [canonicalText(makeFrame(5))] : [];
+    assertEqual(
+      socket.writtenText.join(""),
+      switchingProtocols(key),
+      "handshake response",
+    );
+    assertEqual(
+      JSON.stringify(socket.frameTexts()),
+      JSON.stringify(replayed),
+      "replay",
+    );
+    env.push(frameLine(makeFrame(6)));
+    assertEqual(
+      JSON.stringify(socket.frameTexts()),
+      JSON.stringify([...replayed, canonicalText(makeFrame(6))]),
+      "live frame",
+    );
+    assertEqual(env.snapshot().states.Open, 1, "Open");
+    assertEqual(socket.endPayload, null, "not ended");
+    assertEqual(socket.destroyCalls, 0, "not destroyed");
+    return;
+  }
+
+  assert(
+    socket.endPayload.equals(EXPECTED_REJECTION_RESPONSES[expected]),
+    `exactly the fixed ${expected} response bytes`,
+  );
+  assert(!socket.endPayload.includes(SECRET_MARKER), "no marker in response");
+  env.push(frameLine(makeFrame(6)));
+  assertEqual(socket.pendingWrites.length, 1, "nothing but the response");
+
+  // Ended by the response, bounded by the linger timer, released on 'close'.
+  const { states, timers, openCharges, handshakingCharges } = env.snapshot();
+  assertEqual(states.Rejecting, 1, "Rejecting");
+  assertEqual(timers, 1, "linger timer");
+  assertEqual(openCharges + handshakingCharges, 0, "charges");
+  socket.completeClose();
+  assertEqual(env.snapshot().records, 0, "records after 'close'");
+  assertEqual(env.snapshot().timers, 0, "timers after 'close'");
+};
+
+await runTest("deterministic", "J", "the shared corpus is populated", () => {
+  assert(policyVectors.length >= 400, `only ${policyVectors.length} vectors`);
+});
+
+for (const [version, makeFrame, replays] of [
+  [1, v1Frame, true],
+  [2, v2Frame, false],
+]) {
+  for (const vector of policyVectors) {
+    await deterministic(
+      "J",
+      `shared vector in a v${version} session: ${vector.group}: ${vector.name}`,
+      (env) => checkPolicyVector(env, vector, makeFrame, replays),
+    );
+  }
+}
+
 // ---- report ------------------------------------------------------------------
 
 const summary = {};
@@ -1479,6 +1562,10 @@ for (const [kind, counts] of Object.entries(summary)) {
     `MotionFrame bridge P2-O ${kind}: ${counts.pass} passed, ${counts.fail} failed, ${counts["not-run"]} not run.`,
   );
 }
+
+console.log(
+  `MotionFrame bridge P2-O shared policy vectors: ${policyVectors.length}, each in a v1 and in a v2 session.`,
+);
 
 if (results.some((result) => result.status === "fail")) {
   process.exit(1);
